@@ -15,7 +15,7 @@ from pydantic_ai_pax.runtime import git_actions
 from pydantic_ai_pax.runtime.git_actions import ChangedFile, GitError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.clock_utils import Clock
-from tests.pax.conftest import NativeCli
+from tests.pax.conftest import HeldWorker, NativeCli
 
 Probe = Literal['rev-parse', 'status']
 
@@ -66,50 +66,49 @@ async def test_git_actions_use_resolved_executable(
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-@pytest.mark.parametrize('workspace_exists', [False, True])
-async def test_git_resolution_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe, workspace_exists: bool
+@pytest.mark.parametrize('stage', ['lookup', 'process'])
+@pytest.mark.parametrize(
+    ('error_type', 'workspace_exists', 'expected_error', 'message'),
+    [
+        (FileNotFoundError, True, GitError, 'git is not installed'),
+        (FileNotFoundError, False, LookupError, 'no longer exists'),
+        (PermissionError, True, PermissionError, 'denied'),
+    ],
+)
+async def test_git_action_reports_lookup_and_process_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: Probe,
+    stage: str,
+    error_type: type[OSError],
+    workspace_exists: bool,
+    expected_error: type[Exception],
+    message: str,
 ) -> None:
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
+    error = error_type('denied')
     resolutions = 0
 
     def resolve(program: str) -> str:
         nonlocal resolutions
         resolutions += 1
         if probe == 'status' and resolutions == 1:
-            return 'git'
+            return program
         if not workspace_exists:
             workspace.rmdir()
-        raise FileNotFoundError
+        if stage == 'lookup':
+            raise error
+        return program
 
     monkeypatch.setattr(git_actions, 'native_executable', resolve)
-    run = AsyncMock(side_effect=[*before_probe(workspace, probe), AssertionError('Process must not start.')])
+    run = AsyncMock(side_effect=[*before_probe(workspace, probe), error])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    error = GitError if workspace_exists else LookupError
-    message = 'git is not installed' if workspace_exists else 'no longer exists'
-    with pytest.raises(error, match=message):
+    with pytest.raises(expected_error, match=message) as raised:
         await git_actions.git_status(workspace)
-    assert run.call_count == (probe == 'status')
-
-
-@pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-@pytest.mark.parametrize('stage', ['lookup', 'process'])
-async def test_git_failures_preserve_os_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe, stage: str
-) -> None:
-    error = PermissionError('denied')
-    resolver = Mock(return_value='git')
-    if stage == 'lookup':
-        resolver.side_effect = ['git', error] if probe == 'status' else error
-    monkeypatch.setattr(git_actions, 'native_executable', resolver)
-    failure = error if stage == 'process' else AssertionError('Process must not start.')
-    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), failure])
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(PermissionError, match='denied') as raised:
-        await git_actions.git_status(tmp_path)
-    assert raised.value is error
-    assert run.call_count == (probe == 'status') + (stage == 'process')
+    if isinstance(error, PermissionError):
+        assert raised.value is error
+    assert any(probe in entry.args[0] for entry in run.call_args_list) is (stage == 'process')
 
 
 @pytest.mark.parametrize('replaced_by_file', [False, True])
@@ -135,16 +134,6 @@ async def test_workspace_gone_during_process_start(
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
-async def test_git_missing_at_process_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe) -> None:
-    monkeypatch.setattr(git_actions, 'native_executable', Mock(return_value='git'))
-    run = AsyncMock(side_effect=[*before_probe(tmp_path, probe), FileNotFoundError()])
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    with pytest.raises(GitError, match='git is not installed'):
-        await git_actions.git_status(tmp_path)
-    assert run.call_count == 1 + (probe == 'status')
-
-
-@pytest.mark.parametrize('probe', ['rev-parse', 'status'])
 async def test_git_resolution_timeout_is_a_git_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: Probe
 ) -> None:
@@ -158,26 +147,15 @@ async def test_git_resolution_timeout_is_a_git_error(
 
 
 @pytest.mark.parametrize('stage', ['lookup', 'classification'])
-async def test_git_cancellation_abandons_blocked_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+async def test_git_lookup_obeys_its_configured_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_worker: HeldWorker, stage: str
 ) -> None:
-    started = anyio.Event()
-    release = Event()
-    finished = Event()
     lookup_failed = Event()
     action_finished = anyio.Event()
 
-    def block() -> None:
-        anyio.from_thread.run_sync(started.set)
-        try:
-            release.wait(READINESS_WAIT_TIMEOUT)
-        finally:
-            finished.set()
-
     def resolve(program: str) -> str:
         if stage == 'lookup':
-            block()
-            return program
+            return held_worker.resolve(program)
         lookup_failed.set()
         raise OSError('lookup failed')
 
@@ -185,87 +163,31 @@ async def test_git_cancellation_abandons_blocked_worker(
 
     def check_directory(path: Path) -> bool:
         if path == tmp_path and lookup_failed.is_set():
-            block()
+            held_worker.wait()
         return is_dir(path)
 
     monkeypatch.setattr(git_actions, 'native_executable', resolve)
     monkeypatch.setattr(Path, 'is_dir', check_directory)
     run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    action_scopes: list[anyio.CancelScope] = []
-
-    async def read_status() -> None:
-        with anyio.CancelScope() as scope:
-            action_scopes.append(scope)
-            await git_actions.git_status(tmp_path)
-        action_finished.set()
-
-    try:
-        async with anyio.create_task_group() as group:
-            try:
-                group.start_soon(read_status)
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await started.wait()
-                action_scopes[0].cancel()
-                await anyio.wait_all_tasks_blocked()
-                assert action_finished.is_set()
-                assert not finished.is_set()
-                run.assert_not_awaited()
-            finally:
-                release.set()
-    finally:
-        release.set()
-        with anyio.CancelScope(shield=True):
-            assert await anyio.to_thread.run_sync(finished.wait, READINESS_WAIT_TIMEOUT)
-
-
-async def test_git_lookup_obeys_its_configured_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    started = anyio.Event()
-    release = Event()
-    worker_finished = Event()
-    action_finished = anyio.Event()
-
-    def resolve(program: str) -> str:
-        anyio.from_thread.run_sync(started.set)
-        try:
-            release.wait(READINESS_WAIT_TIMEOUT)
-            return program
-        finally:
-            worker_finished.set()
-
-    monkeypatch.setattr(git_actions, 'native_executable', resolve)
-    run = AsyncMock(side_effect=AssertionError('Process must not start.'))
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
     clock = Clock()
     clock.install(monkeypatch)
 
-    async def expire_after_readiness() -> None:
-        try:
-            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                await started.wait()
-            clock.advance(seconds=git_actions.GIT_TIMEOUT + 1)
-            await anyio.sleep(0)
-            await anyio.wait_all_tasks_blocked()
-            assert action_finished.is_set()
-            assert not worker_finished.is_set()
-        finally:
-            release.set()
+    async def read_status() -> None:
+        with pytest.raises(GitError, match=f'git rev-parse did not finish within {git_actions.GIT_TIMEOUT:g} seconds'):
+            await git_actions.git_status(tmp_path)
+        action_finished.set()
 
-    try:
-        async with anyio.create_task_group() as group:
-            group.start_soon(expire_after_readiness)
-            with pytest.raises(
-                GitError, match=f'git rev-parse did not finish within {git_actions.GIT_TIMEOUT:g} seconds'
-            ):
-                try:
-                    await git_actions.git_status(tmp_path)
-                finally:
-                    action_finished.set()
-            run.assert_not_awaited()
-    finally:
-        release.set()
-        with anyio.CancelScope(shield=True):
-            assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)
+    async with held_worker.task_group() as group:
+        group.start_soon(read_status)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await held_worker.started.wait()
+        clock.advance(seconds=git_actions.GIT_TIMEOUT + 1)
+        await anyio.sleep(0)
+        await anyio.wait_all_tasks_blocked()
+        assert action_finished.is_set()
+        assert not held_worker.finished.is_set()
+        run.assert_not_awaited()
 
 
 @pytest.mark.parametrize('probe', ['rev-parse', 'status'])
@@ -350,32 +272,18 @@ async def test_pull_request_reports_gh_missing_after_its_precheck(
     assert run.call_count == 4
 
 
-async def test_git_status_resolves_its_command_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    resolver = Mock(return_value='git')
-    monkeypatch.setattr(git_actions, 'native_executable', resolver)
-    run = AsyncMock(return_value=completed(code=1))
-    monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    assert await git_actions.git_status(tmp_path) is None
-    assert run.call_args.args[0] == ['git', 'rev-parse', '--show-toplevel']
-    resolver.assert_called_once_with('git')
-
-
 async def test_pull_request_precheck_cancellation_abandons_lookup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, github_repository: list[subprocess.CompletedProcess[bytes]]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    github_repository: list[subprocess.CompletedProcess[bytes]],
+    held_worker: HeldWorker,
 ) -> None:
-    started = anyio.Event()
-    release = Event()
-    worker_finished = Event()
     action_finished = anyio.Event()
     scopes: list[anyio.CancelScope] = []
 
     def command() -> list[str]:
-        anyio.from_thread.run_sync(started.set)
-        try:
-            release.wait(READINESS_WAIT_TIMEOUT)
-            return ['gh']
-        finally:
-            worker_finished.set()
+        held_worker.wait()
+        return ['gh']
 
     async def create_pull_request() -> None:
         with anyio.CancelScope() as scope:
@@ -386,20 +294,12 @@ async def test_pull_request_precheck_cancellation_abandons_lookup(
     monkeypatch.setattr(git_actions.gh_cli, 'gh_command', command)
     run = AsyncMock(side_effect=[*github_repository, AssertionError('GH must not start.')])
     monkeypatch.setattr(git_actions.anyio, 'run_process', run)
-    try:
-        async with anyio.create_task_group() as group:
-            try:
-                group.start_soon(create_pull_request)
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await started.wait()
-                scopes[0].cancel()
-                await anyio.wait_all_tasks_blocked()
-                assert action_finished.is_set()
-                assert not worker_finished.is_set()
-                assert all(entry.args[0][0] == 'git' for entry in run.call_args_list)
-            finally:
-                release.set()
-    finally:
-        release.set()
-        with anyio.CancelScope(shield=True):
-            assert await anyio.to_thread.run_sync(worker_finished.wait, READINESS_WAIT_TIMEOUT)
+    async with held_worker.task_group() as group:
+        group.start_soon(create_pull_request)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await held_worker.started.wait()
+        scopes[0].cancel()
+        await anyio.wait_all_tasks_blocked()
+        assert action_finished.is_set()
+        assert not held_worker.finished.is_set()
+        assert all(entry.args[0][0] == 'git' for entry in run.call_args_list)

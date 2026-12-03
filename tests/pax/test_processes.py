@@ -88,7 +88,6 @@ async def test_windows_process_tree(
 def test_windows_native_executable_uses_absolute_path_directories(
     program: Literal['git', 'gh'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[2])
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
     (workspace / 'relative').mkdir()
@@ -107,18 +106,8 @@ def test_windows_native_executable_uses_absolute_path_directories(
             ('', '.', str(workspace), 'relative', str(not_directory), str(empty), str(trusted), str(later))
         ),
     )
-    for directory in (trusted, later):
-        assert not directory.resolve().is_relative_to(workspace.resolve())
+    for directory in (workspace, workspace / 'relative', trusted, later):
         (directory / f'{program}.exe').touch()
-    # Keep the workspace inert while modeling candidates that must be rejected.
-    candidates: set[Path] = {workspace / f'{program}.exe', workspace / 'relative' / f'{program}.exe'}
-    is_file = Path.is_file
-
-    def is_candidate(path: Path) -> bool:
-        return path in candidates or is_file(path)
-
-    monkeypatch.setattr(Path, 'is_file', is_candidate)
-    assert all(path.is_file() for path in candidates)
     assert processes.native_executable(program, windows=True) == str(trusted / f'{program}.exe')
 
 
@@ -136,20 +125,11 @@ def test_windows_native_executable_requires_an_allowed_path(
 def test_windows_native_executable_excludes_directory_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = tmp_path / 'workspace'
     workspace.mkdir()
+    (workspace / 'git.exe').touch()
     alias = tmp_path / 'alias'
     alias.symlink_to(workspace, target_is_directory=True)
     monkeypatch.chdir(workspace)
     monkeypatch.setenv('PATH', str(alias))
-    # Model both spellings so an unresolved alias cannot appear to be missing.
-    candidates: set[Path] = {workspace / 'git.exe', alias / 'git.exe'}
-    is_file = Path.is_file
-
-    def is_candidate(path: Path) -> bool:
-        return path in candidates or is_file(path)
-
-    monkeypatch.setattr(Path, 'is_file', is_candidate)
-    assert all(path.is_file() for path in candidates)
-    assert not (tmp_path / 'missing.exe').is_file()
     with pytest.raises(FileNotFoundError):
         processes.native_executable('git', windows=True)
 

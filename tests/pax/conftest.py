@@ -2,15 +2,18 @@
 
 import os
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
-from threading import Thread, current_thread, main_thread
+from threading import Event, Thread, current_thread, main_thread
 from typing import Literal
 
+import anyio
 import keyring
 import pytest
+from anyio.abc import TaskGroup
 from keyring.errors import PasswordDeleteError
 from rich.style import Style
 
@@ -18,12 +21,52 @@ from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
 from pydantic_ai_pax.runtime.processes import native_executable
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
 collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS') != '1' else []
 
 NativeCli = Callable[[Literal['git', 'gh']], str]
+
+
+@dataclass
+class HeldWorker:
+    """Own a blocked filesystem worker and its completion."""
+
+    started: anyio.Event = field(default_factory=anyio.Event)
+    release: Event = field(default_factory=Event)
+    finished: Event = field(default_factory=Event)
+
+    def wait(self) -> None:
+        try:
+            anyio.from_thread.run_sync(self.started.set)
+            self.release.wait(READINESS_WAIT_TIMEOUT)
+        finally:
+            self.finished.set()
+
+    def resolve(self, program: str) -> str:
+        self.wait()
+        return program
+
+    @asynccontextmanager
+    async def task_group(self) -> AsyncGenerator[TaskGroup]:
+        try:
+            async with anyio.create_task_group() as group:
+                try:
+                    yield group
+                finally:
+                    # Release before the group waits for a cancellation-shielded child.
+                    self.release.set()
+        finally:
+            self.release.set()
+            with anyio.CancelScope(shield=True):
+                assert await anyio.to_thread.run_sync(self.finished.wait, READINESS_WAIT_TIMEOUT)
+
+
+@pytest.fixture
+async def held_worker() -> HeldWorker:
+    return HeldWorker()
 
 
 @pytest.fixture

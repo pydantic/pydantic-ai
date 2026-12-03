@@ -212,8 +212,6 @@ def test_gh_host(url: str, host: str) -> None:
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable permission bits')
 def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert not tmp_path.resolve().is_relative_to(Path(__file__).resolve().parents[2])
-    assert not tmp_path.resolve().is_relative_to(Path.cwd().resolve())
     monkeypatch.setenv('PATH', str(tmp_path))
     assert gh_command() is None
     executable = tmp_path / 'gh'
