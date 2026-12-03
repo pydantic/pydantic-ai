@@ -778,19 +778,26 @@ Receipts are opt-in (`receipts=False` by default) because they add a message the
 
 ## Pinning: content that survives compaction
 
-`pin` marks content that every shipped strategy must preserve verbatim:
+`pin` marks user-channel text and `pin_tool_call` marks a tool call together with its result so every shipped strategy preserves them verbatim:
 
 ```python
-from pydantic_ai_harness.compaction import pin
+from pydantic_ai.messages import ToolCallPart, ToolReturnPart
+from pydantic_ai_harness.compaction import pin, pin_tool_call
 
 # In a ModelRequest placed in the run's message history (by a capability or the user):
 pinned = pin('Durable task state the model must never lose across compaction.')
 
 # Content a tool or the model wrote, framed so the model doesn't read it as the user's words:
 scratchpad = pin('Port 8421 is taken; use 8422.', source='model')
+
+# A tool call and its result kept together verbatim as a pair:
+call, result = pin_tool_call(
+    ToolCallPart('load_schema', {'name': 'orders'}, tool_call_id='schema-1'),
+    ToolReturnPart('load_schema', 'CREATE TABLE orders (...)', tool_call_id='schema-1'),
+)
 ```
 
-A pinned part is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. `is_pinned` checks for the marker, which lives in model-invisible `TextContent.metadata` so compaction can tell pins apart from user turns. A pin with the default `source='user'` reaches the model as ordinary user context. Pass `source='tool'` or `source='model'` for content the user didn't write: it reaches the model on the user channel as `<pinned source="tool">` or `<pinned source="model">` data, with any framing tags inside it escaped.
+A pinned part or tool pair is never summarized away or dropped; a strategy that would discard it re-injects it verbatim near the top of the surviving history. A pinned tool pair is re-inserted as a `ModelResponse` carrying the call immediately followed by a `ModelRequest` carrying its return, so the pair is never split, and in-place strategies (`ClearToolResults`, `DeduplicateFileReads`, `ClampOversizedMessages`, `PruneToolResults`, and `RelevanceCompaction` truncation) leave both its arguments and its result alone. `is_pinned` checks for the marker, which lives in model-invisible metadata (`TextContent.metadata` for text pins, and `ToolCallPart.metadata` plus `ToolReturnPart.metadata` for tool pairs) so compaction can tell pins apart from user turns and providers never see it. Both sides of a tool pair must carry the marker to count as a pinned pair; a retried return (`outcome='retried'`) cannot be pinned. A text pin with the default `source='user'` reaches the model as ordinary user context. Pass `source='tool'` or `source='model'` for content the user didn't write: it reaches the model on the user channel as `<pinned source="tool">` or `<pinned source="model">` data, with any framing tags inside it escaped.
 
 `Planning` does not need pinning: when compaction removes or clears the plan tools' results showing the latest plan, the next request records the plan from its store. Pinning is for durable task state and scratchpads that live *in* the history.
 
@@ -876,6 +883,8 @@ The recommended default is `TieredCompaction`; the other strategies below work s
 ::: pydantic_ai_harness.compaction.ContextUsage
 
 ::: pydantic_ai_harness.compaction.pin
+
+::: pydantic_ai_harness.compaction.pin_tool_call
 
 ::: pydantic_ai_harness.compaction.PinSource
 

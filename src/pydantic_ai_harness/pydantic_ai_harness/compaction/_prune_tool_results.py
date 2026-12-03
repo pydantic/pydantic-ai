@@ -11,6 +11,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness.compaction._pinning import collect_pinned_pairs
 from pydantic_ai_harness.compaction._shared import cleared_return, compact_with_span, replace_returns
 
 if TYPE_CHECKING:
@@ -95,17 +96,20 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
         content = f'{self.placeholder} {args["summary"]}'
         messages: list[ModelMessage] = list(ctx.messages)
         start, end = _latest_step(messages)
-        target = next(
+        target_match = next(
             (
-                part
-                for message in messages[start:end]
-                for part in message.parts
+                ((message_index, part_index), part)
+                for message_index in range(start, end)
+                for part_index, part in enumerate(messages[message_index].parts)
                 if isinstance(part, ToolReturnPart) and part.tool_call_id == tool_call_id
             ),
             None,
         )
-        if target is None:
+        if target_match is None:
             return f'Not pruned: {tool_call_id!r} is not a result from your previous step.'
+        target_position, target = target_match
+        if any(pair.return_position == target_position for pair in collect_pinned_pairs(messages)):
+            return f'Not pruned: the result of {tool_call_id!r} is pinned and cannot be replaced.'
         if cleared_return(target, content) is None:
             return f'Not pruned: the result of {tool_call_id!r} is structured data that cannot be replaced.'
         if len(content) >= len(str(target.content)):

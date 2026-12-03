@@ -16,7 +16,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
-from pydantic_ai_harness.compaction._shared import compact_with_span, context_for_request, estimate_text_tokens
+from pydantic_ai_harness.compaction._pinning import collect_pinned_pairs
+from pydantic_ai_harness.compaction._shared import (
+    PartPosition,
+    compact_with_span,
+    context_for_request,
+    estimate_text_tokens,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.models import ModelRequestContext
@@ -161,29 +167,35 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
             return None if clamped is None else replace(part, args={_CLAMP_ARGS_KEY: clamped}, id=None)
         return None
 
+    def _clamp_response(
+        self, message: ModelResponse, message_index: int, pinned_calls: set[PartPosition]
+    ) -> ModelResponse:
+        new_parts: list[ModelResponsePart] = []
+        changed = False
+        for part_index, part in enumerate(message.parts):
+            clamped_part = None if (message_index, part_index) in pinned_calls else self._clamp_part(part)
+            if clamped_part is None:
+                new_parts.append(part)
+            else:
+                new_parts.append(clamped_part)
+                changed = True
+        return replace(message, parts=new_parts) if changed else message
+
     async def compact(
         self,
         messages: list[ModelMessage],
         ctx: RunContext[AgentDepsT],
     ) -> list[ModelMessage]:
         """Clamp every oversized response text part (and tool-call args, if enabled)."""
-        out: list[ModelMessage] = []
-        for message in messages:
-            if not isinstance(message, ModelResponse):
-                out.append(message)
-                continue
-
-            new_parts: list[ModelResponsePart] = []
-            changed = False
-            for part in message.parts:
-                clamped_part = self._clamp_part(part)
-                if clamped_part is None:
-                    new_parts.append(part)
-                else:
-                    new_parts.append(clamped_part)
-                    changed = True
-            out.append(replace(message, parts=new_parts) if changed else message)
-        return out
+        pinned_calls: set[PartPosition] = (
+            {pair.call_position for pair in collect_pinned_pairs(messages)} if self.clamp_tool_call_args else set()
+        )
+        return [
+            self._clamp_response(message, message_index, pinned_calls)
+            if isinstance(message, ModelResponse)
+            else message
+            for message_index, message in enumerate(messages)
+        ]
 
     async def before_model_request(
         self,

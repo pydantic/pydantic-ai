@@ -66,6 +66,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
+    ToolCallPartDelta,
     ToolDenied,
     ToolReturn,
     ToolReturnPart,
@@ -93,12 +94,14 @@ from pydantic_ai.messages import (
     LoadCapabilityReturnPart,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
+    ToolSearchCallPart,
     _file_digest,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
     narrow_message_parts,
     post_compaction_window,
 )
 from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models._history_digest import without_application_metadata
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from tests.models.conftest import items_serialized_differently_inside_a_list
@@ -1370,6 +1373,7 @@ def test_deferred_tool_events_serialization_roundtrip():
                         'id': None,
                         'provider_name': None,
                         'provider_details': None,
+                        'metadata': None,
                         'part_kind': 'tool-call',
                     }
                 ],
@@ -1383,6 +1387,7 @@ def test_deferred_tool_events_serialization_roundtrip():
                         'id': None,
                         'provider_name': None,
                         'provider_details': None,
+                        'metadata': None,
                         'part_kind': 'tool-call',
                     }
                 ],
@@ -4423,3 +4428,65 @@ def test_supersedes():
     assert not first.supersedes(first)
     assert not ModelResponseOrigin(run_id='run', run_step=2).supersedes(first)
     assert not ModelResponseOrigin(run_id='other', run_step=1, attempt=2).supersedes(first)
+
+
+async def test_tool_call_part_metadata():
+    """`BaseToolCallPart.metadata` round-trips, narrows, survives deltas, and stays invisible to providers."""
+    call = ToolCallPart('lookup', {'id': 1}, tool_call_id='c1', metadata={'pin': True, 'tag': 'v1'})
+    native = NativeToolCallPart('web_search', {'q': 'test'}, tool_call_id='n1', metadata={'origin': 'app'})
+    assert ToolCallPart('lookup').metadata is None
+    assert NativeToolCallPart('web_search').metadata is None
+
+    # Equality and replace honor metadata.
+    assert call != replace(call, metadata=None)
+    assert replace(call, metadata={'pin': True, 'tag': 'v1'}) == call
+
+    # JSON round-trip preserves metadata, and legacy JSON without `metadata` loads as `None`.
+    messages: list[ModelMessage] = [ModelResponse(parts=[call, native])]
+    round_tripped = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages))
+    assert round_tripped == messages
+
+    legacy_payload = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    for part in legacy_payload[0]['parts']:
+        part.pop('metadata')
+    loaded_legacy = ModelMessagesTypeAdapter.validate_python(legacy_payload)
+    assert isinstance(loaded_legacy[0], ModelResponse)
+    assert isinstance(loaded_legacy[0].parts[0], ToolCallPart)
+    assert loaded_legacy[0].parts[0].metadata is None
+
+    # Narrowing to a typed subclass and applying streaming deltas both preserve metadata.
+    search_call = ToolCallPart(
+        'search_tools', {'queries': ['weather']}, tool_call_id='s1', tool_kind='tool-search', metadata={'pin': True}
+    )
+    narrowed = ToolCallPart.narrow_type(search_call)
+    assert isinstance(narrowed, ToolSearchCallPart)
+    assert narrowed.metadata == {'pin': True}
+
+    streaming = ToolCallPart('lookup', '{"a":', tool_call_id='c2', metadata={'pin': True})
+    applied = ToolCallPartDelta(args_delta='1}').apply(streaming)
+    assert isinstance(applied, ToolCallPart)
+    assert applied.args == '{"a":1}'
+    assert applied.metadata == {'pin': True}
+
+    # `without_application_metadata` strips `BaseToolCallPart.metadata` so history digests ignore it.
+    t = datetime(2026, 1, 1, tzinfo=UTC)
+    plain_response = ModelResponse(parts=[replace(call, metadata=None), replace(native, metadata=None)], timestamp=t)
+    assert without_application_metadata(ModelResponse(parts=[call, native], timestamp=t), keep_instructions=True) == (
+        plain_response
+    )
+
+    # Provider serialization ignores `ToolCallPart.metadata`.
+    if openai_import_successful():
+        model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='test'))
+        with_meta: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
+            ModelResponse(parts=[call], timestamp=t),
+            ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
+        ]
+        without_meta: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('go', timestamp=t)]),
+            ModelResponse(parts=[replace(call, metadata=None)], timestamp=t),
+            ModelRequest(parts=[ToolReturnPart('lookup', 'ok', tool_call_id='c1', timestamp=t)]),
+        ]
+        params = ModelRequestParameters()
+        assert await model._map_messages(with_meta, params) == await model._map_messages(without_meta, params)  # pyright: ignore[reportPrivateUsage]
