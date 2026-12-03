@@ -122,7 +122,7 @@ sandbox, how that code must behave there:
 - [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: set it to `True` when the engine replays container code and each replay
   must take the recorded path. Such code then can't use an elapsed-time limit, because a limit that
   fires on one execution but not the other would make them diverge. Temporal, Azure Durable Task,
-  DBOS, AWS Lambda, Absurd, and pgtask set it: each re-runs container code on recovery and matches
+  DBOS, Hatchet, AWS Lambda, Absurd, and pgtask set it: each re-runs container code on recovery and matches
   its durable units to the recorded ones by position, or for Absurd by name and occurrence count.
   Prefect keeps the default because it caches task results by input rather than by position, and
   Render because a retried run starts over with no recorded progress.
