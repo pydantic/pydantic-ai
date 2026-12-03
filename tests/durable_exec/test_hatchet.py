@@ -87,6 +87,7 @@ with try_import() as imports_successful:
     import grpc
     from fastmcp.client.transports import FastMCPTransport
     from hatchet_sdk import ClientConfig, DurableContext, Hatchet, Standalone, Worker, embedded
+    from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
     from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
@@ -1199,12 +1200,27 @@ async def _durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1
     return await anyio.to_thread.run_sync(list_entries)
 
 
+async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
+    """Wait until Hatchet's OLAP tables hold a run's final status.
+
+    `aio_result()` returns once the engine's core tables hold the run's result. The REST API, durable event logs
+    included, finds a task through the OLAP tables, which the engine updates after that, so a read right after
+    `aio_result()` can answer 404. A run's event stream ends with the event the engine publishes once the OLAP tables
+    hold the final status, as long as the stream is opened while the run is still going: opened later, it ends at
+    once, on the core tables' status.
+    """
+    async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
+        pass
+
+
 async def test_replayed_durable_task_reuses_child_results(app: App):
     """A durable task reset to after its child tasks replays their results instead of running them again.
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
     ref = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'), wait_for_result=False)
+    # Before `aio_result()`, while the run still has its child tasks to go, so the stream ends on the OLAP tables.
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
 
