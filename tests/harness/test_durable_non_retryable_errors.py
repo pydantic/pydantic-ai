@@ -13,6 +13,9 @@ Absurd and pgtask retry the whole task, so the task still fails on every remaini
 the journaled failure rather than running the step again. An error that doesn't rebuild as its own class, like a
 `FallbackExceptionGroup`, `PydanticUserError` or `WorkspaceOutputLimitError`, isn't journaled, so on those two engines
 its step runs again (`test_error_not_rebuilt_from_its_message_runs_the_tool_again_on_retry`).
+
+Each engine's tests run when its own SDK is installed. Which errors `is_non_retryable` counts is tested without any
+engine, in `tests/durable_exec/test_non_retryable_errors.py`, which also lists the errors these tests raise.
 """
 
 from __future__ import annotations
@@ -27,71 +30,73 @@ import pytest
 from pydantic.errors import PydanticUserError
 
 from pydantic_ai import Agent
-from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS, is_non_retryable
-from pydantic_ai.exceptions import (
-    FallbackExceptionGroup,
-    ModelHTTPError,
-    SuspendedResponseExpired,
-    UnexpectedModelBehavior,
-    UnsupportedSettingWarning,
-    UsageLimitExceeded,
-    UserError,
-)
+from pydantic_ai.durable_exec import NON_RETRYABLE_ERRORS
+from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.workspaces import (
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceTimeoutError,
-    WorkspaceUnavailableError,
-)
+from pydantic_ai.workspaces import WorkspaceOutputLimitError
+from pydantic_ai_harness._non_retryable import recorded_failure
 
-pytest.importorskip('absurd_sdk')
-pytest.importorskip('aws_durable_execution_sdk_python')
-pytest.importorskip('dbos')
-pytest.importorskip('durabletask')
-pytest.importorskip('pgtask')
-pytest.importorskip('render')
-pytest.importorskip('temporalio')
+from ..conftest import try_import
+from ..durable_exec.test_non_retryable_errors import ERRORS, LISTED_ERRORS
 
-import absurd_sdk
-import pgtask.client
-from aws_durable_execution_sdk_python.retries import RetryDecision
-from dbos import DBOS, DBOSConfig, SetWorkflowID
-from durabletask import task
-from durabletask.client import OrchestrationFailedError
-from render.workflows import Workflows
+with try_import() as temporal_installed:
+    from pydantic_ai.durable_exec.temporal import TemporalDurability
 
-from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
-from pydantic_ai.durable_exec.temporal import TemporalDurability
-from pydantic_ai_harness import AbsurdDurability, PGTaskDurability, RenderWorkflows
-from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
-from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
+with try_import() as dbos_installed:
+    from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from .aws_lambda.conftest import FakeDurableContext
-from .azure_durable_task.worker import InMemoryWorker, completed, registered_agent, schedule_agent
-from .render.conftest import TaskBoundary, run_agent_in_task
+    from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
 
-LISTED_ERRORS: list[Callable[[], Exception]] = [
-    lambda: UserError('misconfigured'),
-    lambda: PydanticUserError('bad schema', code=None),
-    lambda: UnexpectedModelBehavior('bad response'),
-    lambda: UsageLimitExceeded('over the limit'),
-    lambda: SuspendedResponseExpired('expired'),
-    lambda: WorkspaceTimeoutError('slow'),
-    lambda: WorkspaceOutputLimitError('loud', limit=1),
-    lambda: WorkspaceReadOnlyError('read-only'),
-    lambda: WorkspaceUnavailableError('gone'),
-]
-"""One error of each class in `NON_RETRYABLE_ERRORS`."""
-ERRORS: list[Callable[[], Exception]] = [
-    *LISTED_ERRORS,
-    # Every model in the chain failed with an error a retry can't fix, so a retry runs the chain to the same end.
-    lambda: FallbackExceptionGroup('all models failed', [UserError('misconfigured'), UsageLimitExceeded('over')]),
-]
-"""Every kind of error each engine fails once, which `is_non_retryable` counts."""
+with try_import() as aws_lambda_installed:
+    from aws_durable_execution_sdk_python.retries import RetryDecision
+
+    from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
+
+    from .aws_lambda.conftest import FakeDurableContext
+
+with try_import() as absurd_installed:
+    import absurd_sdk
+
+    from pydantic_ai_harness import AbsurdDurability
+
+    class _AbsurdTask(absurd_sdk.AsyncTaskContext):
+        """One attempt of an Absurd task, journaling its steps in `checkpoints` instead of Postgres."""
+
+        def __init__(self, checkpoints: dict[str, absurd_sdk.JsonValue], attempt: int) -> None:
+            self.task_id = 'task'
+            self._task = {'task_id': 'task', 'attempt': attempt, 'max_attempts': 3, 'retry_strategy': None}  # pyright: ignore[reportAttributeAccessIssue]
+            self._checkpoint_cache = checkpoints
+            self._step_name_counter = {}
+
+        async def _lookup_checkpoint(self, checkpoint_name: str) -> object:
+            return self._checkpoint_cache.get(checkpoint_name, absurd_sdk._CHECKPOINT_NOT_FOUND)  # pyright: ignore[reportPrivateUsage]
+
+        async def _persist_checkpoint(self, checkpoint_name: str, value: object) -> None:
+            self._checkpoint_cache[checkpoint_name] = json.loads(json.dumps(value))
+
+
+with try_import() as pgtask_installed:
+    import pgtask.client
+
+    from pydantic_ai_harness import PGTaskDurability
+
+with try_import() as azure_durable_task_installed:
+    from durabletask import task
+    from durabletask.client import OrchestrationFailedError
+
+    from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
+
+    from .azure_durable_task.worker import InMemoryWorker, completed, registered_agent, schedule_agent
+
+with try_import() as render_installed:
+    from render.workflows import Workflows
+
+    from pydantic_ai_harness import RenderWorkflows
+
+    from .render.conftest import TaskBoundary, run_agent_in_task
+
 LISTED_ERROR_PARAMS = [pytest.param(make, id=type(make()).__name__) for make in LISTED_ERRORS]
 ERROR_PARAMS = [pytest.param(make, id=type(make()).__name__) for make in ERRORS]
 NOT_REBUILT_FROM_MESSAGE = (FallbackExceptionGroup, PydanticUserError, WorkspaceOutputLimitError)
@@ -112,39 +117,6 @@ def assert_rebuilt(error: BaseException, original: Exception) -> None:
     else:
         assert type(error) is type(original)
         assert str(error) == str(original)
-
-
-def test_every_non_retryable_error_is_covered() -> None:
-    assert {type(make()) for make in LISTED_ERRORS} == set(NON_RETRYABLE_ERRORS)
-    assert all(is_non_retryable(make()) for make in ERRORS)
-    assert not is_non_retryable(RuntimeError('transient'))
-
-
-def rate_limited() -> ModelHTTPError:
-    return ModelHTTPError(429, 'model', 'rate limited')
-
-
-def test_fallback_exception_group_is_non_retryable_only_when_every_error_in_it_is() -> None:
-    """A chain that ran into a rate limit or an outage may succeed on another attempt, so it's still retried."""
-    assert FallbackExceptionGroup not in NON_RETRYABLE_ERRORS
-    assert not is_non_retryable(FallbackExceptionGroup('all models failed', [UserError('bad'), rate_limited()]))
-    assert not is_non_retryable(FallbackExceptionGroup('all models failed', [rate_limited()]))
-    assert is_non_retryable(FallbackExceptionGroup('all models failed', [UserError('bad'), UsageLimitExceeded('over')]))
-
-
-def unsupported_setting_warning() -> UnsupportedSettingWarning:
-    """The warning a model raises, rather than emits, for a `fallback_on` that names `UnsupportedSettingWarning`."""
-    with pytest.raises(UnsupportedSettingWarning) as raised:
-        with raise_warnings():
-            warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
-    return raised.value
-
-
-def test_unsupported_setting_warning_is_non_retryable_only_when_raised_for_fallback() -> None:
-    """Another attempt at the same model raises it again; one a warnings filter turned into an error is retried."""
-    assert is_non_retryable(unsupported_setting_warning())
-    assert not is_non_retryable(UnsupportedSettingWarning('filtered'))
-    assert is_non_retryable(FallbackExceptionGroup('all models failed', [unsupported_setting_warning()]))
 
 
 def tool_then_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -169,6 +141,7 @@ def failing_tool_agent(
     return agent, calls
 
 
+@pytest.mark.skipif(not temporal_installed(), reason='temporalio not installed')
 class TestTemporal:
     @pytest.mark.parametrize('make_error', LISTED_ERROR_PARAMS)
     def test_retry_policy_names_the_error(self, make_error: Callable[[], Exception]) -> None:
@@ -191,6 +164,7 @@ def dbos(tmp_path_factory: pytest.TempPathFactory) -> Iterator[DBOS]:
         DBOS.destroy()
 
 
+@pytest.mark.skipif(not dbos_installed(), reason='dbos not installed')
 class TestDBOS:
     @pytest.mark.parametrize('make_error', ERROR_PARAMS)
     async def test_model_step_with_retries_allowed_runs_once(
@@ -220,6 +194,7 @@ class TestDBOS:
         assert calls == ['request']
 
 
+@pytest.mark.skipif(not aws_lambda_installed(), reason='aws-durable-execution-sdk-python not installed')
 class TestAWSLambda:
     @pytest.mark.parametrize('make_error', ERROR_PARAMS)
     def test_tool_step_strategy_does_not_retry(self, make_error: Callable[[], Exception]) -> None:
@@ -236,22 +211,6 @@ class TestAWSLambda:
         # Any other error keeps the SDK's default strategy, which retries it.
         assert failed.config.retry_strategy(RuntimeError('transient'), 1).should_retry
         assert calls == ['act']
-
-
-class _AbsurdTask(absurd_sdk.AsyncTaskContext):
-    """One attempt of an Absurd task, journaling its steps in `checkpoints` instead of Postgres."""
-
-    def __init__(self, checkpoints: dict[str, absurd_sdk.JsonValue], attempt: int) -> None:
-        self.task_id = 'task'
-        self._task = {'task_id': 'task', 'attempt': attempt, 'max_attempts': 3, 'retry_strategy': None}  # pyright: ignore[reportAttributeAccessIssue]
-        self._checkpoint_cache = checkpoints
-        self._step_name_counter = {}
-
-    async def _lookup_checkpoint(self, checkpoint_name: str) -> object:
-        return self._checkpoint_cache.get(checkpoint_name, absurd_sdk._CHECKPOINT_NOT_FOUND)  # pyright: ignore[reportPrivateUsage]
-
-    async def _persist_checkpoint(self, checkpoint_name: str, value: object) -> None:
-        self._checkpoint_cache[checkpoint_name] = json.loads(json.dumps(value))
 
 
 class _PGTaskTask:
@@ -291,6 +250,7 @@ async def run_absurd_task_twice(make_error: Callable[[], Exception]) -> list[str
     return calls
 
 
+@pytest.mark.skipif(not absurd_installed(), reason='absurd-sdk not installed')
 class TestAbsurd:
     @pytest.mark.parametrize('make_error', CHECKPOINTED_ERROR_PARAMS)
     async def test_retried_task_replays_the_failure_without_running_the_tool(
@@ -323,12 +283,12 @@ class TestAbsurd:
         assert calls == ['act', 'act']
 
     async def test_tool_returning_a_recorded_failure_shape_replays_it_as_a_value(self) -> None:
-        shaped = {'__pydantic_ai_harness_non_retryable__': {'type': 'UserError', 'message': 'not an error'}}
+        shaped = recorded_failure(UserError('not an error'))
         calls: list[str] = []
         agent = Agent(FunctionModel(tool_then_text), name='a', capabilities=[AbsurdDurability()])
 
         @agent.tool_plain
-        def act() -> dict[str, dict[str, str]]:
+        def act() -> dict[str, object]:
             calls.append('act')
             return shaped
 
@@ -359,6 +319,7 @@ async def run_pgtask_task_twice(make_error: Callable[[], Exception]) -> list[str
     return calls
 
 
+@pytest.mark.skipif(not pgtask_installed(), reason='pgtask not installed')
 class TestPGTask:
     @pytest.mark.parametrize('make_error', CHECKPOINTED_ERROR_PARAMS)
     async def test_retried_task_replays_the_failure_without_running_the_tool(
@@ -374,6 +335,7 @@ class TestPGTask:
         assert await run_pgtask_task_twice(make_error) == ['act', 'act']
 
 
+@pytest.mark.skipif(not azure_durable_task_installed(), reason='durabletask not installed')
 class TestAzureDurableTask:
     @pytest.mark.parametrize('make_error', ERROR_PARAMS)
     def test_tool_activity_is_not_retried(self, make_error: Callable[[], Exception]) -> None:
@@ -398,6 +360,7 @@ class TestAzureDurableTask:
         assert calls == ['act']
 
 
+@pytest.mark.skipif(not render_installed(), reason='render not installed')
 class TestRenderWorkflows:
     @pytest.mark.parametrize('make_error', ERROR_PARAMS)
     async def test_tool_task_run_ends_instead_of_failing(self, make_error: Callable[[], Exception]) -> None:
