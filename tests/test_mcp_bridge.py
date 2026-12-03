@@ -561,7 +561,8 @@ async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
     what a provider would be offered.
     """
     capability = MCP(local=docs_server(), native=MCPServerTool(id='docs', url='https://docs.example.com/mcp'))
-    assert [tool.id for tool in capability.get_native_tools()] == ['docs']  # type: ignore[attr-defined]
+    [native] = capability.get_native_tools()
+    assert isinstance(native, MCPServerTool) and native.id == 'docs'
     lowered = capability.with_authority('none')
     assert lowered.get_native_tools() == []
     received = Received()
