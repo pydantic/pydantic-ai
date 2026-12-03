@@ -126,34 +126,42 @@ def _decode_properties(value: dict[str, Any], properties: dict[str, Any], defs: 
     return {**value, **changes} if changes else value
 
 
-def _effective_schema(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any] | None:
+def _effective_schema(
+    schema: dict[str, Any], defs: dict[str, Any], seen: frozenset[str] = frozenset()
+) -> dict[str, Any] | None:
     """Resolve local `$ref`s and unions to the one schema a string may be decoded for, or `None` if unsure.
 
     A union resolves only when no branch could take a string (typed `string`, or untyped) and exactly
-    one branch is an object or array; `null` branches are ignored.
+    one branch is an object or array; `null` branches are ignored. *seen* holds the `$ref`s followed on
+    the way here, so a schema that refers back to itself is left alone rather than followed forever.
     """
-    resolved = _resolve_ref(schema, defs)
+    resolved = _resolve_ref(schema, defs, seen)
     if resolved is None:
         return None
+    resolved, seen = resolved
     branches = resolved.get('anyOf', resolved.get('oneOf'))
     if branches is None:
         return resolved
-    members = [_effective_schema(branch, defs) if isinstance(branch, dict) else None for branch in branches]
+    members = [_effective_schema(branch, defs, seen) if isinstance(branch, dict) else None for branch in branches]
     if any(m is None or m.get('type') in (None, 'string') or isinstance(m['type'], list) for m in members):
         return None
     candidates = [m for m in members if m is not None and m['type'] in ('object', 'array')]
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _resolve_ref(schema: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any] | None:
-    """Follow local `$ref`s into `$defs`, or return `None` for an unresolvable or cyclic reference."""
-    seen: set[str] = set()
+def _resolve_ref(
+    schema: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]
+) -> tuple[dict[str, Any], frozenset[str]] | None:
+    """Follow local `$ref`s into `$defs`, or return `None` for an unresolvable or cyclic reference.
+
+    Returns the schema reached and *seen* extended with the `$ref`s followed.
+    """
     while (ref := schema.get('$ref')) is not None:
         if ref in seen or not isinstance(target := defs.get(str(ref).removeprefix('#/$defs/')), dict):
             return None
-        seen.add(ref)
+        seen |= {ref}
         schema = cast(dict[str, Any], target)
-    return schema
+    return schema, seen
 
 
 def _write_back(call: ToolCallPart, *, original: RawToolArgs, repaired: RawToolArgs) -> None:

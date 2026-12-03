@@ -360,7 +360,7 @@ class TestRepairToolArguments:
             ('group', 'not json'),
             ('group', '[1]'),
             ('group', '"{}"'),
-            ('group', '[' * 100_000),
+            ('group', '[' * (sys.getrecursionlimit() + 1)),
             ('numbers', '{"a": 1}'),
         ],
     )
@@ -427,8 +427,88 @@ class TestRepairToolArguments:
         await agent.run('Go')
         assert received == [{'group': '{"name": "x"}'}]
 
+    @pytest.mark.parametrize(
+        ('arguments', 'spans'),
+        [('{"group": "{\\"name\\": \\"x\\"}"}', 1), ('{"group": "{\\"name\\": \\"x\\"}",}', 2)],
+        ids=['decode', 'repair-and-decode'],
+    )
+    async def test_decode_opens_a_telemetry_span(self, arguments: str, spans: int, capfire: CaptureLogfire) -> None:
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+        agent.instrument = InstrumentationSettings()
+
+        @agent.tool_plain
+        def take(group: Group, n: int = 0) -> str:
+            return group.name
+
+        await agent.run('Go')
+        names = [span['name'] for span in capfire.exporter.exported_spans_as_dict()]
+        assert names.count('repair_tool_arguments') == spans
+
+    @pytest.mark.parametrize('union', ['anyOf', 'oneOf'])
+    @pytest.mark.parametrize('with_string_branch', [False, True])
+    async def test_unions_decode_only_when_no_branch_takes_a_string(self, union: str, with_string_branch: bool) -> None:
+        branches: list[dict[str, object]] = [{'type': 'null'}, {'$ref': '#/$defs/Group'}]
+        if with_string_branch:
+            branches.append({'type': 'string'})
+        schema = {
+            'type': 'object',
+            'properties': {'group': {union: branches}},
+            '$defs': {'Group': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
+        }
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'group': '{"name": "x"}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+        assert received == [{'group': '{"name": "x"}' if with_string_branch else {'name': 'x'}}]
+
+    async def test_cyclic_ref_in_a_union_is_left_alone(self) -> None:
+        schema = {
+            'type': 'object',
+            'properties': {'x': {'anyOf': [{'$ref': '#/$defs/A'}, {'type': 'string'}]}},
+            '$defs': {'A': {'anyOf': [{'$ref': '#/$defs/A'}]}},
+        }
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'x': 'ok'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+        assert received == [{'x': 'ok'}]
+
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(json_repair, 'repair_json', lambda *args, **kwargs: 'nope')  # pyright: ignore[reportUnknownLambdaType]
+        def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
+            return 'nope'
+
+        monkeypatch.setattr(json_repair, 'repair_json', fail)
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
