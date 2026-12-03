@@ -7,7 +7,15 @@ from contextlib import contextmanager
 from typing import Any
 
 import httpx2
-from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncAzureOpenAI, AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncAzureOpenAI,
+    AsyncOpenAI,
+    OpenAIError,
+)
 from openai.types import responses
 from pydantic import BaseModel, ValidationError
 
@@ -42,6 +50,15 @@ def map_api_errors(model_name: str, model_id_namespace: str = 'openai') -> Gener
         # so a connection that breaks off while sending that body surfaces as the raw `httpx2` error.
         timeout = isinstance(e, httpx2.TimeoutException)
         raise _model_errors.connection_error(model_name, transport_error_message(e), e, timeout=timeout) from e
+    except OpenAIError as e:
+        # The SDK's Bedrock client signs requests with botocore, which refreshes expired temporary credentials as it
+        # signs, and raises a failed refresh as a bare `OpenAIError` from botocore's. A subclass is someone else's
+        # error, like the OAuth providers' `CredentialsPersistenceError` from a token store's failed save.
+        if type(e) is not OpenAIError or not isinstance(
+            cause := e.__cause__, _model_errors.aws_credential_retrieval_errors()
+        ):
+            raise
+        raise _model_errors.bedrock_credential_error(model_name, cause) from e
 
 
 def map_status_error(e: APIStatusError, model_name: str, model_id_namespace: str) -> ModelHTTPError:
