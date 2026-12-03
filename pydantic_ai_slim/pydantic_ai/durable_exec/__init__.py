@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         capability_operation_result_type,
     )
     from ._codec import IDENTITY_CODEC, JSON_CODEC, DurabilityCodec
+    from ._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable
     from ._operation import (
         CacheIdentity,
         CapabilityOperationId,
@@ -127,6 +128,8 @@ __all__ = [
     'record_durable_unit',
     'replay_scope',
     'model_error_retry_after',
+    'NON_RETRYABLE_ERRORS',
+    'is_non_retryable',
 ]
 
 _exports = {
@@ -188,6 +191,8 @@ _exports = {
     'ExternalEventWaiter': ('..external_events', 'ExternalEventWaiter'),
     'external_event_scope': ('..external_events', 'external_event_scope'),
     'model_error_retry_after': ('._retry_after', 'model_error_retry_after'),
+    'NON_RETRYABLE_ERRORS': ('._non_retryable', 'NON_RETRYABLE_ERRORS'),
+    'is_non_retryable': ('._non_retryable', 'is_non_retryable'),
 }
 
 

@@ -86,6 +86,8 @@ Reach for this when there is no need for tools, retries, or agent loop state.
 
 Use the durable execution integrations when the run must survive crashes, retries, or long-lived workflows.
 
+Hatchet: attach `HatchetDurability(hatchet)` from `pydantic_ai.durable_exec.hatchet` to the agent at module level, call the agent from a `@hatchet.durable_task`, and pass `durability.workflows` to `hatchet.worker(workflows=[...])` alongside that task. Each model request, MCP call and tool call is a child task; configure them with `task_config`, `model_task_config` and `toolset_task_config`, or a tool's `'hatchet'` metadata for run options. `event_stream=True` publishes the run's events to a durable stream that `durability.stream_agent_events(workflow_run_id)` reads. See [Hatchet](https://pydantic.dev/docs/ai/capabilities/durable_execution/hatchet/).
+
 Temporal entry points:
 
 - `Agent(..., capabilities=[TemporalDurability(...)])`
@@ -97,13 +99,15 @@ To run an async function tool in the workflow code itself rather than in its act
 
 For human-in-the-loop approval inside the run, see a `HandleDeferredToolCalls` handler that takes a resume token in [Tools Advanced](./TOOLS-ADVANCED.md#require-tool-approval-human-in-the-loop): it waits in process by default and durably on Temporal (`TemporalDurability`; resolve the token with `pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, decision)`, which signals the workflow) and AWS Lambda durable functions; on DBOS and Prefect the engine refuses it with `UserError` (an unrecorded wait could diverge from the journal on replay), so end the run with `DeferredToolRequests` output there.
 
+A realtime session can't be durable: every Pydantic AI and Harness engine, through its durability capability or wrapper agent, raises a `UserError` when `agent.realtime(...).session()`, `answer_webrtc_offer()`, `create_client_secret()` or `hang_up()` is called in the code the engine replays (a workflow, flow or orchestration, an AWS Lambda durable handler, or an Absurd or pgtask task), before the provider is contacted; a durability capability passed per call counts too. Inside an activity, step or task (on the Harness engines, one Pydantic AI runs, such as a tool call's), and outside the workflow, they run as usual (outside, the session isn't durable; inside a unit, a retry re-runs the whole call). Open the session in the call-handling process and start durable work from its tools, using `ctx.tool_call_id` as the workflow ID. See [Realtime deployment: durable execution](https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution).
+
 For runs long enough to approach Temporal's history limit, pass `TemporalDurability(continue_as_new=...)`. Before each model request where Temporal suggests continuing as new, it calls your function with the `RunContext`. The function calls `workflow.continue_as_new()` with everything the workflow's run method needs to resume, typically `None` as the prompt plus `ctx.messages`, `ctx.usage`, and `ctx.usage_limits`, or returns to defer.
 
 To delegate to a nested durable agent under Temporal, run the delegating async function tool as a child workflow with `metadata={'temporal': {'child_workflow': ChildWorkflowConfig(...)}}` (or the same metadata through `SetToolMetadata`). The nested agent's model requests and tool calls then become activities in the child's own history instead of the parent's. List the nested agent in `__pydantic_ai_agents__` too, and register the worker through `PydanticAIPlugin` or `AgentPlugin`: `TemporalDurability.temporal_activities` raises when a tool uses a child workflow, because it would leave the child workflow definition unregistered. On a worker that only runs activities, use `AgentPlugin(agent, register_workflows=False)` so it doesn't also register the child workflow. The metadata must be in place when the worker is configured; tools added with `@agent.tool` count. An exception in the tool body fails the child workflow, like a failed activity. Child workflows aren't supported for sync, dynamic, or MCP tools.
 
 Under DBOS, use `metadata={'dbos': {'child_workflow': ChildWorkflowConfig(...)}}` (from `pydantic_ai.durable_exec.dbos`, or through `SetToolMetadata`) on an async tool in a `FunctionToolset` with a unique `id`, set before the agent is constructed (not with a later `@agent.tool`). The child's inputs (tool arguments, serialized run context, `deps`) must be serializable.
 
-When a durable engine owns model request retries, set `model_settings={'max_retries': 0}` so the provider SDK doesn't retry inside the durable unit. A model error's `retry_after` (a provider's `Retry-After`) is then waited durably before the engine's next attempt, capped: on Temporal by the retry policy's `maximum_interval`, on DBOS (with `model_step_config` retries) by the step's backoff or a minute, whichever is longer. Prefect applies `retry_delay_seconds` whatever the provider asked for.
+When a durable engine owns model request retries, set `model_settings={'max_retries': 0}` so the provider SDK doesn't retry inside the durable unit. A model error's `retry_after` (a provider's `Retry-After`) is then waited durably before the engine's next attempt, capped: on Temporal by the retry policy's `maximum_interval`, on DBOS (with `model_step_config` retries) by the step's backoff or a minute, whichever is longer; on Hatchet (with model request task `retries`, engine v0.111.0 or later) by a minute. Prefect applies `retry_delay_seconds` whatever the provider asked for.
 
 `TemporalAgent`, `DBOSAgent`, and `PrefectAgent` are deprecated wrapper agents.
 
@@ -126,8 +130,11 @@ Under durable execution, put the capability on the agent. With Temporal, DBOS or
 are durable steps and a recovered run continues with the same batch; the waits between checks are durable on
 Temporal and DBOS, and plain sleeps on Prefect. Under the Harness's Azure Durable Task engine, submitting and each
 check are activities and the waits between them are durable timers, so a recovered run continues with the same batch.
-The other Harness engines (AWS Lambda, Absurd, pgtask, Render Workflows) sleep in-process between checks, so the
-process must stay up for the whole batch. Restate and Airflow don't record
+Under the Harness's AWS Lambda, Absurd and pgtask engines, submitting and each check are durable steps, and each wait
+between checks suspends the execution until it's over, so no process is held while the batch is processed and a
+recovered run doesn't wait again through waits it already did (Lambda rounds waits up to whole seconds). Render
+Workflows has no durable timer, so it sleeps in-process between checks and the task must stay up for the whole batch.
+Engines build this on `BaseDurabilityCapability.durable_sleep`. Restate and Airflow don't record
 batched requests, so recovery submits them again, in a new batch that's billed too. Where an engine can't wait out a long
 batch, use `PendingModelResponse` and schedule the next run from the stored history yourself. See
 https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution for each engine's details.
@@ -145,7 +152,7 @@ Only `MCPToolset` and dynamic toolsets have both their listing and their calls w
 
 Temporal and DBOS register durable units before their workers start, so attach capabilities at agent construction time. Passing `run(capabilities=[...])` inside one of their workflows raises a `UserError` unless the capability is the observer-only `Instrumentation`; broader support for observer-only capabilities is tracked in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477), where users can share their use cases. Prefect creates tasks per call, so it has no such registration boundary and accepts a per-run capability that contributes no executing toolset; one that does is still rejected by the runtime-toolset guard.
 
-`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow.
+`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow. Inside a workflow or flow, the deprecated wrapper agents also refuse a `run(capabilities=[...])` capability that can't run durably at all, such as the harness's `PlaywrightBrowser`, `CDPBrowser`, `Peers` or `IPythonCodeMode`, which they also refuse on the agent they wrap.
 
 A run-time `model=` inside a workflow must be a model-name string or an instance registered in the durability capability's `models=`. An unregistered `Model` instance raises a `UserError`: it can't be serialized into the activity/step/task, and rebuilding it from its `model_id` would build a different model. To build a specific instance inside the durable unit (e.g. per-user credentials from `deps`), pass a string and use a `ResolveModelId` capability.
 
@@ -161,7 +168,7 @@ Structured server error content is serialized as JSON for both `'retry'` and `'f
 
 ## Render MCP Apps in a Frontend
 
-[MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) are HTML pages a server attaches to tools. `MCPToolset` needs no setup: a call to a tool with `_meta.ui.resourceUri` keeps an `MCPAppToolResult` in `ToolReturnPart.metadata['mcp_app']` (resource URI, tool input, full result, toolset `id`), which the model never sees. The AG-UI adapter sends it as an `mcp-apps` activity, the Vercel AI adapter as a `data-mcp-apps` chunk. Read the page with `read_resource_for_app(uri)`, which returns the MCP result as is, keeping the MIME type and `_meta.ui` (CSP, permissions).
+[MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) are HTML pages a server attaches to tools. `MCPToolset` needs no setup: a call to a tool with `_meta.ui.resourceUri` keeps an `MCPAppToolResult` in `ToolReturnPart.metadata['mcp_app']` (resource URI, tool input, full result, toolset `id`), which the model never sees. The AG-UI adapter sends it as an `mcp-apps` activity, the Vercel AI adapter as a `data-mcp-apps` chunk, unless the tool's `ui_visibility` isn't `'public'`, since the record holds the full result. Read the page with `read_resource_for_app(uri)`, which returns the MCP result as is, keeping the MIME type and `_meta.ui` (CSP, permissions).
 
 Relay the page's requests with `call_tool_for_app(name, arguments)` (app-visible tools only, `isError` results returned, no `process_tool_call`) and `read_resource_for_app(uri)` (any resource); both return the MCP wire result to send back as is. Use one `MCPToolset` per server.
 
@@ -215,6 +222,15 @@ Common entry points:
 - `Case`
 - `Dataset`
 - evaluator classes from `pydantic_evals.evaluators`, or plain functions taking an `EvaluatorContext` for checks without parameters (saved to dataset files under the function's name, so pass them in `custom_evaluator_types` to load)
+
+`LLMJudge` grades an output against one rubric per request and records the judge's reason. When the user
+wants typed answers instead, or several measures of the same output, reach for `StructuredJudge`: it takes
+one question (`StructuredJudge('Is the reply polite?', output_type=bool)`, where `output_type` can also be a
+`Literal`, a string `Enum` or a `float` bounded by its type, such as `Annotated[float, Field(ge=0, le=1)]`),
+a mapping of measure name to rubric, or a Pydantic model, dataclass or `TypedDict` whose fields are the
+questions, and answers all of them in one request. A confidence the judge reports, as a decision model does,
+becomes each answer's reason. The trade is that one failed request loses every measure at once and the
+answers can shift, since each question is answered in the presence of the others.
 
 ## Build Custom Toolsets, Models, or Agents
 

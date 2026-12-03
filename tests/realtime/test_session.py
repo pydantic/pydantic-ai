@@ -55,6 +55,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
+    OperatorSource,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
@@ -8401,6 +8402,40 @@ async def test_agent_realtime_session_reevaluates_seeded_dynamic_system_prompt()
     assert stale.parts[0].content == 'Stale value.'
 
 
+async def test_agent_realtime_session_leaves_out_an_answered_request_scoped_dynamic_system_prompt() -> None:
+    """A re-run dynamic system prompt keeps `scope='request'`, so once its request is answered the session isn't sent it.
+
+    It isn't the standing prompt the session is configured with, and the providers' seeding leaves it out, as
+    `test_seed_items_drop_answered_request_scoped_system_prompts` in `tests/realtime/test_openai.py` pins.
+    https://github.com/pydantic/pydantic-ai/issues/15625
+    """
+    agent: Agent[None, str] = Agent()
+
+    @agent.system_prompt(dynamic=True)
+    def dynamic_prompt() -> str:
+        return 'Current value.'
+
+    seed = [
+        ModelRequest(
+            parts=[
+                SystemPromptPart(content='Stale value.', dynamic_ref=dynamic_prompt.__qualname__, scope='request'),
+                UserPromptPart(content='earlier question'),
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content='earlier answer')]),
+    ]
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+    async with agent.realtime(model, message_history=seed).session() as session:
+        _ = [e async for e in session]
+    assert model.last_instructions == ''
+    assert model.last_messages is not None
+    first = model.last_messages[0]
+    assert isinstance(first, ModelRequest)
+    assert first.parts[0] == SystemPromptPart(
+        content='Current value.', timestamp=IsDatetime(), dynamic_ref=dynamic_prompt.__qualname__, scope='request'
+    )
+
+
 async def test_agent_realtime_session_unknown_tool() -> None:
     agent: Agent[None, str] = Agent()
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc_x', tool_name='nonexistent', args='{}'), ResponseDone()])
@@ -8858,6 +8893,27 @@ async def test_session_enqueue_records_system_prompts_alone_as_system_prompts() 
     assert sent.system_prompt == 'one\n\ntwo'
     assert session.new_messages()[-1] == ModelRequest(
         parts=[first, second], timestamp=IsDatetime(), conversation_id=IsStr(), run_id=IsStr()
+    )
+
+
+async def test_session_enqueue_before_prompt_is_delivered_as_append_delivers_it() -> None:
+    """A session has no prompt request to place data in, so `'before_prompt'` content is its own turn, as with `'append'`.
+
+    The restriction to data capability parts holds here too.
+    """
+    conn = FakeRealtimeConnection([ResponseDone()])
+    agent: Agent[None, str] = Agent()
+    report = _LiveReportPart(content='found it', source=OperatorSource())
+
+    async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
+        with pytest.raises(UserError, match="placement='before_prompt'"):
+            session.enqueue('plain text', placement='before_prompt')
+        assert session.enqueue(report, placement='before_prompt') is not None
+        _ = [event async for event in session]
+
+    assert [item for item in conn.sent if isinstance(item, str)] == ['<report>\nfound it\n</report>']
+    assert session.new_messages()[-1] == ModelRequest(
+        parts=[report], timestamp=IsDatetime(), conversation_id=IsStr(), run_id=IsStr()
     )
 
 
