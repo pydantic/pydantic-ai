@@ -60,14 +60,6 @@ async def _worktree_roots(repo: Path) -> object:
     return await to_thread.run_sync(project_identity.worktree_roots, identity)
 
 
-async def _current_worktree(repo: Path) -> object:
-    return await to_thread.run_sync(worktrees.current_worktree)
-
-
-async def _repository_root(repo: Path) -> object:
-    return await to_thread.run_sync(worktrees.repository_root, repo)
-
-
 async def _git_status(repo: Path) -> object:
     status = await git_actions.git_status(repo)
     return None if status is None else status.branch
@@ -83,10 +75,6 @@ async def _paths(repo: Path) -> object:
 
 async def _snapshot(repo: Path) -> object:
     return (await to_thread.run_sync(snapshot, repo)).branch
-
-
-async def _email(repo: Path) -> object:
-    return await logfire_session.git_email(cwd=repo)
 
 
 CASES = [
@@ -107,14 +95,14 @@ CASES = [
     Case(
         id='current_worktree',
         module=worktrees,
-        call=_current_worktree,
+        call=lambda repo: to_thread.run_sync(worktrees.current_worktree),
         found=lambda repo: None,
         missing=lambda repo: None,
     ),
     Case(
         id='repository_root',
         module=worktrees,
-        call=_repository_root,
+        call=lambda repo: to_thread.run_sync(worktrees.repository_root, repo),
         found=lambda repo: repo,
         missing=Raises(ValueError, 'is not in a Git repository'),
     ),
@@ -149,7 +137,7 @@ CASES = [
     Case(
         id='git_email',
         module=logfire_session,
-        call=_email,
+        call=lambda repo: logfire_session.git_email(cwd=repo),
         found=lambda repo: EMAIL,
         missing=lambda repo: None,
     ),
