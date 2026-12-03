@@ -87,6 +87,27 @@ async def test_every_request_keeps_the_system_prompt(strategy: str, prompt: str 
     assert isinstance(first.parts[0], SystemPromptPart)
 
 
+@pytest.mark.parametrize('strategy', ['reset', 'sliding_window'])
+async def test_a_later_first_user_message_carries_the_system_prompt(strategy: str):
+    """A conversation whose first run had no prompt opens with a system-prompt-only request.
+
+    Its first user prompt comes in a later request, and a compaction that drops both keeps the system prompt ahead of
+    the kept first user message, in the same request.
+    """
+    seen: list[bool] = []
+    agent = _agent(_stepping_model(seen), strategy, preserve_first_user_message=True)
+    first = await agent.run(None)
+    seen.clear()
+
+    result = await agent.run('now do the task', message_history=first.all_messages())
+
+    assert all(seen), seen
+    opening = result.all_messages()[0]
+    assert isinstance(opening, ModelRequest)
+    assert isinstance(opening.parts[0], SystemPromptPart)
+    assert opening.parts[0].content == SYSTEM_PROMPT
+
+
 @pytest.mark.parametrize('prompt', ['do the task', None], ids=['with a prompt', 'without a prompt'])
 async def test_a_window_that_drops_the_first_user_message_keeps_the_system_prompt(prompt: str | None):
     """Without `preserve_first_user_message`, the system prompt goes in a request of its own ahead of the window."""
