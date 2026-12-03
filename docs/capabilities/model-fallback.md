@@ -439,6 +439,8 @@ The second run goes straight to the backup model. Every response records the mod
 
 `sticky` only replaces the agent's default model: a model passed to `agent.run(model=...)` or [`Agent.override`][pydantic_ai.agent.Agent.override], or selected by a capability such as [`SelectModel`](select-model.md), is still attempted first. A recorded candidate that's no longer among `ModelFallback`'s models is ignored.
 
+`sticky` keeps one conversation off a failing model. To keep every conversation off it until it has had time to recover, write a capability like the [circuit breaker](custom.md#circuit-breaker) example.
+
 ## Going through the chain again
 
 By default, a request every model in the chain failed raises a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] straight away. When the models are likely to come back soon, as when several providers are overloaded at the same moment, set `passes` to go through the whole chain again after a wait, starting over from the model the first pass started with:

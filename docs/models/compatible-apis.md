@@ -347,7 +347,7 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.stav import StavProvider
 
 model = OpenAIResponsesModel(
-    'openai/gpt-5-mini',
+    'openai/gpt-6.1-terra',
     provider=StavProvider(api_key='your-stav-api-key', region='eea'),
 )
 agent = Agent(model)
