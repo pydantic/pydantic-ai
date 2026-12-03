@@ -399,7 +399,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         """Build the `tool-input-error` chunk closing a tool call that didn't run, in place of `tool-input-available`.
 
         The client keeps the call in `output-error`, which reloads as a `'failed'` return. A discarded call's
-        closeout can be a `'skipped'` stub ("Tool not executed …"), a `'success'` one or `'interrupted'`, so that outcome rides the
+        closeout can be a `'skipped'` stub ("Tool not executed …") or `'interrupted'`, so that outcome rides the
         metadata channel as the claim `load_messages` restores, as `dump_messages` does for an outcome the part
         state can't represent.
         """

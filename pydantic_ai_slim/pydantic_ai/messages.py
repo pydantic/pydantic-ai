@@ -2586,9 +2586,9 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     `'failed'` and `'retried'` are mapped to a provider's native error channel (e.g. Anthropic
     `is_error`, Bedrock `status='error'`) — see
     [`ERROR_OUTCOMES`][pydantic_ai.messages.ERROR_OUTCOMES]. A denial is a deliberate policy decision
-    rather than a runtime error, while an interruption means no result was produced, and a skipped call
-    was never run. All three are sent as ordinary results; their content tells the model what happened without suggesting a transient tool
-    failure.
+    rather than a runtime error, an interruption means no result was produced, and a skipped call was
+    never run. All three are sent as ordinary results; their content tells the model what happened without
+    suggesting a transient tool failure.
     """
 
     _kind: ClassVar[ToolKind | None] = None
@@ -2598,7 +2598,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
     def typed_content(self) -> ContentT_co | None:
         """The content validated against the shape the part's kind declares, or `None` if it doesn't fit.
 
-        `None` too when the return isn't a success: its content is then an error, not the tool's result. On a
+        `None` too when the return isn't a success: its content is then an error or a status note, not the tool's
+        result. On a
         base part, or one whose kind declares no content shape, it is the content as is.
         """
         if self.outcome != 'success':
