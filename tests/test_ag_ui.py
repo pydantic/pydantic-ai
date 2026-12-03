@@ -2477,9 +2477,7 @@ async def test_tool_metadata_dicts_rebuild_only_allowlisted_events(
         async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
     ]
 
-    assert [
-        event['type'] for event in events if event['type'] not in {'RUN_STARTED', 'TOOL_CALL_RESULT', 'RUN_FINISHED'}
-    ] == expected
+    assert [event['type'] for event in events] == ['RUN_STARTED', 'TOOL_CALL_RESULT', *expected, 'RUN_FINISHED']
 
 
 async def test_output_tool() -> None:
