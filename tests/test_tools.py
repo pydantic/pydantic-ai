@@ -27,6 +27,7 @@ from pydantic_ai import (
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    ConcurrencyLimit,
     ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
@@ -53,6 +54,7 @@ from pydantic_ai.capabilities import HandleDeferredToolCalls, IncludeToolReturnS
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ConcurrencyLimitExceeded,
     EnumDocstringsUnavailableWarning,
     ModelRetry,
     PydanticAIDeprecationWarning,
@@ -150,6 +152,64 @@ async def test_max_tool_concurrency_across_runs(shared: bool, expected_peak: int
     await asyncio.gather(agent.run('first'), agent.run('second'))
 
     assert peak == expected_peak
+
+
+@pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
+async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them."""
+    active = 0
+    peak = 0
+
+    async def occupy_slot() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    async def finish(value: int) -> int:
+        await occupy_slot()
+        return value
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work'), ToolCallPart('finish', {'value': 1})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy='exhaustive',
+        max_tool_concurrency=max_concurrent,
+    )
+
+    @agent.tool_plain
+    async def work() -> None:
+        await occupy_slot()
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert peak == expected_peak
+
+
+async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=ConcurrencyLimit(2, max_queued=1))
+    started = 0
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal started
+        started += 1
+        await asyncio.sleep(0)
+
+    with pytest.raises(ConcurrencyLimitExceeded):
+        await agent.run('run tools')
+    # Two calls ran and one waited in the queue; the fourth found the queue full and failed the run.
+    assert started == 3
 
 
 def test_max_tool_concurrency_requires_positive_limit() -> None:
