@@ -156,7 +156,7 @@ from pydantic_ai.realtime import (
     WebRTCSession,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets._instruction_collection import flatten_instruction_contributions, make_contribution
@@ -2790,6 +2790,13 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     assert key_for(ModelRequestParameters(function_tools=[tool_def])) == snapshot('feac05e3f14461938e4e34e24d9c1493')
     assert key_for(history) == snapshot('b738f0514ffcdc82afbe3d15062093a1')
     assert key_for(replace(tool_def, ui_visibility='private')) != key_for(tool_def)
+    # Left out of the key only while unset: a set annotation is keyed, so tools that differ only in it don't share a
+    # cached result.
+    annotated = replace(tool_def, annotations=ToolAnnotations(long_running=True))
+    assert key_for(annotated) != key_for(tool_def)
+    assert key_for(ModelRequestParameters(function_tools=[annotated])) != key_for(
+        ModelRequestParameters(function_tools=[tool_def])
+    )
     stamped_history: list[ModelMessage] = [
         ModelResponse(
             parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1', ui_visibility='private')]

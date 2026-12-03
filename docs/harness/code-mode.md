@@ -123,7 +123,7 @@ CodeMode(tools={'code_mode': True})
 
 These tools stay regular tool calls:
 
-- Framework control tools and native fallbacks.
+- Tools annotated [`model_facing=True`](../tools.md#behavior-annotations) (such as `search_tools`, `load_capability`, and `ComputerUse`'s `computer`, whose results the model has to see itself) and native fallbacks.
 - Deferred tools the model hasn't discovered yet.
 - `requires_approval=True` and external tools, under the default `tools='all'`.
 - Other code-execution tools, such as `Shell`'s `run_command` and `start_command` (so the model never quotes shell inside Python) and `CapabilityCreation`'s `author_capability` (its argument is a whole module). Their other tools, such as `read_file`, are folded in.

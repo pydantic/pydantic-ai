@@ -44,7 +44,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.native_tools import ComputerTool
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolDefinition
+from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceUnavailableError
 from pydantic_ai_harness.computer_use._display import SupportsRestartReporting
@@ -505,6 +505,8 @@ class ComputerUse(AbstractCapability[AgentDepsT]):
             sequential=True,
             prepare=_omit_on_read_only_workspace,
             tool_kind=COMPUTER_KIND,
+            # The model has to look at the screenshot itself, so code that calls tools leaves this one to the model.
+            annotations=ToolAnnotations(model_facing=True),
             # It returns a screenshot, which has no schema to describe.
             include_return_schema=False,
             # The tool reads the run's messages and model in workflow code. Only the work on the screen is a durable
