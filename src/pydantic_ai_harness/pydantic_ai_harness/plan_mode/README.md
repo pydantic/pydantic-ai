@@ -9,12 +9,12 @@ Explore and plan with read-only tools and bundled `Planning` until a person appr
 
 ## Overview
 
-`PlanMode` is a combined capability pairing a read-only planning guard (`PlanModeGuard`) with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
+`PlanMode` is a combined capability pairing a planning tool filter (`PlanModeGuard`) with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
 
-- **Read-only enforcement**: denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and `exit_plan_mode` stays native outside `run_code`.
+- **Denies while active**: checks and denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Downgrades `CodeMode` `'read-write'` mounts to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and keeps `exit_plan_mode` native outside `run_code`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
 - **Planning**: bundles `Planning()` by default (or accepts a configured `Planning(...)`, or `planning=False`).
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
-- **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it turns plan mode off for the rest of the conversation (recorded in history metadata for follow-up turns and durable replay) and lets the same run continue immediately under normal permissions; declining stays in plan mode and forwards optional feedback so the model can revise.
+- **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it leaves plan mode so the same run continues immediately under normal permissions — for static `PlanMode()`, approval holds for the rest of the conversation and is recorded in history metadata for follow-up turns and durable replay (see [Dynamic toggling and `Permissions`](#dynamic-toggling-and-permissions) for dynamic `active=` callbacks). Declining stays in plan mode and forwards optional feedback so the model can revise.
 
 ## Quick start
 

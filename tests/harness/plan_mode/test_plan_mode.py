@@ -976,11 +976,19 @@ async def _unreachable() -> PlanApprovalDecision:  # pragma: no cover
 
 def test_plan_mode_lazy_root_exports() -> None:
     import pydantic_ai_harness
+    from pydantic_ai_harness._mount_guard import requires_read_only_mounts
+    from pydantic_ai_harness.plan_mode import (
+        DEFAULT_PLAN_MODE_INSTRUCTIONS as MODULE_INSTRUCTIONS,
+        PlanMode as MODULE_PLAN_MODE,
+    )
 
-    assert pydantic_ai_harness.PlanMode is PlanMode
-    assert pydantic_ai_harness.DEFAULT_PLAN_MODE_INSTRUCTIONS == DEFAULT_PLAN_MODE_INSTRUCTIONS
+    assert pydantic_ai_harness.PlanMode is MODULE_PLAN_MODE
+    assert pydantic_ai_harness.DEFAULT_PLAN_MODE_INSTRUCTIONS == MODULE_INSTRUCTIONS
     assert PlanMode.get_serialization_name() == 'PlanMode'
     assert PlanModeGuard.get_serialization_name() is None
     cap = PlanMode[None](planning=False, id='custom')
     [guard] = plan_mode_guards([cap])
     assert guard.id == 'custom'
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    assert requires_read_only_mounts([PrefixTools(cap, prefix='pm')], ctx) is True
+    assert requires_read_only_mounts([FileSystem()], ctx) is False

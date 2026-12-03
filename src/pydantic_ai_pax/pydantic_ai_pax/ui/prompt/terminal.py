@@ -173,8 +173,8 @@ class Terminal(Generic[DepsT, OutputT]):
             chords={
                 'ctrl-x ctrl-s': lambda: self._shown().speculation.toggle(),
                 'ctrl-b': lambda: self._shown().tasks.promote(),
-                'backtab': lambda: self._shown().plan_mode.toggle(),
             },
+            toggle_plan_mode=lambda: self._shown().plan_mode.toggle(),
             pinned=lambda: self._shown().speculation.row(),
             spinner=lambda: self._shown().spinners.active(),
             panel=lambda glyph: (*self._shown().tasks.rows(glyph), *self._shown().forks.rows(glyph)),

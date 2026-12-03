@@ -89,6 +89,7 @@ class LivePrompt:
         clock: Callable[[], float] = time.monotonic,
         transcript: TranscriptBuffer | None = None,
         chords: Mapping[str, Callable[[], str]] | None = None,
+        toggle_plan_mode: Callable[[], str] | None = None,
         pinned: Callable[[], str] = lambda: '',
         spinner: Callable[[], Spinner] = lambda: BUILTIN_SPINNERS[DEFAULT_SPINNER],
         panel: Callable[[str], Sequence[str]] = lambda _: (),
@@ -124,6 +125,7 @@ class LivePrompt:
         self.run_now = run_now
         self.clock = clock
         self.chords = {'ctrl-o': self.toggle_details, **(chords or {})}
+        self.toggle_plan_mode = toggle_plan_mode
         self.pinned = pinned
         self.spinner = spinner
         self.panel = panel
@@ -580,6 +582,16 @@ class LivePrompt:
         if key == 'paste' or (len(key) == 1 and key.isprintable()):
             self.buffer.insert(data if key == 'paste' else key, paste=True)
 
+    def _backtab_toggles_plan_mode(self) -> bool:
+        return self.toggle_plan_mode is not None and not self._completions
+
+    def _handle_tab(self, *, backwards: bool) -> None:
+        if backwards and self._backtab_toggles_plan_mode():
+            assert self.toggle_plan_mode is not None
+            self.notice = self.toggle_plan_mode()
+        else:
+            self.complete(backwards=backwards)
+
     def input_action(self, key: str) -> str:
         """Describe the action calibration suppresses in this composer context."""
         action = self.bindings().action(self.effective_key(key))
@@ -604,7 +616,7 @@ class LivePrompt:
                 return 'paste image'
             case 'ctrl-r':
                 return 'search history'
-            case 'backtab' if 'backtab' in self.chords:
+            case 'backtab' if self._backtab_toggles_plan_mode():
                 return 'toggle plan mode'
             case 'tab' | 'backtab':
                 return 'complete'
@@ -695,7 +707,7 @@ class LivePrompt:
             case _ if key == 'ctrl-r' or self.buffer.search is not None:
                 self.search(key)
             case 'tab' | 'backtab':
-                self.complete(backwards=key == 'backtab')
+                self._handle_tab(backwards=key == 'backtab')
             case _ if action == 'send':
                 self.accept()
             case _ if action == 'steer':

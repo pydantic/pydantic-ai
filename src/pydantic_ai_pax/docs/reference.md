@@ -2549,7 +2549,7 @@ per run rather than bound to the agent. The model is told to do the work itself 
 
 ### Plan mode
 
-`/plan` (or **Shift+Tab**) toggles plan mode for the current conversation; it is off by default and resets on
+`/plan` (or **Shift+Tab** when no completion menu is open) toggles plan mode for the current conversation; it is off by default and resets on
 `/clear`, `/new`, or `/resume`. While active, the status row shows `plan mode` in place of the permission mode,
 writes, shell commands, and non-read-only delegations are denied (and code mode mounts the workspace read-only),
 harness [`Planning`](../../../docs/harness/planning.md) is active with its plan panel drawn in the transcript,

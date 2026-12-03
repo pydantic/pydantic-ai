@@ -83,6 +83,7 @@ from pydantic_ai_harness._monty_exec import (
     worker_failure,
 )
 from pydantic_ai_harness._monty_turns import MontyFailure, MontyTurn, TurnRequest, model_safe_result
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     renamed_duration_limit,
@@ -93,7 +94,6 @@ from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NA
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
-from pydantic_ai_harness.plan_mode import is_plan_mode_active
 
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
@@ -1541,7 +1541,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         in_workflow: bool,
     ) -> tuple[Callable[[], Awaitable[Snapshot]], BlockingPortal | None]:
         """How to start feeding `code`, and the portal to call Monty through: in turns, or on the live session."""
-        read_only_mounts = is_plan_mode_active(tuple(ctx.capabilities.values()), ctx)
+        read_only_mounts = requires_read_only_mounts(tuple(ctx.capabilities.values()), ctx)
         if in_workflow and run_state.stores_sessions and (run_turn := self._durable_turn(ctx)) is not None:
             # The configured limits: Monty's elapsed-time check is replay-safe in an activity, and it is
             # what stops a turn, since Temporal's timeout does not stop a running activity.

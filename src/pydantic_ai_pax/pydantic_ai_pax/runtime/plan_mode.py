@@ -1,6 +1,6 @@
 """Session plan mode: `/plan`, `Shift+Tab`, status indicator, plan panel wiring, and approval questions.
 
-Harness `PlanMode` enforces read-only tools, bundles `Planning`, and exposes `exit_plan_mode`. This module
+Harness `PlanMode` filters mutating built-in tools, bundles `Planning`, and exposes `exit_plan_mode`. This module
 tracks the per-session toggle (off by default, reset on conversation switch), binds `PlanMode` only once
 activated in a conversation so turning it off stays cache-prefix-stable, and translates `PlanApprovalRequest`
 into an `ask_user` question shared by the terminal picker, composer, and web UI.

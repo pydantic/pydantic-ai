@@ -115,7 +115,7 @@ PlanApprover = Callable[[PlanApprovalRequest], Awaitable[PlanApprovalDecision]]
 
 @dataclass
 class PlanModeGuard(AbstractCapability[AgentDepsT]):
-    """Enforce read-only tool access, state plan-mode instructions, and expose `exit_plan_mode`."""
+    """Filter write, shell, IPython, and non-read-only delegation tools, state plan-mode guidance, and expose `exit_plan_mode`."""
 
     active: bool | Callable[[RunContext[AgentDepsT]], bool] = True
     """Whether plan mode is active, or a function reading that state on each request and tool call."""
@@ -156,6 +156,10 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         if not self.active or self._is_approved(ctx):
             return False
         return self.active(ctx) if callable(self.active) else True
+
+    def requires_read_only_mounts(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Downgrade writable `CodeMode` mounts while plan mode is active."""
+        return self.is_active(ctx)
 
     def _is_approved(self, ctx: RunContext[AgentDepsT]) -> bool:
         if self._approved:
@@ -281,13 +285,14 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
 
 @dataclass(init=False)
 class PlanMode(CombinedCapability[AgentDepsT]):
-    """Read-only planning mode that bundles `Planning` and exits in-run once the user approves the plan.
+    """Planning mode that bundles `Planning`, filters mutating built-in tools while active, and exits in-run on approval.
 
     While active, `PlanMode` denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
     shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells,
     and `SubAgents` delegations (plus `message_task`/`answer_task` calls) whose target delegate is not marked
-    `read_only=True`. `CodeMode` mounts are downgraded to `'read-only'` while active. Read-only tools,
-    planning tools, and read-only delegates remain available.
+    `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` while active. Other
+    custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not
+    classified automatically. Read-only tools, planning tools, and read-only delegates remain available.
 
     When the model finishes exploring and planning, it calls `exit_plan_mode`, which raises
     [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] so a

@@ -9,7 +9,10 @@ from typing import cast
 
 import anyio
 import pytest
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
@@ -30,7 +33,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.permissions import PermissionDecision
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.plan_mode import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     EXIT_PLAN_MODE_TOOL_NAME,
@@ -39,12 +42,11 @@ from pydantic_ai_harness.plan_mode import (
     PlanMode,
 )
 from pydantic_ai_harness.planning import InMemoryPlanStore, Planning, SqlitePlanStore
-from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import AskUserPlugin, TerminalAnswerer, terminal_plan_approver
 from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
-from pydantic_ai_pax.commands import Commands
+from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -78,6 +80,7 @@ from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 def _streamed(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
@@ -208,27 +211,56 @@ def test_status_row_shows_plan_mode_in_accent_and_restores_permissions() -> None
 
 async def test_shift_tab_toggles_plan_mode_and_reports_input_action(tmp_path: Path) -> None:
     shell, _ = _shell(tmp_path)
-    console = Console(file=io.StringIO(), width=100, color_system=None)
-    prompt = LivePrompt(
-        console=console,
-        commands=Commands(),
-        history=InMemoryHistory(),
-        images=ImageInput(),
-        interrupts=Interrupts(signals=False),
-        toolbar=lambda: shell.status.toolbar(width=100),
-        chords={'backtab': shell.plan_mode.toggle},
-    )
-    assert prompt.input_action('backtab') == 'toggle plan mode'
-    assert prompt._chord('backtab') is True  # pyright: ignore[reportPrivateUsage]
-    assert shell.plan_mode.active is True
-    assert 'Plan mode on' in prompt.notice
-    assert prompt._chord('backtab') is True  # pyright: ignore[reportPrivateUsage]
-    assert shell.plan_mode.active is False
-    assert 'Plan mode off' in prompt.notice
+    ready = anyio.Event()
 
-    # Without `backtab` in `chords`, `LivePrompt` keeps reverse completion.
+    class Output(io.StringIO):
+        def write(self, text: str) -> int:
+            if 'Hello command' in text:
+                ready.set()
+            return super().write(text)
+
+    commands = Commands()
+    commands.register(Command(name='help', description='Help command', handler=lambda _args: 'help'))
+    commands.register(Command(name='hello', description='Hello command', handler=lambda _args: 'hello'))
+    console = Console(file=Output(), force_terminal=True, width=100, height=24, color_system=None)
+
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=DummyOutput()),
+        anyio.fail_after(READINESS_WAIT_TIMEOUT),
+    ):
+        prompt = LivePrompt(
+            console=console,
+            commands=commands,
+            history=InMemoryHistory(),
+            images=ImageInput(),
+            interrupts=Interrupts(signals=False),
+            toolbar=lambda: shell.status.toolbar(width=100),
+            toggle_plan_mode=shell.plan_mode.toggle,
+        )
+        async with prompt.opened():
+            # With no completion list open, Shift+Tab toggles plan mode.
+            assert prompt.input_action('backtab') == 'toggle plan mode'
+            prompt.feed('backtab')
+            assert shell.plan_mode.active is True
+            assert 'Plan mode on' in prompt.notice
+            prompt.feed('backtab')
+            assert shell.plan_mode.active is False
+            assert 'Plan mode off' in prompt.notice
+
+            # With an open completion list, Shift+Tab cycles completions backwards without toggling plan mode.
+            pipe.send_text('/he')
+            await ready.wait()
+            assert prompt.input_action('backtab') == 'complete'
+            prompt.feed('backtab')
+            assert shell.plan_mode.active is False
+            prompt.feed('enter')
+            assert prompt.buffer.text == '/hello'
+            assert prompt.input_action('backtab') == 'toggle plan mode'
+
+    # Without `toggle_plan_mode`, `LivePrompt` keeps reverse completion.
     plain = LivePrompt(
-        console=console,
+        console=Console(file=io.StringIO(), width=100, color_system=None),
         commands=Commands(),
         history=InMemoryHistory(),
         images=ImageInput(),
@@ -396,7 +428,7 @@ async def test_end_to_end_plan_mode_panel_approval_and_same_run_implementation(t
         del request
         return next(decisions)
 
-    async def approve_perm(request: object) -> object:  # pragma: no cover
+    async def approve_perm(request: PermissionRequest) -> PermissionDecision:  # pragma: no cover
         raise AssertionError(f'unexpected permission request: {request}')
 
     calls = [
@@ -424,7 +456,7 @@ async def test_end_to_end_plan_mode_panel_approval_and_same_run_implementation(t
     agent = Agent(_streamed(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), FileSystem()])
     shell, output = _shell(tmp_path, agent)
     # Attach an attended `ApprovalHandler` (like `AskUserPlugin` / `WebPlugin`).
-    shell.plugins = (approval_handler(approve_perm, approve_plan=approve_plan),)  # pyright: ignore[reportArgumentType]
+    shell.plugins = (approval_handler(approve_perm, approve_plan=approve_plan),)
 
     await shell.commands.execute_async('/plan on')
     assert shell.plan_mode.active is True
@@ -745,7 +777,7 @@ async def test_ask_user_plugin_approval_handler_keeps_two_capabilities(tmp_path:
         name='ask_user',
         console=tty,
         settings={},
-        conversation=SqliteSessionStore(database=tmp_path / 'sessions.db'),  # pyright: ignore[reportArgumentType]
+        conversation=Session(Agent(TestModel()), deps=None, workspace=tmp_path),
         settings_database=tmp_path / 'config.db',
     )
     plugin = load_plugin(AskUserPlugin, host)
