@@ -1,0 +1,137 @@
+# Dynamic Output
+
+Dynamic output lets an agent author, persist, and immediately activate its own Pydantic output model during a run.
+
+`DynamicOutput` is for open-ended tasks where the output schema is discovered while the agent works and should survive across runs as a plain Python module. For fixed schemas known before the run starts, see [Output](https://pydantic.dev/docs/ai/output/).
+
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/dynamic_output/)
+
+```mermaid
+flowchart TB
+    accTitle: Dynamic Output: the agent authors and activates its own Pydantic output model
+    accDescr: In a run, the model calls author_output_schema(name, json_schema) on DynamicOutput(directory=...). The capability lints the JSON Schema, compiles it into a Pydantic v2 module saved as a versioned Python file with manifest.json, and returns the Python source. On the next step of the same run, prepare_output_tools rewrites the placeholder output tool to match the active model and validates the final output into an instance of that model. Downstream agents can also load the active model via active_output_type(workspace).
+    subgraph run["Agent run"]
+        model(["model"])
+        cap["DynamicOutput(directory=...)<br/>author_output_schema(name, json_schema)"]:::capability
+        out["rewritten output tool<br/>validates into authored BaseModel"]:::capability
+    end
+    files["&lt;directory&gt;/&lt;name&gt;.v&lt;n&gt;.py<br/>manifest.json"]
+    downstream["downstream agent<br/>await dynamic_output.active_output_type(workspace)"]
+    model <-->|"author schema, get Python source"| cap
+    cap -->|"lint, compile, save version"| files
+    files -->|"active schema"| out
+    model -->|"final_result(...)"| out
+    files -->|"active BaseModel class"| downstream
+    classDef capability stroke:#E520E9,stroke-width:2px
+```
+
+## Installation
+
+Install the `dynamic-output` extra (`datamodel-code-generator` and `jsonschema`):
+
+uv:
+
+```bash
+uv add "pydantic-ai-harness[dynamic-output]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[dynamic-output]"
+```
+
+Loading already-generated models through `OutputModelStore.active_output_type()` needs no extra dependencies beyond Pydantic.
+
+## The problem
+
+Structured-output agents normally fix `output_type` before the run starts. When the shape of the answer depends on unfamiliar inputs (a rubric, an unseen dataset, or an evolving research deliverable), falling back to an untyped `StructuredDict` drops validation and leaves nothing reusable for later runs.
+
+## The solution
+
+`DynamicOutput` exposes three tools:
+
+- `author_output_schema(name, json_schema)`: lint the draft JSON Schema (`jsonschema` meta-schema validation, root `'type': 'object'`, no external `$ref`/`$dynamicRef`, plus non-blocking warnings for missing `title`/`description`/`required`), compile it into a Pydantic v2 `BaseModel` with `datamodel-code-generator`, validate the generated module, persist it as `<name>.v<version>.py`, mark it `'active'` in `manifest.json`, and return the generated Python source. Lint, codegen, and name errors surface as `ModelRetry`.
+- `list_output_schemas()`: list every authored version with its status (`draft`, `active`, or `inactive`), class name, module filename, and any load error.
+- `deactivate_output_schema(name)`: mark the named active schema `'inactive'`.
+
+To end the same run with the newly authored model, attach `DynamicOutput.placeholder_output_type()` as the agent's structured output slot:
+
+```python
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness import DynamicOutput
+
+dynamic_output = DynamicOutput(directory=Path('.output_models'))
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), dynamic_output],
+    output_type=[str, DynamicOutput.placeholder_output_type()],
+)
+```
+
+`directory` is a path on the machine running the agent, relative to the process's current directory, not a workspace path, and it must have `'operator'` authority in the run's workspace (see [Trust boundary](#trust-boundary)).
+
+`DynamicOutput` contributes static, cache-stable system-prompt guidance explaining these tools. Leave `guidance=None` for the default text, pass a custom string, or set `guidance=''` to omit it.
+
+## Activation and validation
+
+- While no authored model is active, `prepare_output_tools` drops all output tools so the permissive placeholder cannot be submitted prematurely.
+- Once a model is active, `prepare_output_tools` rewrites the first output tool in place using `model_json_schema(by_alias=False)` (clearing `outer_typed_dict_key` and `strict`) so the model sees the exact snake_case field names from the generated module. If the agent configured more than one structured output tool, extra output tools are dropped with a `UserWarning`.
+- When the model calls the rewritten output tool, `DynamicOutput` validates the output into an instance of the active authored `BaseModel` (accepting field names and aliases). Validation errors turn into normal core output retries.
+- `DynamicOutput` layers on tool output mode (`ToolOutput` / default structured output). It is incompatible with `NativeOutput` and `PromptedOutput`, which have no output tools to rewrite.
+
+## Persistence and hand-edits
+
+Every authored version is saved as `<directory>/<name>.v<version>.py` and indexed by a sibling `manifest.json` written atomically (temp file plus `os.replace`). Re-authoring under the same name (case-insensitively normalized to `snake_case`, so `'Grading'` and `'grading'` evolve the same series) creates `v2`, `v3`, and so on without overwriting earlier versions, marking the previous active entry `'inactive'`.
+
+Because each version is a plain Python module, you can read, diff, and hand-edit it on disk. The in-process module cache is keyed on `(resolved_path, mtime_ns, size)`, so edits are picked up on the next load. If an edited active module fails to import or validate, `last_error` is recorded in `manifest.json` and `OutputModelError` is raised; fixing the file clears `last_error`.
+
+An unreadable `manifest.json` is treated as empty on reads, while writes (`author`, `activate`, `deactivate`) raise `UserError` instead of replacing it. Concurrent updates in one process share a per-directory lock; separate processes are not coordinated.
+
+To reuse the active model in another agent without attaching `DynamicOutput`:
+
+```python
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai_harness import DynamicOutput
+
+
+async def run_downstream() -> None:
+    workspace = LocalWorkspaceBackend('.')
+    dynamic_output = DynamicOutput(directory=Path('.output_models'))
+    output_model = await dynamic_output.active_output_type(workspace)
+    if output_model is not None:
+        downstream = Agent('anthropic:claude-sonnet-5-5', output_type=output_model)
+        await downstream.run('Grade this submission.')
+```
+
+## Durable execution
+
+Under [durable execution](https://pydantic.dev/docs/ai/durable_execution/overview/), each authoring, listing, deactivation, and active-schema lookup runs as a durable operation named under the capability's `id` (default `'dynamic_output'`), so recovery reuses recorded results instead of re-running codegen or re-writing files.
+
+## Trust boundary
+
+`DynamicOutput` imports generated and hand-edited `.py` modules from `directory` into the agent's own process on this machine. A run therefore refuses to start unless its [workspace](https://pydantic.dev/docs/ai/workspace/) is a writable `LocalWorkspace` that grants `directory` (and its resolved symlink target) `'operator'` authority:
+
+- A sandbox workspace, a read-only workspace, or no workspace is refused.
+- A workspace with `authority='user'` or `authority='none'` is refused unless `path_authority` gives `directory` `'operator'`.
+- A directory outside the workspace's working directory has `'none'` authority and must be named explicitly in `path_authority`.
+
+With `defer_loading=True`, the same checks run before each authoring tool call and in `prepare_output_tools`.
+
+`await dynamic_output.active_output_type(workspace)` enforces the same workspace checks before importing anything. `dynamic_output.store.active_output_type()` has no workspace to check and imports directly; call it only on a directory you trust.
+
+External `$ref` and `$dynamicRef` pointers (anything not starting with `'#'`) are rejected at the lint gate before `datamodel-code-generator` runs, preventing remote fetches and local file reads via schema references.
+
+If the agent also has `FileSystem` or `Shell` tools over a workspace containing `directory`, it can edit generated `.py` files directly without going through `author_output_schema`. Keep `directory` outside that workspace (named in `path_authority`) or gate `author_output_schema` with a `ToolGuardrail` when you need stricter control.
+
+`DynamicOutput` holds a live disk-backed store and opts out of spec serialization (`get_serialization_name()` returns `None`).
+
+## Telemetry
+
+`DynamicOutput` emits no spans of its own. Core's tool spans record `author_output_schema`, `list_output_schemas`, and `deactivate_output_schema` calls (including linting, codegen, and module validation inside `author_output_schema`), and core's output-tool execution span records submissions against the rewritten output tool.

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
     from .docker_sandbox import DockerSandbox as DockerSandbox, DockerSandboxBackend as DockerSandboxBackend  # pyright: ignore[reportDeprecated]
+    from .dynamic_output import DynamicOutput
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
@@ -164,6 +165,7 @@ __all__ = [
     'DetectLoops',
     'DockerContainer',
     'DockerContainerBackend',
+    'DynamicOutput',
     'DynamicWorkflow',
     'E2BSandbox',
     'E2BSandboxBackend',
@@ -304,6 +306,7 @@ _LAZY_EXPORTS = {
     'DetectLoops': 'detect_loops',
     'DockerContainer': 'docker_container',
     'DockerContainerBackend': 'docker_container',
+    'DynamicOutput': 'dynamic_output',
     'DynamicWorkflow': 'dynamic_workflow',
     'E2BSandbox': 'e2b_sandbox',
     'E2BSandboxBackend': 'e2b_sandbox',

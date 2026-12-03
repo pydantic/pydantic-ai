@@ -1,0 +1,122 @@
+"""Dynamic output toolset: tools for the model to author, list, and deactivate output schemas."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+import anyio.to_thread
+
+from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._durable import RetryRequest, raise_retry
+from pydantic_ai_harness.dynamic_output._codegen import OutputModelError
+from pydantic_ai_harness.dynamic_output._store import AuthoredOutputModel, OutputModelRecord, OutputModelStore
+
+DYNAMIC_OUTPUT_TOOL_METADATA_KEY = 'dynamic_output_tool'
+"""Marks this toolset's tools, under whatever name a wrapper gives them, for `DynamicOutput` to check."""
+
+
+@dataclass(frozen=True)
+class DynamicOutputOperations:
+    """Durable operations `DynamicOutput` routes its toolset's store reads and writes through."""
+
+    author: Callable[[str, dict[str, object]], Awaitable[AuthoredOutputModel | RetryRequest]]
+    list_all: Callable[[], Awaitable[list[OutputModelRecord]]]
+    deactivate: Callable[[str], Awaitable[bool]]
+
+
+class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
+    """Exposes `author_output_schema`, `list_output_schemas`, and `deactivate_output_schema`.
+
+    `DynamicOutput` passes `operations` so each store read and write runs as a durable operation
+    recorded once under durable execution instead of repeating on replay.
+    """
+
+    def __init__(
+        self,
+        store: OutputModelStore,
+        *,
+        id: str | None = None,
+        operations: DynamicOutputOperations | None = None,
+    ) -> None:
+        super().__init__(id=id)
+        self._store = store
+        self._operations = operations
+        self.add_function(
+            self.author_output_schema,
+            name='author_output_schema',
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
+        )
+        self.add_function(
+            self.list_output_schemas,
+            name='list_output_schemas',
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
+        )
+        self.add_function(
+            self.deactivate_output_schema,
+            name='deactivate_output_schema',
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: True},
+        )
+
+    async def author_output_schema(self, name: str, json_schema: dict[str, object]) -> str:
+        """Author or evolve a structured output schema from JSON Schema.
+
+        The draft schema is lint-checked, compiled into a Pydantic v2 model, validated,
+        persisted as `<name>.v<version>.py`, and activated immediately as the run's output type.
+        Reusing a name creates a new version (`v2`, `v3`, ...) without overwriting earlier versions.
+
+        Args:
+            name: Identifier for the output schema (letters, digits, underscores, starting with a letter).
+            json_schema: JSON Schema object (`"type": "object"`) describing the desired output shape.
+        """
+        try:
+            if self._operations is not None:
+                authored = raise_retry(await self._operations.author(name, json_schema))
+            else:
+                authored = await anyio.to_thread.run_sync(self._store.author, name, json_schema, abandon_on_cancel=True)
+        except (ValueError, OutputModelError) as exc:
+            raise ModelRetry(str(exc)) from exc
+
+        record = authored.record
+        sections = [
+            f'Authored output schema {record.name!r} v{record.version} '
+            f'(`{record.class_name}` in `{record.module_file}`, status: `{record.status}`). '
+            'This model is now the active output type for this run.',
+        ]
+        if authored.warnings:
+            warning_lines = '\n'.join(f'- {warning}' for warning in authored.warnings)
+            sections.append(f'Warnings:\n{warning_lines}')
+        sections.append(f'Generated Pydantic model:\n```python\n{authored.source.rstrip()}\n```')
+        return '\n\n'.join(sections)
+
+    async def list_output_schemas(self) -> str:
+        """List all authored output schema versions, with their status, class name, and any error."""
+        if self._operations is not None:
+            records = await self._operations.list_all()
+        else:
+            records = await anyio.to_thread.run_sync(self._store.list_all, abandon_on_cancel=True)
+        if not records:
+            return 'No output schemas authored yet.'
+        lines: list[str] = []
+        for record in records:
+            suffix = f' -- ERROR: {record.last_error}' if record.last_error is not None else ''
+            lines.append(
+                f'- {record.name} v{record.version} [{record.status}] `{record.class_name}` ({record.module_file}){suffix}'
+            )
+        return '\n'.join(lines)
+
+    async def deactivate_output_schema(self, name: str) -> str:
+        """Deactivate the active output schema matching `name`.
+
+        Args:
+            name: Name of the active output schema to deactivate.
+        """
+        if self._operations is not None:
+            deactivated = await self._operations.deactivate(name)
+        else:
+            deactivated = await anyio.to_thread.run_sync(self._store.deactivate, name, abandon_on_cancel=True)
+        if deactivated:
+            return f'Output schema {name!r} deactivated; no authored output schema is currently active.'
+        return f'No active output schema named {name!r}.'
