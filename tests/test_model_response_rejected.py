@@ -1022,6 +1022,70 @@ async def test_consumer_that_stops_the_stream_before_it_ends_gets_no_other_attem
     assert asked == []
 
 
+async def test_next_attempt_retried_before_it_streams_leaves_the_rejected_response_out_of_history():
+    """A next attempt that `prepare_model_request` ends in `ModelRetry` keeps the rejected response out of history.
+
+    The rejection was reported once, when the consumer read the rejected response, and the history matches the run's
+    when nothing streams it.
+    """
+
+    @dataclass
+    class RetryBeforeTheFirstAnswer(AbstractCapability[Any]):
+        retried: bool = False
+
+        async def prepare_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            if request_context.model.model_name == 'answering' and not self.retried:
+                self.retried = True
+                raise ModelRetry('Answer once the lookup is done.')
+            return request_context
+
+    def build_agent() -> Agent[None, str]:
+        def announce(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(ANNOUNCEMENT)])
+
+        def answer_now(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(ANSWER)])
+
+        answering = FunctionModel(answer_now, stream_function=answer, model_name='answering')
+        return Agent(
+            FunctionModel(announce, stream_function=always_announce, model_name='announcing'),
+            capabilities=[ReattemptAnnouncements(answering), RetryBeforeTheFirstAnswer()],
+        )
+
+    def history_shape(messages: Sequence[ModelMessage]) -> list[tuple[str, list[str], str | None, list[str]]]:
+        """Each message's kind, part kinds and model, with the models of the attempts a response lists as failed."""
+        return [
+            (
+                type(message).__name__,
+                [type(part).__name__ for part in message.parts],
+                message.model_name if isinstance(message, ModelResponse) else None,
+                [attempt.model_name for attempt in message.failed_attempts or []]
+                if isinstance(message, ModelResponse)
+                else [],
+            )
+            for message in messages
+        ]
+
+    events = await collect(build_agent())
+    not_streamed = await build_agent().run('When does the store open?')
+
+    run_result = events[-1]
+    assert isinstance(run_result, AgentRunResultEvent)
+    assert history_shape(run_result.result.all_messages()) == history_shape(not_streamed.all_messages())
+    assert summarize(events) == snapshot(
+        [
+            ('text', "I'll look that up."),
+            ('rejected', "I'll look that up.", 1, 1),
+            ('text', "I'll look that up."),
+            ('rejected', "I'll look that up.", 2, 1),
+            ('text', 'The store opens at 9 am.'),
+            ('output', 'The store opens at 9 am.'),
+        ]
+    )
+
+
 async def test_next_attempt_failing_after_the_consumer_left_reaches_the_consumer():
     """An error the next attempt raises while the step reads it for a consumer that left reaches that consumer.
 

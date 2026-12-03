@@ -3548,8 +3548,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             failed = _FailedAttempts()
             response: _messages.ModelResponse | None = None
             while response is None:
-                # A pending response an earlier attempt returned was settled when it was rejected.
+                # A pending response an earlier attempt returned was settled when it was rejected, and the rejected
+                # response isn't the step's: it's on the answering response's `failed_attempts`.
                 _pending = None
+                _handler_response = None
                 try:
                     async with AsyncExitStack() as stream_stack:
                         sr, req_ctx, request_start, attempt = await self._open_stream(
@@ -3821,11 +3823,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     except exceptions.ModelRetry as e:
                         await _settle_pending(_pending, None)
                         self._enforce_usage_limits(ctx, accounted_responses)
-                        # `_handler_response` is unset only if the handler failed between stream
-                        # teardown and `sr.get()` (e.g. a custom model's `get()` raising on a
-                        # partially-consumed stream) and a wrap hook converted that failure to
-                        # `ModelRetry` — then there's no response to preserve in history.
-                        if _handler_response is not None:  # pragma: no branch
+                        # `_handler_response` is unset when the handler failed before the current attempt's
+                        # `sr.get()`: a custom model's `get()` raising on a partially-consumed stream, which
+                        # a wrap hook converted to `ModelRetry`, or an attempt after a rejection that ended in
+                        # `ModelRetry` before it streamed. Then there's no response to preserve in history.
+                        if _handler_response is not None:
                             self._append_response(ctx, _handler_response, record_usage=not _handler_usage_recorded)
                             agent_stream = agent_stream_holder[0]
                             self._report_late_rejection(
