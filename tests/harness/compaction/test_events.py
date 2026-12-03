@@ -7,6 +7,7 @@ A2), core emits the events by construction and the same assertions hold.
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -255,13 +256,14 @@ async def test_cancelling_a_composite_skips_every_tier(composite: Callable[[Coun
 # Leftover 2: a cancelled attempt does not count as a compaction.
 
 
-def requesting(*call_ids: str) -> FunctionModel:
+def requesting(*call_ids: str, focus: str | None = None) -> FunctionModel:
     """A model that calls `compact_context` once per id, one call per response, then answers."""
     pending = list(call_ids)
+    args = json.dumps({'focus': focus} if focus is not None else {})
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
         if pending:
-            yield {0: DeltaToolCall('compact_context', '{}', tool_call_id=pending.pop(0))}
+            yield {0: DeltaToolCall('compact_context', args, tool_call_id=pending.pop(0))}
         else:
             yield 'done'
 
@@ -289,14 +291,44 @@ async def test_a_cancelled_compaction_request_does_not_count_against_max_per_run
     result = await built.run('go', message_history=history())
 
     started = [event for event in recorder.events if isinstance(event, CompactionStartEvent)]
-    assert [(event.reason, event.cancelled) for event in started] == [
-        ('model_requested', True),
-        ('model_requested', False),
+    assert [(event.reason, event.focus, event.cancelled) for event in started] == [
+        ('model_requested', None, True),
+        ('model_requested', None, False),
     ]
     assert strategy.calls == ['compact'], 'only the request that was not cancelled ran'
     assert all(text.startswith('Compaction scheduled') for text in compact_returns(result.all_messages())), (
         'the cancelled request was not counted, so the second one was accepted'
     )
+
+
+class WritesSummary:
+    """A strategy declaring an id that differs from the one its class name would give (`writes_summary`)."""
+
+    strategy_id = 'counted_custom'
+
+    async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
+        # Keeps the step that asked for it: the `compact_context` call and its return.
+        return [ModelRequest(parts=[CompactionPart(content='custom summary')]), *messages[-2:]]
+
+
+async def test_a_compaction_request_reports_its_focus_and_the_declared_strategy_id() -> None:
+    recorder = Recorder()
+    built = Agent(
+        requesting('c1', focus='auth'),
+        deps_type=type(None),
+        capabilities=[CompactOnRequest(WritesSummary()), recorder],
+    )
+
+    with traced() as spans:
+        result = await built.run('go', message_history=history())
+
+    start, end = recorder.events
+    assert isinstance(start, CompactionStartEvent) and isinstance(end, CompactionEndEvent)
+    assert (start.reason, start.focus) == ('model_requested', 'auth')
+    assert end.record.handler == 'counted_custom', 'the declared id, not the class-name fallback'
+    [span] = compact_spans(spans)
+    assert span.attributes is not None and span.attributes['compaction.strategy'] == 'counted_custom'
+    assert summaries(result.all_messages()) == ['custom summary']
 
 
 def tool_history() -> list[ModelMessage]:
