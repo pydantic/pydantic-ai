@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from pydantic_ai import Agent, AgentRunResult, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -627,6 +629,51 @@ class TestCDPDriver:
             m == 'Page.addScriptToEvaluateOnNewDocument' and '__agentOverlay' in str(p.get('source', ''))
             for _, m, p in chrome.received
         )
+
+    @pytest.mark.parametrize(
+        ('browser', 'staged'),
+        [
+            (CDPBrowser(), False),
+            (CDPBrowser(overlay=True), True),
+            (CDPBrowser(headless=False), True),
+            (CDPBrowser(headless=False, overlay=False), False),
+            # A run can go headed, which turns the overlay on.
+            (CDPBrowser(allow_headless_override=True), True),
+        ],
+    )
+    async def test_instructions_say_clicks_are_staged_when_the_overlay_can_be_on(
+        self, chrome: FakeChrome, browser: CDPBrowser, staged: bool
+    ) -> None:
+        """With the overlay on, a JavaScript click happens after its expression, and the model is told."""
+        seen: list[str | None] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.append(info.instructions)
+            return ModelResponse(parts=[TextPart(content='ok')])
+
+        await Agent(FunctionModel(model), capabilities=[browser]).run('go')
+        assert ('click in the same expression' in (seen[0] or '')) is staged
+
+    async def test_staged_clicks_are_asked_for_from_javascript_and_not_for_real_input(self, chrome: FakeChrome) -> None:
+        """The page stages `el.click()` in a script; real input is announced from here instead."""
+        calls = [
+            ToolCallPart('browser_cdp', {'method': 'Runtime.evaluate', 'params': {'expression': 'b.click()'}}),
+            ToolCallPart('browser_cdp', {'method': 'DOM.focus', 'params': {'nodeId': 1}}),
+        ]
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[calls.pop(0)] if calls else [TextPart(content='ok')])
+
+        await Agent(
+            FunctionModel(model),
+            capabilities=[CDPBrowser(overlay=True, allowed_methods=['Runtime.evaluate', 'DOM.focus'])],
+        ).run('go')
+        arms = [
+            str(p.get('expression'))
+            for _, m, p in chrome.received
+            if m == 'Runtime.evaluate' and '__agentOverlay?.("arm"' in str(p.get('expression'))
+        ]
+        assert [arm.split('(', 1)[1].split(',')[1].strip() for arm in arms] == ['true', 'false']
 
     async def test_drive_stops_when_request_limit_exhausted(self, chrome: FakeChrome) -> None:
         def handle_op(op: str, element_id: int | None, value: str | None) -> dict[str, object]:

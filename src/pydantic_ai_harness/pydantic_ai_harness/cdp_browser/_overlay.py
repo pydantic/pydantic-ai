@@ -2,6 +2,16 @@
 
 `OverlaySession` wraps a `CDPSession`, injecting `_overlay.js` into every new document and announcing mouse/focus/JS
 interactions before they execute. Hidden automatically during `Page.captureScreenshot` and `Page.printToPDF`.
+
+Each interaction is shown for `delay` seconds before it takes effect:
+
+- Real input (`Input.dispatchMouseEvent`, `DOM.focus`): the target is known here, so the overlay is shown and the
+  command sent `delay` later.
+- `el.click()`, `form.submit()` and `form.requestSubmit()` in the agent's JavaScript: the page stages them, shows them, and performs them
+  `delay` later. The agent's command is kept open until they are done, so the click has happened by the time
+  `browser_cdp` returns. The one difference the agent can see is that the click has not happened yet on the next
+  line of the same script, which `STAGING_INSTRUCTIONS` tells it.
+- Anything else, such as setting a value: shown as it happens, and the command's result held back for `delay`.
 """
 
 from __future__ import annotations
@@ -24,6 +34,16 @@ BINDING = '__agentOverlayShown'
 CALL_TIMEOUT = 0.5
 STAGED_GRACE = 1.5
 DRIVER_OVERLAY_DELAY = 0.2
+OVERLAY_DELAY = 0.3
+"""Seconds each interaction is shown for before it takes effect."""
+
+STAGING_INSTRUCTIONS = """\
+
+`el.click()`, `form.submit()` and `form.requestSubmit()` in `Runtime.evaluate` or `Runtime.callFunctionOn` take
+effect just after that expression finishes, though before `browser_cdp` returns. So don't read the result of a
+click in the same expression: read it with another `browser_cdp` call, which can be in the same turn.\
+"""
+"""For the agent, when clicks are staged, which is whenever the overlay is on."""
 
 
 def _as_point(value: object) -> list[float] | None:
@@ -42,7 +62,9 @@ class OverlaySession(CDPSession):
     before it takes effect; with 0 nothing waits and clicks aren't staged, so only what has just happened is shown.
     """
 
-    def __init__(self, session: CDPSession, *, cursor: bool = True, box: bool = True, delay: float = 0.4) -> None:
+    def __init__(
+        self, session: CDPSession, *, cursor: bool = True, box: bool = True, delay: float = OVERLAY_DELAY
+    ) -> None:
         super().__init__(session.client, session.session_id)
         self._delay: float = delay
         config = {'cursor': cursor, 'box': box, 'delay': delay * 1000}
@@ -96,7 +118,8 @@ class OverlaySession(CDPSession):
         self._armed += 1
         arm: tuple[object, ...] = (
             'arm',
-            False,
+            # Real input is announced from here, so the page stages nothing.
+            self._delay > 0 and not real_input,
             method == 'Input.dispatchMouseEvent',
             *(self._cursor or ()),
         )
