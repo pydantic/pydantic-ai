@@ -154,8 +154,8 @@ async def test_end_sent_for_a_join_output_cancels_a_task_started_after_it():
     with fail_after(READINESS_WAIT_TIMEOUT):
         async with g.build().iter() as run:
             async for batch in run:
-                if isinstance(batch, EndMarker):
-                    continue
+                # The run ends on the `EndMarker` sent below, which `graph.iter()` doesn't yield back.
+                assert not isinstance(batch, EndMarker)
                 if any(task.node_id in (left.id, right.id) for task in batch):
                     run.override_next([task for task in batch if task.node_id not in (left.id, right.id)])
                 elif any(task.node_id == tail.id for task in batch):
