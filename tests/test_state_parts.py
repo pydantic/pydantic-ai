@@ -947,6 +947,49 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     assert StatePart.current(third.all_messages(), 'cart') is not None
 
 
+@pytest.mark.moves_cache_prefix(reason="`on_change='rewrite'` leaves the earlier statements off the request")
+async def test_a_rewrite_key_of_a_kind_this_process_has_not_imported_is_sent_only_its_latest_value():
+    """A process without the `StatePart` subclass loads its statements as unknown parts, and still never sends a replaced value."""
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart('One'), CartPart(key='cart', content='old', source=UserSource(), on_change='rewrite')]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(
+            parts=[UserPromptPart('Two'), CartPart(key='cart', content='new', source=UserSource(), on_change='rewrite')]
+        ),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    dumped = ModelMessagesTypeAdapter.dump_python(history, mode='json')
+    for message in dumped:
+        for part in message['parts']:
+            if part.get('kind') == 'shop.cart':
+                part['kind'] = 'elsewhere.cart'
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.cart'"):
+        loaded = ModelMessagesTypeAdapter.validate_python(dumped)
+    assert [type(part).__name__ for part in loaded[0].parts] == ['UserPromptPart', 'UnknownCapabilityPart']
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        )
+    )
+    await agent.run('Three', message_history=loaded)
+    sent = [
+        part.content
+        if isinstance(part.content, str)
+        else ''.join(str(getattr(item, 'content', '')) for item in part.content)
+        for message in received.messages[0]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    frames = [text for text in sent if text.startswith('<cart_state')]
+    assert len(frames) == 1 and frames[0].endswith('>new</cart_state>')
+
+
 async def test_a_deferred_capability_or_group_is_not_asked_for_its_state_until_it_is_loaded():
     calls: list[int] = []
 

@@ -19,8 +19,8 @@ bytes on every request, for every model that serves it.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal, cast
 
 import pydantic_core
@@ -42,6 +42,7 @@ from .messages import (
     StructuredContent,
     SystemPromptPart,
     TextContent,
+    UnknownCapabilityPart,
     UserPromptPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -421,6 +422,7 @@ def project_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     replaces is left out, so the model is sent only the latest, in full. A withdrawal of a key the model was never sent
     is left out.
     """
+    messages = _drop_rewritten_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
     start = _post_compaction_window_start(messages)
@@ -450,6 +452,7 @@ def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
     For a realtime session's seeded history, which sends every other statement in full: a rewrite key's earlier values
     are never sent, and neither is its withdrawal.
     """
+    messages = _drop_rewritten_unknown_state(messages)
     if not has_state_parts(messages):
         return messages
     last: dict[StateKey, StatePart] = {}
@@ -460,6 +463,40 @@ def drop_rewritten_state(messages: list[ModelMessage]) -> list[ModelMessage]:
                     last[state_key(part)] = part
     return [
         replace(message, parts=[part for part in message.parts if not _rewritten(part, last)])
+        if isinstance(message, ModelRequest)
+        else message
+        for message in messages
+    ]
+
+
+_STATE_FIELDS = frozenset(f.name for f in fields(StatePart)) - frozenset(f.name for f in fields(UnknownCapabilityPart))
+"""The fields a `StatePart` has on top of every capability part's, which an unknown part keeps in its `data`."""
+
+
+def _unknown_statements(messages: Sequence[ModelMessage]) -> Iterator[tuple[ModelRequestPart, StateKey, bool]]:
+    """Each statement in `messages` of a kind this process hasn't imported, with its key and whether it's a rewrite key."""
+    for message in messages:
+        if not isinstance(message, ModelRequest):
+            continue
+        for part in message.parts:
+            if isinstance(part, UnknownCapabilityPart) and part.data is not None and _STATE_FIELDS <= part.data.keys():
+                yield part, (part.kind, str(part.data['key'])), part.data['on_change'] == 'rewrite'
+
+
+def _drop_rewritten_unknown_state(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """`messages` without the statements of a rewrite key of an unknown kind that a later statement replaces.
+
+    History written by a process that imported a `StatePart` subclass loads as `UnknownCapabilityPart`s where it isn't,
+    which render their stored content in full: going by the stored `on_change`, a value a later one replaced is still
+    never sent.
+    """
+    statements = list(_unknown_statements(messages))
+    if not any(rewrite for *_, rewrite in statements):
+        return messages
+    last = {key: (part, rewrite) for part, key, rewrite in statements}
+    replaced = {id(part) for part, key, rewrite in statements if part is not last[key][0] and (rewrite or last[key][1])}
+    return [
+        replace(message, parts=[part for part in message.parts if id(part) not in replaced])
         if isinstance(message, ModelRequest)
         else message
         for message in messages
