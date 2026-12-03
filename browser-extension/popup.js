@@ -42,12 +42,13 @@ async function showCommand() {
   const command = INSTALL + (browser ? ` --browser ${browser}` : '');
   document.getElementById('uv').textContent = `uv run -m ${command}`;
   document.getElementById('python').textContent = `python -m ${command}`;
-  const copy = document.getElementById('copy');
-  copy.addEventListener('click', async () => {
-    await navigator.clipboard.writeText(`uv run -m ${command}`);
-    copy.textContent = 'Copied';
-    setTimeout(() => (copy.textContent = 'Copy'), 1500);
-  });
+  for (const copy of document.querySelectorAll('button[data-copy]')) {
+    copy.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(document.getElementById(copy.dataset.copy).textContent);
+      copy.textContent = 'Copied';
+      setTimeout(() => (copy.textContent = 'Copy'), 1500);
+    });
+  }
 }
 
 async function refresh() {
@@ -60,7 +61,7 @@ async function refresh() {
   document.getElementById('status').className = `status ${status.state}`;
   document.getElementById('state').textContent = STATES[status.state];
   document.getElementById('detail').textContent = describe(status);
-  document.getElementById('command').hidden = !unregistered(status);
+  document.getElementById('commands').hidden = !unregistered(status);
 }
 
 document.getElementById('version').textContent = `v${chrome.runtime.getManifest().version}`;

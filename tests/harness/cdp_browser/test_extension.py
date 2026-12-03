@@ -272,7 +272,7 @@ async def relay(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenera
     async with anyio.create_task_group() as tg:
         tg.start_soon(anyio.to_thread.run_sync, relay_module.main)
         try:
-            running.send({'type': 'hello', 'version': '0.2.0'})
+            running.send({'type': 'hello', 'version': '0.1.0'})
             assert await running.receive() == {'type': 'welcome'}
             (address,) = running.address_files()
             host = json.loads(address.read_text())
@@ -350,7 +350,7 @@ class TestRelay:
             assert json.loads(await client.recv())['id'] is None
         assert await relay.receive() == {'type': 'close', 'client': 1}
         log = (relay.state_dir / 'cdp-relay.log').read_text()
-        assert f'started by {EXTENSION_ORIGIN}' in log and 'extension 0.2.0 connected' in log
+        assert f'started by {EXTENSION_ORIGIN}' in log and 'extension 0.1.0 connected' in log
 
     async def test_refuses_what_is_not_a_client(self, relay: Relay):
         with pytest.raises(InvalidStatus, match='403'):
