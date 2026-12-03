@@ -4141,27 +4141,33 @@ async def test_encode_stream_keepalive_surfaces_source_error(anyio_backend: str)
 async def test_adapter_keepalive_interval_reaches_the_event_stream(anyio_backend: str, method: str):
     keepalive_seen = anyio.Event()
 
+    def encode(adapter: DummyUIAdapter[None, str], events: AsyncIterator[str]) -> AsyncIterable[object]:
+        if method == 'encode_stream':
+            return adapter.encode_stream(events)
+        return adapter.streaming_response(events).body_iterator
+
     async def events() -> AsyncIterator[str]:
         yield 'first'
-        # Without the adapter's setting the stream's own 15 s default applies, so this fails instead of hanging.
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await keepalive_seen.wait()
         yield 'second'
 
     enabled = DummyUIAdapter(Agent(TestModel()), DummyUIRunInput(), keepalive_interval=0.01)
-    stream: AsyncIterable[object] = (
-        enabled.encode_stream(events())
-        if method == 'encode_stream'
-        else enabled.streaming_response(events()).body_iterator
-    )
     chunks: list[object] = []
-    async for chunk in stream:
+    async for chunk in encode(enabled, events()):
         chunks.append(chunk)
         if chunk == KEEPALIVE:
             keepalive_seen.set()
     assert KEEPALIVE in chunks
+
+    async def events_without_pump() -> AsyncIterator[str]:
+        yield 'first'
+        # The stream's own 15 s default would start the pump, so this fails if the adapter's `None` doesn't arrive.
+        assert not any(task.get_name() == 'pydantic-ai-ui-keepalive-pump' for task in asyncio.all_tasks())
+        yield 'second'
+
     disabled = DummyUIAdapter(Agent(TestModel()), DummyUIRunInput(), keepalive_interval=None)
-    assert [chunk async for chunk in disabled.encode_stream(events())] == ['first', 'second']
+    assert [chunk async for chunk in encode(disabled, events_without_pump())] == ['first', 'second']
 
 
 async def test_request_entry_points_forward_keepalive_interval():
