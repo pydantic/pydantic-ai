@@ -292,6 +292,21 @@ class TestDriveBudget:
         ]
         assert order == ['drive'] * 4 + ['browser_cdp']
 
+    async def test_a_user_error_deciding_a_dialog_answers_it_then_fails_the_run(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        chrome.mouse_dialog = 'confirm'
+        picks = choice_responses(['click_1', 'done'])
+
+        def misconfigured_for_dialogs(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if 'dialog opened' in (info.instructions or ''):
+                raise UserError('no dialog model configured')
+            return picks(messages, info)
+
+        with pytest.raises(UserError, match='no dialog model configured'):
+            await _drive(CDPBrowser(driver=CDPDriver(FunctionModel(misconfigured_for_dialogs))))
+        # The dialog was still answered, so the click that opened it went through instead of timing out.
+        assert chrome.dialog_answers == [False]
+
     async def test_a_dialog_model_error_falls_back_to_staying_on_the_page(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         chrome.mouse_dialog = 'confirm'

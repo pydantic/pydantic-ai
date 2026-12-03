@@ -135,6 +135,7 @@ class PageDriver:
         self._trace_context = otel_context.get_current()
         self._input_scope = anyio.CancelScope()
         self._dialog_decisions = 0
+        self._dialog_error: Exception | None = None
 
     def _text_model(self) -> DriverModel | None:
         if self.config.text_model is not None:
@@ -176,21 +177,21 @@ class PageDriver:
         """Answer a JS dialog opened during `drive`: accept an `alert`, ask the model about the rest.
 
         Chrome delivers the dialog on its event loop, outside the drive's task, so the drive's trace context is
-        attached here for the dialog model's run.
+        attached here for the dialog model's run. The dialog is answered whatever happens, since an open dialog holds
+        the command that opened it; an error from the decision is kept and raised from the drive after the step.
         """
         dialog_type = str(params.get('type', ''))
         message = str(params.get('message', ''))
+        accept = dialog_type in ('alert', 'beforeunload')
         token = otel_context.attach(self._trace_context)
         try:
-            if dialog_type == 'alert':
-                accept = True
-            elif dialog_type in ('confirm', 'beforeunload'):
+            if dialog_type in ('confirm', 'beforeunload'):
                 accept = await self._decide_dialog(dialog_type, message)
-            else:
-                accept = False
-            await self.client.send('Page.handleJavaScriptDialog', {'accept': accept}, session_id)
+        except Exception as exc:
+            self._dialog_error = exc
         finally:
             otel_context.detach(token)
+            await self.client.send('Page.handleJavaScriptDialog', {'accept': accept}, session_id)
 
     async def _decide_dialog(self, dialog_type: str, message: str) -> bool:
         """Ask the decision model; without it, leave a page that asks to be left and stay on any other.
@@ -566,6 +567,8 @@ class PageDriver:
             self._history.append(f'Navigated to {url}')
         for _ in range(limit):
             finished = await self._step()
+            if self._dialog_error is not None:
+                raise self._dialog_error
             if finished is not None:
                 return finished
         return await self._finish('max_steps', f'Reached max_steps ({limit}) without finishing.')
