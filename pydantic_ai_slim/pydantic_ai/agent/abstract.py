@@ -42,7 +42,13 @@ from .. import (
 )
 from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
-from .._ephemeral import EphemeralTools, build_ephemeral_note, ephemeral_run, prepare_ephemeral_inputs
+from .._ephemeral import (
+    EphemeralTools,
+    build_ephemeral_note,
+    ephemeral_run,
+    prepare_ephemeral_inputs,
+    resolve_durable_conversation_id,
+)
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
 from .._run_context import check_realtime_durability, set_current_run_context
@@ -1091,7 +1097,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
         record_summary: bool | str | Callable[[OutputDataT], str] = False,
-        conversation_id: str | None = None,
+        side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1121,7 +1127,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
         record_summary: bool | str | Callable[[RunOutputDataT], str] = False,
-        conversation_id: str | None = None,
+        side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1150,7 +1156,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
         record_summary: bool | str | Callable[[Any], str] = False,
-        conversation_id: str | None = None,
+        side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1180,21 +1186,25 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             user_prompt: Side question or prompt for the ephemeral turn.
             output_type: Optional custom output type for this side turn.
             conversation: Optional durable conversation to ground the side turn on (read-only; never mutated).
-                Conflicts with `message_history` and `conversation_id`, and refuses conversations with pending
-                `deferred_tool_requests`. Unlike `run()`, `usage=` may be passed alongside `conversation=` to
-                accumulate side-turn usage into a dedicated bucket.
+                Conflicts with `message_history`, and refuses conversations with pending `deferred_tool_requests`.
+                Unlike `run()`, `usage=` may be passed alongside `conversation=` to accumulate side-turn usage into
+                a dedicated bucket.
             message_history: Optional message history to ground the side turn on (read-only; never mutated).
-            tools: Tool policy for this side turn: `'none'` (default; hides function, wrapper, deferred, and native
-                tools while keeping structured `output_type` working), `'all'` (keeps all tools and preserves the
-                prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
-                metadata `dict`, or predicate callable, which disables native/deferred tools and filters function tools
-                before wrapper capabilities such as `CodeMode` and `ToolSearch`).
+            tools: Tool policy for this side turn: `'none'` (default; disables native tools, enforces
+                `tool_choice='none'`, and blocks function/wrapper/deferred tool execution while keeping function tool
+                declarations intact for provider compatibility and prompt-cache stability; structured `output_type`
+                still works), `'all'` (keeps all tools and preserves the prompt-cache prefix), or any
+                [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
+                callable, which disables native/deferred tools and filters function tools before wrapper capabilities
+                such as `CodeMode` and `ToolSearch`; applies only to the side turn's own tools, not to nested agents
+                invoked by a selected delegation tool).
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
                 (`DataCapabilityPart`, data voice / `'none'` authority) host note to `result.all_messages()`,
                 `result.new_messages()`, and `result.conversation`: `True` records the prompt and answer, a `str`
                 records that exact note (`OperatorSource`), or a callable formats `result.output` (`ModelSource`).
-            conversation_id: Optional explicit conversation ID for the side turn itself; defaults to a fresh ID
-                (`'new'`) so capabilities keyed by `conversation_id` stay isolated from the parent conversation.
+            side_conversation_id: Optional explicit conversation ID for the side turn itself (exposed as
+                `result.side_conversation_id`); defaults to a fresh ID (`'new'`) so capabilities keyed by
+                `conversation_id` stay isolated from the parent conversation.
             run_id: Optional run ID for the side turn.
             model: Optional model override for the side turn.
             instructions: Optional additional instructions for the side turn.
@@ -1220,7 +1230,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         prepared = prepare_ephemeral_inputs(
             conversation=conversation,
             message_history=message_history,
-            conversation_id=conversation_id,
+            side_conversation_id=side_conversation_id,
             tools=tools,
             toolsets=toolsets,
             record_summary=record_summary,
@@ -1260,18 +1270,22 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 'but it returned without starting one.'
             )
 
+        durable_conversation_id = resolve_durable_conversation_id(
+            prepared.grounding_conversation_id, run_id=run_result.run_id
+        )
         note = build_ephemeral_note(
             record_summary,
             user_prompt=user_prompt,
             output=run_result.output,
             run_id=run_result.run_id,
-            conversation_id=prepared.durable_conversation_id,
+            conversation_id=durable_conversation_id,
+            timestamp=run_result.timestamp,
         )
         return EphemeralRunResult(
             run_result.output,
             _inner=run_result,
             _prior_messages=prepared.prior_messages,
-            _durable_conversation_id=prepared.durable_conversation_id,
+            _durable_conversation_id=durable_conversation_id,
             _source_conversation=conversation,
             _note=note,
         )
@@ -1286,7 +1300,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
         record_summary: bool | str | Callable[[OutputDataT], str] = False,
-        conversation_id: str | None = None,
+        side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1316,7 +1330,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
         record_summary: bool | str | Callable[[RunOutputDataT], str] = False,
-        conversation_id: str | None = None,
+        side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1345,7 +1359,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         message_history: Sequence[_messages.ModelMessage] | None = None,
         tools: EphemeralTools[AgentDepsT] = 'none',
         record_summary: bool | str | Callable[[Any], str] = False,
-        conversation_id: str | None = None,
+        side_conversation_id: str | None = None,
         run_id: str | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: _instructions.AgentInstructions[AgentDepsT] = None,
@@ -1378,7 +1392,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 message_history=message_history,
                 tools=tools,
                 record_summary=record_summary,
-                conversation_id=conversation_id,
+                side_conversation_id=side_conversation_id,
                 run_id=run_id,
                 model=model,
                 instructions=instructions,

@@ -6973,7 +6973,14 @@ async def test_ephemeral_record_summary_with_summarizing_compaction():
     summarizer_inputs: list[str] = []
 
     def summarizer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        summarizer_inputs.append(str(messages))
+        prompt_texts = [
+            part.content
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+        ]
+        summarizer_inputs.append('\n'.join(prompt_texts))
         return ModelResponse(parts=[TextPart('Compact summary.')])
 
     agent = Agent(
@@ -7008,5 +7015,8 @@ async def test_ephemeral_record_summary_with_summarizing_compaction():
     summarizer_inputs.clear()
     await agent.run('Next main turn after note', conversation=side_noted.conversation)
     assert len(summarizer_inputs) == 1
-    assert 'Schema forbids unknown fields.' in summarizer_inputs[0]
+    assert (
+        '<harness_data origin="pydantic_ai.ephemeral_turn_summary">\nSchema forbids unknown fields.\n</harness_data>'
+        in summarizer_inputs[0]
+    )
     assert 'Noted side question' not in summarizer_inputs[0]

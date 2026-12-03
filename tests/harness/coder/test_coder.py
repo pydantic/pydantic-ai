@@ -540,10 +540,12 @@ async def test_coder_ephemeral_tool_selector_reads_files_and_blocks_writes_and_s
 
     step_store = InMemoryStepStore()
     seen_tool_names: list[list[str]] = []
+    seen_tool_choices: list[object] = []
 
     def coder_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tool_names = [t.name for t in info.function_tools]
         seen_tool_names.append(tool_names)
+        seen_tool_choices.append((info.model_settings or {}).get('tool_choice'))
         if 'read_file' in tool_names and len(messages) == 3:
             return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'config.py'}, tool_call_id='rf1')])
         return ModelResponse(parts=[TextPart('ConfigDict extra="forbid" rejects unknown keys.')])
@@ -581,7 +583,9 @@ async def test_coder_ephemeral_tool_selector_reads_files_and_blocks_writes_and_s
     assert await step_store.list_runs() == runs_after_turn1
 
     seen_tool_names.clear()
+    seen_tool_choices.clear()
     side_none = await agent.run_ephemeral('Quick question', conversation=turn1.conversation)
-    assert seen_tool_names == [[]]
+    assert seen_tool_choices[0] == 'none'
+    assert 'extra = "forbid"' not in str(side_none.ephemeral_messages())
     assert side_none.all_messages() == turn1.all_messages()
     assert await step_store.list_runs() == runs_after_turn1

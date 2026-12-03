@@ -256,7 +256,11 @@ class TestModel(InMemoryBatchModel):
         if model_request_parameters.native_tools:
             raise UserError('TestModel does not support built-in tools')
 
-        tool_calls = self._get_tool_calls(model_request_parameters)
+        tool_calls = (
+            []
+            if model_settings and model_settings.get('tool_choice') in ('none', [])
+            else self._get_tool_calls(model_request_parameters)
+        )
         output_wrapper = self._get_output(model_request_parameters)
         output_tools = model_request_parameters.output_tools
 

@@ -176,11 +176,12 @@ from ..toolsets._dynamic import (
 )
 from ..toolsets._instruction_collection import collect_toolset_instructions
 from ..toolsets._tool_search import parse_discovered_tools
-from ..toolsets.abstract import AGENT_TOOLSET_ID
+from ..toolsets.abstract import AGENT_TOOLSET_ID, ToolsetTool
 from ..toolsets.combined import CombinedToolset
 from ..toolsets.filtered import FilteredToolset
 from ..toolsets.function import FunctionToolset
 from ..toolsets.prepared import PreparedToolset
+from ..toolsets.wrapper import WrapperToolset
 from ..workspaces import UnavailableWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
 from ..workspaces.unavailable import HOST_WORKSPACE, NO_WORKSPACE
 from ..workspaces.workspace import workspace_layers
@@ -247,6 +248,7 @@ __all__ = (
     'PydanticAIDeprecationWarning',
     'ToolsPrepareFunc',
     'ToolDenied',
+    'restricts_ephemeral_tools',
 )
 
 _ACTIVE_AGENT_LIMITERS: ContextVar[tuple[tuple[int, _concurrency.ConcurrencyLimiter], ...]] = ContextVar(
@@ -731,6 +733,8 @@ def _validate_static_tool_choice(
     agent_model_settings: AgentModelSettings[AgentDepsT] | None,
     run_model_settings: AgentModelSettings[AgentDepsT] | None,
     output_toolset: OutputToolset[AgentDepsT] | None,
+    *,
+    force_tool_choice_none: bool = False,
 ) -> None:
     """Reject a static `tool_choice` that leaves the run no output tool to produce its final response with.
 
@@ -738,6 +742,8 @@ def _validate_static_tool_choice(
     layers. Callable layers (agent-level callable, run-level callable, capability-supplied) may inject
     `'required'` or `list[str]` per-step and are trusted to adapt across steps.
     """
+    if force_tool_choice_none:
+        return
     baseline_settings = model_settings
     if not callable(agent_model_settings):
         baseline_settings = merge_model_settings(baseline_settings, agent_model_settings)
@@ -840,6 +846,22 @@ def _select_post_for_run_workspace(
 
 
 @dataclasses.dataclass
+class _DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
+    """Keeps function tool definitions declared for `tool_choice='none'` while refusing execution."""
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[AgentDepsT],
+        tool: ToolsetTool[AgentDepsT],
+    ) -> Any:
+        raise exceptions.ModelRetry(
+            'Tool calls are disabled for this ephemeral turn. Answer directly without calling tools.'
+        )
+
+
+@dataclasses.dataclass
 class _StepModelSettingsResolver(Generic[AgentDepsT]):
     """Resolves a graph run's model settings for each model-request step.
 
@@ -852,6 +874,7 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
     """Whether `agent_model_settings` comes from `override(model_settings=...)`."""
     cap_model_settings: AgentModelSettings[AgentDepsT] | None
     run_model_settings: AgentModelSettings[AgentDepsT] | None
+    force_tool_choice_none: bool = False
     _thinking_checked_model_ids: set[int] = dataclasses.field(default_factory=set[int], init=False)
     """The ids of the models this run has checked for a thinking override, so each warns once per run."""
 
@@ -890,9 +913,16 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
                     ),
                 ]
             )
+        layers: tuple[AgentModelSettings[AgentDepsT] | None, ...] = (
+            self.agent_model_settings,
+            self.cap_model_settings,
+            self.run_model_settings,
+        )
+        if self.force_tool_choice_none:
+            layers = (*layers, ModelSettings(tool_choice='none'))
         return _resolve_layered_model_settings(
             run_context,
-            (self.agent_model_settings, self.cap_model_settings, self.run_model_settings),
+            layers,
             base=step_model.settings if isinstance(step_model, models.Model) else None,
         )
 
@@ -2219,7 +2249,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         agent_model_settings, run_model_settings, agent_model_settings_overridden = self._run_model_settings_layers(
             model_settings
         )
-        _validate_static_tool_choice(model_used.settings, agent_model_settings, run_model_settings, output_toolset)
+        _validate_static_tool_choice(
+            model_used.settings,
+            agent_model_settings,
+            run_model_settings,
+            output_toolset,
+            force_tool_choice_none=ephemeral_tools == 'none',
+        )
 
         # Resolve instrumentation: an explicit `InstrumentedModel` (passed by the user
         # to `Agent(model=...)`, e.g. by `logfire.instrument_pydantic_ai(model)`) wins,
@@ -2315,7 +2351,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_capability=base_capability,
                 extra_capabilities=extra_capabilities,
                 instrumentation_cap=instrumentation_cap,
-                inject_deferred_loader=not restricts_ephemeral_tools(ephemeral_tools),
+                inject_deferred_loader=ephemeral_tools in (None, 'none', 'all'),
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
@@ -2358,6 +2394,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent_model_settings_overridden=agent_model_settings_overridden,
             cap_model_settings=cap_model_settings,
             run_model_settings=run_model_settings,
+            force_tool_choice_none=ephemeral_tools == 'none',
         )
 
         # Build toolset with per-run capability contributions
@@ -4379,9 +4416,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         run_capability: AbstractCapability[AgentDepsT] | None,
         ephemeral_tools: EphemeralTools[Any] | None,
     ) -> AbstractToolset[AgentDepsT]:
-        if ephemeral_tools == 'none':
-            return CombinedToolset([])
-
         toolsets = list(self._build_toolset_list(cap_toolsets=cap_toolsets))
         # Don't add additional toolsets if the toolsets have been overridden
         if additional_toolsets and self._override_toolsets.get() is None:
@@ -4389,7 +4423,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         toolset: AbstractToolset[AgentDepsT] = CombinedToolset(toolsets)
 
-        if restricts_ephemeral_tools(ephemeral_tools):
+        if ephemeral_tools not in (None, 'none', 'all'):
             # Applied before `PreparedToolset` and `get_wrapper_toolset` so wrapper capabilities
             # (such as `CodeMode` and `ToolSearch`) only ever see and expose the selected tools.
             assert ephemeral_tools is not None and ephemeral_tools != 'none'
@@ -4413,6 +4447,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
             toolset = run_capability.get_wrapper_toolset(toolset) or toolset
+
+        if ephemeral_tools == 'none':
+            # Keep declarations intact (for Bedrock Converse on tool-bearing histories and prompt-cache
+            # stability) while blocking execution if a model without native `tool_choice='none'` calls one.
+            toolset = _DisabledFunctionToolset(toolset)
 
         return toolset
 

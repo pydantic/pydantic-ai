@@ -32,6 +32,7 @@ below is the modules that own the run's control flow -- where a nondeterministic
 the workflow does next -- each of which the trace shows running on the workflow loop:
 
 - `_agent_graph.py`: the graph nodes, prompt assembly, request preparation and response handling.
+- `_ephemeral.py`: `run_ephemeral()` input preparation, durable ID derivation and host-note building.
 - `agent/__init__.py`: `Agent.iter`, `_prepare_run` and `_PreparedAgentRun.open`.
 - `run.py`: `AgentRun`, which drives the graph.
 - `tool_manager.py` and `_tool_execution.py`: tool discovery, validation and dispatch.
@@ -354,6 +355,7 @@ def test_workflow_side_code_makes_no_new_nondeterministic_calls():
     assert [pattern for pattern, paths in engine_modules.items() if not paths] == []
     modules: list[str] = [
         f'{CORE}/_agent_graph.py',
+        f'{CORE}/_ephemeral.py',
         f'{CORE}/_output.py',
         f'{CORE}/_run_context.py',
         f'{CORE}/_tool_execution.py',

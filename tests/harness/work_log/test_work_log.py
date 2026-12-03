@@ -1629,11 +1629,11 @@ async def test_work_log_ephemeral_reads_grounded_conversation_across_multi_conve
     assert [e['content'] for e in entries_a] == ['reply:alpha']
     assert [e['content'] for e in entries_b] == ['reply:beta']
 
-    # Passing `conversation_id='conv-b'` matches B's grounding messages; `_target()` must still read B's log, not A's.
+    # Passing `side_conversation_id='conv-b'` matches B's grounding messages; `_target()` must still read B's log, not A's.
     side = await agent.run_ephemeral(
         'Check beta',
         message_history=turn_b.all_messages(),
-        conversation_id='conv-b',
+        side_conversation_id='conv-b',
         tools='all',
     )
     tool_returns = [

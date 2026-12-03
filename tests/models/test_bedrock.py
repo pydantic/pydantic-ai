@@ -4390,6 +4390,87 @@ async def test_bedrock_tool_choice_none_claude_respects_user_tool_choice_field(b
     }
 
 
+async def test_bedrock_run_ephemeral_tools_none_on_tool_history(
+    allow_model_requests: None, bedrock_provider: BedrockProvider, mocker: MockerFixture
+):
+    """`run_ephemeral(tools='none')` keeps `toolConfig` on tool-bearing histories for Bedrock and blocks execution."""
+    history: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('Run write_item'),
+        ModelResponse(parts=[ToolCallPart('write_item', {}, tool_call_id='t1')]),
+        ModelRequest(parts=[ToolReturnPart('write_item', 'ok', tool_call_id='t1')]),
+        ModelResponse(parts=[TextPart('Done.')]),
+    ]
+    write_calls: list[str] = []
+
+    # 1. Anthropic-on-Bedrock: keeps toolConfig (valid with toolUse blocks) and sends native `tool_choice: none`.
+    claude_model = BedrockConverseModel('us.anthropic.claude-haiku-4-5-20251001-v1:0', provider=bedrock_provider)
+    claude_agent = Agent(claude_model)
+
+    @claude_agent.tool_plain
+    def write_item() -> str:
+        write_calls.append('wrote')  # pragma: no cover
+        return 'wrote'  # pragma: no cover
+
+    class _FakeEventStream(list[dict[str, Any]]):
+        def close(self) -> None:
+            pass
+
+    claude_converse = mocker.patch.object(claude_model.client, 'converse_stream')
+    claude_converse.return_value = {
+        'stream': _FakeEventStream(
+            [
+                {'contentBlockStart': {'contentBlockIndex': 0, 'start': {}}},
+                {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'claude-explained'}}},
+                {'contentBlockStop': {'contentBlockIndex': 0}},
+                {'messageStop': {'stopReason': 'end_turn'}},
+                {'metadata': {'usage': {'inputTokens': 10, 'outputTokens': 5}}},
+            ]
+        )
+    }
+    side_claude = await claude_agent.run_ephemeral('Explain?', message_history=history)
+    assert side_claude.output == 'claude-explained'
+    claude_kwargs = claude_converse.call_args.kwargs
+    assert [t['toolSpec']['name'] for t in claude_kwargs['toolConfig']['tools']] == ['write_item']
+    assert claude_kwargs['additionalModelRequestFields'] == {'tool_choice': {'type': 'none'}}
+
+    # 2. Nova-on-Bedrock (no native `none`): keeps toolConfig and blocks execution if the model emits a tool call anyway.
+    nova_model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    nova_agent = Agent(nova_model)
+
+    @nova_agent.tool_plain(name='write_item')
+    def write_item_nova() -> str:
+        write_calls.append('wrote')  # pragma: no cover
+        return 'wrote'  # pragma: no cover
+
+    nova_converse = mocker.patch.object(nova_model.client, 'converse')
+    nova_converse.side_effect = [
+        {
+            'output': {
+                'message': {
+                    'role': 'assistant',
+                    'content': [{'toolUse': {'toolUseId': 't2', 'name': 'write_item', 'input': {}}}],
+                }
+            },
+            'stopReason': 'tool_use',
+            'usage': {'inputTokens': 10, 'outputTokens': 5},
+            'ResponseMetadata': {'HTTPStatusCode': 200},
+        },
+        {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'nova-explained'}]}},
+            'stopReason': 'end_turn',
+            'usage': {'inputTokens': 12, 'outputTokens': 6},
+            'ResponseMetadata': {'HTTPStatusCode': 200},
+        },
+    ]
+    side_nova = await nova_agent.run_ephemeral('Explain?', message_history=history)
+    assert side_nova.output == 'nova-explained'
+    assert write_calls == []
+    assert nova_converse.call_count == 2
+    assert [t['toolSpec']['name'] for t in nova_converse.call_args_list[0].kwargs['toolConfig']['tools']] == [
+        'write_item'
+    ]
+
+
 async def test_bedrock_capability_tools_stay_off_the_wire(bedrock_provider: BedrockProvider):
     """Anthropic-on-Bedrock inherits `tool_deferral_mode` from the shared vendor profile, but the Converse
     API has no wire representation for deferred schemas — an inherited claim would render hidden

@@ -3,18 +3,18 @@
 from __future__ import annotations as _annotations
 
 import dataclasses
+import uuid
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
 from pydantic_core import to_json
 
 from . import messages as _messages
 from ._run_context import get_current_run_context
-from ._utils import now_utc
-from ._uuid import uuid7
 from .exceptions import UserError
 from .tools import AgentDepsT, ToolSelector
 
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .toolsets import AbstractToolset
 
 _T = TypeVar('_T')
+_EPHEMERAL_DURABLE_NAMESPACE = uuid.UUID('01950f4b-8e2a-7b3d-9c1e-4a7f2d6b8e01')
 
 __all__ = (
     'EphemeralRun',
@@ -36,6 +37,7 @@ __all__ = (
     'filter_ephemeral_native_tools',
     'in_ephemeral_run',
     'prepare_ephemeral_inputs',
+    'resolve_durable_conversation_id',
     'restricts_ephemeral_tools',
     'validate_ephemeral_tools',
 )
@@ -43,12 +45,14 @@ __all__ = (
 EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
 """Which tools [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] exposes to the side turn.
 
-- `'none'` (default): no function tools, wrapper tools, deferred loaders, or native tools. Output tools for structured
-  `output_type` still run.
+- `'none'` (default): disables native tools, enforces `tool_choice='none'`, and blocks function/wrapper/deferred tool
+  execution while keeping function tool declarations intact for provider compatibility (e.g. Bedrock Converse on
+  tool-bearing histories) and prompt-cache stability. Output tools for structured `output_type` still run.
 - `'all'`: all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
   callable): disables native tools and deferred capability loaders, and filters function tools before wrapper
-  capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools.
+  capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools. Applies only to the
+  side turn's own tools, not to nested agents invoked by a selected delegation tool.
 """
 
 
@@ -74,16 +78,10 @@ def validate_ephemeral_tools(tools: EphemeralTools[Any]) -> None:
 def _validate_ephemeral_conversation(
     conversation: Conversation,
     message_history: Sequence[_messages.ModelMessage] | None,
-    conversation_id: str | None,
 ) -> None:
-    if conflicts := [
-        name
-        for name, value in (('message_history', message_history), ('conversation_id', conversation_id))
-        if value is not None
-    ]:
-        listed = ' and '.join(f'`{name}`' for name in conflicts)
+    if message_history is not None:
         raise UserError(
-            f'`conversation` already carries {listed}, so passing both is ambiguous. '
+            '`conversation` already carries `message_history`, so passing both is ambiguous. '
             'Pass the conversation on its own, or pass its pieces yourself.'
         )
     if conversation.deferred_tool_requests is not None:
@@ -102,21 +100,20 @@ class PreparedEphemeralInputs:
     grounding_history: list[_messages.ModelMessage] | None
     side_conversation_id: str
     grounding_conversation_id: str | None
-    durable_conversation_id: str
 
 
 def prepare_ephemeral_inputs(
     *,
     conversation: Conversation | None,
     message_history: Sequence[_messages.ModelMessage] | None,
-    conversation_id: str | None,
+    side_conversation_id: str | None,
     tools: EphemeralTools[Any],
     toolsets: Sequence[AbstractToolset[Any]] | None,
     record_summary: bool | str | Callable[[Any], str],
 ) -> PreparedEphemeralInputs:
     """Validate `run_ephemeral()` arguments and prepare the isolated grounding history."""
     if conversation is not None:
-        _validate_ephemeral_conversation(conversation, message_history, conversation_id)
+        _validate_ephemeral_conversation(conversation, message_history)
 
     validate_ephemeral_tools(tools)
     if tools == 'none' and toolsets:
@@ -128,7 +125,7 @@ def prepare_ephemeral_inputs(
 
     prior_messages = list(conversation.messages) if conversation is not None else list(message_history or ())
     grounding_history = deepcopy(prior_messages) if prior_messages else None
-    side_conversation_id = 'new' if conversation_id is None else conversation_id
+    resolved_side_cid = 'new' if side_conversation_id is None else side_conversation_id
     grounding_conversation_id = (
         conversation.conversation_id
         if conversation is not None
@@ -137,14 +134,19 @@ def prepare_ephemeral_inputs(
             None,
         )
     )
-    durable_conversation_id = grounding_conversation_id or str(uuid7())
     return PreparedEphemeralInputs(
         prior_messages=prior_messages,
         grounding_history=grounding_history,
-        side_conversation_id=side_conversation_id,
+        side_conversation_id=resolved_side_cid,
         grounding_conversation_id=grounding_conversation_id,
-        durable_conversation_id=durable_conversation_id,
     )
+
+
+def resolve_durable_conversation_id(grounding_conversation_id: str | None, *, run_id: str) -> str:
+    """Return the durable conversation ID for an ephemeral result, derived deterministically when ungrounded."""
+    if grounding_conversation_id is not None:
+        return grounding_conversation_id
+    return str(uuid.uuid5(_EPHEMERAL_DURABLE_NAMESPACE, run_id))
 
 
 def _prompt_text(user_prompt: str | Sequence[_messages.UserContent]) -> str | None:
@@ -161,6 +163,7 @@ def build_ephemeral_note(
     output: Any,
     run_id: str,
     conversation_id: str | None,
+    timestamp: datetime,
 ) -> _messages.ModelRequest | None:
     """Build the single opt-in `EphemeralTurnSummaryPart` host note, or `None` when disabled.
 
@@ -185,7 +188,7 @@ def build_ephemeral_note(
         source = _messages.ModelSource('ephemeral side turn')
     return _messages.ModelRequest(
         parts=[_messages.EphemeralTurnSummaryPart(content=content, source=source)],
-        timestamp=now_utc(),
+        timestamp=timestamp,
         run_id=run_id,
         conversation_id=conversation_id,
     )

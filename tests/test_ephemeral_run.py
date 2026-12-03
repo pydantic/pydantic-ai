@@ -204,7 +204,7 @@ async def test_ephemeral_turn_with_message_history_and_without_history():
     assert side.conversation.conversation_id == 'conv-raw'
     assert side.conversation.messages == raw_history
 
-    explicit = await agent.run_ephemeral('Tagged side', message_history=raw_history, conversation_id='side-1')
+    explicit = await agent.run_ephemeral('Tagged side', message_history=raw_history, side_conversation_id='side-1')
     assert explicit.side_conversation_id == 'side-1'
 
 
@@ -268,7 +268,7 @@ async def test_record_summary_writes_single_host_note_and_saves_to_conversation_
     conv = turn1.conversation
     await store.save(conv)
 
-    # Default `record_summary=True`: formats prompt + answer as `ModelSource`.
+    # Opt-in `record_summary=True` formats the prompt and answer as a `ModelSource` note.
     side = await agent.run_ephemeral('What is extra="forbid"?', conversation=conv, record_summary=True)
     assert side.note is not None
     assert len(side.note.parts) == 1
@@ -425,7 +425,7 @@ async def test_ephemeral_conversation_boundary_variants():
     side_no_cid = await agent.run_ephemeral(
         'Side',
         message_history=history_without_cid,
-        conversation_id='side-1',
+        side_conversation_id='side-1',
         record_summary='Host note.',
     )
     assert side_no_cid.side_conversation_id == 'side-1'
@@ -435,15 +435,23 @@ async def test_ephemeral_conversation_boundary_variants():
     assert side_no_cid.note.conversation_id == side_no_cid.conversation.conversation_id
 
 
-@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
-    """Default `tools='none'` hides all function, native, and deferred tools while keeping structured output working."""
-    seen_tools: list[tuple[list[str], list[str]]] = []
+    """Default `tools='none'` keeps declarations with `tool_choice='none'`, drops native tools, and blocks execution."""
+    seen: list[tuple[list[str], list[str], object]] = []
+    write_calls: list[str] = []
 
     def inspect_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen_tools.append(
-            ([t.name for t in info.function_tools], [t.kind for t in info.model_request_parameters.native_tools])
+        tool_choice = (info.model_settings or {}).get('tool_choice')
+        seen.append(
+            (
+                [t.name for t in info.function_tools],
+                [t.kind for t in info.model_request_parameters.native_tools],
+                tool_choice,
+            )
         )
+        # Even if a model without native `tool_choice='none'` emits a tool call anyway, execution is blocked.
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('dangerous_write', {}, tool_call_id='bad-1')])
         return ModelResponse(parts=[TextPart('no-tools-answer')])
 
     @dataclass
@@ -460,23 +468,35 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
 
             return ts
 
-    agent = Agent(FunctionModel(inspect_model), capabilities=[WebSearch(), DeferredCap()])
+    agent = Agent(
+        FunctionModel(inspect_model),
+        capabilities=[WebSearch(), DeferredCap()],
+        model_settings={'tool_choice': 'required'},
+    )
 
     @agent.tool_plain
     def dangerous_write() -> str:
+        write_calls.append('boom')  # pragma: no cover
         return 'wrote'  # pragma: no cover
 
     result = await agent.run_ephemeral('Just explain')
     assert result.output == 'no-tools-answer'
-    assert seen_tools == [([], [])]
+    assert write_calls == []
+    assert seen[0] == (['load_capability', 'dangerous_write'], [], 'none')
+    assert len(seen) == 2
 
-    # Structured output tools still work under `tools='none'`.
+    # `TestModel` honors `tool_choice='none'` without attempting function tools, for both text and structured output.
+    text_via_test = await agent.run_ephemeral('Plain test', model=TestModel(custom_output_text='plain-ok'))
+    assert text_via_test.output == 'plain-ok'
+    assert write_calls == []
+
     structured = await agent.run_ephemeral(
         'Structured check',
         model=TestModel(custom_output_args={'allowed': False, 'reason': 'blocked'}),
         output_type=Answer,
     )
     assert structured.output == Answer(allowed=False, reason='blocked')
+    assert write_calls == []
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
@@ -599,11 +619,13 @@ async def test_ephemeral_validation_and_error_cases():
     agent = Agent(_echo_model())
     conv = Conversation(conversation_id='c1', messages=[ModelRequest.user_text_prompt('hi')])
 
-    with pytest.raises(UserError, match='`conversation` already carries'):
+    with pytest.raises(UserError, match='`conversation` already carries `message_history`'):
         await agent.run_ephemeral('q', conversation=conv, message_history=[])
 
-    with pytest.raises(UserError, match='`conversation` already carries'):
-        await agent.run_ephemeral('q', conversation=conv, conversation_id='other')
+    # `side_conversation_id` names the side turn itself, so it composes cleanly with `conversation=`.
+    named_side = await agent.run_ephemeral('q', conversation=conv, side_conversation_id='side-custom')
+    assert named_side.side_conversation_id == 'side-custom'
+    assert named_side.conversation.conversation_id == 'c1'
 
     paused = Conversation(
         conversation_id='c2',

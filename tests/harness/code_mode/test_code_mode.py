@@ -5817,10 +5817,12 @@ async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> 
     write_calls: list[str] = []
     seen_instructions: list[str] = []
     seen_tool_names: list[list[str]] = []
+    seen_tool_choices: list[object] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen_tool_names.append([t.name for t in info.function_tools])
         seen_instructions.append(info.instructions or '')
+        seen_tool_choices.append((info.model_settings or {}).get('tool_choice'))
         if len(messages) == 1 and info.function_tools and isinstance(messages[0], ModelRequest):
             prompt_text = next(
                 (p.content for p in messages[0].parts if isinstance(p, UserPromptPart) and isinstance(p.content, str)),
@@ -5895,11 +5897,15 @@ async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> 
     assert 'write_item' not in seen_instructions[0]
     assert write_calls == []
 
-    # 4. `tools='none'` removes `run_code` completely.
+    # 4. `tools='none'` keeps `run_code` declared with `tool_choice='none'` and blocks execution if called anyway.
     seen_tool_names.clear()
-    side_none = await agent.run_ephemeral('no-tools', tools='none')
+    seen_tool_choices.clear()
+    side_none = await agent.run_ephemeral('try-write', tools='none')
     assert side_none.output == 'done'
-    assert seen_tool_names == [[]]
+    assert seen_tool_names[0] == ['run_code']
+    assert seen_tool_choices[0] == 'none'
+    assert len(seen_tool_names) == 2
+    assert write_calls == []
 
     # 5. `tools='all'` preserves `run_code` with both tools intact.
     seen_tool_names.clear()
