@@ -1,6 +1,6 @@
 """A new Claude Code session forks the transcript of an earlier one, so it starts with the history in the prompt cache.
 
-Like `test_claude_code.py`, these run the real Claude Agent SDK against `claude_code_fake.py`, as Claude Code's traffic
+Like `test_claude_agent.py`, these run the real Claude Agent SDK against `claude_code_fake.py`, as Claude Code's traffic
 is a subprocess's, not HTTP that a cassette could record.
 """
 

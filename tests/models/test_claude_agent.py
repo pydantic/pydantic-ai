@@ -1011,11 +1011,9 @@ async def test_tuning_settings_are_ignored_silently():
 @pytest.mark.parametrize(
     ('settings', 'field'),
     [
-        (
-            AnthropicModelSettings(anthropic_context_management={'edits': [{'type': 'clear_tool_uses_20250919'}]}),
-            'context_management',
-        ),
-        (AnthropicModelSettings(anthropic_container={'id': 'container_1'}), 'container'),
+        # Plain dicts: the parameters are built at collection, where the Anthropic extra may be missing.
+        ({'anthropic_context_management': {'edits': [{'type': 'clear_tool_uses_20250919'}]}}, 'context_management'),
+        ({'anthropic_container': {'id': 'container_1'}}, 'container'),
     ],
 )
 async def test_a_setting_claude_code_would_drop_raises(settings: AnthropicModelSettings, field: str):

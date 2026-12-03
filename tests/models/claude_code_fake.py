@@ -41,9 +41,9 @@ class FakeResponse:
     stop_reason: str = 'end_turn'
     usage: dict[str, int] = field(default_factory=lambda: {'input_tokens': 10, 'output_tokens': 5})
     error: str | None = None
+    """An `AssistantMessage.error` kind, such as `'authentication_failed'`, ending the turn without a response."""
     api_error_status: int | None = None
     """The HTTP status of the failed API request, which Claude Code reports with the result."""
-    """An `AssistantMessage.error` kind, such as `'authentication_failed'`, ending the turn without a response."""
     error_text: str = 'error'
     rate_limit_resets_at: int | None = None
     cut: Literal['error', 'exit', 'crash'] | None = None
