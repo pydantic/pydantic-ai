@@ -297,7 +297,8 @@ def _with_tool_files_downloaded(message: ModelMessage) -> ModelMessage:
 
 def _tool_return_downloaded(part: ToolReturnPart) -> ToolReturnPart:
     if isinstance(part.content, list):
-        return replace(part, content=[_downloaded(item) for item in part.content])
+        items: list[object] = part.content
+        return replace(part, content=[_downloaded(item) for item in items])
     return replace(part, content=_downloaded(part.content))
 
 

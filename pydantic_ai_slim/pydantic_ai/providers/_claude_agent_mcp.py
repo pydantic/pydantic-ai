@@ -63,19 +63,16 @@ def _search_results(content: str | list[dict[str, JsonValue]] | None) -> list[Js
     if not (links := _LINKS.search(_text(content))):
         return []
     try:
-        found = json.loads(links[1])
+        # The pattern only matches text in brackets, so whatever parses is a list.
+        found: list[JsonValue] = json.loads(links[1])
     except ValueError:
         return []
     return [
-        {
-            'type': 'web_search_result',
-            'url': link['url'],
-            'title': link['title'],
-            'encrypted_content': '',
-            'page_age': None,
-        }
+        {'type': 'web_search_result', 'url': url, 'title': title, 'encrypted_content': '', 'page_age': None}
         for link in found
-        if isinstance(link, dict) and isinstance(link.get('url'), str) and isinstance(link.get('title'), str)
+        if isinstance(link, dict)
+        and isinstance(url := link.get('url'), str)
+        and isinstance(title := link.get('title'), str)
     ]
 
 

@@ -5,7 +5,7 @@ Like `test_claude_agent.py`, these run the real Claude Agent SDK against `claude
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -231,7 +231,8 @@ async def test_a_redacted_search_result_starts_a_new_session():
         ]
         for part in response.parts:
             if isinstance(part, NativeToolReturnPart):
-                part.content = [{**link, 'url': 'https://redacted.invalid'} for link in part.content]
+                for link in cast(list[dict[str, str]], part.content):
+                    link['url'] = 'https://redacted.invalid'
         await agent.run('Really?', message_history=history)
 
     assert len(fake.sessions) == 2
@@ -300,7 +301,9 @@ async def test_web_fetch_with_local_falls_back_to_the_local_fetch_tool():
     assert 'Hello' in fetched['content'][0]['text']
     call = result.all_messages()[1]
     assert isinstance(call, ModelResponse)
-    assert [(type(part), part.tool_name) for part in call.parts] == [(ToolCallPart, 'web_fetch')]
+    [part] = call.parts
+    assert isinstance(part, ToolCallPart)
+    assert part.tool_name == 'web_fetch'
 
 
 async def test_web_fetch_without_local_is_refused_as_on_a_model_without_native_fetch():

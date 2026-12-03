@@ -1162,6 +1162,8 @@ class _StructuredOutput:
                 return {**event, 'delta': {'type': 'text_delta', 'text': delta.get('partial_json')}}
             case 'message_delta' if self.indexes and not self.other_tools and isinstance(delta, dict):
                 return {**event, 'delta': {**delta, 'stop_reason': 'end_turn'}}
+            case _:
+                pass
         return event
 
 

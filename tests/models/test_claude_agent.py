@@ -418,7 +418,7 @@ async def test_a_function_tool_named_structured_output_is_called():
 
 async def test_native_output_alongside_another_tool_call_continues_the_turn():
     answer = {'name': 'Paris', 'country': 'France'}
-    model, fake = claude_agent(
+    model, _ = claude_agent(
         FakeResponse([structured_output('toolu_1', answer), tool_use('toolu_2', 'lookup', {})], stop_reason='tool_use'),
         FakeResponse([structured_output('toolu_3', answer)], stop_reason='tool_use'),
     )
