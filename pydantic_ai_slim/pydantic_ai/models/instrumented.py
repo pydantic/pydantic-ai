@@ -36,6 +36,7 @@ from .._run_context import RunContext
 from .._warnings import PydanticAIDeprecationWarning
 from ..messages import (
     BaseToolReturnPart,
+    CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     InstructionBaselinePart,
@@ -53,6 +54,7 @@ from ..messages import (
     RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SystemPromptPart,
     ToolAvailabilityDeltaPart,
+    ToolsetInstructionSource,
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
 )
@@ -88,8 +90,8 @@ def _instruction_identity(part: InstructionPart) -> dict[str, Any]:
     source: dict[str, str] | None = None
     if instruction_id is not None:
         source = {'kind': instruction_id.source.kind}
-        if (source_id := getattr(instruction_id.source, 'id', None)) is not None:
-            source['id'] = source_id
+        if isinstance(instruction_id.source, ToolsetInstructionSource | CapabilityInstructionSource):
+            source['id'] = instruction_id.source.id
     return {
         'source': source,
         'name': instruction_id.name if instruction_id is not None else None,
