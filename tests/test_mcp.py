@@ -1316,6 +1316,13 @@ class TestMCPToolsetIntegration:
                 RunUsage(requests=2, input_tokens=110, output_tokens=45),
                 id='token-limit',
             ),
+            pytest.param(
+                UsageLimits(per_request_input_tokens_limit=50),
+                None,
+                1,
+                RunUsage(requests=3, input_tokens=120, output_tokens=50),
+                id='per-request-input-limit',
+            ),
         ],
     )
     async def test_in_process_sampling_counts_in_the_run_usage_and_limits(
@@ -1328,8 +1335,8 @@ class TestMCPToolsetIntegration:
     ):
         """A server's sampling requests are the run's own model requests, counted in its usage and checked against its limits.
 
-        A request the limits refuse fails the tool call, and the run stops at its next model request, which the same
-        limits refuse.
+        A request the limits refuse fails the tool call. When the limit is on the run's totals, the run stops at its next
+        model request, which the same limit refuses; a per-request limit leaves the run to go on.
         """
         sampled: list[str] = []
 

@@ -38,6 +38,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
+from ._context_size import context_input_tokens
 from ._genai_prices import fill_response_cost
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
 from ._run_context import get_current_run_context, set_current_run_context
@@ -2262,6 +2263,7 @@ def _record_sampling_request(run_context: RunContext[object], response: messages
         usage_limits.check_tokens(run_context.usage)
         # The run warns about a missing cost once it ends, when every response that may carry one is in.
         usage_limits.check_cost(run_context.usage, warn_if_cost_unavailable=False)
+        usage_limits.check_per_request_input_tokens(context_input_tokens(response))
 
 
 def _raise_mcp_tool_error(
