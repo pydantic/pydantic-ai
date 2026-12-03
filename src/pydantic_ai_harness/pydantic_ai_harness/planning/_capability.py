@@ -23,7 +23,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
-from pydantic_ai_harness._warn import warn_argument_ignored
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
@@ -76,6 +76,9 @@ class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan
     """
 
 
+@positional_args_deprecated(
+    'guidance', 'cache_ttl', 'store', 'store_resolver', 'enable_subtasks', 'inject', 'tools', 'descriptions'
+)
 @dataclass
 class Planning(AbstractCapability[AgentDepsT]):
     """Structured task planning, with the current plan kept in front of the model.
@@ -104,6 +107,7 @@ class Planning(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    _: KW_ONLY
     guidance: str | None = None
     """Static planning guidance for the system prompt. Cache-stable.
 
@@ -150,7 +154,6 @@ class Planning(AbstractCapability[AgentDepsT]):
     """Optional per-tool description overrides, keyed by tool name. Unknown names raise `ValueError`."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'planning'
 
     _resolved_store: PlanStore | None = field(default=None, init=False, repr=False, compare=False)
