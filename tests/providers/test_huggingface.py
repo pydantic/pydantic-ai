@@ -162,7 +162,10 @@ def test_huggingface_provider_base_url():
 def test_huggingface_provider_base_url_from_the_routed_provider(
     provider_name: Literal['auto', 'together'] | None, base_url: str
 ):
-    """The default route and `'auto'` report the router's own endpoint; a named provider reports its router path."""
+    """The default route and `'auto'` report the router's own endpoint; a named provider reports its router path.
+
+    A unit test, because it pins the mapping for each routing mode without sending a request.
+    """
     provider = HuggingFaceProvider(
         hf_client=AsyncInferenceClient(provider=provider_name, api_key='test-api-key'),
         api_key='test-api-key',
