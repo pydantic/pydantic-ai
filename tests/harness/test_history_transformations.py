@@ -21,6 +21,7 @@ than transform its native history, live in `c4_transforms_runlevel.py`, which me
 from __future__ import annotations
 
 import ast
+import copy
 import functools
 import importlib
 import re
@@ -428,8 +429,10 @@ async def _compare(name: str, transformation: Transformation, directory: Path) -
     assert run.ran, 'the calls ran no tool'
     native = NativeRun(run.messages, run.ran, name, calls)
     transform = transforms()[transformation]
+    # A snapshot, so a transformation that changes the history in place can't change the side it's compared with.
+    before = copy.deepcopy(native.messages)
     output = await transform.apply(native, directory / transformation)
-    return _Compared(_request_parts(native.messages), _request_parts(output), transform)
+    return _Compared(_request_parts(before), _request_parts(output), transform)
 
 
 async def test_kept_parts_are_unchanged(name: str, transformation: Transformation, tmp_path: Path) -> None:
@@ -724,6 +727,14 @@ def test_every_exemption_names_a_subject() -> None:
     """An exemption for a case that no longer has calls would hide the next finding there."""
     subjects = set(_subjects())
     assert [(t.name, case) for t in transforms().values() for case in t.exempt if case not in subjects] == []
+
+
+def test_transforms_is_built_on_first_use() -> None:
+    """`TRANSFORMS` is the registry `transforms` builds, and the module has no other lazy attribute."""
+    module = importlib.import_module(__name__)
+    assert module.TRANSFORMS is transforms()
+    with pytest.raises(AttributeError, match='has no attribute'):
+        _ = module.UNKNOWN
 
 
 def test_a_known_finding_fails_only_its_checks() -> None:
