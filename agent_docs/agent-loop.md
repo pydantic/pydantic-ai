@@ -2,7 +2,7 @@
 
 Read this before changing how a run starts, steps, retries, streams, pauses or ends: `_agent_graph.py`, `_tool_execution.py`, `agent/`, `run.py`, `result.py`, `_run_context.py`, `output.py`, `_output.py`, `exceptions.py`, `settings.py`, and the run-facing parts of `usage.py` and `_cancel.py`. For ownership across the package see [Pydantic AI Slim Architecture](pydantic-ai-slim.md); for anything that writes or renders history see [Message History & Prompt Caching](message-history-and-caching.md).
 
-last checked: 2026-12-03 @ aca91ff2c1
+last checked: 2026-12-03 @ aca91ff2c1d4e9cb87acbcb84810c7de396186e3
 
 ## What the area is for
 
@@ -32,7 +32,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 - `RetryModelRequest` may be raised only from `prepare_model_request`, `on_model_request_error`, and `after_model_request` on a non-streamed request; anywhere else it's a `UserError` (`_agent_graph.py`, the two `RetryModelRequest` messages). A step makes at most `MAX_MODEL_REQUEST_ATTEMPTS` (100) attempts. (#9348)
 - On an attempt at another model than the step's (`ModelFallback`), instructions and model settings re-resolve for that model, hook edits still apply, and the response's tool calls are checked against the model that served it. (#9348, #13679)
 - `request_context.messages` is the request only; `ctx.messages` is the persistent history. (#7053)
-- Tools are not an exception boundary: an exception a tool doesn't turn into `ModelRetry` ends the run. Centralized handling belongs in a tool hook. (Team sync 2026-05-08, `ToolFailed` #5585)
+- Tools are not an exception boundary: an exception a tool doesn't turn into `ModelRetry` or `ToolFailed` ends the run. Centralized handling belongs in a tool hook. (#5585)
 
 ### Counting and limits
 
@@ -46,7 +46,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 - **Retry wins** under `'graceful'` and `'exhaustive'`: a `ModelRetry` or argument-validation failure from a function tool in the same response as a successful output suppresses that output. Retries from unknown (hallucinated) tools, failed output tools, and rejected `submit_output()` calls don't. It doesn't apply under `'early'` or when `run_stream()` already committed the output. (`_ToolCallProcessor._is_retry_wins_trigger`)
 - Output tool calls and deferred calls take precedence over text: under `'early'`, only schema-validated text (`NativeOutput`, `PromptedOutput`, auto structured) or an image preempts co-emitted *function* tools. Plain text never does. (`CallToolsNode._handle_tool_calls`, [docs/output.md](../docs/output.md#parallel-output-tool-calls))
 - `run_stream()` and `run_stream_sync()` commit the first output that matches the output type as it streams, so they behave like `'early'` whatever `end_strategy` says. This difference is documented and deliberate; any other `run()` vs `run_stream()` difference is a bug. (#15062, #11571, #10400, #9694)
-- Output cut off by the token limit raises at once instead of using up retries: `IncompleteToolCall` when the response's last part is an output or deferred tool call whose arguments don't parse, `OutputTokenLimitExceeded` for incomplete JSON text in `NativeOutput` / `PromptedOutput`. JSON that parses but fails validation is still retried, and another valid output in the same response still wins. (#12406, #13125, #14409, #14125; ruling 525 widens this to cut-off function calls in #15961)
+- Output cut off by the token limit raises at once instead of using up retries: `IncompleteToolCall` when the response's last part is an output or deferred tool call whose arguments don't parse, `OutputTokenLimitExceeded` for incomplete JSON text in `NativeOutput` / `PromptedOutput`. JSON that parses but fails validation is still retried, and another valid output in the same response still wins. (#12406, #13125, #14409, #14125)
 - A response with no actionable output ends the run when the output type allows `None`, raises `OutputTokenLimitExceeded` on `finish_reason='length'` and `ContentFilterError` on `'content_filter'`, and is otherwise retried with feedback that lists the kinds of output the model may give. (#7568, #9355)
 - Output-tool call and return parts carry `tool_kind='output'`; recognize them with `is_output_tool_part()`, never by name. (#14707)
 - A tool's retry is its own `ToolReturnPart(outcome='retried')`; every other retry is a `RetryFeedbackPart`. Don't construct `RetryPromptPart`. (#8094)
@@ -55,7 +55,7 @@ Each rule names its source. A PR that changes one of these changes documented be
 
 ### Retries
 
-- Per-tool retries live in `ToolManager` (`_check_max_retries`). The run-wide output budget lives in `GraphAgentState.output_retries_used` and is enforced by `consume_output_retry` on the text and empty-response paths. Output-tool failures add to the same counter without checking it: see #16167 before relying on how the two combine.
+- Per-tool retries live in `ToolManager` (`_check_max_retries`). The run-wide output budget lives in `GraphAgentState.output_retries_used` and is enforced by `consume_output_retry` on the text and empty-response paths. Output-tool failures add to the same counter without checking it.
 
 ### Deferred tools and pauses
 
@@ -78,7 +78,7 @@ Past bugs cluster in these classes. A PR in the area should say which ones it co
 - **`run()` vs `run_stream()` divergence**, the largest class: #15062 (runtime-deferred calls dropped), #11571 (recovery result ignored), #10400 (hook-rejected response returned), #9694 (usage of tools after the final result missing), #14273 (output hooks ran twice on `None`), #15656 (speech transcript missing).
 - **Settling a `StreamedRunResult` after cancel or failure**: #15545, #13087.
 - **`end_strategy` and tool execution edge cases**: #8782 (duplicate tool call id ran the wrong tool), #10049 and #14324 (completed sibling return lost), #12675 (emission order), #10409 (skipped calls missing from UI streams).
-- **Retry budget and retry semantics**: #12406, #13125, #14409, #14125 (cut-off output burned retries), #9355 (content-filtered response retried), #8669 (union retry feedback lost the input), #16167 (open).
+- **Retry budget and retry semantics**: #12406, #13125, #14409, #14125 (cut-off output burned retries), #9355 (content-filtered response retried), #8669 (union retry feedback lost the input).
 - **Deferred pauses and resume**: #13051, #13054, #11752, #15062.
 - **Usage double or under counting**: #14399, #10078, #11068, #11413, #9694.
 - **Cancellation, teardown and task lifetime**: #10479, #10258, #13725, #15833, #9605, #9709.
@@ -116,6 +116,7 @@ A reviewer of a PR that touches the area verifies:
 
 - New public run surface: a run method, a `run()` / `iter()` keyword argument, a field on `AgentRun`, `AgentRunResult`, `StreamedRunResult` or `RunContext`, a new exception class, or a new `end_strategy`.
 - A change to a default: `end_strategy`, retry counts, `UsageLimits`, output mode resolution.
+- How the run-wide output budget and output-tool failures combine (#16167): don't build on the current interaction until it's decided.
 - A new way to end a run (another pause type) or a new kind of retry.
 - Any change to what counts as a request or to how usage is attributed.
 - A new run-boundary engine (a durable runtime, a realtime session) that drives the graph itself.
