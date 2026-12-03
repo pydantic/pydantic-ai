@@ -1413,6 +1413,93 @@ async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
         await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
 
 
+ZeroBasedImpact = Rubric(CRITERIA)
+OneBasedImpact = Rubric(dict(enumerate(CRITERIA, 1)))
+
+
+class PositionReview(BaseModel):
+    impact: Annotated[float, ZeroBasedImpact] = Field(description='How urgent is this?')
+
+
+class OneBasedPositionReview(BaseModel):
+    impact: Annotated[float, OneBasedImpact] = Field(description='How urgent is this?')
+
+
+async def test_a_float_rubric_is_the_unrounded_position(allow_model_requests: None):
+    model = ScoringDecisionModel()
+    zero_based = await Agent(model, output_type=PositionReview).run('Triage this.')
+    one_based = await Agent(model, output_type=OneBasedPositionReview).run('Triage this.')
+
+    assert zero_based.output == PositionReview(impact=1.5)
+    assert one_based.output == OneBasedPositionReview(impact=2.5)
+    expected = ScoreQuestion(
+        instructions={'field': 'impact', 'question': 'How urgent is this?'}, criteria=list(CRITERIA)
+    )
+    assert [request.questions['impact'] for request in model.requests] == [expected, expected]
+    assert zero_based.response.provider_details is not None
+    assert zero_based.response.provider_details['scores'] == {'impact': 1.5}
+    assert one_based.response.provider_details is not None
+    assert one_based.response.provider_details['scores'] == {'impact': 2.5}
+    assert one_based.response.provider_details['probabilities'] == snapshot({'impact': {'1': 0.1, '2': 0.8, '3': 0.1}})
+
+
+async def test_a_float_probability_is_still_a_probability(allow_model_requests: None):
+    class Review(BaseModel):
+        likely: Annotated[float, Field(ge=0, le=1, description='How likely?')]
+
+    model = InMemoryDecisionModel()
+    await Agent(model, output_type=Review).run('Triage this.')
+    assert isinstance(model.requests[0].questions['likely'], NoulQuestion)
+
+
+async def test_an_optional_float_rubric_is_refused(allow_model_requests: None):
+    class Review(BaseModel):
+        impact: Annotated[float, OneBasedImpact] | None
+
+    with pytest.raises(UserError, match="Output field 'impact' is a rubric, and a rubric cannot be optional"):
+        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+
+async def test_a_float_rubric_over_the_score_limit_is_refused(allow_model_requests: None):
+    class Review(BaseModel):
+        impact: Annotated[float, Rubric([str(n) for n in range(11)])]
+
+    model = TenLevelDecisionModel()
+    with pytest.raises(UserError, match="Output field 'impact' is a rubric of 11 levels"):
+        await Agent(model, output_type=Review).run('Score this.')
+
+
+def test_a_float_rubric_schema_and_validation():
+    adapter = TypeAdapter(Annotated[float, OneBasedImpact])
+    assert adapter.json_schema(schema_generator=GenerateToolJsonSchema) == snapshot(
+        {
+            'type': 'number',
+            'anyOf': [
+                {'const': 1, 'description': 'It can wait a few days.'},
+                {'const': 2, 'description': 'It should be handled today.'},
+                {'const': 3, 'description': 'Money is at risk until someone acts.'},
+            ],
+            'minimum': 1,
+            'maximum': 3,
+        }
+    )
+    assert adapter.validate_python(1.04) == 1.04
+    assert adapter.validate_python(3) == 3.0
+    for outside in (0.9, 3.1):
+        with pytest.raises(ValueError):
+            adapter.validate_python(outside)
+    # The `int` spelling is unchanged.
+    assert TypeAdapter(Annotated[int, OneBasedImpact]).validate_python(2) == 2
+    assert TypeAdapter(Annotated[int, OneBasedImpact]).json_schema()['type'] == 'integer'
+
+
+def test_a_rubric_is_an_int_or_a_float_and_choices_are_not_a_float():
+    with pytest.raises(UserError, match='A `Rubric` can only be used as `int` or `float`'):
+        TypeAdapter(Annotated[str, OneBasedImpact])
+    with pytest.raises(UserError, match='`Choices` are not on a scale'):
+        TypeAdapter(Annotated[float, Choices({1: 'one', 2: 'two'})])
+
+
 def test_use_as_rubric_schema():
     """The levels are the enum's constants, described, with the lowest and highest as plain JSON Schema bounds."""
     schema = TypeAdapter(OneBasedLevel).json_schema(schema_generator=GenerateToolJsonSchema)

@@ -694,7 +694,8 @@ def Rubric(
     code, mix [`UseAsRubric`][pydantic_ai.UseAsRubric] into an `IntEnum`.
 
     Like [`Choices()`][pydantic_ai.output.Choices] it returns a type, so it works as an `output_type`, and as a
-    field of a Pydantic model or a tool parameter through `Annotated[int, MyRubric]`.
+    field of a Pydantic model or a tool parameter through `Annotated[int, MyRubric]`. As `Annotated[float, MyRubric]`
+    a decision model fills the field with the position it scored, such as `1.04`, rather than the nearest level.
 
     Args:
         levels: The levels, as a sequence of descriptions, where each level's number is its position from 0, or
@@ -763,6 +764,19 @@ def _build_choices(
         def __get_pydantic_core_schema__(
             cls, source_type: Any, handler: GetCoreSchemaHandler
         ) -> core_schema.CoreSchema:
+            if source_type is float:
+                if not ordered:
+                    raise exceptions.UserError(
+                        '`Choices` are not on a scale, so they cannot be a `float`. Use `Rubric` for a position.'
+                    )
+                # `Annotated[float, MyRubric]` is the position along the scale, between the levels, so the
+                # levels are only its bounds.
+                return core_schema.float_schema(ge=min(choice_values), le=max(choice_values))
+            if ordered and source_type is not int and source_type is not _Choices:
+                raise exceptions.UserError(
+                    f'A `Rubric` can only be used as `int` or `float`, not {source_type!r}: '
+                    'use `Annotated[int, MyRubric]` for a level or `Annotated[float, MyRubric]` for a position.'
+                )
             schema = core_schema.literal_schema(list(choice_values))
             # An action's value is resolved and called once the pick is final, not here: a validator has
             # nowhere to await, and streaming re-validates a completed value on every later chunk.
@@ -774,6 +788,8 @@ def _build_choices(
         def __get_pydantic_json_schema__(
             cls, core_schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
         ) -> JsonSchemaValue:
+            if core_schema['type'] == 'float':
+                return {**json_schema, 'type': 'number'}
             return dict(json_schema)
 
     _Choices.__name__ = _Choices.__qualname__ = name

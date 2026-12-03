@@ -1449,7 +1449,11 @@ def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: Sco
     # rubric a rubric. A half goes up, unlike `round`. The position counts from the lowest level, which is
     # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
     lowest = min(_options(prop) or {0: None})
-    _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
+    if prop.get('type') == 'number':
+        # A rubric typed `float` is the position itself, so there is no nearest level to round to.
+        _set(read.args, name, lowest + answer.score)
+    else:
+        _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence
     read.probabilities[name] = {str(lowest + level): p for level, p in answer.probabilities.items()}
     read.scores[name] = lowest + answer.score
@@ -2199,7 +2203,8 @@ def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) 
     """Whether a field says it is a rubric: whole-number options with the lowest and highest level as its bounds.
 
     That is how `Rubric()` and `UseAsRubric` spell it in plain JSON Schema, which an `Annotated` `Field(ge=, le=)`
-    on a described whole-number field does too. Whole numbers without those bounds are a pick-one.
+    on a described whole-number field does too. Whole numbers without those bounds are a pick-one. A `type: number`
+    field carrying them is a rubric whose value is the position between the levels, `Annotated[float, MyRubric]`.
     """
     return (
         bool(options)
