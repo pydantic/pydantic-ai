@@ -78,7 +78,6 @@ from pydantic_ai import (
 )
 from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
-from pydantic_ai._output import DEFAULT_OUTPUT_TOOL_NAME
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
 from pydantic_ai.exceptions import (
@@ -134,7 +133,7 @@ from pydantic_ai.models._tool_choice import (
 )
 from pydantic_ai.models._transport_errors import transport_error_message
 from pydantic_ai.native_tools import AbstractNativeTool, CodeExecutionTool
-from pydantic_ai.output import StructuredOutputMode
+from pydantic_ai.output import DEFAULT_OUTPUT_TOOL_NAME, StructuredOutputMode
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.anthropic import (
     ANTHROPIC_SAMPLING_PARAMS,
@@ -231,6 +230,8 @@ def _map_api_errors(
         # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
         timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
         raise _model_errors.connection_error(model_name, str(e), e, timeout=timeout) from e
+    except _model_errors.aws_credential_retrieval_errors() as e:
+        raise _model_errors.bedrock_credential_error(model_name, e) from e
     except Urllib3HTTPError as e:
         # botocore reads an event stream straight from the urllib3 response, so a connection that breaks off or
         # times out mid-stream raises the raw urllib3 error rather than a botocore one.
@@ -320,21 +321,26 @@ class _BotocoreRequestParams(TypedDict):
 
 
 @dataclass
-class _ExtraHeadersState:
+class _BedrockCallState:
     client_id: int
     headers: dict[str, str]
+    abandoned: threading.Event
     claimed: bool = False
 
 
-_EXTRA_HEADERS_REGISTRATION_LOCK = Lock()
+class _RequestAbandoned(Exception):
+    """Ends botocore's retry loop in a thread whose request was given up on."""
+
+
+_CALL_HANDLERS_REGISTRATION_LOCK = Lock()
 _EXTRA_HEADERS_CONTEXT_KEY = 'pydantic_ai_extra_headers'
-_EXTRA_HEADERS_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
-_extra_headers_var: ContextVar[_ExtraHeadersState | None] = ContextVar('_extra_headers_var', default=None)
+_BEDROCK_CALL_OPERATIONS = ('Converse', 'ConverseStream', 'CountTokens')
+_bedrock_call_var: ContextVar[_BedrockCallState | None] = ContextVar('_bedrock_call_var', default=None)
 _BedrockCallResult = TypeVar('_BedrockCallResult', bound=Mapping[str, object])
 
 
 def _claim_extra_headers(client_id: int, context: dict[str, Any], **_: Any) -> None:
-    if (active := _extra_headers_var.get()) and active.client_id == client_id and not active.claimed:
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and not active.claimed:
         active.claimed = True
         context[_EXTRA_HEADERS_CONTEXT_KEY] = active.headers
 
@@ -349,12 +355,25 @@ def _inject_extra_headers(params: _BotocoreRequestParams, context: dict[str, Any
         headers[key] = value
 
 
-def _register_extra_headers(client: BedrockRuntimeClient) -> None:
-    """Register request-scoped header handlers once per client."""
+def _stop_abandoned_request(client_id: int, **_: object) -> None:
+    # botocore creates each attempt's request right before sending it, retries included, so raising here sends no
+    # attempt once the request was given up on. A `needs-retry` handler would check too early: botocore decides on a
+    # retry, then sleeps before sending it, and the request can be given up on during that sleep.
+    if (active := _bedrock_call_var.get()) and active.client_id == client_id and active.abandoned.is_set():
+        raise _RequestAbandoned
+
+
+def _register_call_handlers(client: BedrockRuntimeClient) -> None:
+    """Register request-scoped handlers once per client."""
     # botocore's first registration mutates an unsynchronized handler trie and lookup cache; serialize it so a
     # concurrent pydantic-ai request can't emit against a half-updated cache.
-    with _EXTRA_HEADERS_REGISTRATION_LOCK:
-        for operation in _EXTRA_HEADERS_OPERATIONS:
+    with _CALL_HANDLERS_REGISTRATION_LOCK:
+        for operation in _BEDROCK_CALL_OPERATIONS:
+            client.meta.events.register_first(
+                f'request-created.bedrock-runtime.{operation}',
+                functools.partial(_stop_abandoned_request, id(client)),
+                unique_id=f'pydantic-ai-stop-abandoned-request-{operation}',
+            )
             client.meta.events.register_first(
                 f'provide-client-params.bedrock-runtime.{operation}',
                 functools.partial(_claim_extra_headers, id(client)),
@@ -373,14 +392,14 @@ async def _call_bedrock(
     params: Mapping[str, Any],
     extra_headers: dict[str, str] | None,
 ) -> _BedrockCallResult:
-    _register_extra_headers(client)
+    _register_call_handlers(client)
     headers = dict(extra_headers or {})
 
     # botocore blocks its thread until the provider answers or its `read_timeout` passes, so a request that's
-    # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. What the
-    # thread then gets, like a `ConverseStream` response's open event stream, is closed rather than left open: by the
-    # thread when it sees the request was given up on, or by the request when the thread had already finished. Both
-    # may close it, which is harmless; neither can miss it.
+    # cancelled, like one its `request_timeout` ran out on, gives up on the thread rather than wait for it. The thread
+    # then sends no further attempt (`_stop_abandoned_request`), and what it gets, like a `ConverseStream` response's
+    # open event stream, is closed rather than left open: by the thread when it sees the request was given up on, or
+    # by the request when the thread had already finished. Both may close it, which is harmless; neither can miss it.
     abandoned = threading.Event()
     results: list[_BedrockCallResult] = []
 
@@ -389,11 +408,11 @@ async def _call_bedrock(
             cast('EventStream[Any]', stream).close()
 
     def call() -> _BedrockCallResult:
-        context_token = _extra_headers_var.set(_ExtraHeadersState(id(client), headers))
+        context_token = _bedrock_call_var.set(_BedrockCallState(id(client), headers, abandoned))
         try:
             result = method(**params)
         finally:
-            _extra_headers_var.reset(context_token)
+            _bedrock_call_var.reset(context_token)
         results.append(result)
         if abandoned.is_set():
             close_abandoned_result(result)
@@ -551,6 +570,8 @@ LatestBedrockModelNames = Literal[
     'global.anthropic.claude-sonnet-4-6',
     'global.anthropic.claude-haiku-4-5-20251001-v1:0',
     # OpenAI
+    'global.openai.gpt-6.2-sol',
+    'global.openai.gpt-6.2-astra',
     'global.openai.gpt-6.1-sol',
     'global.openai.gpt-6.1-terra',
     'global.openai.gpt-6-luna',
@@ -570,6 +591,7 @@ LatestBedrockModelNames = Literal[
     'global.zai.glm-5.3',
     'zai.glm-4.7',
     # Amazon
+    'global.amazon.ergo-1.0',
     'global.amazon.nova-2-lite-v1:0',
     'us.amazon.nova-premier-v1:0',
     'us.amazon.nova-pro-v1:0',
@@ -2259,7 +2281,7 @@ class BedrockConverseModel(Model[BaseClient]):
 
         try:
             format = file.format
-        except (KeyError, ValueError):
+        except ValueError:
             format = file.media_type.split('/', 1)[1]
 
         if isinstance(file, ImageUrl):
@@ -2995,10 +3017,9 @@ def _thinking_rejects_tool_forcing(
     """Whether this request's thinking rejects the forced tool choice Tool Output relies on.
 
     Extended thinking and thinking on the non-Anthropic variants do, except two. xAI Grok always reasons, and Converse
-    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6 and
-    GPT-6 accept output tools while they think, offered without a forced `toolChoice` as their profile doesn't enable
-    forcing. Z.AI GLM is not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in
-    text instead.
+    accepts a forced `toolChoice` with Grok 4.6 while it reasons (Grok 4.7 is assumed to match). OpenAI GPT-5.6, GPT-6,
+    GPT-6.1 and GPT-6.2 accept output tools while they think, forced where their profile enables forcing. Z.AI GLM is
+    not exempt: Converse accepts a forced `toolChoice` while it reasons, but GLM often answers in text instead.
     """
     return thinking_type == 'enabled' and profile.get('bedrock_thinking_variant') not in ('xai', 'openai_responses')
 

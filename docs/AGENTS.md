@@ -12,6 +12,15 @@ Follow the general [documentation guidance](../agent_docs/documentation.md). The
 - Keep provider-specific configuration and behavior in `docs/models/{provider}.md` and `docs/api/models/{provider}.md`. General guides use a minimal provider-agnostic example and link to the provider page.
 - In provider feature tables, use a `Notes` or `Provider Support Notes` column for variations, limitations, and special values. Use the standard labels `Full feature support` and `Limited parameter support`, and put unsupported variants in the `Unsupported` column.
 
+## Security claims
+
+Follow the [security claims rules](../agent_docs/documentation.md#security-claims). They apply to every user-facing text, including docstrings that render as API pages. The cases that keep coming up in `docs/`:
+
+- `Shell(allowed_commands=...)` validates the first token, and `harness/shell.md` warns "Best-effort, not a security boundary", so it does not run those commands "and nothing else".
+- `workspace-custom.md` says "Authority doesn't limit what the agent can do. Use tool approval or a sandbox for that.", so per-path authority is not per-path "trust".
+- `BubblewrappedWorkspace` says it is "**not a security boundary** and **not a sandbox for untrusted code or untrusted agents**", and points at the hosted sandboxes, whose own pages do call them sandboxes.
+- `capabilities/custom.md` says a capability's `authority` ceiling covers what it sends mid-conversation and its instructions, but not its tool names, descriptions or tools' return values, so "everything a capability adds" claims more than the ceiling gives.
+
 ## Examples
 
 - Keep code examples executable unless they require external services, credentials, or non-deterministic behavior. Use mocks or fixtures when they keep the example representative.
