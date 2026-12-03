@@ -16,7 +16,7 @@ Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a m
 
 Don't let your coding agent choose the model:
 
-- A coding agent knows the models that existed when its training data was collected, months before you run it. It suggests models that newer ones have since replaced, which are usually more expensive and less capable.
+- A coding agent knows the models that existed when its training data was collected, months before you run it. So it suggests old models, which usually cost more and are less capable than the newer models that replaced them.
 - Models are trained to know more about their own developer's models than about anyone else's, so a coding agent leans towards models from the company that trained it.
 
 Have it ask the registry instead. The [Pydantic AI skill](../coding-agent-skills.md) tells a coding agent to call the registry's API; for an agent without it, the registry has its own [agent skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md), [API and MCP server](https://pydantic.dev/models/usage/).
