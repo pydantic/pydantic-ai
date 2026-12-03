@@ -209,14 +209,26 @@ def test_gh_host(url: str, host: str) -> None:
     assert gh_host(url) == host
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX executable permission bits')
 def test_gh_command_finds_gh_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PATH', str(tmp_path))
-    assert gh_command() is None
-    executable = tmp_path / ('gh.exe' if os.name == 'nt' else 'gh')
+    assert gh_command(windows=False) is None
+    executable = tmp_path / 'gh'
     executable.touch()
-    # Model the POSIX executable bit without creating an executable fixture.
-    monkeypatch.setattr(os, 'access', Mock(return_value=True))
-    assert gh_command() == [str(executable)]
+    allowed = False
+
+    def can_execute(path: str, mode: int) -> bool:
+        assert mode & os.X_OK
+        return Path(path) == executable and allowed
+
+    access = Mock(side_effect=can_execute)
+    monkeypatch.setattr(os, 'access', access)
+    assert gh_command(windows=False) is None
+    access.assert_called_once_with(str(executable), os.F_OK | os.X_OK)
+    access.reset_mock()
+    allowed = True
+    assert gh_command(windows=False) == [str(executable)]
+    access.assert_called_once_with(str(executable), os.F_OK | os.X_OK)
 
 
 def test_a_stalled_gh_api_fails_instead_of_hanging(monkeypatch: pytest.MonkeyPatch, fake_gh: FakeGh) -> None:
