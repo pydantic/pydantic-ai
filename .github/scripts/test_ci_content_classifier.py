@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -56,6 +57,9 @@ JOB_STEPS_ADAPTER: TypeAdapter[JobSteps] = TypeAdapter(JobSteps)
 BENCHMARK_JOB_ADAPTER: TypeAdapter[BenchmarkJob] = TypeAdapter(BenchmarkJob)
 CONDITIONAL_JOB_ADAPTER: TypeAdapter[ConditionalJob] = TypeAdapter(ConditionalJob)
 DEPENDENT_JOB_ADAPTER: TypeAdapter[DependentJob] = TypeAdapter(DependentJob)
+JOB_ADAPTER: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+SERVICES_ADAPTER: TypeAdapter[dict[str, dict[str, object]]] = TypeAdapter(dict[str, dict[str, object]])
+STRING_ADAPTER: TypeAdapter[str] = TypeAdapter(str)
 
 
 def _workflow(path: Path = WORKFLOW) -> Workflow:
@@ -267,6 +271,7 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
         ([('src/pydantic_ai_pax/pydantic_ai_pax/ui/prompt/image_input.py', '')], 'true'),
         ([('tests/pax/test_image_input.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
+        ([('.github/actions/setup-uv/action.yml', '')], 'true'),
         ([('.github/workflows/clai2-web.yml', '')], 'false'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
         ([('.github/scripts/test_agentic_workflow_guard.py', '')], 'false'),
@@ -291,6 +296,7 @@ def test_clai2_clipboard_runs_only_for_clai2_changes(
         ([('.github/workflows/ci.yml', '')], 'true'),
         ([('.github/workflows/clai2-web.yml', '')], 'true'),
         ([('.github/actions/build-clai2-web-ui/action.yml', '')], 'true'),
+        ([('.github/actions/setup-uv/action.yml', '')], 'true'),
         ([('pyproject.toml', '')], 'true'),
         ([('uv.lock', '')], 'true'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
@@ -725,6 +731,87 @@ def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
     for name, job in jobs.items():
         needs = DEPENDENT_JOB_ADAPTER.validate_python(job).get('needs', [])
         assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
+
+
+def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
+    direct = {
+        (path.name, name)
+        for path in (WORKFLOW, WORKFLOW.with_name('clai2-web.yml'))
+        for name, job in _workflow(path)['jobs'].items()
+        if 'astral-sh/setup-uv@' in json.dumps(job)
+    }
+    assert direct == {('ci.yml', 'release-build'), ('ci.yml', 'gh-aw-engine-pin')}
+
+
+def _services(job: object) -> dict[str, dict[str, object]]:
+    return SERVICES_ADAPTER.validate_python(JOB_ADAPTER.validate_python(job).get('services', {}))
+
+
+def test_ci_service_images_are_pinned_by_digest():
+    for name, job in _workflow()['jobs'].items():
+        for service in _services(job).values():
+            image = STRING_ADAPTER.validate_python(service['image'])
+            assert re.fullmatch(r'[^\s@]+:[^\s@]+@sha256:[0-9a-f]{64}', image), name
+
+
+def test_merge_group_cancels_the_run_once_a_job_check_needs_fails():
+    """Each job `check` needs, directly or not, has a companion that cancels a merge group's run once it fails.
+
+    `check` runs `if: always()`, so it then reports the failure at once instead of after the slowest job. A failed
+    job's dependents end skipped, which their companions don't act on, so the jobs they need get one too.
+    """
+    jobs = _workflow()['jobs']
+    needed: set[str] = set()
+    pending = list(CHECK_JOB_ADAPTER.validate_python(jobs['check'])['needs'])
+    while pending:
+        name = pending.pop()
+        if name not in needed:
+            needed.add(name)
+            needs = DEPENDENT_JOB_ADAPTER.validate_python(jobs[name]).get('needs', [])
+            pending.extend([needs] if isinstance(needs, str) else needs)
+    # `classify` gates every job, so its failure skips the rest at once.
+    needed.discard('classify')
+    companions = {name for name in jobs if name.startswith('cancel-after-')}
+    assert companions == {f'cancel-after-{name}' for name in needed}
+    for name in sorted(needed):
+        companion = JOB_ADAPTER.validate_python(jobs[f'cancel-after-{name}'])
+        assert companion['needs'] == name
+        assert companion['if'] == (
+            f"${{{{ !cancelled() && github.event_name == 'merge_group' && "
+            f"(needs.{name}.result == 'failure' || needs.{name}.result == 'cancelled') }}}}"
+        )
+        # It runs no repository code, so it alone holds `actions: write`.
+        assert companion['permissions'] == {'actions': 'write'}
+        assert JOB_STEPS_ADAPTER.validate_python(companion)['steps'] == [
+            {
+                'name': 'Cancel the merge group run',
+                'env': {'GH_TOKEN': '${{ github.token }}'},
+                'run': 'gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"',
+            }
+        ]
+
+
+def test_live_service_images_daily_runs_the_ci_jobs_on_their_floating_tags():
+    ci_jobs = _workflow()['jobs']
+    daily_jobs = _workflow(WORKFLOW.with_name('live-service-images-daily.yml'))['jobs']
+    tested = set(daily_jobs) - {'report'}
+    assert tested == {name for name, job in ci_jobs.items() if _services(job)}
+
+    for name in tested:
+        ci = JOB_ADAPTER.validate_python(ci_jobs[name])
+        daily = JOB_ADAPTER.validate_python(daily_jobs[name])
+        # Every pinned reference to the image, the Redis cluster step's included, moves to the floating tag.
+        expected = json.dumps({key: ci[key] for key in ('timeout-minutes', 'services', 'env', 'steps')})
+        for service, config in _services(ci).items():
+            pinned = STRING_ADAPTER.validate_python(config['image'])
+            floating = STRING_ADAPTER.validate_python(_services(daily)[service]['image'])
+            assert '@' not in floating, name
+            assert pinned.startswith(floating.rpartition(':')[0] + ':'), name
+            expected = expected.replace(pinned, floating)
+        # The daily job's first step records the digest the floating tag resolved to.
+        steps = TypeAdapter(list[object]).validate_python(daily['steps'])
+        actual = {key: daily[key] for key in ('timeout-minutes', 'services', 'env')} | {'steps': steps[1:]}
+        assert actual == json.loads(expected), name
 
 
 def test_clai2_clipboard_job_is_gated_on_the_classifier_output():

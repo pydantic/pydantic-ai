@@ -4,7 +4,7 @@ The built-in `notion` plugin: harness `Notion`, connected with a browser sign-in
 
 Plugin settings are plaintext SQLite, so they hold only `Notion`'s non-secret options, all edited in the menu
 `/plugins configure notion` opens, or the web UI's plugins panel shows. Its key row picks or enters a key in the named keystore and saves only the
-name, in CLAI's credential store; each run resolves it again, so replacing the key in `/keys` reaches every
+name, in Pax's credential store; each run resolves it again, so replacing the key in `/keys` reaches every
 plugin that shares it, and a deleted key fails the run rather than connecting.
 
 By default Notion uses a browser sign-in kept in the keyring under `mcp-plugin_notion`; key-only sign-in uses the
@@ -37,7 +37,6 @@ from pydantic_ai_pax.plugins.sign_in import (
     sign_out_now,
     warn_if_signed_out,
 )
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
@@ -96,7 +95,7 @@ class NotionPlugin(Plugin[NotionSettings, DepsT]):
     """Choose the connection per run, so a new key, a sign-in, or a logout applies without a reload."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (WorkspacelessCapability[DepsT](self._connect),)
+        return (self._connect,)
 
     def get_commands(self) -> Sequence[Command]:
         return (

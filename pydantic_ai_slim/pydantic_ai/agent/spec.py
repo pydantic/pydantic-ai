@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+import importlib
+import importlib.metadata
+import pkgutil
+import warnings
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
 from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
 
 from pydantic_ai._agent_graph import EndStrategy
-from pydantic_ai._spec import CapabilitySpec, build_registry, build_schema_types
+from pydantic_ai._spec import (
+    CapabilitySpec,
+    build_registry,
+    build_schema_types,
+    has_generated_dataclass_init,
+)
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
@@ -22,7 +32,7 @@ from pydantic_ai.template import TemplateStr
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
-__all__ = ['CapabilitySpec']  # re-exported from _spec
+__all__ = ['CapabilityNamespace', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
 
 DEFAULT_SCHEMA_PATH_TEMPLATE = './{stem}_schema.json'
 """Default template for schema file paths, where {stem} is replaced with the spec filename stem."""
@@ -117,6 +127,7 @@ class AgentSpec(BaseModel):
         fmt: Literal['yaml', 'json'] | None = None,
         schema_path: Path | str | None = DEFAULT_SCHEMA_PATH_TEMPLATE,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
     ) -> None:
         """Save the agent spec to a YAML or JSON file.
 
@@ -126,6 +137,8 @@ class AgentSpec(BaseModel):
             schema_path: Path to save the JSON schema to. If None, no schema will be saved.
                 Can be a string template with {stem} which will be replaced with the spec filename stem.
             custom_capability_types: Custom capability classes to include in the schema.
+            capability_namespace: A namespace whose capabilities to include in the schema, which
+                imports every class it names.
         """
         path = Path(path)
         fmt = _infer_fmt(path, fmt)
@@ -142,7 +155,7 @@ class AgentSpec(BaseModel):
                 schema_ref = str(schema_path.relative_to(path.parent))
             else:
                 schema_ref = str(schema_path)
-            self._save_schema(schema_path, custom_capability_types)
+            self._save_schema(schema_path, custom_capability_types, capability_namespace)
 
         context: dict[str, Any] = {'use_short_form': True}
         if fmt == 'yaml':
@@ -175,6 +188,7 @@ class AgentSpec(BaseModel):
     def model_json_schema_with_capabilities(
         cls,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
     ) -> dict[str, Any]:
         """Generate a JSON schema for this agent spec type, including capability details.
 
@@ -182,11 +196,15 @@ class AgentSpec(BaseModel):
 
         Args:
             custom_capability_types: Custom capability classes to include in the schema.
+            capability_namespace: A namespace whose capabilities to include in the schema, which
+                imports every class it names.
 
         Returns:
             A dictionary representing the JSON schema.
         """
-        capability_schema_types = _build_capability_schema_types(get_capability_registry(custom_capability_types))
+        capability_schema_types = _build_capability_schema_types(
+            _capability_registry(custom_capability_types, capability_namespace).loadable()
+        )
 
         # Build a schema-only model with the resolved capability union.
         # NOTE: This duplicates the field list from AgentSpec above. We can't inherit from
@@ -233,15 +251,17 @@ class AgentSpec(BaseModel):
         cls,
         path: Path | str,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
     ) -> None:
         """Save the JSON schema for this agent spec type to a file.
 
         Args:
             path: Path to save the schema to.
             custom_capability_types: Custom capability classes to include in the schema.
+            capability_namespace: A namespace whose capabilities to include in the schema.
         """
         path = Path(path)
-        json_schema = cls.model_json_schema_with_capabilities(custom_capability_types)
+        json_schema = cls.model_json_schema_with_capabilities(custom_capability_types, capability_namespace)
         schema_content = to_json(json_schema, indent=2).decode() + '\n'
         if not path.exists() or path.read_text(encoding='utf-8') != schema_content:
             path.write_text(schema_content, encoding='utf-8')
@@ -261,27 +281,257 @@ def _infer_fmt(path: Path, fmt: Literal['yaml', 'json'] | None) -> Literal['yaml
     )
 
 
-def get_capability_registry(
-    custom_types: Sequence[type[AbstractCapability[Any]]] = (),
-) -> Mapping[str, type[AbstractCapability[Any]]]:
-    """Create a registry of capability types from default and custom types."""
-    from pydantic_ai.capabilities import CAPABILITY_TYPES
+@dataclass(frozen=True, kw_only=True)
+class CapabilityNamespace:
+    """Where the capability names in an agent spec resolve to classes.
+
+    A spec names a capability by its bare class name, such as `- Coder: {}`, and never by an import
+    path, so the caller decides which class each name means. A name resolves in the first of these
+    tiers that has it, in this order: `types`, `names`, `entry_points`, `modules`, then the built-in
+    capabilities. A higher tier deliberately overrides a lower one, including a built-in, except that
+    `entry_points`, which installed packages fill rather than the caller, can only add names: an entry
+    point named like a built-in is ignored with a warning naming its package. Two different classes for
+    one name within a single tier raise an error: for `entry_points`, only when a spec uses that name, as
+    does an installed entry point that fails to load. Neither appears in the generated JSON schema.
+
+    `names` and `entry_points` only point at a `module:attribute` target, and nothing is imported
+    until a spec actually uses that name. `modules` are imported when the namespace is used, since
+    finding the capabilities in a module means importing it.
+    """
+
+    types: Sequence[type[AbstractCapability[Any]]] = ()
+    """Capability classes, as passed to `custom_capability_types`."""
+
+    names: Mapping[str, str] = field(default_factory=dict[str, str])
+    """Capability names mapped to the `module:attribute` target of their class, for example
+    `{'Coder': 'pydantic_ai_harness.coder:Coder'}`."""
+
+    entry_points: str | None = None
+    """An [entry point](https://packaging.python.org/en/latest/specifications/entry-points/) group
+    whose entries map capability names to `module:attribute` targets, so every installed package can
+    contribute to it. Packages that publish capabilities register them in `'pydantic_ai.capabilities'`."""
+
+    modules: Sequence[str] = ()
+    """Modules whose capability classes are all made available: those listed in the module's
+    `__all__`, or else the public ones it defines itself."""
+
+
+@dataclass(frozen=True)
+class _Clash:
+    """Two different installed capabilities under one name: an error only for a spec that uses the name."""
+
+    message: str
+
+
+_Target = Union['type[AbstractCapability[Any]]', str, _Clash]
+"""A registry entry: a class, the `module:attribute` target it is imported from on first use, or a clash."""
+
+
+class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
+    """A capability registry whose `module:attribute` entries are imported on first lookup.
+
+    A clashing name is left out of iteration, so the JSON schema and the "Valid choices" of an error
+    skip it, but looking it up raises the clash.
+    """
+
+    def __init__(self, entries: dict[str, _Target], installed: frozenset[str] = frozenset()) -> None:
+        self._entries = entries
+        # Names whose entry comes from an installed entry point, which the caller did not write.
+        self._installed = installed
+
+    def __getitem__(self, name: str) -> type[AbstractCapability[Any]]:
+        entry = self._entries[name]
+        if isinstance(entry, _Clash):
+            raise ValueError(entry.message)
+        if isinstance(entry, str):
+            entry = _resolve_capability_target(name, entry)
+            self._entries[name] = entry
+        return entry
+
+    def __contains__(self, name: object) -> bool:
+        # `Mapping.__contains__` would look the name up, importing its target.
+        return isinstance(name, str) and name in self._entries and not isinstance(self._entries[name], _Clash)
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name, entry in self._entries.items() if not isinstance(entry, _Clash))
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def loadable(self) -> dict[str, type[AbstractCapability[Any]]]:
+        """Every capability, imported, for the JSON schema.
+
+        An installed entry point that fails to load is left out, like a clash: it raises only when a spec
+        uses its name. A target the caller wrote still raises here.
+        """
+        loaded: dict[str, type[AbstractCapability[Any]]] = {}
+        for name in self:
+            try:
+                loaded[name] = self[name]
+            except ValueError:
+                if name not in self._installed:
+                    raise
+        return loaded
+
+
+def _validate_capability_type(cls: object) -> type[AbstractCapability[Any]]:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
-    def _validate_capability(cls: type[AbstractCapability[Any]]) -> None:
-        if not issubclass(cls, AbstractCapability):
-            raise ValueError(
-                f'All custom capability classes must be subclasses of AbstractCapability, but {cls} is not'
-            )
-        if '__dataclass_fields__' not in cls.__dict__:
-            raise ValueError(f'All custom capability classes must be decorated with `@dataclass`, but {cls} is not')
+    if not (isinstance(cls, type) and issubclass(cls, AbstractCapability)):
+        raise ValueError(f'All custom capability classes must be subclasses of AbstractCapability, but {cls} is not')
+    if '__dataclass_fields__' not in cls.__dict__:
+        raise ValueError(f'All custom capability classes must be decorated with `@dataclass`, but {cls} is not')
+    return cast('type[AbstractCapability[Any]]', cls)
 
-    return build_registry(
-        custom_types=custom_types,
-        defaults=tuple(CAPABILITY_TYPES.values()),
+
+def _resolve_capability_target(name: str, target: str) -> type[AbstractCapability[Any]]:
+    try:
+        cls = _validate_capability_type(pkgutil.resolve_name(target))
+    except Exception as e:
+        # Importing a third-party module can raise anything, from a version check to a `SyntaxError`.
+        raise ValueError(f'Capability {name!r} could not be loaded from `{target}`: {e}') from e
+    if cls.get_serialization_name() != name:
+        raise ValueError(
+            f'Capability {name!r} points at `{target}`, whose serialization name is'
+            f' {cls.get_serialization_name()!r}, not {name!r}'
+        )
+    return cls
+
+
+def _module_capability_types(module_name: str) -> list[type[AbstractCapability[Any]]]:
+    from pydantic_ai.capabilities.abstract import AbstractCapability
+
+    try:
+        module = importlib.import_module(module_name)
+    except Exception as e:
+        # As for a `module:attribute` target, an import can raise anything, from a version check to a `SyntaxError`.
+        raise ValueError(f'Capability module `{module_name}` could not be imported: {e}') from e
+    exported: Sequence[str] | None = getattr(module, '__all__', None)
+    # An empty `__all__` exports nothing. Without one, only the public classes the module defines count:
+    # one it imports, like a built-in it wraps, is another module's to offer.
+    attribute_names: list[str] = list(
+        exported
+        if exported is not None
+        else (
+            n
+            for n, value in vars(module).items()
+            if not n.startswith('_') and getattr(value, '__module__', None) == module.__name__
+        )
+    )
+    found: dict[type[AbstractCapability[Any]], None] = {}
+    for attribute_name in attribute_names:
+        value = getattr(module, attribute_name, None)
+        if (
+            isinstance(value, type)
+            and issubclass(value, AbstractCapability)
+            and '__dataclass_fields__' in value.__dict__
+            and value.get_serialization_name() is not None
+        ):
+            found[value] = None
+    return list(found)
+
+
+def _named_tier(items: Sequence[tuple[str, _Target]], label: str, *, lazy: bool = False) -> dict[str, _Target]:
+    """One tier's entries by name. Two different ones under a name raise, or with `lazy`, raise on lookup."""
+    tier: dict[str, _Target] = {}
+    for name, entry in items:
+        existing = tier.get(name)
+        if existing is None or existing == entry or isinstance(existing, _Clash):
+            tier.setdefault(name, entry)
+            continue
+        message = f'Two different capabilities are named {name!r} in {label}: `{existing}` and `{entry}`'
+        if not lazy:
+            raise ValueError(message)
+        tier[name] = _Clash(message)
+    return tier
+
+
+def get_capability_registry(
+    custom_types: Sequence[type[AbstractCapability[Any]]] = (),
+    namespace: CapabilityNamespace | None = None,
+) -> Mapping[str, type[AbstractCapability[Any]]]:
+    """Create a registry of capability types from the built-ins, `custom_types` and a `namespace`."""
+    return _capability_registry(custom_types, namespace)
+
+
+def _capability_registry(
+    custom_types: Sequence[type[AbstractCapability[Any]]] = (),
+    namespace: CapabilityNamespace | None = None,
+) -> _CapabilityRegistry:
+    from pydantic_ai.capabilities import CAPABILITY_TYPES
+
+    namespace = namespace or CapabilityNamespace()
+    types = build_registry(
+        # The same class passed through both doors is one capability, as in the other tiers.
+        custom_types=[_validate_capability_type(cls) for cls in dict.fromkeys((*custom_types, *namespace.types))],
+        defaults=(),
         get_name=lambda cls: cls.get_serialization_name(),
         label='capability',
-        validate=_validate_capability,
+    )
+    modules_tier = _modules_tier(namespace.modules)
+    # Each built-in under its own serialization name, as the registry has always read it, rather than under
+    # whatever key it was registered with in `CAPABILITY_TYPES`.
+    built_ins: dict[str, _Target] = {
+        name: cls for cls in CAPABILITY_TYPES.values() if (name := cls.get_serialization_name()) is not None
+    }
+    # A built-in name the caller already settled in `types` or `names` is theirs, so an entry point under it
+    # changes nothing and needs no warning.
+    contested = built_ins.keys() - types.keys() - namespace.names.keys()
+    entry_point_tier = (
+        _entry_point_tier(namespace.entry_points, contested) if namespace.entry_points is not None else {}
+    )
+
+    # Fill from the highest tier down, so a name keeps the first tier that has it. Without a namespace,
+    # that is the order the registry always had: custom types, then the built-ins.
+    entries: dict[str, _Target] = dict(types)
+    for tier in (namespace.names, entry_point_tier, modules_tier, built_ins):
+        for name, entry in tier.items():
+            entries.setdefault(name, entry)
+    # The entry point names no higher tier the caller wrote overrides.
+    installed = frozenset(entry_point_tier.keys() - types.keys() - namespace.names.keys())
+    return _CapabilityRegistry(entries, installed)
+
+
+def _modules_tier(modules: Sequence[str]) -> dict[str, _Target]:
+    return _named_tier(
+        [
+            (name, cls)
+            for module_name in modules
+            for cls in _module_capability_types(module_name)
+            if (name := cls.get_serialization_name()) is not None
+        ],
+        '`modules`',
+    )
+
+
+def _entry_point_tier(group: str, protected_names: Collection[str]) -> dict[str, _Target]:
+    """The group's entry points by name, without any that would replace a built-in capability.
+
+    Installed packages fill this tier, not the caller, so they can add capability names but never change
+    what a built-in name means: an entry point named like one is ignored with a warning naming its package.
+    Overriding a built-in stays something the caller does on purpose, through `types` or `names`.
+    """
+    entries: list[tuple[str, _Target]] = []
+    for ep in importlib.metadata.entry_points(group=group):
+        if ep.name in protected_names:
+            package = ep.dist.name if ep.dist is not None else 'an unknown package'
+            warnings.warn(
+                f'Ignoring the {ep.name!r} capability entry point in the {group!r} group from {package!r}: '
+                f'entry points can add capabilities but not replace the built-in {ep.name!r}. '
+                'To use it anyway, list it in `CapabilityNamespace.names` or `types`.',
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
+        # `module:attr` without any `[extras]` suffix, which `EntryPoint.load()` ignores too. An entry point can
+        # name a bare module, which then fails as "not a capability"; typeshed types `attr` as `str`, but it is
+        # `None` for a bare module.
+        entries.append((ep.name, f'{ep.module}:{ep.attr}' if ep.attr else ep.module))
+    return _named_tier(
+        entries,
+        f'the `{group}` entry points',
+        # Installed packages fill this tier, not the caller, so a clash breaks only specs that use the name.
+        lazy=True,
     )
 
 
@@ -324,7 +574,7 @@ def load_capability_from_nested_spec(spec: CapabilitySpec | dict[str, Any] | str
             ctx.registry,
             cap_spec,
             label='capability',
-            custom_types_param='custom_capability_types',
+            custom_types_param=('custom_capability_types', 'capability_namespace'),
             instantiate=ctx.instantiate,
         )
     else:
@@ -332,30 +582,57 @@ def load_capability_from_nested_spec(spec: CapabilitySpec | dict[str, Any] | str
             get_capability_registry(),
             cap_spec,
             label='capability',
-            custom_types_param='custom_capability_types',
+            custom_types_param=('custom_capability_types', 'capability_namespace'),
             instantiate=lambda cap_cls, args, kwargs: cap_cls.from_spec(*args, **kwargs),
         )
 
 
 def _build_capability_schema_types(registry: Mapping[str, type[Any]]) -> list[Any]:
     """Build a list of schema types for capabilities from a registry."""
+    return build_schema_types(registry, get_schema_target=_capability_schema_target)
 
-    def _get_schema_target(cls: type[Any]) -> Any:
-        # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
-        # Use __init__ directly so build_schema_types sees the actual parameter types.
-        # Fall back to from_spec if __init__ hints can't be resolved (e.g. TYPE_CHECKING imports).
-        if 'from_spec' not in cls.__dict__:
-            try:
-                get_function_type_hints(cls.__init__)
-                return cls.__init__
-            except (NameError, TypeError, AttributeError):
-                pass
+
+def _capability_schema_target(cls: type[Any]) -> Any:
+    """The callable whose parameters the agent spec schema publishes for `cls`."""
+    if 'from_spec' in cls.__dict__:
         return cls.from_spec
+    # When from_spec is not overridden, it delegates to cls(*args, **kwargs).
+    # Use __init__ directly so build_schema_types sees the actual parameter types.
+    try:
+        get_function_type_hints(cls.__init__)
+        return cls.__init__
+    except (NameError, TypeError, AttributeError):
+        pass
+    # build_schema_types resolves the hints of an `__init__` that `@dataclass` generated one parameter at a time, so a
+    # hint that doesn't resolve (e.g. a TYPE_CHECKING import) leaves only its own parameter unannotated. Any other
+    # `__init__` may take parameters its signature doesn't show. Fall back to from_spec, which publishes only the name,
+    # if a superclass overrides it (perhaps as a `staticmethod`), the `__init__` isn't generated, or the spec forms
+    # can't be built.
+    from pydantic_ai.capabilities.abstract import AbstractCapability
 
-    return build_schema_types(
-        registry,
-        get_schema_target=_get_schema_target,
-    )
+    overridden = getattr(cls.from_spec, '__func__', None) is not AbstractCapability.from_spec.__func__
+    if overridden or not has_generated_dataclass_init(cls):
+        return cls.from_spec
+    # Any exception while building the spec forms keeps the class on from_spec, not only the ones a hint is known to
+    # raise: its name-only entry always builds.
+    try:
+        schema_types = build_schema_types({cls.__name__: cls}, get_schema_target=lambda _: cls.__init__)
+        # The agent spec schema finds its `ModelSettings` and `CapabilitySpec` definitions by name, and a type sharing
+        # one of their names renames both.
+        agent_spec_types = TypeAdapter(
+            tuple[ModelSettings, CapabilitySpec], config=ConfigDict(arbitrary_types_allowed=True)
+        )
+        _, combined = TypeAdapter.json_schemas(
+            [
+                ('agent_spec', 'validation', agent_spec_types),
+                *((index, 'validation', TypeAdapter(schema_type)) for index, schema_type in enumerate(schema_types)),
+            ]
+        )
+    except Exception:
+        return cls.from_spec
+    if schema_types and all(name in combined['$defs'] for name in ('ModelSettings', 'CapabilitySpec')):
+        return cls.__init__
+    return cls.from_spec
 
 
 def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict[str, Any]) -> None:

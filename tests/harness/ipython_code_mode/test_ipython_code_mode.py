@@ -40,8 +40,15 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import WorkLog
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
 from tests.harness.conftest import IsDatetime, IsStr
 
 from .._recording_durability import RecordingDurability
@@ -360,6 +367,22 @@ class TestIPythonCodeModeTools:
             }
         )
 
+    async def test_the_work_log_records_calls_from_the_kernel_under_run_code(self, kernel: IPythonKernel) -> None:
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        store = InMemoryWorkLogStore()
+        agent = Agent(_scripted('add(a=1, b=2)'), capabilities=[IPythonCodeMode(kernel=kernel), WorkLog(store)])
+        agent.tool_plain(add)
+
+        await agent.run('Run the code', conversation_id='conv')
+
+        assert [
+            (entry['tool_name'], entry['tool_call_id'], entry['parent_tool_call_id'])
+            for entry in await store.read('conv')
+            if entry['kind'] == 'tool'
+        ] == [('add', 'call_0__1', 'call_0'), ('run_code', 'call_0', None)]
+
     async def test_the_description_lists_the_functions(self, kernel: IPythonKernel) -> None:
         def get_weather(city: str) -> str:
             """Get the weather for a city."""
@@ -658,6 +681,18 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(_scripted('1'), name='durable', capabilities=[IPythonCodeMode(), RecordingDurability()])
         with pytest.raises(UserError, match='`IPythonCodeMode` is not supported under durable execution'):
             await agent.run('Hi')
+
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
+        agent = Agent(_scripted('1'), name='ipython_legacy', capabilities=[IPythonCodeMode()])
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`IPythonCodeMode` does not support durable execution, so the deprecated `{wrapper}` cannot wrap '
+                "an agent that uses it: a kernel's state cannot be replayed"
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
 
 @pytest.mark.subprocess(reason='checks the lifecycle of the kernel process the capability launches')

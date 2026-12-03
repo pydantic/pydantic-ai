@@ -22,7 +22,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
-from pydantic_ai_harness._warn import warn_argument_ignored
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
@@ -75,6 +75,9 @@ class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan
     """
 
 
+@positional_args_deprecated(
+    'guidance', 'cache_ttl', 'store', 'store_resolver', 'enable_subtasks', 'inject', 'tools', 'descriptions'
+)
 @dataclass
 class Planning(AbstractCapability[AgentDepsT]):
     """Structured task planning, with the current plan kept in front of the model.
@@ -103,6 +106,7 @@ class Planning(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    _: KW_ONLY
     guidance: str | None = None
     """Static planning guidance for the system prompt. Cache-stable.
 
@@ -149,7 +153,6 @@ class Planning(AbstractCapability[AgentDepsT]):
     """Optional per-tool description overrides, keyed by tool name. Unknown names raise `ValueError`."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'planning'
 
     _resolved_store: PlanStore | None = field(default=None, init=False, repr=False, compare=False)
@@ -251,7 +254,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         conversation and nothing is added. The plan is recorded on the user channel, in a `<plan_reminder>`
         tag, only when the latest plan visible differs from the store's: after compaction took it, in a run
         that starts without it in its history, or after something outside the plan tools changed the store.
-        Enqueued from `before_model_request`, the record goes into this request and into the run's history.
+        Enqueued from `before_model_request`, the record goes into this request and into the run's history:
+        before the user's prompt when the request holds one, as at the start of a run, so the question comes
+        last, and at its end otherwise, after the tool results in a tool loop.
         """
         if not self.inject:
             return request_context
@@ -268,7 +273,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
         plan = framed_plan(items)
         if plan != latest:
-            ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE))
+            ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
         return request_context
 
     # Each plan store call is a durable operation, so recovering a durable run reuses the recorded

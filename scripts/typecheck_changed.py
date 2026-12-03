@@ -27,8 +27,13 @@ is a project of its own, which runs whole whenever a change reaches a file under
 `PYRIGHT_TIME_BUDGET` fails a passing run that took longer than that many seconds, so a change
 that makes Pyright itself slow fails its own pull request rather than `main`.
 
+With `--parts`, it instead runs the Pyright command that follows over the root project in that
+many runs, one after the other; `make typecheck-pyright` does this when `PYRIGHT_PARTS` is set.
+See `check_in_parts`.
+
 Usage:
     python scripts/typecheck_changed.py
+    python scripts/typecheck_changed.py --parts <n> <pyright command>...
 """
 
 from __future__ import annotations
@@ -46,7 +51,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
@@ -296,6 +301,56 @@ def main(run: Runner = run_command, clock: Clock = time.monotonic) -> int:
     return 0
 
 
+def check_in_parts(
+    setting: str, command: Sequence[str], run: Runner = run_command, clock: Clock = time.monotonic
+) -> int:
+    """Check the root project with `command` in `setting` runs, one after the other, and return an exit code.
+
+    Each run gets one consecutive slice of the files Pyright reports on, in the order Pyright
+    lists them and sliced the way `--threads` first divides them between its workers. A process
+    holds the types of everything it has checked, and empties that cache when its heap nears Node's
+    limit, even in the middle of a file. What it reports can then change: a used `import a.b` reads
+    as unused (https://github.com/pydantic/pydantic-ai/issues/15632). A slice can stay under a
+    limit the whole project outgrows.
+
+    Every part runs even after one fails, so a failure in one does not hide the errors in another.
+    Returns the last failing part's code, `0` when all pass, and `2` for a `setting` that does not
+    read as a positive number of runs, which runs nothing.
+    """
+    try:
+        parts = int(setting)
+    except ValueError:
+        parts = 0
+    if parts < 1:
+        print(f'`--parts` is `{setting}`, which is not a positive number of runs.')
+        return 2
+    project = _load_project()
+    if project is None:
+        print('Type-checking every file in one run: the Pyright file list is not one this script can reproduce.')
+        return run(command)
+    # `--others` adds the untracked files, git-ignored ones included, that Pyright finds on disk.
+    # It walks each `include` entry in turn, and in each directory takes its files before its
+    # subdirectories, each sorted by name: `(False, name)` sorts before `(True, name)`.
+    paths = sorted(
+        (path for path in _tracked_files('--cached', '--others') if _is_checked(path, project)),
+        key=lambda path: (
+            next(index for index, entry in enumerate(project.include) if _covers(entry, path)),
+            [*((True, directory) for directory in path.split('/')[:-1]), (False, path.rpartition('/')[2])],
+        ),
+    )
+    # `runMultiThreaded` in Pyright's `pyright.ts` gives file `i` to worker `floor(i / (len / parts))`,
+    # so part `k` starts at `ceil(k * len / parts)`.
+    bounds = [-(-index * len(paths) // parts) for index in range(parts + 1)]
+    code = 0
+    for index, (start, stop) in enumerate(pairwise(bounds), start=1):
+        if start == stop:
+            continue
+        started = clock()
+        code = run([*command, *paths[start:stop]]) or code
+        print(f'Part {index} of {parts}: {stop - start} files from `{paths[start]}`, {clock() - started:.0f}s.')
+    return code
+
+
 def _pyright_commands(options: Sequence[str], paths: Sequence[str], nested: Sequence[str]) -> list[list[str]]:
     """Check `paths` in the root project, then each `nested` project whole."""
     commands = [[sys.executable, '-m', 'pyright', *options, *paths]] if paths else []
@@ -503,18 +558,19 @@ def _load_project() -> _Project | None:
     return _Project(tuple(include), tuple(exclude), tuple(roots), tuple(sorted(set(environment_roots))))
 
 
-def _tracked_files() -> list[str]:
-    """Return every tracked Python file that is on disk.
+def _tracked_files(*options: str) -> list[str]:
+    """Return every tracked Python file that is on disk, or those `git ls-files` lists with `options`.
 
     The import graph is a property of the source tree, not of Pyright's file list: a file
     Pyright reports nothing about is still read for whoever imports it, so it belongs in the
     graph even though it never belongs on the command line. Neither a narrowed run nor a fallback
     this script decides for itself ever sees an untracked file, because both hand Pyright a file
     list built from this one. Only the runs handed to `make typecheck-pyright` -- `CI`, an
-    interpreter older than 3.11, and a Pyright configuration this cannot reproduce -- walk the
-    project themselves and pick untracked files up.
+    interpreter older than 3.11, and a Pyright configuration this cannot reproduce -- pick
+    untracked files up: they walk the project themselves, or, with `PYRIGHT_PARTS`, list
+    untracked files through `check_in_parts`.
     """
-    listed = _git('ls-files', '-z').split('\0')
+    listed = _git('ls-files', '-z', *options).split('\0')
     # A file removed from the working tree but not yet from the index is still listed, and
     # counts as deleted: handing Pyright a path that is not there would fail the whole run.
     return sorted(path for path in listed if path.endswith(('.py', '.pyi')) and Path(path).is_file())
@@ -568,4 +624,7 @@ def _git(*arguments: str) -> str:
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--parts']:
+        parts_setting, *pyright_command = sys.argv[2:] or ['']
+        sys.exit(check_in_parts(parts_setting, pyright_command))
     sys.exit(main())

@@ -41,7 +41,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import NativeTool
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
-    UnexpectedModelBehavior,
+    ModelEmptyResponseError,
     UserError,
 )
 from pydantic_ai.messages import MultiModalContent
@@ -417,6 +417,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         args='{"response": [1, 2, 123]}',
                         tool_call_id='123',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(unmeasured_requests=1),
@@ -437,6 +438,7 @@ async def test_request_structured_response(allow_model_requests: None):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='123',
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -1193,9 +1195,12 @@ async def test_request_stream_error_on_entry(allow_model_requests: None) -> None
 async def test_request_stream_empty(allow_model_requests: None) -> None:
     client = MockAsyncClientV2.create_stream_mock([])
     model = CohereModel('command-r', provider=CohereProvider(cohere_client=client))
-    with pytest.raises(UnexpectedModelBehavior, match='Streamed response ended without content or tool calls'):
+    with pytest.raises(
+        ModelEmptyResponseError, match='Streamed response ended without content or tool calls'
+    ) as exc_info:
         async with model.request_stream([], None, ModelRequestParameters()):
             pass  # pragma: no cover
+    assert exc_info.value.model_name == 'command-r'
 
 
 async def test_stream_error_during_iteration(allow_model_requests: None):

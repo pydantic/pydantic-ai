@@ -218,6 +218,13 @@ Render retries are separate from Pydantic AI's `ModelRetry`, which asks the mode
 and from retries in the provider SDK. Account for all three when setting retry limits and timeouts; see the
 [Pydantic AI retry guide](https://pydantic.dev/docs/ai/core-concepts/retries/).
 
+A run started without `run_id=` gets a default built from the entry task run's ID, the agent's `name`, and how many
+runs that agent has started in the attempt so far, and its default `conversation_id` follows from it. A retry of the
+entry task run keeps its ID, so the restarted run gets the IDs the failed attempt had. Runs are numbered in the order
+they start, so pass `run_id=` to runs of one agent that start concurrently. A run inside a chained task run, such as a
+sub-agent called from a tool, takes its default from that task run's ID in the same way, so a retry of the chained task
+run gives it the same IDs. A run in a task that Render gives no task run ID gets a random ID.
+
 ## 7. Call the agent from Python
 
 Your application decides when to start a run of `support`. It can send every request or only selected background jobs,
@@ -448,6 +455,19 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in
+the task run's state in plaintext, as it already stores the model response that requested the call, for the [retention
+period](#execution-limits). A secret that isn't in the model response, because a hook added it to the arguments or a
+validator built it, say from a reference the model passed, is stored there too. Give the tool secrets your application
+owns, such as API keys, from the worker's environment rather than as tool arguments or dependencies, which Render stores
+as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state, pass a value
+that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
+retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
+the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool
+gets the mask, and a warning says so: see [Secrets in tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments).
+
 ## Execution limits
 
 - **JSON inputs and results:** Dependencies, messages, model settings, metadata, tool arguments, events, and
@@ -466,9 +486,10 @@ class Room(BaseModel):
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
-- **Batched requests:** Under [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution), the waits between checks of a batch are plain
-  sleeps, so the task has to stay up for as long as the batch takes, and a retried entry task submits a waiting
-  request again in a new batch.
+- **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
+  response or a [`BatchModelRequests`](https://pydantic.dev/docs/ai/core-concepts/batch/#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
+  long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
+  batch.
 
 Retry behavior is described in [Configure retries and timeouts](#6-configure-retries-and-timeouts).
 
@@ -484,8 +505,9 @@ schedule, use a Render cron job.
 The capability emits no additional OpenTelemetry spans. Pydantic AI traces model and tool operations, while
 Render records task runs, retries, logs, and metrics. Configure Pydantic AI instrumentation when each worker
 loads the app to use `ctx.tracer` inside chained task runs. It is a no-op when tracing is disabled. The caller's
-`trace_include_content` setting is preserved, but parent span context is not propagated across Render task
-calls, so spans from chained task runs can appear in separate traces.
+`trace_include_content` setting crosses into the task, and spans there record content only if the worker's
+instrumentation allows it too. Parent span context is not propagated across Render task calls, so spans from
+chained task runs can appear in separate traces.
 
 ## API reference
 

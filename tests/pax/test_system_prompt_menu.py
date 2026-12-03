@@ -17,7 +17,21 @@ from termflow.tui.pager import Pager
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Capability
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    CapabilityLoadDeltaPart,
+    CompactionPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -44,7 +58,7 @@ CLOSE = MenuResult(item=save_and_close_item())
 
 
 def recording(seen: list[str | None]) -> FunctionModel:
-    """A model that records the instructions of every request it gets; CLAI streams them all."""
+    """A model that records the instructions of every request it gets; Pax streams them all."""
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         seen.append(info.instructions)
@@ -202,6 +216,53 @@ def test_the_full_prompt_is_what_the_latest_answered_request_sent(tmp_path: Path
     assert SystemPromptSource(context, history=lambda: removed).full_prompt() == (
         'The latest request had no system prompt.'
     )
+
+
+def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path) -> None:
+    """Which appended changes the latest request was sent, on a hand-built history.
+
+    No single Pax run holds a prefix change, a loaded capability's statement, a lowered change and a compaction;
+    `test_repo_context_reload.py` covers an edited AGENTS.md end to end.
+    """
+    context, _ = make_context(tmp_path)
+    full = SystemPromptSource(context, history=lambda: history).full_prompt
+    repo = InstructionId(CapabilityInstructionSource('repo_context'))
+    docs = InstructionId(CapabilityInstructionSource('docs'))
+    rule_two = InstructionDeltaPart(id=repo, content='Rule two.')
+    loaded = InstructionDeltaPart(id=docs, content='Docs guidance.')
+
+    def baseline(rule: str) -> InstructionBaselinePart:
+        return InstructionBaselinePart(instructions=[InstructionPart(rule, id=repo, on_change='append')])
+
+    done = ModelResponse(parts=[TextPart('done')])
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first'), baseline('Rule one.')], instructions='Built-in.\n\nRule one.'),
+        done,
+        ModelRequest(
+            parts=[
+                UserPromptPart('second'),
+                CapabilityLoadDeltaPart(loaded=['docs']),
+                loaded,
+                rule_two,
+                # Below operator authority, a change reaches the model as data, not instructions.
+                InstructionDeltaPart(
+                    id=InstructionId(CapabilityInstructionSource('mcp')), content='Data.', authority='none'
+                ),
+            ],
+            instructions='Built-in.\n\nRule one.',
+        ),
+        done,
+    ]
+    assert full() == '\n\n'.join(['Built-in.\n\nRule one.', loaded.render(), rule_two.render()])
+    # A new baseline's instructions hold the earlier changes to its blocks; a loaded capability's statement stays.
+    history += [
+        ModelRequest(parts=[UserPromptPart('third'), baseline('Rule two.')], instructions='Built-in.\n\nRule two.'),
+        ModelResponse(parts=[CompactionPart(content='Summary.'), TextPart('done')]),
+    ]
+    assert full() == '\n\n'.join(['Built-in.\n\nRule two.', loaded.render()])
+    # A compaction ends both.
+    history += [ModelRequest(parts=[UserPromptPart('fourth')], instructions='Built-in.\n\nRule two.'), done]
+    assert full() == 'Built-in.\n\nRule two.'
 
 
 async def test_actions_edit_append_and_view_through_dialogs(tmp_path: Path) -> None:

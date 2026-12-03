@@ -174,7 +174,7 @@ A shared kernel runs one cell at a time, so runs that use it wait for each other
 `IPythonCodeMode` takes Code Mode's `tools`, `max_retries`, and `max_tool_calls`, uses the same return shapes and `restart` argument, and records nested calls the same way. Code Mode features that rely on Monty are not available:
 
 - **Eager and speculative execution**: not supported. Both run code while the model is still streaming it, which needs a sandbox that can be stopped at any point.
-- **Durable execution**: not supported. A kernel's state can't be replayed, so a run under Temporal, DBOS, or Prefect durability fails with `UserError` before any code runs.
+- **Durable execution**: not supported. A kernel's state can't be replayed, so a run under Temporal, DBOS, or Prefect durability fails with `UserError` before any code runs. A deprecated wrapper agent such as `TemporalAgent` raises `UserError` when it wraps an agent that uses `IPythonCodeMode`, or when `IPythonCodeMode` is passed in a run's `capabilities` inside its workflow or flow. It doesn't check a capability function or `DynamicCapability` that returns `IPythonCodeMode` only once the run starts ([#15737](https://github.com/pydantic/pydantic-ai/issues/15737)).
 - **`dynamic_catalog`**: not supported. Tool signatures stay in `run_code`'s description, which changes when the toolset does.
 - **`mount`, `os_access`, `resource_limits`**: not needed. The kernel has the host's filesystem, environment, and clock, and `timeout` is its one execution limit.
 

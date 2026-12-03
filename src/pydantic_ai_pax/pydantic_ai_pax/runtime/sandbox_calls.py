@@ -47,13 +47,13 @@ class SandboxCallFinishedEvent(CapabilityEvent, namespace=SHOW_SANDBOX_CALLS_EVE
 
 @dataclass
 class SandboxCallOrder:
-    """Put each `run_code` header above the calls it made.
+    """Show a `run_code` header only when it comes before the calls it made.
 
     Eager execution runs sandbox calls while `run_code` is still streaming, but core emits the
-    `run_code` call event only once streaming ends. Whichever comes first announces the header:
-    the first sandbox call under a `run_code`, or core's event when the snippet ran after the
-    stream. The other is not repeated. Announced ids are kept for the renderer's lifetime because
-    calls whose statements close at the end of the stream still arrive after the late event.
+    `run_code` call event only once streaming ends. When a sandbox call comes first, its calls are
+    the snippet's lines and core's late event is dropped; when the snippet ran after the stream,
+    core's event shows its code above them. Ids are kept for the renderer's lifetime because calls
+    whose statements close at the end of the stream still arrive after the late event.
     """
 
     _announced: set[str] = field(default_factory=set[str], init=False, repr=False)
@@ -63,12 +63,8 @@ class SandboxCallOrder:
         if isinstance(event, DelegationCallStartedEvent):
             return []
         if isinstance(event, SandboxCallStartedEvent):
-            parent = event.call.tool_call_id.rpartition('__')[0]
-            header: list[FunctionToolCallEvent | FunctionToolResultEvent] = []
-            if parent not in self._announced:
-                self._announced.add(parent)
-                header.append(FunctionToolCallEvent(ToolCallPart(tool_name='run_code', tool_call_id=parent)))
-            return [*header, FunctionToolCallEvent(event.call)]
+            self._announced.add(event.call.tool_call_id.rpartition('__')[0])
+            return [FunctionToolCallEvent(event.call)]
         if isinstance(event, SandboxCallFinishedEvent):
             return [FunctionToolResultEvent(event.result)]
         if isinstance(event, FunctionToolCallEvent) and event.part.tool_name == 'run_code':

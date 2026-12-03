@@ -5,8 +5,9 @@ blocks until the step body returns. An agent run is async. The bridge connects t
 threads and a queue:
 
 - the handler thread runs `run_durable`, which drains a queue of step requests and calls
-  `context.step(...)` for each one (or creates a callback and waits for it), so every durable
-  operation is created on the handler's thread in one continuous sequence;
+  `context.step(...)` for each one (or creates a callback and waits for it, or waits with
+  `context.wait(...)`), so every durable operation is created on the handler's thread in one
+  continuous sequence;
 - a background thread runs a persistent event loop that hosts the agent run and the actual
   model and tool calls.
 
@@ -34,11 +35,14 @@ import functools
 import inspect
 import threading
 import time
+import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
 from queue import Queue
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast, overload, runtime_checkable
+from weakref import WeakKeyDictionary
 
 import anyio
 
@@ -46,7 +50,7 @@ from pydantic_ai.durable_exec import record_durable_unit, replay_scope
 from pydantic_ai.exceptions import UserError
 
 if TYPE_CHECKING:
-    from aws_durable_execution_sdk_python.config import CallbackConfig, ParallelConfig, StepConfig
+    from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, ParallelConfig, StepConfig
 
 T = TypeVar('T')
 
@@ -120,6 +124,9 @@ class DurableStepContext(Protocol):
         config: CallbackConfig | None = None,
     ) -> DurableCallback: ...
 
+    # Structural declaration, never executed.
+    def wait(self, duration: Duration, name: str | None = None) -> None: ...  # pragma: no cover
+
 
 class _DurableParallelContext(DurableStepContext, Protocol):
     """A `DurableContext` that also runs `parallel` operations, which the real one always does."""
@@ -132,7 +139,24 @@ class _DurableParallelContext(DurableStepContext, Protocol):
     ) -> Any: ...
 
 
+class _ExecutionState(Protocol):
+    durable_execution_arn: str
+
+
+@runtime_checkable
+class _ExecutionContext(Protocol):
+    """The part of `DurableContext` that names the execution, which a `DurableStepContext` need not have."""
+
+    state: _ExecutionState
+
+
 ContextT = TypeVar('ContextT', bound=DurableStepContext)
+
+_default_run_counts: WeakKeyDictionary[DurableStepContext, Counter[str]] = WeakKeyDictionary()
+"""Agent runs that drew a default `run_id`, per agent name, in each invocation's `DurableContext`.
+
+Kept per context rather than per bridge, so the `run_durable` calls of one invocation count together.
+"""
 
 
 class _AgentLoop:
@@ -283,6 +307,14 @@ class _CallbackRequest:
 
 
 @dataclass
+class _WaitRequest:
+    name: str
+    duration: Duration
+    reply: Callable[[bool, Any], None]
+    context: contextvars.Context
+
+
+@dataclass
 class _ParallelRequest:
     name: str
     branches: list[Callable[[Any], Any]]
@@ -291,7 +323,7 @@ class _ParallelRequest:
     context: contextvars.Context
 
 
-_Request = _StepRequest | _CallbackRequest | _ParallelRequest
+_Request = _StepRequest | _CallbackRequest | _WaitRequest | _ParallelRequest
 
 
 @dataclass
@@ -303,7 +335,8 @@ class _Finished(Generic[T]):
 def _record(item: _Request, *, executed: bool) -> None:
     """Report a completed step in the requesting task's context, so it counts for the spans it ran under.
 
-    A callback wait runs no work of its own, and a `parallel` operation's branches report their own steps.
+    A callback wait or a timed wait runs no work of its own, and a `parallel` operation's branches report their own
+    steps.
     """
     if isinstance(item, _StepRequest):
         item.context.run(record_durable_unit, executed=executed)
@@ -312,13 +345,26 @@ def _record(item: _Request, *, executed: bool) -> None:
 class StepBridge:
     """Runs durable steps on the handler thread on behalf of the agent loop."""
 
-    def __init__(self, context: DurableStepContext) -> None:
+    def __init__(self, context: DurableStepContext, *, execution_id: str | None = None) -> None:
         self._context = context
         self._queue: Queue[_Request | _Finished[Any]] = Queue()
         # Serialises step requests so their queue order -- and so the order Lambda assigns
         # checkpoint identity in -- is first-come, rather than depending on how the event loop
         # interleaves concurrent callers (two MCP servers being listed in parallel, say).
         self._order = anyio.Lock(fast_acquire=True)
+        self._execution_id = execution_id
+
+    def next_run_id(self, agent_name: str) -> str | None:
+        """A `run_id` for the next run of `agent_name` in this invocation, numbered in the order runs start.
+
+        `None` without an execution ID, as in a parallel branch, whose runs can start in any order.
+        """
+        if self._execution_id is None:
+            return None
+        counts = _default_run_counts.setdefault(self._context, Counter())
+        index = counts[agent_name]
+        counts[agent_name] += 1
+        return f'{self._execution_id}:{agent_name}:{index}'
 
     async def run_step(
         self,
@@ -381,6 +427,17 @@ class StepBridge:
                 reply=reply,
                 context=contextvars.copy_context(),
             )
+        )
+
+    async def wait(self, name: str, duration: Duration) -> None:
+        """Wait `duration` with a durable Lambda wait. Runs on the agent loop.
+
+        A wait that isn't over raises `SuspendExecution`, which ends the invocation like a step retry
+        does, and no compute is billed until Lambda invokes the function again once it's over. The
+        replayed wait then returns straight away.
+        """
+        await self._submit(
+            lambda reply: _WaitRequest(name=name, duration=duration, reply=reply, context=contextvars.copy_context())
         )
 
     async def _submit(self, request: Callable[[Callable[[bool, Any], None]], _Request]) -> Any:
@@ -459,6 +516,8 @@ class StepBridge:
     def _run(self, item: _Request, body: Callable[[Any], Any]) -> Any:
         if isinstance(item, _CallbackRequest):
             return item.context.run(self._wait_for_callback, item)
+        if isinstance(item, _WaitRequest):
+            return item.context.run(self._context.wait, item.duration, name=item.name)
         if isinstance(item, _ParallelRequest):
             # The real `DurableContext` has `parallel`. `DurableStepContext` declares only what every
             # stand-in implements.
@@ -755,7 +814,13 @@ def _run_durable_on_agent_loop(
     context: DurableStepContext,
     cancel_timeout: float,
 ) -> T:
-    bridge = StepBridge(context)
+    # Hashed so the run ID, which ends up in messages and UI message IDs, doesn't carry the account and function.
+    execution_id = (
+        str(uuid.uuid5(uuid.NAMESPACE_URL, context.state.durable_execution_arn))
+        if isinstance(context, _ExecutionContext)
+        else None
+    )
+    bridge = StepBridge(context, execution_id=execution_id)
     token = _active_bridge.set(bridge)
     loop = _agent_loop.get()
     run_context = contextvars.copy_context()

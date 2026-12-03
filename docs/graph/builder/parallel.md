@@ -247,6 +247,8 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
+The map creates the join's state under the run of the join's parent fork, so the map must be that fork or run inside a run of it, as every item that reaches the join must. A run that reaches the map outside any run of the join's parent fork raises a `RuntimeError`, for example when the join sets `preferred_parent_fork='closest'` and its closest parent fork is a map nested below this one. There, set the join's `parent_fork_id` to this map.
+
 ## Nested Parallel Operations
 
 You can nest broadcasts and maps for complex parallel patterns:

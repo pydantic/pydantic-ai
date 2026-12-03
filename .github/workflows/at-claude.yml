@@ -150,10 +150,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          enable-cache: true
-          cache-suffix: claude-code
+          enable-cache: false
 
       - run: uv tool install pre-commit
 
@@ -162,13 +161,15 @@ jobs:
       - name: Install bubblewrap and socat
         uses: ./.github/actions/install-subprocess-isolation-deps
 
-      - uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
+      - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           include_comments_by_actor: ${{ needs.get-pr-info.outputs.included_comment_authors }}
           additional_permissions: |
             actions: read
+          # Without `--permission-mode`, the action starts `@claude` sessions in auto mode.
           claude_args: |
+            --permission-mode acceptEdits
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh pr list:*),Bash(gh pr create:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh run view:*),Bash(gh run list:*),Bash(git log:*),Bash(git diff:*),Bash(git grep:*),Bash(git show:*),Bash(git status:*),Bash(git add:*),Bash(git checkout:*),Bash(git commit:*),Bash(git push:*),Bash(rg:*),Bash(ls:*),Bash(tree:*),Bash(grep:*),Bash(uv run:*),Bash(make:*)"
 
   at-claude-fork:
@@ -225,7 +226,8 @@ jobs:
         # is capped at 300 entries (and `--paginate` only pages commits, not
         # files), so a >300-file PR could hide an agent-config edit. The diff
         # emits a `diff --git a/<old> b/<new>` header for every changed file,
-        # including renames, so matching those lines cannot miss a path.
+        # including renames. The matcher is the douwebot agent-config guard's in
+        # `bots.yml`; change both together.
         run: |
           case "$AUTHOR_PERMISSION" in
             write | admin)
@@ -235,8 +237,8 @@ jobs:
           esac
 
           CHANGED=$(gh api "repos/${{ github.repository }}/compare/${BASE_SHA}...${HEAD_SHA}" -H 'Accept: application/vnd.github.v3.diff' | grep '^diff --git ')
-          if echo "$CHANGED" | grep -qiE '/(AGENTS\.md|CLAUDE\.md)( |$)|/\.claude/'; then
-            echo "::error::PR modifies agent config files (AGENTS.md, CLAUDE.md, or .claude/). Skipping for security."
+          if echo "$CHANGED" | grep -qiE '/(AGENTS\.md|CLAUDE\.md|CLAUDE\.local\.md|\.mcp\.json)( |"|$)|/(\.claude|\.agents|agent_docs)/'; then
+            echo "::error::PR modifies agent config files (AGENTS.md, CLAUDE.md, CLAUDE.local.md, .mcp.json, .claude/, .agents/, agent_docs/). Skipping for security."
             exit 1
           fi
         env:
@@ -281,11 +283,13 @@ jobs:
       # CLAUDE.md), whose allow list covers building and running the project,
       # and `--disallowedTools` keeps those commands off. Searching uses the
       # built-in Grep tool.
-      - uses: anthropics/claude-code-action@4fa93a88de49bbef68b10eb15aabedf28ca0e1ed # v1.0.271
+      - uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Without `--permission-mode`, the action starts `@claude` sessions in auto mode.
           claude_args: |
+            --permission-mode acceptEdits
             --setting-sources user
             --disallowedTools "Bash(make:*),Bash(uv:*),Bash(rg:*)"
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment ${{ github.event.pull_request.number || github.event.issue.number }}:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh run view:*),Bash(gh run list:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git status:*),Bash(ls:*),Bash(tree:*),Bash(grep:*)"

@@ -36,7 +36,6 @@ from pydantic_ai_pax.mcp import OAuthSignIn, SignIn as MCPSignIn, TokenStore, ht
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginError, PluginLoader
 from pydantic_ai_pax.plugins.menus import Option
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import worker_stopping
@@ -113,7 +112,7 @@ class Shell:
         assert entry.loaded is not None
         plugin = entry.loaded.plugin
         assert isinstance(plugin, day_ai.DayAIPlugin)
-        assert self.loader.capabilities() == [WorkspacelessCapability(plugin.for_run)]
+        assert self.loader.capabilities() == [plugin.for_run]
         capability = await plugin.for_run(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()))
         assert capability is None or capability.defer_loading
         return capability
@@ -293,7 +292,7 @@ async def test_browser_sign_in_is_an_auth_the_transport_client_accepts() -> None
 
 
 async def test_an_unfinished_sign_in_never_holds_up_loading(tmp_path: Path) -> None:
-    """Loading waits for every plugin, so a browser left open at load would leave CLAI unable to run anything."""
+    """Loading waits for every plugin, so a browser left open at load would leave Pax unable to run anything."""
     SignIn.unfinished = True
     for terminal in (True, False):
         folder = tmp_path / f'terminal-{terminal}'

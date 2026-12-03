@@ -33,6 +33,7 @@ from ._protocol import (
     OperationRequest,
     OperationResult,
     RenderProtocolError,
+    UnsupportedInChildTaskError,
     apply_effects,
     control_flow_error,
     make_request,
@@ -87,7 +88,11 @@ def _completed_tool_result(operation_id: object, payload: object) -> bool:
     """Whether a wrapped tool result represents a completed call rather than control flow."""
     if not isinstance(operation_id, ToolsetCallToolId | ToolsetValidateToolArgumentsId):
         return True
-    return is_object_dict(payload) and payload.get('kind') in {'tool_return', 'tool_content_result'}
+    return is_object_dict(payload) and payload.get('kind') in {
+        'tool_return',
+        'tool_content_result',
+        'tool_return_with_raw_content',
+    }
 
 
 class RenderBoundOperation(
@@ -221,7 +226,7 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
             try:
                 with self._runtime.activate(context):
                     value = await operation.handler(params)
-            except RenderProtocolError as exc:
+            except (RenderProtocolError, UnsupportedInChildTaskError) as exc:
                 return permanent_error('invalid-result', exc)
             except Exception as exc:
                 try:

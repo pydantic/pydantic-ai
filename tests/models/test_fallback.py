@@ -9,6 +9,7 @@ from datetime import UTC, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 
+import anyio
 import httpx2
 import pytest
 from dirty_equals import IsJson, IsOneOf
@@ -21,6 +22,7 @@ from pydantic_ai import (
     FallbackExceptionGroup,
     FinalResultEvent,
     ModelAPIError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -80,6 +82,7 @@ from tests.function_model_prefix import FALLBACK_REWINDS
 
 from .._inline_snapshot import snapshot
 from ..conftest import IsDatetime, IsFloat, IsInstance, IsInt, IsNow, IsStr, strip_logfire_metrics, try_import
+from ..model_lifecycle_utils import CheckpointingLifecycleModel
 
 with try_import() as openai_imports_successful:
     from anthropic.types.beta import BetaTextBlock, BetaUsage
@@ -1201,6 +1204,7 @@ async def test_streaming_error_before_first_event_falls_back() -> None:
                 error="ModelHTTPError: status_code: 503, model_name: test-function-model, body: {'error': 'overloaded'}",
                 timestamp=IsDatetime(),
                 duration=IsInstance(timedelta),
+                usage=RequestUsage(input_tokens=50),
             )
         ]
     )
@@ -3199,6 +3203,64 @@ async def test_fallback_model_instrumented_lifecycle():
 
 
 @requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_fallback_model_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    fallback = FallbackModel(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await fallback.__aexit__(None, None, None)
+
+    async with fallback:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
+async def test_fallback_model_exit_in_cancelled_scope_closes_providers():
+    """A `FallbackModel` whose exit runs inside a cancelled scope still closes its providers, and can be entered again.
+
+    No request is made, so this isn't a VCR test.
+    """
+    providers = [OpenAIProvider(api_key='test-key-1'), OpenAIProvider(api_key='test-key-2')]
+    fallback = FallbackModel(*[OpenAIChatModel('gpt-4o', provider=provider) for provider in providers])
+
+    with anyio.CancelScope() as scope:
+        async with fallback:
+            assert [provider.client.is_closed() for provider in providers] == [False, False]
+            scope.cancel()
+    assert [provider.client.is_closed() for provider in providers] == [True, True]
+
+    async with fallback:
+        assert [provider.client.is_closed() for provider in providers] == [False, False]
+    assert [provider.client.is_closed() for provider in providers] == [True, True]
+
+
+async def test_fallback_model_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a sub-model that doesn't shield it, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    fallback = FallbackModel(CheckpointingLifecycleModel(events, include_exit_exception=False))
+
+    with anyio.CancelScope() as scope:
+        async with fallback:
+            scope.cancel()
+    assert events == ['enter']
+
+    async with fallback:
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit']
+
+
+@requires_openai
 async def test_fallback_model_concurrent_entry():
     """Concurrent entry to FallbackModel doesn't race on _entered_count / _exit_stack.
 
@@ -4623,6 +4685,34 @@ def test_context_window_is_smallest_known_candidate_window() -> None:
     assert WrapperModel(FallbackModel(windowed(200_000), windowed(128_000))).context_window == 128_000
 
 
+async def test_capability_reading_profile_under_fallback_model_points_to_model_fallback() -> None:
+    """A capability reading `ctx.model.profile` under a `FallbackModel` gets a `UserError` naming `ModelFallback`.
+
+    It is still a `NotImplementedError`, so callers that fall back for a model without a profile keep doing so.
+    """
+
+    @dataclass
+    class ProfileInstructions(AbstractCapability[None]):
+        def get_instructions(self) -> Callable[[RunContext[None]], str]:
+            def instructions(ctx: RunContext[None]) -> str:
+                assert isinstance(ctx.model, FallbackModel)
+                return f'Thinking: {ctx.model.profile.get("supports_thinking")}'
+
+            return instructions
+
+    agent = Agent(
+        FallbackModel(FunctionModel(success_response), FunctionModel(success_response)),
+        deps_type=type(None),
+        capabilities=[ProfileInstructions()],
+    )
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hello')
+    assert isinstance(exc_info.value, NotImplementedError)
+    assert str(exc_info.value) == snapshot(
+        '`FallbackModel` has no single model profile, as its candidate models may each have a different one: inspect the profile of each model in `fallback_model.models` instead. In an agent, use `Agent(model, capabilities=[ModelFallback(*fallback_models)])`, which resolves instructions and model settings with `ctx.model` set to the model serving each attempt.'
+    )
+
+
 # --- Failed attempt spans ---
 
 
@@ -5165,3 +5255,13 @@ async def test_fallback_pin_joins_framework_metadata_the_response_already_has() 
     model = FallbackModel(FunctionModel(primary, model_name='primary'), FunctionModel(primary, model_name='backup'))
     response = await model.request([ModelRequest.user_text_prompt('x')], None, ModelRequestParameters())
     assert response.metadata == {'__pydantic_ai__': {'other': 'kept', 'fallback_model_id': 'function:primary'}}
+
+
+async def test_empty_response_falls_back_by_default():
+    """`FallbackModel` falls back on a `ModelEmptyResponseError`, like an adapter raises for a completion without choices."""
+
+    def empty(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelEmptyResponseError('primary', 'Empty response: no choices')
+
+    result = await Agent(FallbackModel(FunctionModel(empty), FunctionModel(success_response))).run('hello')
+    assert result.output == 'success'

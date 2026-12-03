@@ -29,7 +29,9 @@ try:
         ClientError,
         ConnectionError as BotocoreConnectionError,
         ConnectTimeoutError,
+        CredentialRetrievalError,
         HTTPClientError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
 except ImportError as _import_error:
@@ -199,13 +201,15 @@ class BedrockEmbeddingSettings(EmbeddingSettings, total=False):
     # ==================== Concurrency Settings ====================
 
     bedrock_max_concurrency: int
-    """Maximum number of concurrent requests for models that don't support batch embedding.
+    """Maximum number of concurrent requests when one call is split into several requests.
 
     **Applies to:** `amazon.titan-embed-text-v1`, `amazon.titan-embed-text-v2:0`,
-    `amazon.nova-2-multimodal-embeddings-v1:0`
+    `amazon.nova-2-multimodal-embeddings-v1:0`, and Cohere models when given more than 96 texts
 
     When embedding multiple texts with models that only support single-text requests,
-    this controls how many requests run in parallel. Defaults to 5 and must be at least 1.
+    this controls how many requests run in parallel. Cohere models accept up to 96 texts per request,
+    so a longer input is sent as requests of 96 texts, run under this setting.
+    Defaults to 5 and must be at least 1.
     """
 
 
@@ -239,6 +243,9 @@ class _BedrockEmbeddingHandler(ABC):
     """Abstract handler for processing different Bedrock embedding model formats."""
 
     model_name: str
+
+    max_batch_size: int | None = None
+    """The most texts one batch request may carry, or `None` when Bedrock sets no limit."""
 
     def __init__(self, model_name: str):
         """Initialize the handler with the model name.
@@ -325,6 +332,9 @@ class _TitanEmbeddingHandler(_BedrockEmbeddingHandler):
 
 class _CohereEmbeddingHandler(_BedrockEmbeddingHandler):
     """Handler for Cohere embedding models on Bedrock."""
+
+    # Bedrock rejects a Cohere request with more texts with a `ValidationException` that doesn't name the limit.
+    max_batch_size = 96
 
     def __init__(self, model_name: str):
         super().__init__(model_name)
@@ -585,12 +595,14 @@ class BedrockEmbeddingModel(EmbeddingModel):
         inputs_list, settings_dict = self.prepare_embed(inputs, settings)
         settings_typed = cast(BedrockEmbeddingSettings, settings_dict)
 
-        if self._handler.supports_batch:
-            # Models like Cohere support batch requests
-            return await self._embed_batch(inputs_list, input_type, settings_typed)
-        else:
+        if not self._handler.supports_batch:
             # Models like Titan require individual requests
-            return await self._embed_concurrent(inputs_list, input_type, settings_typed)
+            return await self._embed_concurrent(inputs_list, input_type, settings_typed, batch_size=1)
+        max_batch_size = self._handler.max_batch_size
+        if max_batch_size is not None and len(inputs_list) > max_batch_size:
+            return await self._embed_concurrent(inputs_list, input_type, settings_typed, batch_size=max_batch_size)
+        # Models like Cohere support batch requests
+        return await self._embed_batch(inputs_list, input_type, settings_typed)
 
     async def _embed_batch(
         self,
@@ -618,22 +630,26 @@ class BedrockEmbeddingModel(EmbeddingModel):
         inputs: list[str],
         input_type: EmbedInputType,
         settings: BedrockEmbeddingSettings,
+        *,
+        batch_size: int,
     ) -> EmbeddingResult:
-        """Embed inputs concurrently with controlled parallelism and combine results."""
+        """Embed inputs in requests of up to `batch_size` texts, run concurrently with controlled parallelism."""
         max_concurrency = settings.get('bedrock_max_concurrency', 5)
         if max_concurrency < 1:
             raise UserError(f'bedrock_max_concurrency must be >= 1, got {max_concurrency}.')
         semaphore = anyio.Semaphore(max_concurrency)
 
-        async def embed_single(text: str) -> tuple[Sequence[float], int]:
+        async def embed_slice(texts: list[str]) -> tuple[list[Sequence[float]], int]:
             async with semaphore:
-                body = self._handler.prepare_request([text], input_type, settings)
+                body = self._handler.prepare_request(texts, input_type, settings)
                 response, input_tokens = await self._invoke_model(body, settings)
                 embeddings, _ = self._handler.parse_response(response)
-                return embeddings[0], input_tokens
+                return embeddings, input_tokens
 
         try:
-            results = await gather(*(embed_single(text) for text in inputs))
+            results = await gather(
+                *(embed_slice(inputs[start : start + batch_size]) for start in range(0, len(inputs), batch_size))
+            )
         except BaseExceptionGroup as eg:
             # Requests already sent to a thread can't be cancelled, so a throttle or validation error that fails every
             # request surfaces several times. Raise the first model error, so callers see the same `ModelHTTPError` or
@@ -643,7 +659,7 @@ class BedrockEmbeddingModel(EmbeddingModel):
                 raise first
             raise
 
-        all_embeddings = [embedding for embedding, _ in results]
+        all_embeddings = [embedding for embeddings, _ in results for embedding in embeddings]
         total_input_tokens = sum(tokens for _, tokens in results)
 
         return EmbeddingResult(
@@ -695,6 +711,8 @@ class BedrockEmbeddingModel(EmbeddingModel):
             # botocore raises transport failures (timeouts, connection errors) as `BotoCoreError`, not `ClientError`.
             timeout = isinstance(e, (ReadTimeoutError, ConnectTimeoutError))
             raise _model_errors.connection_error(self.model_name, str(e), e, timeout=timeout) from e
+        except (CredentialRetrievalError, MetadataRetrievalError) as e:
+            raise _model_errors.bedrock_credential_error(self.model_name, e) from e
 
         # Extract input token count from HTTP headers
         input_tokens = int(

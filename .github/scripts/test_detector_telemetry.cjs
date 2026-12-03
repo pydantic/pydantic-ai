@@ -19,7 +19,7 @@ const stepFinish = (input, output, cacheRead, cost) => JSON.stringify({
 });
 
 // The step outputs the detector writes for the plan of its last OpenCode run.
-const servedPlan = { DETECTOR_PROVIDER: 'zai-coding-plan', DETECTOR_PLAN: 'the backup Coding Plan' };
+const servedPlan = { DETECTOR_PROVIDER: 'zai-coding-plan', DETECTOR_PLAN: 'the Coding Plan' };
 
 async function report(files, outcome = 'success', cancelled = false, plan = servedPlan) {
   const spans = [];
@@ -59,7 +59,7 @@ test('OpenCode step usage is summed without model-authored text', async () => {
     'gh-aw.detector.reason': 'result_recorded',
     'gh-aw.detector.verdict': 'clean',
     'gh-aw.detector.provider': 'zai-coding-plan',
-    'gh-aw.detector.plan': 'the backup Coding Plan',
+    'gh-aw.detector.plan': 'the Coding Plan',
     'gh-aw.detector.attempts': 1,
     'gh-aw.detector.requests': 2,
     'gh-aw.detector.usage_available': true,

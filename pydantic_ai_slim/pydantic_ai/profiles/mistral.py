@@ -4,8 +4,8 @@ from typing import Literal, TypeAlias
 
 from . import InlineDefsJsonSchemaTransformer, ModelProfile, merge_profile
 
-MistralReasoningEffort: TypeAlias = Literal['none', 'low', 'medium', 'high']
-"""Native Mistral `reasoning_effort` values."""
+MistralReasoningEffort: TypeAlias = Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+"""Native Mistral `reasoning_effort` values, from least to most reasoning."""
 
 
 class MistralModelProfile(ModelProfile, total=False):
@@ -31,7 +31,14 @@ def mistral_model_profile(model_name: str) -> ModelProfile:
     # unchanged, so this is set for every Mistral model rather than tracking which deployments validate.
     # See https://github.com/pydantic/pydantic-ai/issues/9096.
     profile = ModelProfile(tool_call_id_length=9)
-    if model_name == 'zai-glm-5-3' or model_name.startswith('zai-glm-5-3-'):
+    # `zai-glm-5`, `zai-glm-latest` and `glm-5-latest` are aliases of `zai-glm-5-3` on Mistral's API, so they
+    # serve the same model.
+    if model_name.startswith('zai-glm-5-3-') or model_name in {
+        'zai-glm-5-3',
+        'zai-glm-5',
+        'zai-glm-latest',
+        'glm-5-latest',
+    }:
         # GLM-5.3 stringifies nested tool arguments when the field schema is a `$ref` into `$defs`.
         # See https://github.com/pydantic/pydantic-ai/issues/10243 and `zai_model_profile`.
         profile = merge_profile(profile, ModelProfile(json_schema_transformer=InlineDefsJsonSchemaTransformer))

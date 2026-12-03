@@ -205,6 +205,9 @@ class ConversationStore(ABC):
 
     Pass `scope=` to the methods that read or change a stored conversation to keep it to its owner: a
     conversation saved with another scope is treated as one the store doesn't have.
+    [`fork`][pydantic_ai.conversation_store.ConversationStore.fork] is the exception: its `scope=` is
+    the scope of the new conversation, so pass the owner's scope as `source_scope=` too, as in
+    `await store.fork(conversation_id, scope=user_id, source_scope=user_id)`.
 
     A backend implements the five storage primitives below, plus the optional
     [`write_details`][pydantic_ai.conversation_store.ConversationStore.write_details] to support
@@ -390,6 +393,8 @@ class ConversationStore(ABC):
             record is not None
             and window is not None
             and shared < len(history)
+            # A run's conversation holds at least as many messages as its index says, so fewer are a cut, not cleaning.
+            and len(messages) >= window
             and await self._sent_as_cleaned(record, history, messages[:window])
         ):
             return record.head_id, messages[window:], branches

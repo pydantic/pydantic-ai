@@ -2,15 +2,17 @@
 
 import os
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Collection, Sequence
 from contextlib import asynccontextmanager
 
 from anyio import CancelScope
+from pydantic_core import to_json
 from rich.console import Console
 
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, STOCK_PLUGINS, create_stock_agent as create_agent
+from pydantic_ai_pax.cli.cli import OutputFormat
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
@@ -20,6 +22,7 @@ from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.session_runtime import create_shell
+from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
 
 
 @asynccontextmanager
@@ -35,6 +38,18 @@ def _report_pending(project: ProjectSettings) -> None:
         print(project.pending_notice, file=sys.stderr)
 
 
+def _resume_warning(notice: str) -> str | None:
+    """The notice line that carries a warning (an interrupted restore or an automatic fork), else `None`.
+
+    `--fork-session` appends the fork notice on its own line, so check each line.
+    Match a line's ending, never its middle: the session title sits there, and any text can appear in it.
+    """
+    for line in notice.splitlines():
+        if line.endswith(('No tools were replayed.', 'may still change files.')):
+            return line
+    return None
+
+
 async def run_headless(
     *,
     text: str,
@@ -46,13 +61,21 @@ async def run_headless(
     agent: AbstractAgent[None, object] | None = None,
     session_id: str | None = None,
     fork_session: bool = False,
+    only_plugins: Collection[str] | None = None,
+    output_format: OutputFormat = 'text',
+    launch_plugins: Sequence[str] = (),
 ) -> int:
     """Print only the final answer; preserve sessions and report failures on stderr.
 
     `resume_from` imports the `resume` session from Claude Code or Codex first.
 
     A supplied `agent` runs without any plugins, like `chat(..., load_plugins=False)`.
-    `resume`, `session_id`, and `fork_session` work as for `chat`, except that `resume` needs an ID.
+    `resume`, `session_id`, `fork_session`, `only_plugins`, and `launch_plugins` work as for `chat`, except that
+    `resume` needs an ID.
+    Restore warnings (interruption, automatic fork) print on stderr; stdout stays answer-only.
+
+    `output_format='text'` prints a `str` output as is and any other output as JSON;
+    `'json'` prints `{"output": ...}` for any output.
     """
     if resume == '':
         # The browser needs a terminal, which a headless run has none of.
@@ -77,19 +100,29 @@ async def run_headless(
             project=project,
             headless=True,
             load_plugins=load_plugins,
+            only_plugins=only_plugins,
+            launch_plugins=launch_plugins,
         )
+        # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
+        if (notice := undecided_notice(shell.session.trust)) is not None:
+            print(notice, file=sys.stderr)
         async with agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
                     # Restore first, so plugins start with the conversation the user asked for.
                     if resume is not None or session_id is not None:
-                        await shell.sessions.start(
-                            resume=resume, resume_from=resume_from, session_id=session_id, fork=fork_session
+                        notice = await shell.sessions.start(
+                            resume=resume,
+                            resume_from=resume_from,
+                            session_id=session_id,
+                            fork=fork_session,
+                            defer_notify=True,
                         )
+                        if warning := _resume_warning(notice):
+                            print(warning, file=sys.stderr)
                     await _load_plugins(shell.loader)
-                    if resume is not None:
-                        # Now that observability has subscribed, under the restored conversation.
-                        shell.session.record_resumed()
+                    # Now that observability has subscribed and plugins have loaded.
+                    await shell.sessions.finish_start()
                     start = TurnStart(text=text)
                     ended = TurnEnd(text=text, outcome='cancelled')
                     try:
@@ -102,7 +135,7 @@ async def run_headless(
                             raise ended.error
                         raise RuntimeError(start.cancel_reason or 'Turn cancelled by a plugin')
                     assert ended.result is not None
-                    answer = str(ended.result.output)
+                    answer = _answer(ended.result.output, output_format)
                     reason = 'exit'
                 except Exception as exc:  # noqa: BLE001 -- CLI boundary, stdout must remain answer-only.
                     Console(stderr=True).print(error_message(exc), markup=False, highlight=False)
@@ -114,11 +147,18 @@ async def run_headless(
     return 0
 
 
+def _answer(output: object, output_format: OutputFormat) -> str:
+    """What stdout holds: scripts can parse a structured output, where `str()` would print its repr."""
+    if output_format == 'json':
+        return to_json({'output': output}, fallback=str).decode()
+    return output if isinstance(output, str) else to_json(output, fallback=str).decode()
+
+
 async def _load_plugins(loader: SessionPlugins[None]) -> None:
-    """Load every enabled plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
+    """Load every enabled or launched plugin but `ask_user`, skipping one that a plugin loaded before it includes."""
     # Skip before activation, even when a saved declaration overrides the built-in.
     for entry in loader.entries():
-        if entry.declaration.enabled and entry.name != 'ask_user':
+        if loader.wanted(entry) and entry.name != 'ask_user':
             # Read afresh: a plugin loaded earlier in this loop may include this one.
             current = next(other for other in loader.entries() if other.name == entry.name)
             if current.included_in is None:

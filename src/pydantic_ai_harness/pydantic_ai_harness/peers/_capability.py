@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Self, overload
+from typing import TYPE_CHECKING, ClassVar, Self, overload
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
@@ -50,6 +50,10 @@ class Peers(AbstractCapability[AgentDepsT]):
     transport delivers to; without one, the agent only sends. `Peers` reads that inbox before and after each
     model request. Whether a message starts an idle recipient's run is the host's policy, not this capability's.
     """
+
+    _durable_unsupported_reason: ClassVar[str | None] = (
+        'inbox reads and peer sends are not recorded, so a replay could deliver different messages'
+    )
 
     network: PeerConnection | InMemoryPeerNetwork
     """An in-process network to join, or this peer's connection to a host network."""
@@ -127,15 +131,13 @@ class Peers(AbstractCapability[AgentDepsT]):
     def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
         """Join an `InMemoryPeerNetwork` as this agent, and reject durable execution.
 
-        The engine records neither inbox reads nor sends, so a replay could diverge.
+        The engine records neither inbox reads nor sends, so a replay could diverge. The deprecated wrapper agents
+        add no durability capability, so they refuse `Peers` themselves, from `_durable_unsupported_reason`.
         """
         siblings: list[AbstractCapability[AgentDepsT]] = []
         agent.root_capability.apply(siblings.append)
         if any(isinstance(sibling, BaseDurabilityCapability) for sibling in siblings):
-            raise UserError(
-                'Peers does not support durable execution: inbox reads and peer sends are not recorded, '
-                'so a replay could deliver different messages.'
-            )
+            raise UserError(f'Peers does not support durable execution: {self._durable_unsupported_reason}.')
         network = self.network
         if not isinstance(network, InMemoryPeerNetwork):
             if self.handle is not None:

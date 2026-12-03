@@ -169,6 +169,25 @@ class TestErrorCodes:
                 await conn.set_config_option(config_id='theme', value='dark', session_id=session.session_id)
         assert exc.value.code == _invalid_params_code()
 
+    async def test_prompt_for_unknown_session_uses_resource_not_found(self) -> None:
+        async with wire_agent(_agent()) as (conn, _client):
+            await conn.initialize(protocol_version=1)
+            with pytest.raises(RequestError) as exc:
+                await conn.prompt(prompt=[acp.text_block('hi')], session_id='missing')
+        assert exc.value.code == -32002
+        assert str(exc.value) == 'Resource not found'
+        assert exc.value.data == {'sessionId': 'missing'}
+
+    async def test_set_config_option_for_unknown_session_uses_resource_not_found(self) -> None:
+        adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(Agent(TestModel()), models=['test'])
+        async with wire_agent(adapter) as (conn, _client):
+            await conn.initialize(protocol_version=1)
+            with pytest.raises(RequestError) as exc:
+                await conn.set_config_option(config_id='model', value='test', session_id='missing')
+        assert exc.value.code == -32002
+        assert str(exc.value) == 'Resource not found'
+        assert exc.value.data == {'sessionId': 'missing'}
+
 
 class TestSessionLoadReplay:
     """session-setup.md (MUST): `session/load` replays the *entire* conversation, user turns included."""

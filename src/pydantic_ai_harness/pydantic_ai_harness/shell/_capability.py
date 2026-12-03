@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import anyio
 
-from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, WrapRunHandler
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, warn_argument_ignored
+from pydantic_ai_harness._warn import (
+    SET_WORKING_DIR_ON_THE_WORKSPACE,
+    positional_args_deprecated,
+    warn_argument_ignored,
+)
 from pydantic_ai_harness._workspace import require_workspace
+from pydantic_ai_harness.announce_working_directory import AnnounceWorkingDirectory
 from pydantic_ai_harness.shell._jobs import CONTROL_TIMEOUT
 from pydantic_ai_harness.shell._toolset import RUN_SCOPED_TOOL_NAMES, ShellToolset
 
@@ -51,6 +56,19 @@ treat it as a starting point. Not a default: opt in explicitly.
 """
 
 
+@positional_args_deprecated(
+    'cwd',
+    'allowed_commands',
+    'denied_commands',
+    'denied_operators',
+    'default_timeout',
+    'max_output_chars',
+    'persist_cwd',
+    'allow_interactive',
+    'env',
+    'denied_env_patterns',
+    'tools',
+)
 @dataclass
 class Shell(AbstractCapability[AgentDepsT]):
     """Shell command execution for agents.
@@ -64,6 +82,7 @@ class Shell(AbstractCapability[AgentDepsT]):
     whatever `FileSystem`'s `root_dir` says. Isolate untrusted work with a sandbox workspace.
     """
 
+    _: KW_ONLY
     cwd: str | Path | None = None
     """Deprecated and ignored: commands start in the workspace's working directory.
 
@@ -173,6 +192,15 @@ class Shell(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         """Fail the run at its start when it has no workspace to run commands in."""
         require_workspace(ctx.workspace, 'Shell', ctx.messages)
+
+    async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        """Bring `AnnounceWorkingDirectory` along; copies from other capabilities merge into one line.
+
+        A deferred one doesn't: naming the directory starts a sandbox the model may never load this capability for.
+        """
+        if self.defer_loading:
+            return self
+        return CombinedCapability([self, AnnounceWorkingDirectory()])
 
     def get_toolset(self) -> ShellToolset[AgentDepsT]:
         """The shell toolset, built once; its `for_run` gives each run a fresh copy."""

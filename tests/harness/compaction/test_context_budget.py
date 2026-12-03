@@ -38,6 +38,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.compaction import (
@@ -109,6 +110,7 @@ def _ctx(model: Any = None, *, messages: list[ModelMessage] | None = None) -> An
         messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
         usage_limits: UsageLimits | None = None
         model: Model = dataclasses.field(default_factory=TestModel)
+        model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
@@ -1486,33 +1488,71 @@ class TestNewExports:
 
 
 class TestPositionalCompatibility:
-    """The new fields are keyword-only, so they cannot shift an existing positional argument.
+    """Only a strategy's subject is positional; the old positional calls still work, with a warning, until 1.0.
 
-    Every strategy here is a plain dataclass whose own fields are positional, so inserting a
-    field next to a related one would rebind every argument after it in existing call sites.
+    Every other field is keyword-only, so adding a field can't shift an existing positional argument.
     """
 
     def test_sliding_window(self):
-        assert SlidingWindowCompaction(None, 1_000, 40).keep_messages == 40
+        with pytest.warns(
+            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `SlidingWindowCompaction`'
+        ):
+            strategy = SlidingWindowCompaction(None, 1_000, 40)  # pyright: ignore[reportCallIssue]
+        assert strategy == SlidingWindowCompaction(max_tokens=1_000, keep_messages=40)
 
     def test_summarizing_compaction(self):
-        strategy = SummarizingCompaction('openai:gpt-4o', None, 1_000, 15, None, '{messages}', len)
+        with pytest.warns(
+            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `SummarizingCompaction`'
+        ):
+            strategy = SummarizingCompaction('openai:gpt-4o', None, 1_000, 15, None, '{messages}', len)  # pyright: ignore[reportCallIssue]
         assert strategy.keep_messages == 15
         assert strategy.tokenizer is len
 
     def test_clear_tool_results(self):
-        assert ClearToolResults(None, 1_000, 5).keep_pairs == 5
+        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `ClearToolResults`'):
+            strategy = ClearToolResults(None, 1_000, 5)  # pyright: ignore[reportCallIssue]
+        assert strategy == ClearToolResults(max_tokens=1_000, keep_pairs=5)
 
     def test_deduplicate_file_reads(self):
-        strategy = DeduplicateFileReads(lambda call: None, '[superseded]', None, 1_000)
+        def file_key(call: ToolCallPart) -> str | None:
+            raise NotImplementedError
+
+        with pytest.warns(
+            pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `DeduplicateFileReads`'
+        ):
+            strategy = DeduplicateFileReads(file_key, '[superseded]', None, 1_000)  # pyright: ignore[reportCallIssue]
         assert strategy.max_tokens == 1_000
 
     def test_tiered_compaction(self):
-        strategy = TieredCompaction([SlidingWindowCompaction(max_tokens=1)], 100, len)
+        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `TieredCompaction`'):
+            strategy = TieredCompaction([SlidingWindowCompaction(max_tokens=1)], 100, len)  # pyright: ignore[reportCallIssue]
         assert strategy.tokenizer is len
 
     def test_limit_warner(self):
-        assert WarnNearLimits(10, 1_000, 2_000).max_total_tokens == 2_000
+        with pytest.warns(pydantic_ai_harness.HarnessDeprecationWarning, match='positionally to `WarnNearLimits`'):
+            warner = WarnNearLimits(10, 1_000, 2_000)  # pyright: ignore[reportCallIssue]
+        assert warner == WarnNearLimits(max_iterations=10, max_context_tokens=1_000, max_total_tokens=2_000)
+
+    def test_only_the_subject_is_positional(self):
+        positional = {
+            cls.__name__: [f.name for f in dataclasses.fields(cls) if f.init and not f.kw_only]
+            for cls in (
+                SlidingWindowCompaction,
+                SummarizingCompaction,
+                ClearToolResults,
+                DeduplicateFileReads,
+                TieredCompaction,
+                WarnNearLimits,
+            )
+        }
+        assert positional == {
+            'SlidingWindowCompaction': [],
+            'SummarizingCompaction': ['model'],
+            'ClearToolResults': [],
+            'DeduplicateFileReads': [],
+            'TieredCompaction': ['tiers'],
+            'WarnNearLimits': [],
+        }
 
     def test_the_new_fields_stay_keyword_only(self):
 

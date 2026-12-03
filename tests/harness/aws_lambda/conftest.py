@@ -1,14 +1,16 @@
 """A recording stand-in for `DurableContext`.
 
 The real `DurableContext` talks to the durable-execution service, so tests drive a fake that
-reproduces the two behaviours this capability depends on:
+reproduces the behaviours this capability depends on:
 
 - a step result is checkpointed through the SDK's serializer, so a value that cannot be
   serialized fails here exactly as it would in production;
 - a resumed execution serves a completed step from its checkpoint without running the body
   again, and a step whose body raised is recorded as failed;
 - a callback's result suspends the execution until a test resolves the callback, and a resumed
-  execution reads the resolution from the journal.
+  execution reads the resolution from the journal;
+- a wait suspends the execution until a test elapses it, and a resumed execution then passes it
+  straight away.
 """
 
 from __future__ import annotations
@@ -22,8 +24,8 @@ import pytest
 
 pytest.importorskip('aws_durable_execution_sdk_python')
 
-from aws_durable_execution_sdk_python.config import CallbackConfig, StepConfig
-from aws_durable_execution_sdk_python.exceptions import CallbackError, SuspendExecution
+from aws_durable_execution_sdk_python.config import CallbackConfig, Duration, StepConfig
+from aws_durable_execution_sdk_python.exceptions import CallbackError, NonDeterministicExecutionError, SuspendExecution
 from aws_durable_execution_sdk_python.serdes import deserialize as _deserialize, serialize as _serialize
 
 # The SDK's helpers are generic over an unbound TypeVar when no SerDes is supplied.
@@ -45,6 +47,14 @@ class Operation:
     thread_id: int = 0
     callback_id: str | None = None
     callback_config: CallbackConfig | None = None
+    wait_seconds: int | None = None
+
+
+@dataclass
+class ExecutionState:
+    """Stand-in for the SDK's `ExecutionState`, which names the execution."""
+
+    durable_execution_arn: str = _ARN
 
 
 class StepContext:
@@ -75,6 +85,7 @@ class FakeDurableContext:
     """
 
     def __init__(self, journal: list[Operation] | None = None) -> None:
+        self.state = ExecutionState()
         self.journal: list[Operation] = journal or []
         self.operations: list[Operation] = []
         self.invoked: list[str | None] = []
@@ -121,6 +132,20 @@ class FakeDurableContext:
         self.operations.append(operation)
         return FakeCallback(operation)
 
+    def wait(self, duration: Duration, name: str | None = None) -> None:
+        recorded = self._replay(name)
+        if recorded is None:
+            self.operations.append(Operation(name=name, status='started', wait_seconds=duration.seconds))
+            raise SuspendExecution(f'Wait for {duration.seconds} seconds')
+        # Lambda only invokes the function again once the wait is over.
+        assert recorded.status == 'succeeded', f'wait {name!r} replayed before it elapsed'
+
+    def elapse_waits(self) -> None:
+        """End every started wait, as Lambda does once its time has passed."""
+        for operation in self.operations:
+            if operation.wait_seconds is not None:
+                operation.status = 'succeeded'
+
     def _replay(self, name: str | None) -> Operation | None:
         """The journaled operation at the cursor, if this context is replaying one, after checking it is the same operation."""
         index = self._cursor
@@ -129,7 +154,10 @@ class FakeDurableContext:
             return None
         recorded = self.journal[index]
         if recorded.name != name:
-            raise AssertionError(f'replay divergence at operation {index}: recorded {recorded.name!r}, got {name!r}')
+            # SDK 2.0 and later check each replayed operation's name the same way.
+            raise NonDeterministicExecutionError(
+                f'replay divergence at operation {index}: recorded {recorded.name!r}, got {name!r}', step_id=str(index)
+            )
         self.operations.append(recorded)
         return recorded
 

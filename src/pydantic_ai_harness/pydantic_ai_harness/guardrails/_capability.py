@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, assert_never
 
 import anyio
@@ -50,6 +50,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
@@ -118,8 +119,10 @@ def _find_prompt_part(
 
     The prompt is the most recent `UserPromptPart` in the run's history, `ctx.messages`. `messages`
     is this request's copy of the history, where an outer capability can add a `UserPromptPart` for
-    this request only (`SystemReminders`, `Planning` and `Memory` append one to the last request).
-    That part is not the user's prompt, so the prompt is found by identity: the guard neither
+    this request only, and capabilities enqueue records around the prompt (`Memory` and `Planning` put
+    their run-start records before it, `SystemReminders` appends its reminders after it), so the prompt
+    is not necessarily the request's last part. An added part is not the user's prompt, so the prompt
+    is found by identity: the guard neither
     screens nor overwrites the added part. A prompt an outer capability rewrote in place is still
     the same object, so the guard reads the rewritten text, and there is no separate original.
 
@@ -242,6 +245,7 @@ def _replace_prompt(part: UserPromptPart, new_content: str) -> None:
     )
 
 
+@positional_args_deprecated('guard', 'parallel')
 @dataclass
 class InputGuardrail(AbstractCapability[AgentDepsT]):
     """Validate the user prompt before it reaches the model.
@@ -314,6 +318,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     ones after it inspect.
     """
 
+    _: KW_ONLY
     parallel: bool = False
     """Run the guard concurrently with the model request and cancel the model call on failure."""
 

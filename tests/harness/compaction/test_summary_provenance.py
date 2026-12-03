@@ -1,5 +1,6 @@
-"""Pin the summary provenance used by CLAI2's conservative rewind boundary check."""
+"""Pin the summary provenance used by Pax's conservative rewind boundary check."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 import pytest
@@ -75,7 +76,12 @@ class _RecordedBeforeTheTimeWasKept(SummarizingCompaction[None]):
     """Stands in for a durable replay of a summary an earlier version recorded as a bare `str`."""
 
     async def _summarize(
-        self, messages: list[ModelMessage], ctx: RunContext[None], *, previous_summary: str | None = None
+        self,
+        messages: list[ModelMessage],
+        ctx: RunContext[None],
+        *,
+        previous_summary: str | None = None,
+        inherited_settings: Mapping[str, object] | None = None,
     ) -> str:
         return 'recorded summary'
 

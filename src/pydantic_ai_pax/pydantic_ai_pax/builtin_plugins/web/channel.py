@@ -267,6 +267,7 @@ class SessionChannel:
         """The session's conversation or its title changed; `True` when it holds another conversation now."""
         if self.id == self.shown:
             self.publish(TitleChanged(title=title))
+            self.publish_status()
             return False
         hub = self.service.hub
         replaced = self.shown
@@ -285,7 +286,14 @@ class SessionChannel:
         elif event.output:
             command = event.text.split(maxsplit=1)[0]
             usage = (
-                usage_report(session_usage(self.session.conversation.messages)) if command in USAGE_COMMANDS else None
+                usage_report(
+                    session_usage(
+                        self.session.conversation.messages,
+                        auxiliary=self.session.conversation.auxiliary_usage,
+                    )
+                )
+                if command in USAGE_COMMANDS
+                else None
             )
             forks = [fork_entry(fork) for fork in self.session.forks] if command == FORKS_COMMAND else []
             self.publish(Notice(text=event.output, command=event.text, usage=usage, forks=forks or None))

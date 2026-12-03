@@ -12,6 +12,7 @@ from pathlib import Path
 import anyio
 import pytest
 from pydantic import ValidationError
+from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
@@ -39,7 +40,14 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, FOOTER_FIELDS, FooterField, PluginSettings, Settings
+from pydantic_ai_pax.config import (
+    DEFAULT_FOOTER_FIELDS,
+    FOOTER_FIELDS,
+    FooterField,
+    PermissionMode,
+    PluginSettings,
+    Settings,
+)
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, SessionStart, TurnStart
@@ -50,6 +58,17 @@ from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import TEXT_TIME, Status, StatusLine
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.test_live_prompt import editor
+
+REFERENCE = Path(__file__).parents[2] / 'src' / 'pydantic_ai_pax' / 'docs' / 'reference.md'
+
+
+def test_reference_lists_the_default_footer_order() -> None:
+    """Both places the reference page states the default footer layout match the shipped default."""
+    reference = REFERENCE.read_text(encoding='utf-8')
+    default_block = reference.split('The default order is:\n\n```json\n', 1)[1].split('\n```', 1)[0]
+    assert json.loads(default_block) == list(DEFAULT_FOOTER_FIELDS)
+    settings_row = next(line for line in reference.splitlines() if line.startswith('| `display.footer_fields` |'))
+    assert json.loads(settings_row.split('`')[3]) == list(DEFAULT_FOOTER_FIELDS)
 
 
 def test_default_footer_order_and_field_styles_survive_reordering() -> None:
@@ -100,6 +119,82 @@ async def test_conditional_fields_empty_layout_and_narrow_terminal() -> None:
         pass
     assert 'ready' in Text.from_ansi(stream.getvalue()).plain
     assert 'agent default' not in Text.from_ansi(stream.getvalue()).plain
+
+
+def test_the_footer_shows_the_permission_mode_it_reads_on_each_paint() -> None:
+    mode: list[PermissionMode] = ['full']
+    shown: list[FooterField] = ['model', 'workspace', 'permissions', 'activity']
+    status = Status(fields=lambda: shown, model='opus', workspace='/work', permissions=lambda: mode[0])
+    assert status.text() == 'opus | /work | full access | ready'
+    assert (theme.WARNING, 'full access') in status.toolbar()
+    mode[0] = 'auto'
+    assert status.text() == 'opus | /work | auto mode | ready'
+    assert (theme.MUTED, 'auto mode') in status.toolbar()
+    mode[0] = 'read-only'
+    assert status.text() == 'opus | /work | read-only | ready'
+    # Without a mode, as for a host that has none, the field is hidden.
+    assert Status(fields=lambda: shown, model='opus', workspace='/work').text() == 'opus | /work | ready'
+    # A narrow row hides it after the plugins and before the context labels.
+    shown[:] = ['model', 'workspace', 'permissions', 'context', 'activity', 'plugins']
+    status.status_segments = (lambda: 'docker sandbox',)
+    status.context_tokens, status.context_window = 61_000, 1_000_000
+    assert ''.join(text for _, text in status.toolbar(width=60)) == 'opus | read-only | context: 61k/1m tokens | ready'
+    assert ''.join(text for _, text in status.toolbar(width=45)) == 'opus | context: 61k/1m tokens | ready'
+
+
+DEEP = '/home/dev/work/clients/acme/services/billing/jsonrc'
+WIDE = '/srv/プロジェクト/日本語のリポジトリ'
+REST = ' | running: shell | docker sandbox'
+
+
+@pytest.mark.parametrize(
+    ('workspace', 'width', 'expected'),
+    [
+        (
+            DEEP,
+            260,
+            'opus | …rk/clients/acme/services/billing/jsonrc | context: 61k/1m tokens | 1,804 output tokens'
+            f' | $0.0123{REST} | update ready | live: 2 | queued: 1',
+        ),
+        (
+            DEEP,
+            174,
+            f'opus | …/jsonrc | context: 61k/1m tokens | 1,804 output tokens | $0.0123{REST} | update ready | live: 2'
+            ' | queued: 1',
+        ),
+        (DEEP, 142, f'opus | …/jsonrc | context: 61k/1m tokens | $0.0123{REST} | update ready | live: 2 | queued: 1'),
+        (DEEP, 120, f'opus | …/jsonrc | context: 61k/1m tokens{REST} | update ready | live: 2 | queued: 1'),
+        (DEEP, 110, f'opus | …/jsonrc | context: 61k/1m tokens{REST} | update ready | live: 2'),
+        (DEEP, 98, f'opus | …/jsonrc | context: 61k/1m tokens{REST} | live: 2'),
+        (DEEP, 83, f'opus | …/jsonrc | context: 61k/1m tokens{REST}'),
+        (DEEP, 73, f'opus | context: 61k/1m tokens{REST}'),
+        (DEEP, 62, 'opus | context: 61k/1m tokens | running: shell'),
+        (DEEP, 45, 'opus | 61k/1m | running: shell'),
+        (DEEP, 29, '61k/1m | running: shell'),
+        (WIDE, 120, f'opus | …/日本語のリポジトリ | context: 61k/1m tokens{REST} | update ready | live: 2'),
+    ],
+)
+def test_a_narrow_footer_gives_way_by_priority_in_the_configured_order(
+    workspace: str, width: int, expected: str
+) -> None:
+    status = Status(
+        model='opus',
+        workspace=workspace,
+        context_tokens=61_000,
+        context_window=1_000_000,
+        output_tokens=1804,
+        cost=Decimal('0.0123'),
+        activity='running: shell',
+        status_segments=(lambda: 'docker sandbox',),
+        updates=lambda: 'update ready',
+        live=lambda: 'live: 2',
+        queued=lambda: 1,
+    )
+    assert ''.join(text for _, text in status.toolbar(width=width)) == expected
+    assert cell_len(expected) <= width
+    # The figure keeps its warning colour once its labels are gone.
+    status.context_alert = True
+    assert (theme.WARNING, '61k/1m') in status.toolbar(width=24)
 
 
 @pytest.mark.parametrize('fields', [['bogus'], ['model', 'model'], 'model', [1]])
@@ -157,9 +252,11 @@ async def test_editor_queue_respects_layout_without_duplicate_counts(visible: bo
         live.submit('queued user input')
         footer = Text.from_ansi(live.frame()[-1]).plain
         assert footer.count('queued: 1') == int(visible)
-        live.notice = 'A notice replaces the toolbar'
+        live.notice = 'A notice replaces the toolbar ' * 10
         footer = Text.from_ansi(live.frame()[-1]).plain
-        assert 'A notice replaces the toolbar' in footer
+        assert footer.startswith('A notice replaces the toolbar')
+        # A notice wider than the row is cut before the queue count, not the count itself.
+        assert footer.endswith(' | queued: 1') is visible
         assert footer.count('queued: 1') == int(visible)
         assert status.last_text_at is None
 
@@ -394,7 +491,7 @@ async def test_visible_moves_skip_hidden_neighbours_without_enabling_them(tmp_pa
     store = SettingsStore(tmp_path / 'config.db')
     context = CommandContext(settings=Settings(), store=store, apply_setting=lambda key, settings: None)
     source = FooterSource(context)
-    for name in ('workspace', 'context'):
+    for name in ('workspace', 'permissions', 'context'):
         await source.configure(name, ScriptedDialogs([Pick(value='toggle')]))
     visible = set(context.settings.footer_fields)
     assert await source.configure('context', ScriptedDialogs([Pick(value='earlier')])) == [

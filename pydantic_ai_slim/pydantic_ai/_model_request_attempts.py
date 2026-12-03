@@ -32,7 +32,18 @@ from .messages import ModelRequestAttempt, ModelResponse
 if TYPE_CHECKING:
     from .models import Model
 
-__all__ = ('AttemptStart', 'carried_attempts', 'carry_attempts', 'failed_attempt', 'record_attempt_span')
+__all__ = (
+    'AttemptStart',
+    'AttemptTiming',
+    'attempt_timing',
+    'carried_attempts',
+    'carried_partial_response',
+    'carry_attempts',
+    'carry_partial_response',
+    'failed_attempt',
+    'mark_attempt_timing',
+    'record_attempt_span',
+)
 
 ATTEMPT_ATTRIBUTE = 'pydantic_ai.model_request.attempt'
 """The zero-based position of an attempt among the attempts at its request."""
@@ -53,6 +64,36 @@ class AttemptStart:
     def elapsed(self) -> timedelta:
         """How long it has been since the attempt started, unaffected by changes to the system clock."""
         return timedelta(microseconds=(perf_counter_ns() - self._monotonic_ns) / 1e3)
+
+
+@dataclass(frozen=True)
+class AttemptTiming:
+    """When a durable unit's model request started, and how long it ran until it raised."""
+
+    timestamp: datetime
+    duration: timedelta
+
+
+_ATTEMPT_TIMING = '_pydantic_ai_attempt_timing'
+
+
+def mark_attempt_timing(error: BaseException, timing: AttemptStart | AttemptTiming) -> None:
+    """Mark `error` with the timing of the durable unit it ended: one that started at `timing`, or `timing` itself.
+
+    The run records a failed attempt in workflow code, around the unit rather than inside it, so a replay, which
+    raises the unit's recorded error without running it, would time the attempt again. The mark rides on the error
+    the engine records, so the attempt keeps the timing it had when it ran (see `failed_attempt`). A model that
+    raises the same error object again is marked again, so the mark is that of the latest unit it ended.
+    """
+    if isinstance(timing, AttemptStart):
+        timing = AttemptTiming(timing.timestamp, timing.elapsed())
+    setattr(error, _ATTEMPT_TIMING, timing)
+
+
+def attempt_timing(error: BaseException) -> AttemptTiming | None:
+    """The timing `mark_attempt_timing` put on `error`, if any."""
+    timing = getattr(error, _ATTEMPT_TIMING, None)
+    return timing if isinstance(timing, AttemptTiming) else None
 
 
 _CARRIED_ATTEMPTS = '_pydantic_ai_failed_attempts'
@@ -78,6 +119,25 @@ def carried_attempts(error: BaseException) -> list[ModelRequestAttempt]:
     return attempts
 
 
+_CARRIED_PARTIAL_RESPONSE = '_pydantic_ai_partial_response'
+
+
+def carry_partial_response(error: BaseException, response: ModelResponse) -> None:
+    """Carry what a stream that failed with `error` before its first event was billed for, so the run still counts it.
+
+    A provider can report usage when it opens a stream, like the input tokens of Anthropic's `message_start`, and
+    then fail before any output reaches the consumer. The request can still fall back or retry then, so the
+    `StreamedResponse` is discarded, and its partial response rides on the error to the attempt record instead.
+    """
+    setattr(error, _CARRIED_PARTIAL_RESPONSE, response)
+
+
+def carried_partial_response(error: BaseException) -> ModelResponse | None:
+    """The partial response `carry_partial_response` put on `error`, if any."""
+    response: ModelResponse | None = getattr(error, _CARRIED_PARTIAL_RESPONSE, None)
+    return response
+
+
 def failed_attempt(
     model: Model,
     failure: Exception | ModelResponse,
@@ -89,10 +149,17 @@ def failed_attempt(
     """Describe an attempt at a request to `model` that raised `failure`, or returned the rejected response `failure`.
 
     `kind` says whether the request moved on from it to the same model or another one. A rejected response's cost is
-    filled in first, so the attempt carries it.
+    filled in first, so the attempt carries it, as is that of a stream the error ended after the provider billed for
+    it (see `carry_partial_response`). An error timed inside the durable unit that raised it (see `mark_attempt_timing`)
+    keeps that timing instead of `start` and `duration`, so a replay records the attempt as it ran.
     """
     timestamp = start.timestamp
     if isinstance(failure, Exception):
+        if (timing := attempt_timing(failure)) is not None:
+            # Timed inside the durable unit that raised it, so a replay of the unit keeps what it recorded.
+            timestamp, duration = timing.timestamp, timing.duration
+        if (partial := carried_partial_response(failure)) is not None:
+            fill_response_cost(partial)
         return ModelRequestAttempt(
             model_name=model.model_name,
             provider_name=model.system,
@@ -100,6 +167,7 @@ def failed_attempt(
             error=_describe_error(failure),
             timestamp=timestamp,
             duration=duration,
+            usage=partial.usage if partial is not None else None,
             kind=kind,
             retry_after=failure.retry_after if isinstance(failure, ModelAPIError) else None,
         )

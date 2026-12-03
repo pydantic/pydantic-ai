@@ -33,6 +33,7 @@ def model_options(*, model: str) -> dict[str, tuple[str, ...]]:
         if provider in ('openrouter', 'vllm') or (provider == 'azure' and family_defaults):
             options = _openai_options(provider='openai-chat', name=name, family_defaults=family_defaults)
     options['cache'] = ()
+    options['context_window'] = ()
     if takes_endpoint(provider):
         options['base_url'] = ()
     if takes_key(provider):

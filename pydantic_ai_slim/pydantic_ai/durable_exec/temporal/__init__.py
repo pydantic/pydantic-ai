@@ -37,6 +37,8 @@ from ._event_stream import (
     stream_agent_events,
     workflow_stream_event_handler,
 )
+from ._external_events import fail_external_event, resolve_external_event
+from ._keep_partial import KeepPartialInterceptor
 from ._logfire import LogfirePlugin
 from ._operation_names import TemporalOperationNamer
 from ._payload_converter import PydanticAIPayloadConverter
@@ -61,6 +63,8 @@ __all__ = [
     'DurableAgentRunEvents',
     'workflow_stream_event_handler',
     'stream_agent_events',
+    'resolve_external_event',
+    'fail_external_event',
 ]
 
 # We need eagerly import the anyio backends or it will happens inside workflow code and temporal has issues
@@ -232,6 +236,11 @@ class PydanticAIPlugin(SimplePlugin):
 
     def configure_worker(self, config: WorkerConfig) -> WorkerConfig:
         config = super().configure_worker(config)
+        # Tells a streamed model activity configured to keep its partial on a cancellation that it should. Added here
+        # rather than through `SimplePlugin(interceptors=...)`, which needs the worker config's client to dedupe
+        # against the client's interceptors, while this one is worker-only. Applying the plugin twice only sets the
+        # same header twice.
+        config['interceptors'] = [*config.get('interceptors', []), KeepPartialInterceptor()]  # pyright: ignore[reportUnknownMemberType]
 
         workflows = list(config.get('workflows', []))  # pyright: ignore[reportUnknownMemberType]
         activities = list(
@@ -251,30 +260,34 @@ class PydanticAIPlugin(SimplePlugin):
                     f'__pydantic_ai_agents__ must be a Sequence of TemporalAgent instances, got {type(agents)}'
                 )
             for agent in agents:  # type: ignore[reportUnknownVariableType]
-                if isinstance(agent, TemporalAgent):  # pyright: ignore[reportDeprecated]
-                    # Deprecated path: `TemporalAgent` is being phased out in favor of
-                    # `capabilities=[TemporalDurability(...)]` on a regular `Agent`. Kept
-                    # working so existing workers keep loading without changes.
-                    activities.extend(agent.temporal_activities)
-                elif isinstance(agent, AbstractAgent):
-                    durability = TemporalDurability.from_agent(agent)  # type: ignore[reportUnknownArgumentType]
-                    if durability is None:
-                        raise UserError(
-                            f'Agent {agent.name!r} listed in `__pydantic_ai_agents__` has no '
-                            '`TemporalDurability` capability; add one to `capabilities=[...]`.'
-                        )
-                    agent_activities, agent_workflows = worker_registrations(durability)
-                    activities.extend(agent_activities)
-                    child_workflows.extend(agent_workflows)
-                else:
-                    raise TypeError(  # pragma: no cover
-                        f'__pydantic_ai_agents__ items must be TemporalAgent or AbstractAgent, got {type(agent)}'  # type: ignore[reportUnknownVariableType]
-                    )
+                agent_activities, agent_workflows = _listed_agent_registrations(agent)  # type: ignore[reportUnknownArgumentType]
+                activities.extend(agent_activities)
+                child_workflows.extend(agent_workflows)
 
         config['activities'] = activities
         config['workflows'] = [*workflows, *child_workflows]
 
         return _dedupe_registrations(config)
+
+
+def _listed_agent_registrations(agent: object) -> tuple[list[Callable[..., Any]], list[type]]:
+    """The activities and child workflows a worker registers for an agent listed in `__pydantic_ai_agents__`."""
+    if isinstance(agent, TemporalAgent):  # pyright: ignore[reportDeprecated]
+        # Deprecated path: `TemporalAgent` is being phased out in favor of
+        # `capabilities=[TemporalDurability(...)]` on a regular `Agent`. Kept
+        # working so existing workers keep loading without changes.
+        return agent.temporal_activities, []
+    if isinstance(agent, AbstractAgent):
+        durability = TemporalDurability.from_agent(agent)  # type: ignore[reportUnknownArgumentType]
+        if durability is None:
+            raise UserError(
+                f'Agent {agent.name!r} listed in `__pydantic_ai_agents__` has no '
+                '`TemporalDurability` capability; add one to `capabilities=[...]`.'
+            )
+        return worker_registrations(durability)
+    raise TypeError(  # pragma: no cover
+        f'__pydantic_ai_agents__ items must be TemporalAgent or AbstractAgent, got {type(agent)}'
+    )
 
 
 class AgentPlugin(SimplePlugin):

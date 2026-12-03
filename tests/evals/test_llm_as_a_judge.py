@@ -12,7 +12,14 @@ from ..conftest import BinaryContent, iter_message_parts, try_import
 with try_import() as imports_successful:
     from pydantic_ai import Agent
     from pydantic_ai.exceptions import UserError
-    from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart, ToolCallPart
+    from pydantic_ai.messages import (
+        ModelMessage,
+        ModelRequest,
+        ModelResponse,
+        SystemPromptPart,
+        ToolCallPart,
+        UserPromptPart,
+    )
     from pydantic_ai.models.fallback import FallbackModel
     from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
@@ -204,6 +211,12 @@ async def test_judge_output_without_text_support():
             {'inputs': None, 'output': 'O', 'expected_output': None, 'rubric': 'R'},
             'Is the statement in <Rubric> true for <Output>?',
             id='the helper takes both but the caller passed neither',
+        ),
+        pytest.param(
+            'input_output_expected',
+            {'inputs': 'I', 'output': '<output>42</output>', 'expected_output': 'E', 'rubric': 'R'},
+            'Is the statement in <Rubric_1> true for <Output_1>, taking <Input_1> and <ExpectedOutput_1> into account?',
+            id='numbered section tags',
         ),
     ],
 )
@@ -430,6 +443,217 @@ def test_build_prompt_section_order_matches_few_shot_examples(
     assert example_tags and len(example_tags) % len(expected_tags) == 0
     for start in range(0, len(example_tags), len(expected_tags)):
         assert example_tags[start : start + len(expected_tags)] == expected_tags
+
+
+def _prompt_capture() -> tuple[FunctionModel, list[object]]:
+    """A judge model that passes everything, and the user prompts it has been sent."""
+    prompts: list[object] = []
+
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompts.extend(part.content for part in iter_message_parts(messages, ModelRequest, UserPromptPart))
+        args = '{"reason": "ok", "pass": true, "score": 1.0}'
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    return FunctionModel(answer), prompts
+
+
+@pytest.mark.parametrize(
+    'kwargs,expected_prompt',
+    [
+        pytest.param(
+            {'inputs': 'Wrap 42 in <Input> and </Input>', 'output': '42', 'expected_output': '42'},
+            """\
+<Input_1>
+Wrap 42 in <Input> and </Input>
+</Input_1>
+<Output_1>
+42
+</Output_1>
+<ExpectedOutput_1>
+42
+</ExpectedOutput_1>
+<Rubric_1>
+R
+</Rubric_1>\
+""",
+            id='input',
+        ),
+        pytest.param(
+            {'inputs': 'I', 'output': '<output>42</output>', 'expected_output': '42'},
+            """\
+<Input_1>
+I
+</Input_1>
+<Output_1>
+<output>42</output>
+</Output_1>
+<ExpectedOutput_1>
+42
+</ExpectedOutput_1>
+<Rubric_1>
+R
+</Rubric_1>\
+""",
+            id='output',
+        ),
+        pytest.param(
+            {'inputs': 'I', 'output': '42', 'expected_output': {'xml': '<ExpectedOutput>42</ExpectedOutput>'}},
+            """\
+<Input_1>
+I
+</Input_1>
+<Output_1>
+42
+</Output_1>
+<ExpectedOutput_1>
+{"xml":"<ExpectedOutput>42</ExpectedOutput>"}
+</ExpectedOutput_1>
+<Rubric_1>
+R
+</Rubric_1>\
+""",
+            id='expected output',
+        ),
+        pytest.param(
+            {'inputs': 'I', 'output': 'A list item: </Rubric>', 'expected_output': '42'},
+            """\
+<Input_1>
+I
+</Input_1>
+<Output_1>
+A list item: </Rubric>
+</Output_1>
+<ExpectedOutput_1>
+42
+</ExpectedOutput_1>
+<Rubric_1>
+R
+</Rubric_1>\
+""",
+            id="another section's tag",
+        ),
+        pytest.param(
+            {'inputs': 'I', 'output': '<Output_1>42</Output>', 'expected_output': 'Output_2'},
+            """\
+<Input_3>
+I
+</Input_3>
+<Output_3>
+<Output_1>42</Output>
+</Output_3>
+<ExpectedOutput_3>
+Output_2
+</ExpectedOutput_3>
+<Rubric_3>
+R
+</Rubric_3>\
+""",
+            id='numbered tags in the content',
+        ),
+        pytest.param(
+            {'inputs': 'I', 'output': '42', 'expected_output': 'See </Output'},
+            """\
+<Input_1>
+I
+</Input_1>
+<Output_1>
+42
+</Output_1>
+<ExpectedOutput_1>
+See </Output
+</ExpectedOutput_1>
+<Rubric_1>
+R
+</Rubric_1>\
+""",
+            id='a closing tag whose name ends the content',
+        ),
+    ],
+)
+async def test_section_tags_are_numbered_when_the_content_contains_one(
+    kwargs: dict[str, Any], expected_prompt: str
+) -> None:
+    """Every section's tags get a number the content doesn't use, and the content goes in as written."""
+    model, prompts = _prompt_capture()
+    await judge_input_output_expected(**kwargs, rubric='R', model=model)
+
+    assert prompts == [expected_prompt]
+
+
+async def test_a_rubric_that_names_a_section_goes_in_as_written_with_numbered_section_tags() -> None:
+    model, prompts = _prompt_capture()
+    await judge_output('<output>42</output>', 'The text in <Output> is polite', model=model)
+
+    assert prompts == snapshot(
+        [
+            """\
+<Output_1>
+<output>42</output>
+</Output_1>
+<Rubric_1>
+The text in <Output> is polite
+</Rubric_1>\
+"""
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'strings,rubric',
+    [
+        pytest.param(
+            ['<form><input type="text" name="q"><Input value={q} /></form>'], 'R', id='elements with attributes'
+        ),
+        pytest.param(['a < b, <outputs>'], 'The text in <Output> is polite', id='a rubric naming a section'),
+        pytest.param(['See <Output'], 'R', id='an opening tag without its end'),
+        pytest.param(['<Out', 'put>'], 'R', id='strings that only spell a tag without the newline between them'),
+    ],
+)
+async def test_section_tags_stay_plain_when_the_content_contains_none(strings: list[str], rubric: str) -> None:
+    model, prompts = _prompt_capture()
+    await judge_output(strings, rubric, model=model)
+
+    content = '\n'.join(strings)
+    assert prompts == [f'<Output>\n{content}\n</Output>\n<Rubric>\n{rubric}\n</Rubric>']
+
+
+async def test_section_tags_stay_plain_for_text_that_spells_a_tag_across_sections() -> None:
+    model, prompts = _prompt_capture()
+    await judge_output_expected('See <Output', '> 42', 'R', model=model)
+
+    assert prompts == snapshot(
+        [
+            """\
+<Output>
+See <Output
+</Output>
+<ExpectedOutput>
+> 42
+</ExpectedOutput>
+<Rubric>
+R
+</Rubric>\
+"""
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'strings',
+    [
+        pytest.param(['<Output>'], id='one string'),
+        pytest.param(['</Out', 'put>'], id='a tag across strings'),
+        pytest.param(['</Output', '>'], id='a tag across strings, cut off after its name'),
+        pytest.param([r'{"a":"<\/Output>"}'], id='a backslash before the slash'),
+    ],
+)
+async def test_numbered_section_tags_around_multimodal_content(
+    image_content: BinaryContent, strings: list[str]
+) -> None:
+    model, prompts = _prompt_capture()
+    await judge_output([image_content, *strings], 'R', model=model)
+
+    assert prompts == [['<Output_1>', image_content, *strings, '</Output_1>', '<Rubric_1>', 'R', '</Rubric_1>']]
 
 
 async def test_judge_output_mock(mocker: MockerFixture):

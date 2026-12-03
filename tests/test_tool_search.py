@@ -576,7 +576,6 @@ def _build_run_context(
     messages: list[ModelMessage] | None = None,
     capabilities: dict[str, AbstractCapability[T]] | None = None,
     discovered_tool_names: set[str] | None = None,
-    max_retries: int = 0,
 ) -> RunContext[T]:
     """Build a `RunContext` for unit tests using `TestModel`."""
     return RunContext(
@@ -588,7 +587,6 @@ def _build_run_context(
         run_step=run_step,
         capabilities=capabilities or {},
         discovered_tool_names=discovered_tool_names or set(),
-        max_retries=max_retries,
     )
 
 
@@ -700,23 +698,6 @@ async def test_search_tools_inherits_agent_tool_retries(tool_retries: int):
         await agent.run('find me a weather tool')
 
     assert calls == tool_retries + 1
-
-
-async def test_tool_search_toolset_max_retries_overrides_agent_budget():
-    """An explicit `max_retries` on the toolset wins over the agent's tool retry budget.
-
-    Asserted at `get_tools` rather than through an agent run: the capability that owns tool
-    search is auto-injected, so a hand-constructed `ToolSearchToolset` can't be handed to an
-    `Agent` without the outer wrapper tripping the reserved-`search_tools` guard.
-    """
-    toolset = _create_function_toolset()
-    ctx = _build_run_context(None, max_retries=5)
-
-    inheriting = await ToolSearchToolset(wrapped=toolset).get_tools(ctx)
-    overriding = await ToolSearchToolset(wrapped=toolset, max_retries=2).get_tools(ctx)
-
-    assert inheriting[_SEARCH_TOOLS_NAME].max_retries == 5
-    assert overriding[_SEARCH_TOOLS_NAME].max_retries == 2
 
 
 async def test_tool_search_toolset_search_returns_matching_tools():
@@ -2966,10 +2947,13 @@ async def test_openai_gpt_5_4_nano_deferred_tool_uses_local_search(
     ]
 
 
-def _cross_provider_tool_search_agent(model: AnthropicModel | OpenAIResponsesModel) -> Agent[None, str]:
+def _cross_provider_tool_search_agent(
+    model: AnthropicModel | OpenAIResponsesModel, *, client_executed_search: bool = False
+) -> Agent[None, str]:
     agent: Agent[None, str] = Agent(
         model,
         instructions='Always use get_exchange_rate to answer exchange-rate questions.',
+        capabilities=[ToolSearch(strategy='keywords')] if client_executed_search else None,
     )
 
     @agent.tool_plain(defer_loading=True)
@@ -3110,6 +3094,93 @@ async def test_live_tool_search_handoff_anthropic_openai_anthropic(
     anthropic_bodies = _recorded_request_bodies(vcr, 'anthropic')
     _assert_openai_native_search_replay(openai_bodies[0])
     _assert_anthropic_native_search_replay(anthropic_bodies[-1], 'tool_search_tool_result')
+
+
+@pytest.mark.vcr
+@pytest.mark.moves_cache_prefix(reason='native tool search replays the local search_tools call as tool_search_call')
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_live_local_tool_search_replays_on_native_tool_search_model(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """A `search_tools` call made on a model without native tool search replays on one with it.
+
+    The local call carries a function-call (`fc_*`) item ID, which the Responses API rejects on the
+    `tool_search_call` item it is replayed as, so the item ID is omitted there.
+    """
+    first_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key=openai_api_key))
+    )
+    first = await first_agent.run('What is the USD/EUR exchange rate?')
+    search_calls = list(iter_message_parts(first.all_messages(), ModelResponse, ToolSearchCallPart))
+    assert search_calls and all(call.id and call.id.startswith('fc_') for call in search_calls)
+
+    second_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel(
+            'gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+        )
+    )
+    second = await second_agent.run(
+        'Now call get_exchange_rate for GBP/USD without searching again.',
+        message_history=first.all_messages(),
+    )
+
+    _assert_exchange_rate_called(second.new_messages(), 'GBP/USD')
+    replayed_input = request_capture.body('/responses')['input']
+    assert isinstance(replayed_input, list)
+    assert [
+        (item.get('type'), 'id' in item)
+        for item in replayed_input
+        if isinstance(item, dict) and item.get('type') in ('reasoning', 'tool_search_call')
+    ] == snapshot([('reasoning', True), ('tool_search_call', False), ('reasoning', True)])
+
+
+@pytest.mark.vcr
+@pytest.mark.moves_cache_prefix(reason='a model without native tool search replays tool_search_call as function_call')
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_live_client_tool_search_replays_on_model_without_native_tool_search(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+) -> None:
+    """A client-executed search made on a model with native tool search replays on one without it.
+
+    The stored call carries a `tool_search_call` (`tsc_*`) item ID, which the Responses API rejects
+    on the `function_call` item it is replayed as, so the item ID is omitted there. The reasoning
+    item before the call keeps its own ID and is accepted.
+    """
+    # `gpt-5.4` defaults to no reasoning, and the reasoning item is what this replay must keep valid.
+    model_settings = OpenAIResponsesModelSettings(openai_reasoning_effort='low', openai_reasoning_summary='auto')
+    first_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel('gpt-5.4', provider=OpenAIProvider(api_key=openai_api_key)),
+        client_executed_search=True,
+    )
+    first = await first_agent.run('What is the USD/EUR exchange rate?', model_settings=model_settings)
+    search_calls = list(iter_message_parts(first.all_messages(), ModelResponse, ToolSearchCallPart))
+    assert search_calls and all(call.id and call.id.startswith('tsc_') for call in search_calls)
+    search_call_ids = {call.tool_call_id for call in search_calls}
+
+    second_agent = _cross_provider_tool_search_agent(
+        OpenAIResponsesModel(
+            'gpt-5.2', provider=OpenAIProvider(api_key=openai_api_key, http_client=request_capture.client)
+        ),
+        client_executed_search=True,
+    )
+    second = await second_agent.run(
+        'Now call get_exchange_rate for GBP/USD without searching again.',
+        message_history=first.all_messages(),
+        model_settings=model_settings,
+    )
+
+    _assert_exchange_rate_called(second.new_messages(), 'GBP/USD')
+    replayed_input = request_capture.body('/responses')['input']
+    assert isinstance(replayed_input, list)
+    assert [
+        (item.get('type'), 'id' in item)
+        for item in replayed_input
+        if isinstance(item, dict)
+        and (
+            item.get('type') == 'reasoning'
+            or (item.get('type') == 'function_call' and item.get('call_id') in search_call_ids)
+        )
+    ] == snapshot([('reasoning', True), ('function_call', False)])
 
 
 def _trace_capability_messages(messages: list[ModelMessage]) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -5267,14 +5338,27 @@ async def test_tool_search_capability_named_strategy_wraps_with_tool_search_tool
 
 async def test_tool_search_named_strategy_raises_on_unsupported_model():
     """Named native strategies error on models that don't support `ToolSearchTool`
-    — there's no legal fallback for `strategy='bm25'` on e.g. GPT-4."""
+    — there's no legal fallback for `strategy='bm25'` on e.g. GPT-4.
+
+    The supported tools come from a `frozenset` of classes, whose iteration order changes per process,
+    so the exact message pins their sorted order."""
 
     m = TestModel()
-    with pytest.raises(UserError, match='not supported by this model'):
+    with pytest.raises(UserError) as exc_info:
         m.prepare_request(
             None,
             ModelRequestParameters(function_tools=[], native_tools=[ToolSearchTool(strategy='bm25')]),
         )
+    assert str(exc_info.value) == snapshot(
+        "Native tool(s) ['ToolSearchTool'] not supported by this model. "
+        "Supported: ['AdvisorTool', 'CodeExecutionTool', 'ComputerTool', 'FileSearchTool', 'ImageGenerationTool', "
+        "'MCPServerTool', 'MemoryTool', 'WebFetchTool', 'WebSearchTool', 'XSearchTool']. "
+        'To use these tools with this model, provide a local fallback via NativeOrLocalTool(native=..., local=...) '
+        "or the `local` parameter of the capability (e.g. WebSearch(local='duckduckgo'), WebFetch(local=True), "
+        'MCP(local=True), ImageGeneration(local=my_func)). '
+        'Some capabilities require an optional install group for the local fallback '
+        '(e.g. `pip install "pydantic-ai-slim[mcp]"` for MCP).'
+    )
 
 
 @pytest.mark.parametrize('strategy', ['bm25', 'regex'])
@@ -5435,6 +5519,25 @@ def test_optional_builtin_dropped_with_empty_corpus():
         ModelRequestParameters(function_tools=[], native_tools=[ToolSearchTool(optional=True)]),
     )
     assert prepared.native_tools == []
+
+
+async def test_named_strategy_builtin_kept_in_agent_request_with_empty_corpus():
+    """A named strategy's `ToolSearchTool` is not optional, so an agent run keeps it in the request even when no
+    deferred tool gives it a corpus."""
+    native_tools_seen: list[list[AbstractNativeTool]] = []
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        native_tools_seen.append(list(info.model_request_parameters.native_tools))
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_function), capabilities=[ToolSearch(strategy='bm25')])
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:  # pragma: no cover
+        return f'Weather in {city}'
+
+    await agent.run('hello')
+    assert native_tools_seen == [[ToolSearchTool(strategy='bm25')]]
 
 
 def test_narrow_type_promotes_builtin_call_to_tool_search() -> None:
@@ -5697,7 +5800,7 @@ async def test_local_tool_search_dispatch_produces_typed_parts() -> None:
     agent = Agent(FunctionModel(model_function), toolsets=[toolset], capabilities=[ToolSearch()])
     result = await agent.run('find a mortgage tool')
 
-    # The framework-promoted call part is typed (via `_narrow_tool_call_parts` post-hook).
+    # The framework-promoted call part is typed (via `_apply_tool_defs_to_call_parts` post-hook).
     search_calls = [
         part
         for part in iter_message_parts(result.all_messages(), ModelResponse, ToolCallPart)
