@@ -23,13 +23,14 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import NoneType, SimpleNamespace
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import anyio
 import httpx2
 import pytest
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
