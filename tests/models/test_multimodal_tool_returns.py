@@ -1970,7 +1970,10 @@ async def test_tuple_tool_return_history_roundtrip_preserves_file_behavior(allow
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id, marks=case.marks) for case in TOOL_MEDIA_WIRE_CASES])
 async def test_tuple_tool_return_media_renders_like_a_list(case: ToolMediaWireCase) -> None:
-    """A file in a tuple a tool returned reaches each provider exactly as the same file in a list does."""
+    """A file in a tuple a tool returned reaches each provider exactly as the same file in a list does.
+
+    Rendered rather than recorded: the cassette matchers ignore the request body, so a recording would not pin it.
+    """
     call_messages = _two_photo_calls()[:2]
     messages: list[ModelMessage] = [
         *call_messages,
