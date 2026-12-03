@@ -123,7 +123,7 @@ Find peer messages in history by type or with [read_peer_message(part)][pydantic
 
 Unlike [Subagents](subagents.md), [Peers][pydantic_ai_harness.peers.Peers] does not create a child run, forward dependencies or usage, or wait for another agent's result. Its tools use core's tool-call spans. Delivered peer content is part of the conversation and follows core's content-capture setting. Delivery is observable through [EnqueuedMessagesEvent][pydantic_ai.messages.EnqueuedMessagesEvent]; the host can inspect [LocalPeerInbox.pending()][pydantic_ai_harness.peers.LocalPeerInbox.pending] for outstanding messages. The capability adds no per-message or persistence spans, leaving transport admission and inbox telemetry to the host instead of duplicating message records.
 
-`Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] when the agent is constructed.
+`Peers` does not support durable execution yet: the engine records neither inbox reads nor sends, so a replay could deliver different messages. Combining it with any [durable execution](../durable_execution/overview.md) capability raises [UserError][pydantic_ai.exceptions.UserError] when the agent is constructed, and so does wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`.
 
 ## Telemetry
 
