@@ -1096,6 +1096,25 @@ async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_
     assert question.criteria == {'200': 'It worked.', '404': 'There is nothing there.'}
 
 
+async def test_described_choices_from_zero_are_scored_as_a_rubric(allow_model_requests: None):
+    """Whole-number keys from 0 upwards with every one described are levels, scored like a described `IntEnum`."""
+
+    class ThreeLevelScorer(InMemoryDecisionModel):
+        async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+            self.requests.append(request)
+            answer = ScoreAnswer(score=1.6, confidence=0.9, probabilities={0: 0.1, 1: 0.2, 2: 0.7})
+            return DecisionResponse(answers={'response': answer}, model_name='three-level')
+
+    model = ThreeLevelScorer()
+    urgency = Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'}, description='How urgent?')
+    result = await Agent(model, output_type=urgency).run('Payments fail in an hour.')
+
+    assert result.output == 2
+    question = model.requests[0].questions['response']
+    assert isinstance(question, ScoreQuestion)
+    assert question.criteria == snapshot(['It can wait.', 'Handle it today.', 'Money is at risk.'])
+
+
 class TenLevelDecisionModel(InMemoryDecisionModel):
     max_score_levels = 10
 
