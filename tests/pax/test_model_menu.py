@@ -1,10 +1,14 @@
 """The `/model` commands and menus, the catalog behind it, and per-model settings."""
 
 import sys
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from genai_prices.data_snapshot import get_snapshot
+from genai_prices.types import Provider
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
@@ -60,6 +64,37 @@ def test_catalog_merges_sources_and_only_lists_runnable_providers() -> None:
     assert astra.provider == 'openai-codex' and astra.context_window is None and astra.prices is None
     sonnet = next(model for model in merged if model.name.startswith('anthropic:claude') and model.prices)
     assert sonnet.context_window and 'MTok' in (sonnet.prices or '')
+
+
+def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = get_snapshot()
+    cloudflare = next(provider for provider in snapshot.providers if provider.id == 'cloudflare')
+    openai = next(provider for provider in snapshot.providers if provider.id == 'openai')
+    cloudflare_ids = (
+        '@cf/cloudflare/clef',
+        '@cf/cloudflare/clef-flash',
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        '@cf/cloudflare/clef-omni',
+        '@cf/meta/llama-3.1-8b-instruct-fp8',
+        '@cf/baai/bge-base-en-v1.5',
+    )
+    providers: list[Provider] = [
+        replace(cloudflare, models=[replace(cloudflare.models[0], id=name) for name in cloudflare_ids]),
+        replace(openai, models=[replace(openai.models[0], id='catalog-only')]),
+    ]
+    monkeypatch.setattr(
+        'pydantic_ai_pax.models.model_catalog.get_snapshot', lambda: replace(snapshot, providers=providers)
+    )
+    decisions = {'cloudflare-decisions:@cf/cloudflare/clef', 'cloudflare-decisions:@cf/cloudflare/clef-flash'}
+    supported = {'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct'}
+    priced = genai_prices_models()
+    assert {model.name for model in priced if model.provider == 'cloudflare'} == supported
+    assert {model.name for model in priced if model.provider == 'cloudflare-decisions'} == decisions
+    assert 'openai:catalog-only' in {model.name for model in priced}
+    suggested = supported | {'cloudflare:@cf/openai/gpt-oss-20b'}
+    assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested
+    custom = 'cloudflare:custom-model'
+    assert {model.name for model in catalog(include=[custom]) if model.provider == 'cloudflare'} == suggested | {custom}
 
 
 def test_settings_form_validates_and_converts() -> None:
@@ -600,6 +635,21 @@ async def test_select_model_whose_provider_sdk_is_missing_fails_before_saving(
     assert SettingsSource(context).apply(model_row, model) == f'model: {message}'
 
 
+def test_missing_sdk_hint_keeps_installed_extras(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The install command names the extras the `uv tool` install has, so following it does not remove them."""
+    monkeypatch.setitem(sys.modules, 'groq', None)
+    monkeypatch.delitem(sys.modules, 'pydantic_ai.providers.groq', raising=False)
+    environment = tmp_path / 'pydantic-ai-pax'
+    environment.mkdir()
+    (environment / 'uv-receipt.toml').write_text(
+        '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["e2b", "mistral"] }]\n', encoding='utf-8'
+    )
+    monkeypatch.setattr(sys, 'prefix', str(environment))
+    with pytest.raises(ValueError) as exc_info:
+        model_catalog.check_installed('groq:llama-3.3-70b-versatile')
+    assert "Install Pax with it: `uv tool install 'pydantic-ai-pax[e2b,groq,mistral]'`" in str(exc_info.value)
+
+
 @pytest.mark.parametrize(
     'error',
     ['Please install the SDK for groq.', 'Please install `groq` to use it: `pip install "pydantic-ai-slim[cli]"`.'],
@@ -619,6 +669,33 @@ def test_missing_sdk_without_a_pax_extra_reports_core_error(monkeypatch: pytest.
     with pytest.raises(ValueError) as exc_info:
         model_catalog.check_installed('groq:llama')
     assert str(exc_info.value) == f'Cannot use groq:llama with the Python Pax runs on ({sys.executable}): {error}'
+
+
+def test_cloudflare_chat_checks_optional_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK, which chat still needs.
+
+    A unit test, not a VCR test: `check_installed` makes no request, and a missing SDK can only be produced by
+    raising its import error here.
+    """
+
+    def missing_sdk(module: str):
+        assert module == 'pydantic_ai.models.cloudflare'
+        raise ImportError('Please install the OpenAI SDK')
+
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', missing_sdk)
+    with pytest.raises(ValueError, match='OpenAI SDK'):
+        model_catalog.check_installed('cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct')
+
+
+def test_cloudflare_clef_does_not_require_chat_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloudflare keeps native decision imports independent from the optional chat SDK: Clef imports no chat module.
+
+    A unit test, not a VCR test: `check_installed` makes no request.
+    """
+    no_chat_import = Mock()
+    monkeypatch.setattr('pydantic_ai_pax.models.model_catalog.import_module', no_chat_import)
+    model_catalog.check_installed('cloudflare-decisions:@cf/cloudflare/clef-flash')
+    no_chat_import.assert_not_called()
 
 
 async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path: Path) -> None:
@@ -655,3 +732,36 @@ async def test_shell_registers_model_subcommands_and_deprecated_aliases(tmp_path
     assert store.models() == ['test', 'unsaved:one', 'unsaved:two'] and store.load().model == 'unsaved:two'
     with pytest.raises(ValueError, match='Use /model add unsaved:three first'):
         await commands.execute_async('/model_settings unsaved:three')
+
+
+@pytest.mark.parametrize(
+    'model', ['anthropic:claude-sonnet-4-5', 'vllm:my/model', 'openai:gpt-6-astra', 'custom:model']
+)
+def test_context_window_row_stores_and_clears(tmp_path: Path, model: str) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    source = ModelSettingsSource(store, model)
+    row = next(row for row in source.rows() if row.key == 'context_window')
+    assert source.current(row) == '(not set)'
+    assert source.problem(row, '0') is not None
+    assert source.apply(row, '32768') == f'Saved context_window for {model}. Applies when this model is selected.'
+    assert store.model_settings(model)['context_window'] == 32768
+    assert source.current(row) == '32768'
+    assert model_settings_from_json(store.model_settings(model)).to_model_settings() is None, 'not a request setting'
+    source.reset(row)
+    assert 'context_window' not in store.model_settings(model)
+
+
+def test_a_chain_has_no_context_window_row(tmp_path: Path) -> None:
+    """Each model in a chain keeps its own window, so the chain's settings do not offer one."""
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_chain(name='pair', models=['anthropic:claude-sonnet-4-5', 'openai:gpt-5'])
+    source = ModelSettingsSource(store, 'chain:pair', settings_as='anthropic:claude-sonnet-4-5')
+    assert 'context_window' not in [row.key for row in source.rows()]
+
+
+def test_model_details_show_the_saved_context_window(tmp_path: Path) -> None:
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    priced = next(item for item in menu.items() if str(item.value).startswith('anthropic:claude'))
+    context.store.save_model_settings(str(priced.value), {'context_window': 32768})
+    assert 'context   32,768 tokens' in menu.details(priced)

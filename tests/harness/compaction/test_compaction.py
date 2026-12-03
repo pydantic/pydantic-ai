@@ -94,6 +94,7 @@ from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
+    CompactionReceiptPart,
     DeduplicateFileReads,
     FallbackCompaction,
     LimitWarningPart,
@@ -202,6 +203,10 @@ def _make_ctx(
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
 
+        def _calling_capability_id(self) -> str | None:
+            # As outside any capability's hook: a strategy called directly runs under none.
+            return None
+
     return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
 
 
@@ -216,6 +221,7 @@ def _make_request_context(messages: list[ModelMessage], model: Model | None = No
     class _FakeModel:
         model_id: str = 'test-model'
         model_name: str = 'test-model'
+        context_window: int | None = None
 
     return ModelRequestContext(
         model=model if model is not None else _FakeModel(),  # type: ignore[arg-type]
@@ -4430,15 +4436,20 @@ def _part_text(part: UserPromptPart) -> str:
 
 
 def _receipt_parts(messages: list[ModelMessage]) -> list[str]:
+    """The receipt texts in *messages*: stored `CompactionReceiptPart`s, or as a model was sent them."""
     receipts: list[str] = []
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, UserPromptPart):
+            if isinstance(part, CompactionReceiptPart | SystemPromptPart):
+                text = part.content
+            elif isinstance(part, UserPromptPart):
                 text = _part_text(part)
-                if 'messages, ~' in text and 'was ' in text:
-                    receipts.append(text)
+            else:
+                continue
+            if 'messages, ~' in text and 'was ' in text:
+                receipts.append(text)
     return receipts
 
 
@@ -4780,9 +4791,9 @@ class TestSlidingWindowCompactionReceipts:
         first = result.messages[0]
         assert isinstance(first, ModelRequest)
         receipt = first.parts[0]
-        assert isinstance(receipt, UserPromptPart)
-        assert _part_text(receipt).startswith('[History before this point')
-        assert 'was dropped by the harness' in _part_text(receipt)
+        assert isinstance(receipt, CompactionReceiptPart)
+        assert receipt.content.startswith('[History before this point')
+        assert 'was dropped by the harness' in receipt.content
 
     async def test_receipt_reserves_a_message_slot(self):
         sw = SlidingWindowCompaction(max_messages=4, keep_messages=3, receipts=True, preserve_first_user_message=False)
@@ -5777,6 +5788,27 @@ class TestStructuralFeaturesThroughAgent:
         )
         assert len(prompts) == 1
         assert f'<message role="tool_return" name="read">\n{"z" * 600}\n</message>' in prompts[0]
+
+    async def test_fact_only_in_a_tool_return_reaches_the_summarizer_by_default(self):
+        """A fact deep in a tool result reaches the summarizer, which a 500-character default cut lost."""
+        prompts: list[str] = []
+        result = '\n'.join(f'line_{i} = compute({i})' for i in range(90)) + '\nDB_HOST = "pg-7f3a.internal"'
+        assert len(result) > 500  # built to exceed the old 500-character default cut
+        agent = Agent(
+            _recording_model([]),
+            capabilities=[SummarizingCompaction(model=_recording_summarizer(prompts), max_messages=3, keep_messages=1)],
+        )
+        await agent.run(
+            'go',
+            message_history=[
+                _tool_call('read_file', 'c1'),
+                _tool_return('read_file', 'c1', result),
+                _assistant('db.py connects to the database host from settings.'),
+                _user('recent'),
+            ],
+        )
+        assert len(prompts) == 1
+        assert f'<message role="tool_return" name="read_file">\n{result}\n</message>' in prompts[0]
 
     async def test_summary_events_reach_a_caller_supplied_handler(self):
         seen: list[list[ModelMessage]] = []

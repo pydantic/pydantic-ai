@@ -28,8 +28,16 @@ from pydantic_ai_pax.builtin_plugins.workspaces import WorkspacesSettings, Works
 from pydantic_ai_pax.cli.cli import _settings_for  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.commands import Commands, config_command
-from pydantic_ai_pax.config import DEFAULT_FOOTER_FIELDS, SETTING_FIELDS, PluginSettings, Settings, features
+from pydantic_ai_pax.config import (
+    DEFAULT_FOOTER_FIELDS,
+    DEFAULT_GLOBAL_INSTRUCTION_FILES,
+    SETTING_FIELDS,
+    PluginSettings,
+    Settings,
+    features,
+)
 from pydantic_ai_pax.config.api_keys import KeyReference
+from pydantic_ai_pax.config.input_bindings import InputBindings
 from pydantic_ai_pax.config.plugin_requirements import apply_requirements, stored_requirements
 from pydantic_ai_pax.config.project_settings import PROJECT_FILE, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount
@@ -303,6 +311,7 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     assert store.load().instructions == ''
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
+    assert store.load().repo_context_global_file_paths == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
     assert store.overrides() == {'model': 'test', 'display.thinking': False}
     assert store.plugins() == [PluginSettings(id='notify', factory='notify', enabled=False, settings={'sound': False})]
     assert store.models() == []
@@ -321,6 +330,85 @@ def test_upgrade_legacy_database_preserves_data(tmp_path: Path, version: int, ha
     with closing(sqlite3.connect(path)) as connection:
         assert list(connection.iterdump()) == snapshot
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
+
+
+def logfire_declaration(service_name: str, *, factory: str = 'pydantic_clai2.builtin_plugins.logfire') -> str:
+    settings = {'service_name': service_name, 'include_content': True}
+    return json.dumps({'id': 'logfire', 'factory': factory, 'enabled': True, 'settings': settings})
+
+
+def stored_declarations(path: Path) -> dict[str, JsonValue]:
+    with closing(sqlite3.connect(path)) as connection:
+        rows = connection.execute('SELECT id, declaration FROM plugins').fetchall()
+    return {plugin_id: json.loads(declaration)['settings'] for plugin_id, declaration in rows}
+
+
+def applied_migrations(path: Path) -> list[str]:
+    with closing(sqlite3.connect(path)) as connection:
+        return [name for (name,) in connection.execute('SELECT name FROM applied_migrations')]
+
+
+@pytest.mark.parametrize(('saved', 'expected'), [('pydantic-clai2', 'pydantic-ai-pax'), ('my-service', 'my-service')])
+def test_the_old_logfire_service_name_default_is_migrated_once(tmp_path: Path, saved: str, expected: str) -> None:
+    """The settings menu saves every option, so `pydantic-clai2` was saved by anyone who changed any of them."""
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
+        connection.executemany(
+            'INSERT INTO plugins VALUES (?, ?)',
+            [
+                ('logfire', logfire_declaration(saved)),
+                (
+                    'tracing',
+                    logfire_declaration('pydantic-clai2', factory='my_plugins.tracing').replace(
+                        'logfire', 'tracing', 1
+                    ),
+                ),
+            ],
+        )
+
+    store = SettingsStore(path)
+    [observability, tracing] = store.plugins()
+    assert observability.id == 'observability'
+    assert observability.settings == {'service_name': expected, 'include_content': True}
+    assert tracing.settings['service_name'] == 'pydantic-clai2', 'only the Logfire plugin is migrated'
+    assert applied_migrations(path) == ['logfire-service-name']
+
+    # An older Pax saves the old default again; the migration has run, so it stays.
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('UPDATE plugins SET declaration = ? WHERE id = ?', (logfire_declaration(saved), 'logfire'))
+    SettingsStore(path)
+    assert stored_declarations(path)['logfire'] == {'service_name': saved, 'include_content': True}
+    assert applied_migrations(path) == ['logfire-service-name']
+
+
+def test_a_failed_logfire_service_name_migration_changes_nothing_and_runs_again(tmp_path: Path) -> None:
+    """The rewrite and its `applied_migrations` row commit together, so a failure leaves no half-migrated store."""
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('PRAGMA user_version = 1')
+        connection.execute('CREATE TABLE plugins (id TEXT PRIMARY KEY, declaration TEXT NOT NULL)')
+        connection.execute('INSERT INTO plugins VALUES (?, ?)', ('logfire', logfire_declaration('pydantic-clai2')))
+        connection.execute("CREATE TRIGGER refuse_update BEFORE UPDATE ON plugins BEGIN SELECT RAISE(FAIL, 'no'); END")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        SettingsStore(path)
+    assert stored_declarations(path)['logfire'] == {'service_name': 'pydantic-clai2', 'include_content': True}
+    assert applied_migrations(path) == []
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('DROP TRIGGER refuse_update')
+    SettingsStore(path)
+    assert stored_declarations(path)['logfire'] == {'service_name': 'pydantic-ai-pax', 'include_content': True}
+    assert applied_migrations(path) == ['logfire-service-name']
+
+
+def test_a_store_without_logfire_settings_records_the_migration(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    SettingsStore(path)
+    assert applied_migrations(path) == ['logfire-service-name']
+    assert stored_declarations(path) == {}
 
 
 def test_full_screen_preference_defaults_off_and_survives_reopen(tmp_path: Path) -> None:
@@ -364,6 +452,7 @@ def test_footer_layout_survives_a_build_without_it(
     defaults: list[str] = [
         'model',
         'workspace',
+        'permissions',
         'context',
         'output',
         'cost',
@@ -474,6 +563,20 @@ def test_session_naming_keeps_saved_choices(tmp_path: Path) -> None:
     assert 'session_namer' not in SettingsStore(tmp_path / 'fresh.db').load().model_fields_set
 
 
+def test_decision_model_is_unset_in_older_databases_and_survives_other_edits(tmp_path: Path) -> None:
+    path = tmp_path / 'config.db'
+    SettingsStore(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO settings VALUES ('sessions.naming', 'false')")
+    store = SettingsStore(path)
+    loaded = store.load()
+    assert loaded.decision_model is None and 'decision_model' not in loaded.model_fields_set
+    assert loaded.session_namer is False
+    store.set('run.decision_model', 'system-one:nimble')
+    store.reset('sessions.naming')
+    assert SettingsStore(path).load().decision_model == 'system-one:nimble'
+
+
 def test_session_naming_is_on_by_default_unless_turned_off(tmp_path: Path) -> None:
     """Naming is on again by default (#13748 had made it opt-in); a saved `false` still turns it off."""
     assert Settings().session_namer is True
@@ -485,6 +588,18 @@ def test_session_naming_is_on_by_default_unless_turned_off(tmp_path: Path) -> No
     assert SettingsStore(path).load().session_namer is False
     store.reset('sessions.naming')
     assert SettingsStore(path).load().session_namer is True
+
+
+def test_session_import_is_on_for_databases_from_before_the_setting(tmp_path: Path) -> None:
+    """Older databases have no `sessions.import_external` row, so `/resume` keeps listing imports; `false` turns it off."""
+    path = tmp_path / 'config.db'
+    store = SettingsStore(path)
+    store.set('sessions.naming', False)
+    assert store.load().session_import_external is True
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("INSERT INTO settings VALUES ('sessions.import_external', 'false')")
+    loaded = SettingsStore(path).load()
+    assert loaded.session_import_external is False and loaded.session_namer is False
 
 
 @pytest.mark.parametrize('value_json', ['false', 'true'])
@@ -608,7 +723,7 @@ def test_saved_instructions_survive_a_build_without_them(tmp_path: Path, monkeyp
     assert SettingsStore(path).overrides() == {'run.instructions': 'Line one\nLine two'}
 
 
-def test_database_from_before_account_pooling_pools_and_keeps_its_settings(tmp_path: Path) -> None:
+def test_database_from_before_account_pooling_keeps_its_settings(tmp_path: Path) -> None:
     path = tmp_path / 'config.db'
     SettingsStore(path)
     # Literal rows an earlier build wrote, with a saved profile model and no `accounts.pool`.
@@ -619,12 +734,12 @@ def test_database_from_before_account_pooling_pools_and_keeps_its_settings(tmp_p
         )
     store = SettingsStore(path)
     settings = store.load()
-    # Turning pooling on for existing databases is the intended default; named profiles stay pinned.
-    assert settings.pool_accounts is True
+    # Pooling is opt-in, so an existing database without `accounts.pool` keeps running plain models on one account.
+    assert settings.pool_accounts is False
     assert settings.worktree_remove_commands == {}
     assert settings.model == 'claude-code@work:opus' and settings.thinking is False
-    config_command(store, ['set', 'accounts.pool', 'false'])
-    assert SettingsStore(path).load().pool_accounts is False
+    config_command(store, ['set', 'accounts.pool', 'true'])
+    assert SettingsStore(path).load().pool_accounts is True
     config_command(store, ['reset', 'accounts.pool'])
     assert SettingsStore(path).load() == settings
     with closing(sqlite3.connect(path)) as connection:
@@ -1236,6 +1351,62 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
 
 
 @pytest.mark.parametrize(
+    ('stored', 'supported', 'trigger'),
+    [
+        ('{"threshold": 0.7}', True, (None, 0.7)),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', True, (150_000, None)),
+        ('{"threshold": 0.7, "threshold_tokens": 150000}', False, (None, 0.7)),
+    ],
+    ids=['saved-before-threshold-tokens', 'this-build', 'build-without-threshold-tokens'],
+)
+async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_feature(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: str,
+    supported: bool,
+    trigger: tuple[int | None, float | None],
+) -> None:
+    """A build lacking the feature drops a saved `threshold_tokens` and compacts at `threshold` again."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            'INSERT INTO plugins VALUES (?, ?)',
+            (
+                'compaction',
+                '{"id": "compaction", "factory": "pydantic_clai2.builtin_plugins.compaction", "enabled": true, '
+                f'"settings": {stored}}}',
+            ),
+        )
+    if 'threshold_tokens' in stored:
+        store.save_plugin(store.plugins()[0], requires={'threshold_tokens': frozenset({'compaction-threshold-tokens'})})
+    saved = store.plugins()
+    if not supported:
+        monkeypatch.setattr(
+            features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'compaction-threshold-tokens'}
+        )
+    loader: PluginLoader[None] = PluginLoader(
+        store=store,
+        console=Console(file=io.StringIO(), width=200),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+    )
+
+    await loader.load_all()
+
+    [entry] = [entry for entry in loader.entries() if entry.name == 'compaction']
+    assert entry.loaded is not None and isinstance(entry.loaded.plugin, CompactionPlugin)
+    chain = entry.loaded.plugin.chain
+    assert (chain.max_tokens, chain.max_fraction) == trigger
+    assert entry.ignored == (
+        None
+        if supported
+        else 'compaction: ignored saved threshold_tokens (needs compaction-threshold-tokens); using defaults.'
+    )
+    assert store.plugins() == saved
+    await loader.close('exit')
+
+
+@pytest.mark.parametrize(
     ('stored', 'supported', 'titles'),
     [('{}', True, False), ('{"titles": true}', True, True), ('{"titles": true}', False, False)],
     ids=['saved-before-titles', 'this-build', 'build-without-titles'],
@@ -1656,6 +1827,7 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
     saved: dict[str, JsonValue] = {
         'repo_context.walk_up_roots': ['~', '/offline mount/projects'],
         'repo_context.autoload_symlink_roots': ['~/shared tooling', '/offline mount/instructions'],
+        'repo_context.global_file_paths': ['~/.claude/CLAUDE.md', '/offline mount/global.md'],
     }
     for key, value in saved.items():
         store.set(key, value)
@@ -1709,12 +1881,17 @@ def test_repo_context_boundaries_survive_a_build_without_them(tmp_path: Path, mo
         ('repo_context.autoload_symlink_roots', ['./']),
         ('repo_context.autoload_symlink_roots', ['~another-user/path']),
         ('repo_context.autoload_symlink_roots', ['/', 'bad']),
+        ('repo_context.global_file_paths', '/'),
+        ('repo_context.global_file_paths', ['relative/CLAUDE.md']),
+        ('repo_context.global_file_paths', ['~another-user/CLAUDE.md']),
+        ('repo_context.global_file_paths', ['/bad\x00path']),
     ],
 )
 def test_invalid_repo_context_boundary_writes_preserve_data(tmp_path: Path, key: str, value: JsonValue) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     store.set('repo_context.walk_up_roots', ['~/projects'])
     store.set('repo_context.autoload_symlink_roots', ['/offline/shared'])
+    store.set('repo_context.global_file_paths', ['~/.claude/CLAUDE.md'])
     store.set('model', 'test')
     snapshot = store.path.read_bytes()
     with pytest.raises(ValidationError):
@@ -1727,13 +1904,17 @@ def test_repo_context_paths_are_stored_without_requiring_existence(tmp_path: Pat
     store = SettingsStore(tmp_path / 'config.db')
     config_command(store, ['set', 'repo_context.walk_up_roots', f'["{path}"]'])
     config_command(store, ['set', 'repo_context.autoload_symlink_roots', f'["{path}"]'])
+    config_command(store, ['set', 'repo_context.global_file_paths', f'["{path}"]'])
     settings = SettingsStore(store.path).load()
     assert settings.repo_context_walk_up_roots == [path]
     assert settings.repo_context_autoload_symlink_roots == [path]
+    assert settings.repo_context_global_file_paths == [path]
     config_command(store, ['reset', 'repo_context.walk_up_roots'])
     config_command(store, ['reset', 'repo_context.autoload_symlink_roots'])
+    config_command(store, ['reset', 'repo_context.global_file_paths'])
     assert store.load().repo_context_walk_up_roots == ['~']
     assert store.load().repo_context_autoload_symlink_roots == []
+    assert store.load().repo_context_global_file_paths == list(DEFAULT_GLOBAL_INSTRUCTION_FILES)
 
 
 def test_worktree_command_setting_validation(tmp_path: Path) -> None:
@@ -1910,3 +2091,44 @@ def test_database_from_before_folder_trust_keeps_its_settings_and_trusts_nothing
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT value_json FROM settings WHERE key = 'future.setting'").fetchone() == ('1',)
         assert connection.execute('PRAGMA user_version').fetchone() == (1,)
+
+
+def test_input_preferences_roundtrip_and_unknown_settings_survive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    store.set('display.thinking', False)
+    previous = store.overrides()
+    assert previous == {'display.thinking': False}
+    assert store.load().input_bindings == InputBindings()
+    assert store.load().busy_delivery == 'after-turn'
+    assert store.load().question_placement == 'picker'
+    assert store.load().keyboard_labels == 'neutral', 'a store saved before input settings existed loads'
+    store.set('input.busy_delivery', 'next-checkpoint')
+    store.set('input.questions', 'composer')
+    store.set('input.keyboard_labels', 'mac')
+    store.set('input.question_submit', 'answer')
+    store.set('input.bindings', {'send': 'ctrl-s', 'steer': 'alt-enter', 'newline': 'shift-enter'})
+    reopened = SettingsStore(store.path)
+    assert reopened.load().keyboard_labels == 'mac'
+    assert reopened.load().question_submit == 'answer'
+    assert reopened.load().busy_delivery == 'next-checkpoint'
+    assert reopened.load().question_placement == 'composer'
+    assert reopened.load().input_bindings.send == 'ctrl-s'
+    saved = reopened.overrides()
+    with pytest.raises(ValidationError, match='collide'):
+        reopened.set('input.bindings', {'send': 'enter', 'newline': 'ctrl-enter'})
+    assert reopened.overrides() == saved
+    # An older build knows none of these names but must preserve their stored values.
+    older = {key: field for key, field in SETTING_FIELDS.items() if not key.startswith('input.')}
+    with monkeypatch.context() as build:
+        build.setattr('pydantic_ai_pax.config.SETTING_FIELDS', older)
+        build.setattr('pydantic_ai_pax.config.settings_store.SETTING_FIELDS', older)
+        older_store = SettingsStore(store.path)
+        assert older_store.overrides() == previous
+        older_store.set('display.thinking', True)
+        older_store.reset('display.thinking')
+        assert older_store.overrides() == {}
+    inputs = {key: value for key, value in saved.items() if key.startswith('input.')}
+    assert len(inputs) == 5
+    assert SettingsStore(store.path).overrides() == inputs
