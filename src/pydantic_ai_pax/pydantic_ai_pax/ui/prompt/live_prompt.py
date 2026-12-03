@@ -169,6 +169,7 @@ class LivePrompt:
         self._queue_armed = False
         self._queue_selected: QueuedPrompt | None = None
         self._action_draft: PromptBuffer | None = None
+        self._action_draft_source: str | None = None
         self._recall_queue: list[QueuedPrompt] = []
         self._recall_target: QueuedPrompt | None = None
         self._search_target: QueuedPrompt | None = None
@@ -551,7 +552,7 @@ class LivePrompt:
         self.questions.focused = self.questions.routing = False
         # A history search can end an edit and leave the composer set aside; a second edit keeps that composer.
         if self._action_draft is None:
-            self._action_draft = self.buffer
+            self._action_draft, self._action_draft_source = self.buffer, self._draft_source
         self._shelved_draft = self._action_draft.text
         self._edit(entry)
         self.buffer = PromptBuffer(history=self.buffer.history)
@@ -562,6 +563,8 @@ class LivePrompt:
         """Finish an explicit queue action without losing the earlier cursor or undo history."""
         if self._action_draft is not None:
             self.buffer, self._action_draft = self._action_draft, None
+            # The composer comes back as whoever wrote it, an agent included.
+            self._draft_source, self._action_draft_source = self._action_draft_source, None
             self.refresh_completions()
 
     def unrecognized_key(self, _: str) -> None:

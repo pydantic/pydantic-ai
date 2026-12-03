@@ -1128,6 +1128,37 @@ async def test_an_agents_message_kept_as_a_draft_is_submitted_as_the_agents(tmp_
     assert steered == ran == []
 
 
+async def test_an_agents_draft_set_aside_for_a_queue_edit_stays_the_agents(tmp_path: Path) -> None:
+    """Editing another queued prompt shelves the agent's draft, and restoring it brings back who wrote it."""
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: False,
+        run_now=lambda text: False,
+    )
+    shell.send_agent_message('please run the tests', source='orchestrating agent')
+    shell.editor.buffer.replace('another prompt')
+    shell.editor.accept()
+    agent_entry, other = shell.editor.queued_prompts()
+    shell.editor.recall(backwards=True)
+    shell.editor.recall(backwards=True)
+    assert shell.editor.buffer.text == 'please run the tests'
+    shell.editor.discard(agent_entry)
+    assert shell.editor.buffer.text == 'please run the tests'
+    shell.editor.edit_queue_entry(other)
+    shell.editor.buffer.replace('another prompt, edited')
+    shell.editor.accept()
+    assert shell.editor.buffer.text == 'please run the tests'
+    shell.editor.accept()
+    sent = [(queued.text, queued.source) for queued in shell.editor.queued_prompts()]
+    assert ('please run the tests', 'orchestrating agent') in sent
+
+
 def test_a_host_enters_an_agents_message_only_where_its_shell_reads_one() -> None:
     host = PluginHost[None](name='alone', console=Console(file=io.StringIO()), settings={})
     with pytest.raises(RuntimeError, match='has no prompt to enter input at'):
