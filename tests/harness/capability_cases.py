@@ -1219,7 +1219,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_pyai_docs', {'topic': 'hooks'}),),
             _pydantic_ai_docs,
-            # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+            # Temporal refuses the toolset its `for_run` copy builds (`DURABLE_TEMPORAL` exempts it), so it records
+            # nothing there.
             durable_steps=DurableSteps(dbos=_workspace_steps(2)),
         ),
     ),
@@ -1330,8 +1331,8 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it). Only the browser-use CI job installs
-        # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
+        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
+        # this case in CI (`DURABLE_TEMPORAL` exempts it).
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
