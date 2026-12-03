@@ -11,6 +11,7 @@ from pydantic import BaseModel, Discriminator, ValidationError, field_validator
 from typing_extensions import TypedDict, override
 
 from .. import _model_errors, usage
+from .._gateway_cost import parse_cost
 from .._run_context import RunContext
 from .._utils import is_str_dict
 from ..exceptions import (
@@ -764,9 +765,23 @@ def _map_openrouter_usage(
 ) -> usage.RequestUsage:
     request_usage = _map_openai_usage(response, provider, provider_url, model)
 
-    if response.usage and (details := response.usage.prompt_tokens_details):
-        if cache_write_tokens := details.cache_write_tokens:
-            request_usage.cache_write_tokens = cache_write_tokens
+    if not (response_usage := response.usage):
+        return request_usage
+
+    if (details := response_usage.prompt_tokens_details) and (cache_write_tokens := details.cache_write_tokens):
+        request_usage.cache_write_tokens = cache_write_tokens
+
+    # OpenRouter's reported cost takes precedence over the `genai-prices` estimate, as the Pydantic AI Gateway's does.
+    # `cost` is what OpenRouter charged. With a BYOK key the upstream provider bills the inference to that key
+    # instead: that's `cost_details.upstream_inference_cost`, and `cost` only holds OpenRouter's BYOK fee.
+    if (cost := parse_cost(response_usage.cost)) is not None:
+        if (
+            response_usage.is_byok
+            and response_usage.cost_details
+            and (upstream_cost := parse_cost(response_usage.cost_details.upstream_inference_cost)) is not None
+        ):
+            cost += upstream_cost
+        request_usage.cost = cost
 
     return request_usage
 
