@@ -56,6 +56,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ApprovalRequiredToolset
 from pydantic_ai.usage import RequestUsage
 
@@ -1368,4 +1369,58 @@ def test_unload_record_names_the_capability_in_traces() -> None:
 
     assert InstrumentationSettings().messages_to_otel_messages([ModelRequest(parts=[unload])]) == snapshot(
         [{'role': 'system', 'parts': [{'type': 'text', 'content': 'Loaded capabilities changed: -refunds'}]}]
+    )
+
+
+@pytest.mark.moves_cache_prefix(
+    reason='a loaded capability that leaves mid-run takes its tools and its reveal out of the request'
+)
+async def test_unload_keeps_the_reveal_of_a_tool_no_load_left() -> None:
+    """An unload ends only its capability's reveals, not that of a tool that appeared mid-run on its own."""
+    announcements: list[list[str]] = []
+
+    refunds = make_refunds()
+
+    def capability_for_step(ctx: RunContext[object]) -> Capability[object] | None:
+        return refunds if ctx.run_step <= 2 else None
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        announcements.append(
+            [
+                part.content
+                for message in messages
+                if isinstance(message, ModelRequest)
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+                and isinstance(part.content, str)
+                and 'are now available' in part.content
+            ]
+        )
+        step = responses(messages)
+        if step == 0:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'refunds'}, tool_call_id='load')])
+        if step == 1:
+            return ModelResponse(parts=[ToolCallPart('ping', {}, tool_call_id='ping')])
+        return make_text_response('done')
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[DynamicCapability(capability_for_step, per_run_step=True)])
+
+    async def from_second_step(ctx: RunContext[object], tool_def: ToolDefinition) -> ToolDefinition | None:
+        return tool_def if ctx.run_step >= 2 else None
+
+    @agent.tool_plain(prepare=from_second_step)
+    def ping() -> str:
+        return 'pong'
+
+    await agent.run('Refund order A1')
+
+    assert announcements == snapshot(
+        [
+            [],
+            [
+                '<system>The following tool(s) are now available: `refund_status`</system>',
+                '<system>The following tool(s) are now available: `ping`</system>',
+            ],
+            ['<system>The following tool(s) are now available: `ping`</system>'],
+        ]
     )
