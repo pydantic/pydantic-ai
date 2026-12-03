@@ -70,6 +70,7 @@ agent = Agent(
             max_read_chars=50_000,
             tools=['read_file', 'write_file', 'edit_file', 'list_files', 'grep'],
             max_retries=5,
+            max_image_side=1024,
         ),
         Shell(denied_commands=[], allow_interactive=True, default_timeout=270, tools=['shell']),  # shell
         RepoContext(walk_up='repo_root'),  # AGENTS.md and CLAUDE.md, from the repo root down
