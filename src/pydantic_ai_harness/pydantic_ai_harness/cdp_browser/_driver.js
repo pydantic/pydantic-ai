@@ -23,6 +23,10 @@
   const MAX_CANDIDATES = 600
   // caps the cursor and click-handler checks on non-standard elements, which force style recalculation
   const MAX_LOOKED = 5000
+  // the most controls one snapshot considers, in document order; each costs a name lookup and a duplicate check
+  const MAX_CONTROLS = 3000
+  // how far back an unlabelled field looks for its label, per level, so a page can't make that quadratic
+  const MAX_SIBLINGS = 20
   const MAX_OPTIONS = 30
   const MAX_TEXT = 4000
   const MAX_TITLE = 300
@@ -105,7 +109,8 @@
     // a label not tied to the field: the nearest text before it, among its or its parents' siblings
     let node = e
     for (let depth = 0; node && node !== document.body && depth < 3; depth++, node = node.parentElement) {
-      for (let before = node.previousElementSibling; before; before = before.previousElementSibling) {
+      let before = node.previousElementSibling
+      for (let seen = 0; before && seen < MAX_SIBLINGS; seen++, before = before.previousElementSibling) {
         if (before.matches(SELECTOR) || before.querySelector(SELECTOR)) break
         const text = tidy(before.innerText, 40)
         if (text) return text
@@ -191,6 +196,7 @@
     const found = []
     let looked = 0
     for (const e of document.body.querySelectorAll('*')) {
+      if (found.length >= MAX_CONTROLS) break
       if (e.matches(SELECTOR)) {
         if (role(e)) found.push(e)
         continue

@@ -199,7 +199,10 @@ class TestDriveFailures:
         chrome.unanswered_methods.add('Runtime.callFunctionOn')
         report = await _drive(CDPBrowser(driver=CDPDriver(choice_model(['done']))))
         assert 'status: error' in report
-        assert "Browser error: Driver JS op 'snapshot' did not answer within 0s" in report
+        assert (
+            "Browser error: Driver JS op 'snapshot' did not answer within 0s, so the page script was stopped" in report
+        )
+        assert 'Runtime.terminateExecution' in [m for _, m, _ in chrome.received]
 
     async def test_a_page_that_never_handles_a_click_is_stopped_and_reported(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch

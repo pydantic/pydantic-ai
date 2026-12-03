@@ -185,8 +185,9 @@ class PageDriver:
         """Ask the decision model; without it, leave a page that asks to be left and stay on any other.
 
         The command that opened the dialog, an input event or a driver op, is held until it is answered, so its
-        deadline is paused while the model decides and resumes with the time it had left. A navigation has none. Each decision is bounded by `DIALOG_DECISION_SECONDS`, and a
-        drive asks about at most `MAX_DIALOG_DECISIONS` dialogs, so a page opening them in a loop cannot hold the tab.
+        deadline is paused while the model decides and resumes with the time it had left; a navigation has no deadline
+        to pause. Each decision is bounded by `DIALOG_DECISION_SECONDS`, and a drive asks about at most
+        `MAX_DIALOG_DECISIONS` dialogs, so a page opening them in a loop cannot hold the tab.
         """
         fallback = dialog_type == 'beforeunload'
         if self._dialog_decisions >= MAX_DIALOG_DECISIONS or not has_request_room(self.ctx):
@@ -273,7 +274,11 @@ class PageDriver:
                 self._context_id = None
                 call_res = await self._call_function(op, arg, value)
         if scope.cancelled_caught:
-            raise TimeoutError(f'Driver JS op {op!r} did not answer within {OP_TIMEOUT_SECONDS:g}s')
+            # The renderer is still busy with the page's script or this op; stop it so the tab answers again.
+            await self.tab.stop_script(OP_TIMEOUT_SECONDS)
+            raise TimeoutError(
+                f'Driver JS op {op!r} did not answer within {OP_TIMEOUT_SECONDS:g}s, so the page script was stopped'
+            )
         if 'exceptionDetails' in call_res:
             raise CDPError(f'Driver JS error in {op!r}: {call_res["exceptionDetails"]!r}')
         result_obj = call_res.get('result')
