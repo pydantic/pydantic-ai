@@ -165,16 +165,31 @@ def test_untrusted_folder_dotenv_is_not_loaded(
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
 
+@pytest.mark.parametrize('decision', [None, False], ids=['undecided', 'untrusted'])
 def test_untrusted_folder_dotenv_is_not_loaded_interactive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    decision: bool | None,
 ) -> None:
-    """With a terminal to ask in, the `.env` waits for the trust prompt, which prints no notice here."""
+    """With a terminal to ask in, an undecided folder's `.env` waits for the trust prompt, which prints no notice here.
+
+    A folder you already said you don't trust is never asked about again, so its `.env` stays unloaded, with the notice.
+    """
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
     # `capsys` replaces `sys.stdout`, whose `isatty()` is `False`.
     monkeypatch.setattr('sys.stdin.isatty', lambda: True)
     monkeypatch.setattr('sys.stdout.isatty', lambda: True)
-    assert launch(monkeypatch, folder, tmp_path / 'config.db') == [None]
+    assert launch(monkeypatch, folder, database) == [None]
     assert 'CLAI_DOTENV_TEST' not in os.environ
-    assert capsys.readouterr().err == ''
+    err = capsys.readouterr().err
+    if decision is None:
+        assert err == ''
+    else:
+        assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in err
 
 
 @LAUNCHES

@@ -68,7 +68,7 @@ def pending_variables(*, limit: int = 8) -> str | None:
             return None
         if trust_scope(Path(path).parent).key != trust_scope(Path.cwd()).key:
             return None
-        names = [name for name in dotenv_values(path) if name not in PATH_VARIABLES]
+        names = [name for name in dotenv_values(path, interpolate=False) if name not in PATH_VARIABLES]
     except (OSError, UnicodeDecodeError):
         return None
     if not names:
