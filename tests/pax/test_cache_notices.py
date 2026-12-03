@@ -210,8 +210,8 @@ def test_coder_plugin_enables_cache_monitor_by_default_and_menu_saves_setting() 
     (disabled_delegation,) = [cap for cap in disabled_coder.capabilities if isinstance(cap, SubAgents)]
     assert not any(isinstance(cap, WarnOnCacheBusts) for cap in disabled_delegation.shared_capabilities)
 
-    with_review_disabled = _coder_capabilities(sub_agents=True, review_agent=True, cache_notices=False)
-    (review_coder,) = [cap for cap in with_review_disabled if isinstance(cap, Coder)]
+    with_review_notices_disabled = _coder_capabilities(sub_agents=True, review_agent=True, cache_notices=False)
+    (review_coder,) = [cap for cap in with_review_notices_disabled if isinstance(cap, Coder)]
     (review_delegation,) = [cap for cap in review_coder.capabilities if isinstance(cap, SubAgents)]
     assert not any(isinstance(cap, WarnOnCacheBusts) for cap in review_delegation.shared_capabilities)
 
