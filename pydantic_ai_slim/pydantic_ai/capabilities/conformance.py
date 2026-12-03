@@ -21,6 +21,7 @@ from typing import Any, Protocol
 
 from ..messages import CapabilityEvent, CustomEvent, ModelRequest, ToolReturnPart
 from ..models import ModelRequestContext
+from ..profiles import ModelProfile
 from ..tools import RunContext
 from ..toolsets import AbstractToolset, FunctionToolset
 from . import (
@@ -77,6 +78,8 @@ class Calls:
     It's a total for all the calls. `DurableEngineSuite` counts it: a run makes one model request per call, one per
     follow-up and one to answer. The count is part of this stable contract.
     """
+    model_profile: ModelProfile | None = None
+    """The profile of the suite's model, for a capability that reads it, such as the image types a model accepts."""
 
 
 @dataclass(frozen=True)

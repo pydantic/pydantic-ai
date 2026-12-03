@@ -34,6 +34,8 @@ def search_pydantic_docs(query: str) -> str:
 web_search = WebSearch(native=WebSearchTool(allowed_domains=['pydantic.dev']), local=search_pydantic_docs)
 ```
 
+When you set one of these restrictions on the capability and also pass a native tool, [set the same value on both](overview.md#restrictions-and-native).
+
 ```python {title="web_search.py" test="skip" lint="skip"}
 from pydantic_ai.capabilities import WebSearch
 

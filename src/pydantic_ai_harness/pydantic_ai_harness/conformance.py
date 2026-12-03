@@ -11,12 +11,14 @@ can add cases. The stand-ins a `build` uses are internal: what they are and thei
 
 from __future__ import annotations
 
+import io
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import ClassVar, ParamSpec, TypeVar
 
 import pytest
 
+from pydantic_ai import BinaryContent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, Toolset
 from pydantic_ai.capabilities.conformance import (
     _ECHO,  # pyright: ignore[reportPrivateUsage]
@@ -31,7 +33,9 @@ from pydantic_ai.durable_exec.conformance import (
     DurableEngineSuite,
 )
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolSelector
+from pydantic_ai.toolsets import FunctionToolset
 
 # A capability whose module needs an extra is imported in its builder instead, so this module imports without the
 # extra, and a suite skips only that capability's case.
@@ -181,6 +185,21 @@ def _repair_tool_arguments() -> AbstractCapability[None]:
     return RepairToolArguments()
 
 
+def snapshot() -> BinaryContent:
+    """A BMP, an image type the case's model profile leaves out."""
+    from PIL import Image  # `[convert-files]`
+
+    output = io.BytesIO()
+    Image.new('RGB', (8, 8), (200, 30, 30)).save(output, format='BMP')
+    return BinaryContent(output.getvalue(), media_type='image/bmp')
+
+
+def _convert_files(_: Path) -> list[AbstractCapability[None]]:
+    from .convert_files import ConvertFiles  # `[convert-files]`
+
+    return [ConvertFiles[None](), Toolset(FunctionToolset([snapshot], id='snapshot'))]
+
+
 def _ipython_code_mode(tools: ToolSelector[None] = ()) -> AbstractCapability[None]:
     from .ipython_code_mode import IPythonCodeMode  # `[ipython]`
 
@@ -214,6 +233,13 @@ CALLS: Mapping[str, Calls] = {
     'CompactOnRequest': Calls(
         (('compact_context', {}),),
         build=lambda _: [CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2))],
+    ),
+    'ConvertFiles': Calls(
+        (('snapshot', {}),),
+        build=_convert_files,
+        model_profile=ModelProfile(
+            supported_image_media_types=frozenset({'image/jpeg', 'image/png'}), supports_image_input=True
+        ),
     ),
     'ConversationSearch': Calls(
         (('search_conversation_history', {'query': 'tabs'}),),

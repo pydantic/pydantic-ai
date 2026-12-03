@@ -97,6 +97,7 @@ from pydantic_ai_harness import (
     TrajectoryJudge,
     WarnNearLimits,
     WorkLog,
+    WrapUpAtLimits,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
 from pydantic_ai_harness.conformance import CALLS
@@ -140,6 +141,7 @@ from ._mcp_server import MCPServer
 from .computer_use.display_fakes import ScreenProvider
 
 if TYPE_CHECKING:
+    from pydantic_ai_harness.convert_files import ConvertFiles
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandbox
 
 
@@ -194,6 +196,16 @@ def _capabilities_of(build: CapabilityBuilder) -> Fixture:
         return capabilities
 
     return fixture
+
+
+def _convert_files_pair() -> tuple[AbstractCapability[None], AbstractCapability[None]]:
+    from pydantic_ai_harness.convert_files import ConvertFiles
+
+    return ConvertFiles[None](max_cached=1), ConvertFiles[None](max_cached=2)
+
+
+def _check_convert_files(merged: ConvertFiles[None]) -> None:
+    assert merged.max_cached == 2
 
 
 def _skills(tmp_path: Path) -> list[AbstractCapability[None]]:
@@ -300,6 +312,11 @@ def _check_spend_limits(merged: SpendLimits[None]) -> None:
 
 def _check_step_persistence(merged: StepPersistence[None]) -> None:
     assert merged.agent_name == 'second'
+
+
+def _check_wrap_up_at_limits(merged: WrapUpAtLimits[None]) -> None:
+    assert (merged.prompt, merged.timeout_margin) == ('second', 30.0)
+    assert merged._authority_ceiling == 'none'  # pyright: ignore[reportPrivateUsage]
 
 
 def _check_summarizing(merged: SummarizingCompaction[None]) -> None:
@@ -480,7 +497,13 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__planning.read_plan',
                 'capability__planning.read_plan',
             ),
-            # Its run fails under Temporal (a `refused` cell in its support table, #7971), so nothing is recorded there.
+            temporal=(
+                'capability__planning__read_plan',
+                'toolset__planning__call_tool',
+                'capability__planning__read_plan',
+                'toolset__planning__call_tool',
+                'capability__planning__read_plan',
+            ),
         ),
     ),
     'SpendLimits': CapabilityCase(
@@ -489,6 +512,16 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (SpendLimits[None](), SpendLimits[None](expose_tools=False)),
             _check_spend_limits,
         )
+    ),
+    'WrapUpAtLimits': CapabilityCase(
+        Combines(
+            'one wrap-up prompt per final request; two would each add their own',
+            lambda: (
+                WrapUpAtLimits[None](prompt='first', timeout_margin=30.0).with_authority('none'),
+                WrapUpAtLimits[None](prompt='second', timeout_margin=10.0),
+            ),
+            _check_wrap_up_at_limits,
+        ),
     ),
     'StepPersistence': CapabilityCase(
         Combines(
@@ -589,7 +622,7 @@ CASES: dict[str, CapabilityCase] = {
         build=lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
         calls=CALLS['CompactOnRequest'],
         moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
-        # Temporal breaks on its per-run toolset (a `broken` cell in its support table, #14403), so it records nothing there.
+        # Temporal refuses its per-run toolset (a `broken` cell in its support table, #14403), so it records nothing there.
         durable_steps=DurableSteps(dbos=('capability__compact_on_request.compact',)),
     ),
     'PruneToolResults': CapabilityCase(
@@ -705,6 +738,19 @@ CASES: dict[str, CapabilityCase] = {
             _check_label_cross_model_history,
         )
     ),
+    'ConvertFiles': CapabilityCase(
+        Combines(
+            'one conversion policy per agent; two would convert the same image twice',
+            _convert_files_pair,
+            _check_convert_files,
+        ),
+        requires='pillow_heif',
+        calls=CALLS['ConvertFiles'],
+        durable_steps=DurableSteps(
+            dbos=('capability__convert_files.convert',),
+            temporal=('toolset__snapshot__call_tool', 'capability__convert_files__convert'),
+        ),
+    ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'RepairToolArguments': CapabilityCase(
         Anonymous('repairing valid arguments again is a no-op'),
@@ -741,7 +787,11 @@ CASES: dict[str, CapabilityCase] = {
             streams=True,
             dbos=_workspace_steps(35),
             # `write_file` and `edit_file` run in the workflow, so their workspace calls are activities.
-            temporal=(*('capability__workspace__call',) * 28, 'toolset__file_system__call_tool'),
+            temporal=(
+                *('capability__workspace__call',) * 28,
+                'toolset__file_system__call_tool',
+                *('capability__workspace__call',) * 4,
+            ),
         ),
     ),
     'OpenSandbox': CapabilityCase(Anonymous(_SANDBOX), requires='opensandbox'),
@@ -880,7 +930,11 @@ CASES: dict[str, CapabilityCase] = {
         durable_steps=DurableSteps(
             streams=True,
             dbos=_workspace_steps(21),
-            temporal=(*('capability__workspace__call',) * 10, 'toolset__file_system__call_tool'),
+            temporal=(
+                *('capability__workspace__call',) * 10,
+                'toolset__file_system__call_tool',
+                *('capability__workspace__call',) * 7,
+            ),
         ),
     ),
     'ReportContextUsage': CapabilityCase(Anonymous('a passive observer; several callbacks compose')),
@@ -952,9 +1006,6 @@ CASES: dict[str, CapabilityCase] = {
             Shell(denied_commands=[]),
             LocalWorkspace(tmp_path),
         ],
-    ),
-    'WrapUpAtLimits': CapabilityCase(
-        Anonymous('only hooks; several on one agent each add their prompt to the final request')
     ),
     'RenderWorkflows': CapabilityCase(
         Rejected('Only one durability capability can be attached to an agent.'),
@@ -1079,7 +1130,8 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls(), cls(cache=False)),
         ),
         calls=CALLS['PydanticAIDocs'],
-        # Temporal refuses its id-less toolset (a `refused` cell in its support table, #9233), so it records nothing there.
+        # Temporal refuses the toolset its `for_run` copy builds (a `broken` cell in its support table, #14403), so it
+        # records nothing there.
         durable_steps=DurableSteps(dbos=_workspace_steps(2)),
     ),
     'Notion': CapabilityCase(
@@ -1198,8 +1250,8 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Temporal refuses its id-less toolset (a `refused` cell in its support table, #9233). Only the browser-use CI job installs
-        # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
+        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
+        # this case in CI.
         calls=Calls((('browse_web', {'task': 'Find the price of the Pro plan.'}),), build=_browser_use),
         # Its browser agent's request, which the suite counts as `model.unprompted_request`.
         durable_steps=DurableSteps(requests=('model.unprompted_request',)),

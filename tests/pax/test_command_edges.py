@@ -1,5 +1,6 @@
 """Invalid commands and completion boundaries through the public registry."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from pydantic_ai_pax.commands import (
 )
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests.pax.cli_runner import CliRunner
 
 
 def test_relative_paths_complete_in_the_workspace(tmp_path: Path) -> None:
@@ -67,7 +69,10 @@ def test_command_boundaries(tmp_path: Path) -> None:
     for args in (['get', 'missing'], ['bad']):
         with pytest.raises(ValueError):
             config_command(store, args)
-    config_command(store, ['set', 'display.thinking', 'false'])
+    assert (
+        config_command(store, ['set', 'display.thinking', 'false'])
+        == 'Saved. Applies when you restart Pax or run /reload.'
+    )
     config_command(store, ['reset', 'display.thinking'])
     assert store.load().thinking
     assert plugins_command(store, []) == 'No plugins.'
@@ -235,3 +240,58 @@ def test_clai2_from_a_shell_can_still_narrow_what_the_agent_may_do(
     store.set('run.permissions', 'full')
     _clai2(monkeypatch, store, 'config', 'reset', 'run.permissions')
     assert store.overrides() == {}
+
+
+def test_pax_plugins_list_shows_what_a_session_lists(tmp_path: Path, run_cli: CliRunner) -> None:
+    # `pax plugins list` once printed only saved rows, so "No plugins." hid the built-ins and drop-in files.
+    database = tmp_path / 'config.db'
+    plugins = tmp_path / 'plugins'
+    plugins.mkdir()
+    (plugins / 'dropped.py').write_text('')
+    SettingsStore(database).save_plugin(PluginSettings(id='saved', factory='module:Factory', enabled=False))
+    listing = run_cli('--database', str(database), 'plugins', 'list', cwd=tmp_path).stdout
+    lines = listing.splitlines()
+    assert 'No plugins.' not in listing
+    assert 'saved: module:Factory (disabled)' in lines
+    assert f'dropped: {plugins / "dropped.py"} (enabled)' in lines
+    assert any(line.startswith('coder: ') and line.endswith('(built-in) (enabled)') for line in lines)
+
+
+def test_pax_plugins_list_canonicalizes_legacy_project_id(tmp_path: Path, run_cli: CliRunner) -> None:
+    clai_dir = tmp_path / '.clai'
+    clai_dir.mkdir()
+    (clai_dir / 'settings.json').write_text(
+        json.dumps({'plugins': [{'id': 'logfire', 'factory': 'my_project.obs:Custom'}]})
+    )
+    result = run_cli('--database', str(tmp_path / 'config.db'), 'plugins', 'list', cwd=tmp_path)
+    assert result.returncode == 0
+    lines = result.stdout.splitlines()
+    assert not any(line.startswith('logfire:') for line in lines)
+    assert [line for line in lines if line.startswith('observability:')] == [
+        'observability: my_project.obs:Custom (project) (disabled)'
+    ]
+
+
+def test_pax_plugins_list_escapes_control_characters_from_project(tmp_path: Path, run_cli: CliRunner) -> None:
+    clai_dir = tmp_path / '.clai'
+    clai_dir.mkdir()
+    osc52 = '\x1b]52;c;cHJvYmU=\x07'
+    (clai_dir / 'settings.json').write_text(
+        json.dumps(
+            {
+                'plugins': [
+                    {'id': f'bad{osc52}\nforged: mod:Cls (enabled)', 'factory': 'pkg:One'},
+                    {'id': 'by_path', 'factory': 'pkg:Two', 'path': f'plug{osc52}\nforged.py'},
+                ]
+            }
+        )
+    )
+    result = run_cli('--database', str(tmp_path / 'config.db'), 'plugins', 'list', cwd=tmp_path)
+    assert result.returncode == 0
+    listing = result.stdout
+    lines = listing.splitlines()
+    assert '\x1b' not in listing
+    assert '\x07' not in listing
+    assert not any(line.startswith('forged') for line in lines)
+    assert r'bad\x1b]52;c;cHJvYmU=\x07\x0aforged: mod:Cls (enabled): pkg:One (project) (disabled)' in lines
+    assert f'by_path: {tmp_path.resolve() / "plug"}\\x1b]52;c;cHJvYmU=\\x07\\x0aforged.py (disabled)' in lines
