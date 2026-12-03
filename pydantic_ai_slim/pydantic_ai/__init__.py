@@ -17,7 +17,7 @@ from .agent import (
     capture_run_conversation,
     capture_run_messages,
 )
-from .agent.spec import AgentSpec
+from .agent.spec import AgentSpec, CapabilityNamespace
 from .capabilities import AgentCapability, AgentInstructions, Capability, CapabilityFunc, SourcedInstruction
 from .concurrency import (
     AbstractConcurrencyLimiter,
@@ -259,6 +259,7 @@ from .tools import (
     DeferredToolResults,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -293,6 +294,7 @@ __all__: tuple[str, ...] = (
     'AgentRetries',
     'CompactionOptions',
     'AgentSpec',
+    'CapabilityNamespace',
     'EndStrategy',
     'CallToolsNode',
     'ModelRequestNode',
@@ -503,6 +505,7 @@ __all__: tuple[str, ...] = (
     # tools
     'AgentNativeTool',
     'Tool',
+    'ToolAnnotations',
     'ToolDefinition',
     'RunContext',
     'DeferredToolRequests',
