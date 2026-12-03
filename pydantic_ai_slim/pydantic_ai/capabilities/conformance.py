@@ -33,6 +33,7 @@ from ..messages import (
 from ..models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from ..models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from ..models.wrapper import WrapperModel
+from ..profiles import ModelProfile
 from ..settings import ModelSettings
 from ..tools import RunContext
 from ..toolsets import AbstractToolset, FunctionToolset
@@ -92,6 +93,8 @@ class Calls:
     It's a total for all the calls. `DurableEngineSuite` counts it: a run makes one model request per call, one per
     follow-up and one to answer. The count is part of this stable contract.
     """
+    model_profile: ModelProfile | None = None
+    """The profile of the suite's model, for a capability that reads it, such as the image types a model accepts."""
 
 
 @dataclass(frozen=True)

@@ -46,7 +46,7 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, ID_LESS_TOOLSETS, engine_table
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, engine_table
 from ._contracts import CASES
 from ._durable_cases import BuiltInEngineSuite, build_case, suite_cases
 
@@ -423,17 +423,21 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
 
 
+_TEMPORAL_REFUSES = {name for name, cell in engine_table('temporal').support.items() if cell.level == 'refused'}
+"""The cases Temporal refuses when the agent is built, which Prefect may not accept either."""
+
+
 @pytest.mark.parametrize(
     'name',
     [
         name
         for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and name not in ID_LESS_TOOLSETS
+        if DURABLE_TEMPORAL.applies(name, case) and name not in _TEMPORAL_REFUSES
     ],
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets."""
+    the same id-less toolsets, which no case has, and the cases Temporal refuses are left out."""
     skip_unless_installed(name, CASES[name].requires)
     Agent(
         _call_tools(),
