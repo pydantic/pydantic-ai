@@ -22,14 +22,38 @@ import subprocess
 import threading
 import traceback
 import types
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, TypedDict
 
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
-Outcome = BaseException | list[dict[str, Any]]
+if TYPE_CHECKING:
+    from mypy_boto3_bedrock_agentcore.literals import TaskStatusType
+    from mypy_boto3_bedrock_agentcore.type_defs import (
+        CodeInterpreterStreamOutputTypeDef,
+        ToolArgumentsTypeDef,
+        ToolResultStructuredContentTypeDef,
+    )
+
+Outcome = BaseException | Sequence[Mapping[str, object]]
+"""An exception to raise, or stream events to return: a test can queue an event the service does not send yet."""
+
+
+class ClientSettings(TypedDict):
+    """What `boto3.client` was given besides the service name."""
+
+    region_name: str | None
+    config: Config
+
+
+class Invocation(TypedDict):
+    """The parts of an `invoke_code_interpreter` response the backend reads."""
+
+    sessionId: str
+    stream: Iterator[Mapping[str, object]]
 
 
 def client_error(code: str, message: str, operation: str = 'InvokeCodeInterpreter') -> ClientError:
@@ -46,7 +70,7 @@ class _SessionOs(types.ModuleType):
     def getcwd(self) -> str:
         return self._cwd
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> object:
         return getattr(os, name)
 
 
@@ -81,13 +105,23 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def _result(stdout: str = '', *, error: bool = False, **structured: Any) -> list[dict[str, Any]]:
-    content = [{'type': 'text', 'text': stdout}] if stdout else []
+def _result(
+    stdout: str = '',
+    *,
+    error: bool = False,
+    task_id: str | None = None,
+    task_status: TaskStatusType | None = None,
+) -> list[CodeInterpreterStreamOutputTypeDef]:
+    structured: ToolResultStructuredContentTypeDef = {'stdout': stdout, 'stderr': '', 'exitCode': int(error)}
+    if task_id is not None:
+        structured['taskId'] = task_id
+    if task_status is not None:
+        structured['taskStatus'] = task_status
     return [
         {
             'result': {
-                'content': content,
-                'structuredContent': {'stdout': stdout, 'stderr': '', 'exitCode': int(error), **structured},
+                'content': [{'type': 'text', 'text': stdout}] if stdout else [],
+                'structuredContent': structured,
                 'isError': error,
             }
         }
@@ -101,7 +135,7 @@ class FakeClient:
 
     def start_code_interpreter_session(
         self, *, codeInterpreterIdentifier: str, sessionTimeoutSeconds: int
-    ) -> dict[str, Any]:
+    ) -> dict[str, str]:
         self._owner.take('start')
         if codeInterpreterIdentifier not in self._owner.code_interpreters:
             raise client_error(
@@ -113,7 +147,7 @@ class FakeClient:
         self._owner.sessions[session_id] = FakeSession(session_id, codeInterpreterIdentifier, sessionTimeoutSeconds)
         return {'sessionId': session_id}
 
-    def stop_code_interpreter_session(self, *, codeInterpreterIdentifier: str, sessionId: str) -> dict[str, Any]:
+    def stop_code_interpreter_session(self, *, codeInterpreterIdentifier: str, sessionId: str) -> dict[str, str]:
         self._owner.take('stop')
         session = self._owner.sessions.get(sessionId)
         if session is None:
@@ -129,8 +163,8 @@ class FakeClient:
         return {}
 
     def invoke_code_interpreter(
-        self, *, codeInterpreterIdentifier: str, sessionId: str, name: str, arguments: Mapping[str, Any]
-    ) -> dict[str, Any]:
+        self, *, codeInterpreterIdentifier: str, sessionId: str, name: str, arguments: ToolArgumentsTypeDef
+    ) -> Invocation:
         owner = self._owner
         owner.calls.append(name)
         operation = re.search(r'"operation": "(\w+)"', arguments.get('code', ''))
@@ -140,28 +174,30 @@ class FakeClient:
         if session is None or not session.active:
             raise client_error('ValidationException', f'Code interpreter session {sessionId} is not active')
         queued = owner.take(name)
-        events = queued if queued is not None else self._run(session, name, arguments)
+        events: Sequence[Mapping[str, object]] = queued if queued is not None else self._run(session, name, arguments)
         # The call has done its work; a held response is one that is slow or lost on its way back.
         if (hold := owner.holds.pop(name, None)) is not None:
             hold.reached.set()
             hold.release.wait()
         return {'sessionId': sessionId, 'stream': iter(events)}
 
-    def _run(self, session: FakeSession, name: str, arguments: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _run(
+        self, session: FakeSession, name: str, arguments: ToolArgumentsTypeDef
+    ) -> list[CodeInterpreterStreamOutputTypeDef]:
         if name == 'executeCode':
-            return self._execute_code(arguments['code'])
+            return self._execute_code(arguments.get('code', ''))
         if name == 'startCommandExecution':
             task_id = f'task{next(self._owner.ids)}'
             session.tasks[task_id] = subprocess.Popen(
-                ['/bin/sh', '-c', arguments['command']],
+                ['/bin/sh', '-c', arguments.get('command', '')],
                 cwd=self._owner.home,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            return _result(taskId=task_id, taskStatus='submitted')
-        task_id = arguments['taskId']
+            return _result(task_id=task_id, task_status='submitted')
+        task_id = arguments.get('taskId', '')
         process = session.tasks[task_id]
         status = 'canceled' if task_id in session.canceled else 'working' if process.poll() is None else 'completed'
         if name == 'stopTask':
@@ -175,19 +211,29 @@ class FakeClient:
             session.canceled.add(task_id)
             return _result('Successfully canceled a command execution task')
         assert name == 'getTask', name
-        return _result(taskStatus=status)
+        return _result(task_status=status)
 
-    def _execute_code(self, code: str) -> list[dict[str, Any]]:
+    def _execute_code(self, code: str) -> list[CodeInterpreterStreamOutputTypeDef]:
         printed: list[str] = []
         home = str(self._owner.home)
 
         def capture(*values: object, end: str = '\n', **_: object) -> None:
             printed.append(' '.join(str(value) for value in values) + end)
 
-        def session_import(module: str, *args: Any, **kwargs: Any) -> Any:
-            return _SessionOs(home) if module == 'os' else builtins.__import__(module, *args, **kwargs)
+        def session_import(
+            module: str,
+            globals: Mapping[str, object] | None = None,
+            locals: Mapping[str, object] | None = None,
+            fromlist: Sequence[str] = (),
+            level: int = 0,
+        ) -> types.ModuleType:
+            if module == 'os':
+                return _SessionOs(home)
+            return builtins.__import__(module, globals, locals, fromlist, level)
 
-        namespace: dict[str, Any] = {'__builtins__': {**vars(builtins), 'print': capture, '__import__': session_import}}
+        namespace: dict[str, object] = {
+            '__builtins__': {**vars(builtins), 'print': capture, '__import__': session_import}
+        }
         try:
             exec(code, namespace)
         except Exception:
@@ -209,22 +255,23 @@ class FakeAgentCore:
         self.single_attempt_calls: set[str] = set()
         """Each call made through the client limited to one attempt, as `executeCode:<operation>` for a program."""
         self.retrying_calls: set[str] = set()
-        self.clients: list[dict[str, Any]] = []
+        self.clients: list[ClientSettings] = []
         self._queued: dict[str, list[Outcome]] = {}
         self._lock = threading.Lock()
         self.module = types.SimpleNamespace(client=self.client)
 
-    def client(self, service_name: str, **kwargs: Any) -> FakeClient:
+    def client(self, service_name: str, *, region_name: str | None, config: Config) -> FakeClient:
         assert service_name == 'bedrock-agentcore'
-        self.clients.append(kwargs)
-        return FakeClient(self, single_attempt=kwargs['config'].retries == {'total_max_attempts': 1})
+        self.clients.append({'region_name': region_name, 'config': config})
+        # `Config` sets its options as instance attributes, which botocore's type stubs do not declare.
+        return FakeClient(self, single_attempt=vars(config)['retries'] == {'total_max_attempts': 1})
 
     def queue(self, name: str, outcome: Outcome) -> None:
         """Replace the next `name` call with `outcome`: an exception to raise, or stream events to return."""
         with self._lock:
             self._queued.setdefault(name, []).append(outcome)
 
-    def take(self, name: str) -> list[dict[str, Any]] | None:
+    def take(self, name: str) -> Sequence[Mapping[str, object]] | None:
         with self._lock:
             pending = self._queued.get(name)
             outcome = pending.pop(0) if pending else None
@@ -236,9 +283,9 @@ class FakeAgentCore:
         """Answer the next `executeCode` call with `stdout`, as a failed execution when `error`."""
         self.queue('executeCode', _result(stdout, error=error))
 
-    def queue_task(self, name: str, **structured: Any) -> None:
-        """Answer the next `name` task call with this structured content."""
-        self.queue(name, _result(**structured))
+    def queue_task(self, name: str, *, task_status: TaskStatusType) -> None:
+        """Answer the next `name` task call with this task status."""
+        self.queue(name, _result(task_status=task_status))
 
     def active(self) -> Iterator[FakeSession]:
         return (session for session in self.sessions.values() if session.active)
@@ -259,4 +306,13 @@ class FakeAgentCore:
             session.kill()
 
 
-__all__ = ['FakeAgentCore', 'FakeClient', 'FakeSession', 'Hold', 'Outcome', 'client_error']
+__all__ = [
+    'ClientSettings',
+    'FakeAgentCore',
+    'FakeClient',
+    'FakeSession',
+    'Hold',
+    'Invocation',
+    'Outcome',
+    'client_error',
+]

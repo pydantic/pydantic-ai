@@ -400,7 +400,7 @@ async def test_unexpected_service_replies_are_workspace_errors(fake_agentcore: F
     backend = BedrockAgentCoreSandboxBackend()
     await backend.working_dir()
 
-    fake_agentcore.queue_task('startCommandExecution', taskStatus='submitted')
+    fake_agentcore.queue_task('startCommandExecution', task_status='submitted')
     with pytest.raises(WorkspaceError, match='startCommandExecution returned no task id'):
         await backend.run(['true'])
 
@@ -522,7 +522,7 @@ async def test_stopping_a_task_that_already_ended_still_cleans_up(fake_agentcore
     await backend.working_dir()
     [session] = fake_agentcore.sessions.values()
     # The first poll must not see the command finished, or nothing would be cancelled; a queued reply is held too.
-    fake_agentcore.queue_task('getTask', taskStatus='working')
+    fake_agentcore.queue_task('getTask', task_status='working')
     hold = fake_agentcore.hold('getTask')
 
     async def wait_for_exit() -> None:
