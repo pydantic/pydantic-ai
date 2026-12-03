@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import uuid
 from abc import abstractmethod
@@ -32,8 +33,9 @@ from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
-from pydantic_ai._run_context import set_current_run_context
+from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
 from pydantic_ai.agent import Agent, EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -71,6 +73,7 @@ from pydantic_ai.models import (
     StreamedResponse,
     infer_model,
 )
+from pydantic_ai.models._continuation import mark_run_suspended
 from pydantic_ai.models._request_timeout import open_durable_unit_stream
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.run import AgentRunResult
@@ -84,6 +87,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
+from .._model_request_attempts import AttemptStart, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -92,6 +96,7 @@ from ._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
     CapabilityOperationResult,
+    HookHistoryWatch,
     ModelRequestContextProjection,
     _ResolvedModelRequestContext,  # pyright: ignore[reportPrivateUsage]
     bind_arguments,
@@ -132,6 +137,7 @@ from ._operation_backend import (
 )
 from ._runtime_toolsets import (
     cancellation_token_unsupported_error,
+    realtime_in_container_error,
     reject_unsupported_runtime_toolsets,
 )
 from ._spec import DurabilityEngineSpec
@@ -411,6 +417,20 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # context and pass through outside one; a realtime session makes no such calls to route.
         # Measured against this class, so a subclass that adds its own hooks still warns.
         return self._realtime_uncalled_hooks_overriding(BaseDurabilityCapability)
+
+    def _check_realtime(self) -> None:
+        """Refuse a realtime session, or the signaling for one, in this engine's container code.
+
+        The agent calls this before it resolves anything for a session or for browser-call signaling, so
+        the provider is never contacted. A live connection can't be recorded or replayed, so neither can
+        run where the engine replays code. Inside a durable unit the engine records the result like any
+        other I/O, and outside the container nothing is replayed, so both run as they would without
+        this capability.
+        """
+        if self.in_durable_context and not self.in_durable_unit:
+            raise realtime_in_container_error(
+                engine=self.engine_name, container_noun=self.durable_container_noun, unit_noun=self.durable_unit_noun
+            )
 
     @property
     def engine_name(self) -> str:
@@ -694,14 +714,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             durable_ctx,
                         ):
                             request_context = projection.build_context(model)
+                            history_watch = (
+                                HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
+                            )
                             usage_before = copy.copy(durable_ctx.usage)
                             result = await call_declaration(
                                 declaration,
                                 recovered,
-                                params=semantic_params,
+                                params=replace(semantic_params, run_context=durable_ctx),
                                 model_request_context=request_context,
                             )
-                            operation_result = self._model_request_hook_result(declaration, result, model)
+                            operation_result = self._model_request_hook_result(result, model, history_watch)
                         return CapabilityOperationResult(
                             value=operation_result, usage_delta=durable_ctx.usage - usage_before
                         )
@@ -821,15 +844,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             _usage_attribution.record_usage(ctx.usage, result.usage_delta)
         return value
 
-    def _model_request_hook_result(self, declaration: CapabilityMethodDeclaration, result: Any, model: Model) -> Any:
+    def _model_request_hook_result(self, result: Any, model: Model, history_watch: HookHistoryWatch | None) -> Any:
         """What a durable model request hook sends back across the boundary.
 
-        The request context it returned, projected, or any other value, such as the response `after_model_request`
-        returns, as it is.
+        The request context it returned, projected with what it did to the history's objects, which `history_watch`
+        watched, or any other value, such as the response `after_model_request` returns, as it is.
         """
-        if not declaration.returns_model_request_context:
+        if history_watch is None:
             return result
-        projection = ModelRequestContextProjection.from_context(result)
+        projection = history_watch.result(result)
         if result.model is not model:
             projection.model_id = self._find_registered_model_id_for_hook(result.model)
         return projection
@@ -876,8 +899,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         are registered with the worker. Walks the agent's capability chain and returns the single
         match or `None`, raising a `UserError` if multiple instances are attached.
         """
+        return cls._find_in(agent.root_capability)
+
+    @classmethod
+    def _find_in(cls, root: AbstractCapability[Any]) -> Self | None:
+        """Return the instance of this durability capability in a capability tree, as `from_agent` does for an agent's."""
         found: list[Self] = []
-        for capability in leaf_capabilities(agent.root_capability):
+        for capability in leaf_capabilities(root):
             while isinstance(capability, WrapperCapability):
                 capability = capability.wrapped
             if isinstance(capability, cls):
@@ -1282,7 +1310,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Refuse external-event waits the engine can't record, and force sequential tool execution when required by a sequence-keyed durable engine.
+        """Refuse external-event waits the engine can't record, wait with `durable_sleep`, and force sequential tool execution when required by a sequence-keyed durable engine.
 
         An engine that supports waiting for external events installs its own waiter with
         `external_event_scope` before calling this, and that waiter is kept.
@@ -1290,11 +1318,55 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not self.in_durable_context:
             return await handler()
         agent = self._agent
-        with _refuse_unsupported_external_events(self.engine_name):
+        # Without a durable timer, the waits stay as they are outside the durable context, including a sleep
+        # registered with `Agent.using_sleep`.
+        has_timer = type(self).durable_sleep is not BaseDurabilityCapability.durable_sleep
+        sleep_scope = (
+            set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
+        )
+        with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
             if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
                 return await handler()
             with agent.parallel_tool_call_execution_mode('sequential'):
                 return await handler()
+
+    async def durable_sleep(self, seconds: float) -> None:
+        """Wait `seconds` in the durable container, for a delay the agent graph makes during a run.
+
+        The agent graph waits between polls of a model's server-side job, such as an OpenAI background response or a
+        batch submitted by `BatchModelRequests`, which can take hours. Override this with the engine's durable timer,
+        so that the wait holds no process, and a recovered run doesn't wait again through time that already passed.
+        An engine whose timer suspends the container by raising lists that error in
+        `DurabilityEngineSpec.control_flow_error_types`.
+
+        It's only called in container code: in a durable unit's body, the wait is a plain `anyio.sleep`. On an engine
+        that lists `control_flow_error_types`, so is a wait in a nested agent run that inherited it, such as one in a
+        tool: that run's model requests aren't recorded, so a container woken from a suspension would make them again.
+        A nested run with a durability capability of its own waits with that capability's `durable_sleep`.
+
+        An engine without a durable timer doesn't override it, and its waits stay plain sleeps in the container's
+        process: the process has to stay up for a wait, and a recovered run waits it again. The default implementation
+        is that plain sleep.
+        """
+        await anyio.sleep(max(seconds, 0))  # workflow-nondeterminism-ok: the default without a durable timer
+
+    async def _sleep_in_container(self, run_id: str | None, seconds: float) -> None:
+        """The agent graph's sleep for the run `run_id`: `durable_sleep` in container code, a plain sleep in a unit.
+
+        Another run that inherited this sleep, such as a nested agent run in a tool, waits with a plain sleep too if
+        `durable_sleep` suspends the container: its model requests aren't recorded, so a container woken from the
+        suspension would make them again, and suspend again.
+        """
+        current = get_current_run_context()
+        other_run = current is not None and current.run_id != run_id
+        if in_durable_unit() or (other_run and self.engine_spec.control_flow_error_types):
+            await anyio.sleep(max(seconds, 0))  # workflow-nondeterminism-ok: not this run's container code
+            return
+        try:
+            await self.durable_sleep(seconds)
+        except self.engine_spec.control_flow_error_types as error:
+            mark_run_suspended(error)
+            raise
 
     def _normalize_unit_config(self, config: Any) -> Any:
         """Post-process a resolved config (e.g. Prefect/Temporal ensure non-retryable errors)."""
@@ -1999,10 +2071,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_operation(self, params: ModelRequestParams) -> ModelResponse:
         response: ModelResponse | None = None
+        start = AttemptStart()
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, Exception):
+                # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
+                # failed unit again on recovery instead, like Prefect, times it again, as the request ran again.
+                mark_attempt_timing(error, start)
             await self._withdraw_unreturned_response(params, response)
             raise
         self._stamp_response(response, params.messages)
@@ -2012,6 +2089,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
         produced_output = False
+        start = AttemptStart()
 
         run_id = params.run_context.run_id
         origin = (
@@ -2049,18 +2127,37 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
         except BaseException as error:
+            if isinstance(error, Exception):
+                # Timed here, as a replay raises the recorded error without running the unit.
+                mark_attempt_timing(error, start)
             if response is None and streamed is not None:
                 # The stream failed while it was consumed: its request may already have been submitted.
                 with suppress(Exception):
                     response = streamed.get()
             await self._withdraw_unreturned_response(params, response)
-            if produced_output and response is not None and isinstance(error, Exception):
-                # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall
-                # back from it as from a stream that failed to open, and should count the usage of what it produced.
-                mark_streamed_before_failing(error, response)
+            if produced_output and response is not None:
+                interrupted = self._settle_streamed_failure(error, response, params)
+                if interrupted is not None:
+                    return interrupted
             raise
         self._stamp_response(response, params.messages)
         return response
+
+    def _settle_streamed_failure(
+        self, error: BaseException, response: ModelResponse, params: ModelRequestParams
+    ) -> ModelResponse | None:
+        """Handle a stream that produced output before `error`: the interrupted response to return, or `None` to raise."""
+        if isinstance(error, Exception):
+            # Its events may already have reached an event handler in the unit, so the run mustn't retry or fall back
+            # from it as from a stream that failed to open, and should count the usage of what it produced.
+            mark_streamed_before_failing(error, response)
+        elif isinstance(error, asyncio.CancelledError) and response.parts and self._returns_cancelled_stream_output():
+            # The run was cancelled, and waits for this result to record what the stream produced, as a stream
+            # cancelled outside durable execution is recorded.
+            response = replace(response, state='interrupted')
+            self._stamp_response(response, params.messages)
+            return response
+        return None
 
     async def _withdraw_unreturned_response(self, params: ModelRequestParams, response: ModelResponse | None) -> None:
         """Withdraw a pending batch request whose unit failed after the request returned it, once it was sent.
@@ -2115,6 +2212,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             if key not in before or before[key] != value
         }
         return CountTokensResult(usage=usage, framework_metadata=updates)
+
+    def _returns_cancelled_stream_output(self) -> bool:
+        """Whether a model stream unit cancelled after it produced output returns that output, rather than failing.
+
+        An engine answers `True` only for a cancellation the run requested, whose unit result the run waits for, and
+        not for one that ends the unit to be retried, such as a worker shutting down. The unit then returns what the
+        stream produced as an `'interrupted'` response.
+        """
+        return False
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         """Whether a count ahead of a request runs in its own durable unit, rather than where the run runs.
@@ -2292,9 +2398,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     def _model_id_for_request(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> str | None:
         """The cross-boundary identifier for this request's model.
 
-        Prefer the original model-id string the run's model was resolved from
+        Prefer the original model-id string the request's model was resolved from
         ([`ModelRequestContext.model_id`][pydantic_ai.models.ModelRequestContext.model_id]) when the
-        request still targets the run's model: it survives aliases that the resolved model's own
+        request still targets the model it was resolved to -- the run's, or the one a
+        [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] named by a string, such as a
+        `ModelFallback` candidate: it survives aliases that the resolved model's own
         `model_id` doesn't (the worker-side chain re-resolves the same string the caller wrote).
         Durability is the last writer in the before-chain, so it directly sees any outer model swap;
         a swap invalidates the provenance and falls back to `_find_model_id`.
@@ -2303,16 +2411,41 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         # A durable run always targets a regular `Model`, never a realtime model, so `ctx.model`
         # (typed as the wider `AbstractModel`) is a `Model` here; the guard narrows it for `unwrap_model`.
         run_model = ctx.model
+        request_model = unwrap_model(request_context.model)
+        # Set when `provenance` is a `RetryModelRequest`'s string, to the model that string was resolved to.
+        resolved_to = request_context._model_id_resolved_to  # pyright: ignore[reportPrivateUsage]
         if (
             provenance is not None
-            and isinstance(run_model, Model)
-            and unwrap_model(request_context.model) is unwrap_model(cast('Model[Any]', run_model))
+            and resolved_to is not None
+            and self._still_targets(request_context.model, resolved_to)
         ):
             return provenance
+        # A hook may move a retried attempt back to the run's model: the run's own string names it then.
+        run_provenance = provenance if resolved_to is None else ctx.model_id
+        if (
+            run_provenance is not None
+            and isinstance(run_model, Model)
+            and request_model is unwrap_model(cast('Model[Any]', run_model))
+        ):
+            return run_provenance
         resolved = self._resolved_request_model(request_context.model)
         if resolved is not None:
             return resolved.model_id
         return self._find_model_id(request_context.model)
+
+    def _still_targets(self, model: Model, resolved_to: Model) -> bool:
+        """Whether `model` is `resolved_to`, under wrappers none of which is registered in `models=`.
+
+        A registered wrapper is a selection of its own, even around the same model, so it keeps its own ID.
+        """
+        candidate: Model | None = model
+        while candidate is not None:
+            if candidate is resolved_to:
+                return True
+            if self._registered_model_id(candidate)[0]:
+                return False
+            candidate = candidate.wrapped if isinstance(candidate, WrapperModel) else None
+        return False
 
     def _record_resolved_request_model(self, model: Model, model_id: str | None, *, registered: bool) -> None:
         model_key = id(model)

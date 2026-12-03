@@ -6,7 +6,6 @@ proxy would send it to GitHub.
 """
 
 import base64
-import importlib.machinery
 import io
 import itertools
 import json
@@ -21,6 +20,7 @@ import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -1222,7 +1222,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 
     control = FakeE2B()
     module = control.module
-    module.__spec__ = importlib.machinery.ModuleSpec('e2b', None)
+    module.__spec__ = ModuleSpec('e2b', None)
     module.E2B = lambda api_key: control.client(api_key)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, 'e2b', module)
     monkeypatch.setattr('pydantic_ai_harness.e2b_sandbox._backend.e2b', module)
@@ -1237,7 +1237,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 class TestE2B:
     """E2B, through the SDK fake the harness's own E2B tests use: a live run needs a billed account."""
 
-    def test_missing(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_missing(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         e2b = E2BProvider()
         assert e2b.missing() == (
             'Add your E2B API key in /keys as E2B_API_KEY. Get one at https://e2b.dev/dashboard?tab=keys.'
@@ -1251,6 +1251,16 @@ class TestE2B:
         monkeypatch.setattr(e2b_provider, 'find_spec', not_installed)
         assert e2b.missing() == (
             "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b]'."
+        )
+        # Following the hint keeps the extras the `uv tool` install has, which its receipt records.
+        environment = tmp_path / 'pydantic-ai-pax'
+        environment.mkdir()
+        (environment / 'uv-receipt.toml').write_text(
+            '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n', encoding='utf-8'
+        )
+        monkeypatch.setattr(sys, 'prefix', str(environment))
+        assert e2b.missing() == (
+            "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b,groq]'."
         )
 
     async def test_create_reopen_delete(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1893,7 +1903,7 @@ async def fake_modal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncI
 
     control = FakeModal()
     control.host_root = tmp_path.resolve()
-    control.module.__spec__ = importlib.machinery.ModuleSpec('modal', None)
+    control.module.__spec__ = ModuleSpec('modal', None)
     monkeypatch.setitem(sys.modules, 'modal', control.module)
     yield control
     for made in control.sandboxes:
@@ -2851,18 +2861,31 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(local_provider.sys, 'platform', 'linux')
     assert 'needs smolmachines' in (smol_p.missing(desktop=True) or '')
 
-    fake_display = FakeDisplay()
+    class _RestartingDisplay(FakeDisplay):
+        def __init__(self) -> None:
+            super().__init__()
+            self.restarted = False
+
+        def take_restart(self) -> bool:
+            restarted, self.restarted = self.restarted, False
+            return restarted
+
+    fake_display = _RestartingDisplay()
     inner_backend = FakeSandboxBackend(
         WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=fake_display
     )
     reached = local_provider._Reached(inner_backend)  # pyright: ignore[reportPrivateUsage]
     display = reached.display
-    assert display is not None and display is reached.display
+    assert isinstance(display, local_provider._ReachedDisplay) and display is reached.display  # pyright: ignore[reportPrivateUsage]
     assert isinstance(display, SupportsZoom) and isinstance(display, SupportsCursorPosition)
     assert reached.reached is False
     assert await display.display_size() == (1280, 800)
     assert reached.reached is True
+    assert display.take_restart() is False
+    fake_display.restarted = True
     assert await display.screenshot() == PNG_A
+    assert display.take_restart() is True
+    assert display.take_restart() is False
     await display.act(Click(x=1, y=2))
     assert await display.zoom(Region(left=0, top=0, right=10, bottom=10)) == PNG_A
     assert await display.cursor_position() == Point(x=100, y=200)
@@ -2882,8 +2905,9 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     )
     min_reached = local_provider._Reached(min_backend)  # pyright: ignore[reportPrivateUsage]
     min_display = min_reached.display
-    assert min_display is not None
+    assert isinstance(min_display, local_provider._ReachedDisplay)  # pyright: ignore[reportPrivateUsage]
     assert isinstance(min_display, SupportsZoom) and isinstance(min_display, SupportsCursorPosition)
+    assert min_display.take_restart() is False
     with pytest.raises(WorkspaceUnavailableError):
         await min_display.display_size()
     assert min_reached.reached is False
