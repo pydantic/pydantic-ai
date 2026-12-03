@@ -273,7 +273,8 @@ class PageDriver:
 
     async def _page_text(self) -> PageText:
         try:
-            return await self._call_js('text', PageText)
+            # One character over the cap, so the report can tell the text was cut.
+            return await self._call_js('text', PageText, element_id=self.config.max_page_chars + 1)
         except BROWSER_ERRORS:
             return PageText()
 

@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -199,13 +199,17 @@ class TestDriveBudget:
         report = await _drive(cap, usage_limits=UsageLimits(request_limit=3))
         assert 'Type into "Search" failed: the run has no request budget left to compose text' in report
 
-    async def test_no_budget_for_a_dialog_dismisses_it(self, chrome: FakeChrome) -> None:
+    @pytest.mark.parametrize(('dialog', 'leaves'), [('confirm', False), ('beforeunload', True)])
+    async def test_no_budget_for_a_dialog_answers_it_without_the_model(
+        self, chrome: FakeChrome, dialog: str, leaves: bool
+    ) -> None:
         chrome.driver_op_handler = _page()
-        chrome.mouse_dialog = 'confirm'
+        chrome.mouse_dialog = dialog
         report = await _drive(
             CDPBrowser(driver=CDPDriver(choice_model(['click_1']))), usage_limits=UsageLimits(request_limit=3)
         )
-        assert chrome.dialog_answers == [False]
+        # A page that asks to be left is left; any other dialog keeps the driver where it is.
+        assert chrome.dialog_answers == [leaves]
         assert 'status: stuck' in report
 
     async def test_an_alert_is_accepted_without_asking_the_model(self, chrome: FakeChrome) -> None:
@@ -225,14 +229,57 @@ class TestDriveBudget:
         assert requests == 2
 
     @pytest.mark.parametrize('limit', ['MAX_DIALOG_DECISIONS', 'DIALOG_DECISION_SECONDS'])
-    async def test_a_dialog_past_the_decision_limits_stays_on_the_page(
-        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, limit: str
+    @pytest.mark.parametrize(('dialog', 'leaves'), [('confirm', False), ('beforeunload', True)])
+    async def test_a_dialog_past_the_decision_limits_gets_the_fallback_answer(
+        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch, limit: str, dialog: str, leaves: bool
     ) -> None:
         monkeypatch.setattr(driver_module, limit, 0)
         chrome.driver_op_handler = _page()
-        chrome.mouse_dialog = 'confirm'
+        chrome.mouse_dialog = dialog
         await _drive(CDPBrowser(driver=CDPDriver(choice_model(['click_1', 'done']))))
-        assert chrome.dialog_answers == [False]
+        assert chrome.dialog_answers == [leaves]
+
+    async def test_a_password_typed_into_a_secret_field_stays_out_of_the_report(self, chrome: FakeChrome) -> None:
+        password: dict[str, object] = {
+            'id': 2,
+            'role': 'textbox',
+            'label': 'Password',
+            'editable': True,
+            'secret': True,
+        }
+        chrome.driver_op_handler = lambda op, element_id, value: (
+            base_snapshot(elements=[password]) if op == 'snapshot' else {'x': 5.0, 'y': 5.0} if op == 'locate' else {}
+        )
+        cap = CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done']), text_model=text_entry_model('hunter2')))
+        report = await _drive(cap)
+        assert 'Typed (hidden) into "Password"' in report
+        assert 'hunter2' not in report
+        assert [p for _, m, p in chrome.received if m == 'Input.insertText'] == [{'text': 'hunter2'}]
+
+    async def test_browser_cdp_waits_for_a_drive_in_flight(self, chrome: FakeChrome) -> None:
+        chrome.driver_op_handler = _page()
+        turns = iter(
+            [
+                [
+                    ToolCallPart('drive', {'goal': 'Look'}),
+                    # A navigation is checked against the egress policy first, so the drive has the tab by then.
+                    ToolCallPart('browser_cdp', {'method': 'Page.navigate', 'params': {'url': 'https://example.com/'}}),
+                ]
+            ]
+        )
+
+        def outer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=next(turns, [TextPart('ok')]))
+
+        agent = Agent(FunctionModel(outer), capabilities=[CDPBrowser(driver=CDPDriver(choice_model(['done'])))])
+        assert (await agent.run('go')).output == 'ok'
+        drive_commands = ('Runtime.callFunctionOn', 'Page.getFrameTree', 'Page.createIsolatedWorld')
+        order = [
+            'browser_cdp' if m == 'Page.navigate' else 'drive'
+            for _, m, _ in chrome.received
+            if m in drive_commands or m == 'Page.navigate'
+        ]
+        assert order == ['drive'] * 4 + ['browser_cdp']
 
     async def test_a_dialog_model_error_falls_back_to_staying_on_the_page(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()

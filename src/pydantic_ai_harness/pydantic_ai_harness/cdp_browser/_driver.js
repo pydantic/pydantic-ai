@@ -25,6 +25,7 @@
   const MAX_LOOKED = 5000
   const MAX_OPTIONS = 30
   const MAX_TEXT = 4000
+  const MAX_TITLE = 300
 
   const identity = (e) => {
     if (!cache.ids.has(e)) cache.ids.set(e, cache.next++)
@@ -360,6 +361,7 @@
     const inDialog = []
     const elsewhere = []
     let length = 0
+    let dialogLength = 0
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
     const range = document.createRange()
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -369,8 +371,12 @@
       range.selectNodeContents(node)
       const rect = range.getBoundingClientRect()
       if (rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight) {
-        if (parent.closest(DIALOG)) inDialog.push(text)
-        else if (length < MAX_TEXT) {
+        if (parent.closest(DIALOG)) {
+          if (dialogLength < MAX_TEXT) {
+            inDialog.push(text)
+            dialogLength += text.length + 1
+          }
+        } else if (length < MAX_TEXT) {
           elsewhere.push(text)
           length += text.length + 1
         }
@@ -385,7 +391,7 @@
     const height = document.documentElement.scrollHeight
     return {
       url: location.href,
-      title: document.title,
+      title: document.title.slice(0, MAX_TITLE),
       text: [...inDialog, ...elsewhere].join('\n').slice(0, MAX_TEXT),
       elements,
       omitted,
@@ -543,7 +549,12 @@
     case 'select':
       return select()
     case 'text':
-      return { url: location.href, title: document.title, text: document.body ? document.body.innerText : '' }
+      // `id` is how many characters the report keeps, so a page's whole text never crosses the connection
+      return {
+        url: location.href,
+        title: document.title.slice(0, MAX_TITLE),
+        text: (document.body ? document.body.innerText : '').slice(0, id),
+      }
     case 'consent':
       return consent()
     case 'scroll':
