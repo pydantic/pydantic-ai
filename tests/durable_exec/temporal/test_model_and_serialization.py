@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import sys
@@ -48,8 +49,10 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
+from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
 from pydantic_ai._run_context import with_tool_name_layer
 from pydantic_ai._unsupported_settings import raise_warnings, warn_unsupported_settings
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -57,15 +60,22 @@ from pydantic_ai.capabilities import (
     Capability,
     DynamicCapability,
     Instrumentation,
+    ModelFallback,
     NativeTool,
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
+    ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
@@ -111,6 +121,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
 from pydantic_ai.tools import ToolDefinition
 
@@ -168,7 +179,7 @@ try:
         retry_requests_as_application_errors,
     )
     from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
-    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext, deserialize_run_context
     from pydantic_ai.durable_exec.temporal._toolset import (
         non_retryable_subclasses_as_application_errors,
         with_non_retryable_errors,
@@ -1302,28 +1313,41 @@ class TemporalCapabilityProgressEvent(CapabilityEvent, namespace='temporal_test'
 
 
 async def test_temporal_run_context_rejects_emit_event():
-    """Emitting a custom event from a tool (inside an activity) raises a clear error.
+    """Emitting a custom event inside an activity whose result doesn't carry it raises a clear error.
 
-    Tools run inside activities where the run context is rebuilt without the run's event stream, so
-    `emit` can't reach it and must fail loudly rather than silently drop the event.
+    Activities rebuild the run context without the run's event stream. A tool call's activity records the
+    event in its result for the workflow to emit; any other activity, such as an event stream handler's,
+    must fail loudly rather than silently drop the event.
     """
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
+    ctx = RunContext(
+        deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123', tool_call_id='call-1', tool_name='sync'
+    )
     serialized = TemporalRunContext.serialize_run_context(ctx)
-    reconstructed = TemporalRunContext.deserialize_run_context(serialized, deps=None)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
     with pytest.raises(
-        UserError, match='Emitting events from a tool or event stream handler is not supported under Temporal yet'
+        UserError, match='Emitting events inside a Temporal activity is only supported from a tool call or a capability'
     ):
         await reconstructed.emit(TemporalProgressEvent())
 
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalProgressEvent())
+    assert effects.emitted == [event]
+    assert (event.tool_call_id, event.tool_name) == ('call-1', 'sync')
+
 
 async def test_temporal_run_context_rejects_emit_capability_event():
-    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is rejected as well."""
+    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is only carried by a recording result."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
-    reconstructed = TemporalRunContext.deserialize_run_context(TemporalRunContext.serialize_run_context(ctx), deps=None)
+    serialized = TemporalRunContext.serialize_run_context(ctx)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
-    with pytest.raises(UserError, match='includes a capability emitting a `CapabilityEvent` from one of its own tools'):
+    with pytest.raises(UserError, match='Emitting events inside a Temporal activity is only supported'):
         await reconstructed.emit(TemporalCapabilityProgressEvent())
+
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalCapabilityProgressEvent())
+    assert effects.emitted == [event]
 
 
 async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_late() -> None:
@@ -3920,6 +3944,16 @@ def test_an_unsupported_setting_warning_a_filter_raised_fails_the_activity_as_be
                 warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
 
 
+def _through_json(error: ApplicationError) -> ApplicationError:
+    """`error` as the workflow gets it back from the activity's failure, whose details are stored as JSON."""
+    return ApplicationError(
+        error.message,
+        *json.loads(json.dumps(list(error.details))),
+        type=error.type,
+        non_retryable=error.non_retryable,
+    )
+
+
 def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     """The partial response of a stream that failed after producing output reaches the workflow unchanged.
 
@@ -3952,16 +3986,82 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     with pytest.raises(ApplicationError) as raised:
         with model_errors_as_application_errors():
             raise error
-    wire = ApplicationError(
-        raised.value.message,
-        *json.loads(json.dumps(list(raised.value.details))),
-        type=raised.value.type,
-        non_retryable=raised.value.non_retryable,
-    )
+    wire = _through_json(raised.value)
     with pytest.raises(ModelAPIError) as rebuilt:
         with rebuilt_model_errors():
             raise _activity_error(wire)
     assert streamed_before_failing(rebuilt.value) == partial
+
+
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='without-output-mode'), pytest.param('tool', id='with-output-mode')],
+)
+def test_the_output_mode_of_a_failed_stream_crosses_with_its_error(output_mode: StructuredOutputMode | None):
+    """The output mode a failed `FallbackModel` stream's answering model resolved `'auto'` to reaches the workflow.
+
+    Through JSON, as the details of the activity's failure are stored, so the run replays the partial response
+    against that mode. An error without one, like one recorded before the mode was carried, still loads without it.
+    """
+    partial = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelAPIError('backup', 'stream broke')
+    mark_streamed_before_failing(error, partial)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    wire = _through_json(raised.value)
+    with pytest.raises(ModelAPIError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(wire)
+    assert streamed_before_failing(rebuilt.value) == partial
+    assert resolved_output_mode(rebuilt.value) == output_mode
+
+
+def test_the_timing_of_a_failed_model_request_crosses_with_its_error():
+    """When the activity's model request started and how long it ran reach the workflow with the error it raised.
+
+    Through JSON, as the details of the activity's failure are stored, so a replay records the attempt as it ran.
+    """
+    timing = AttemptTiming(datetime(2026, 1, 1, 12, 30, tzinfo=UTC), timedelta(milliseconds=74, microseconds=700))
+    error = ModelHTTPError(503, 'primary', 'boom')
+    mark_attempt_timing(error, timing)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    with pytest.raises(ModelHTTPError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(_through_json(raised.value))
+    assert attempt_timing(rebuilt.value) == timing
+
+
+def test_the_timing_of_an_unsupported_setting_warning_crosses_with_it():
+    """The warning a model raises for a `fallback_on` that names it carries its attempt's timing too."""
+    timing = AttemptTiming(datetime(2026, 1, 1, 12, 30, tzinfo=UTC), timedelta(microseconds=300))
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors(), raise_warnings():
+            try:
+                warn_unsupported_settings('m', {'stop_sequences': ['x']}, {'stop_sequences'}, has_function_tools=False)
+            except UnsupportedSettingWarning as warning:
+                mark_attempt_timing(warning, timing)
+                raise
+    with pytest.raises(UnsupportedSettingWarning) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(_through_json(raised.value))
+    assert attempt_timing(rebuilt.value) == timing
+
+
+def test_an_error_without_timing_crosses_without_it():
+    """An error the activity didn't time, like one raised outside a model request unit, is rebuilt without timing."""
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise ModelHTTPError(503, 'primary', 'boom')
+    assert 'pydantic_ai_attempt_timing' not in raised.value.details[0]
+    with pytest.raises(ModelHTTPError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(_through_json(raised.value))
+    assert attempt_timing(rebuilt.value) is None
 
 
 @pytest.mark.parametrize('model', ['backup', None])
@@ -4117,6 +4217,11 @@ def test_the_application_error_keeps_the_type_temporal_retries_on():
             id='context-window',
         ),
         pytest.param(ModelTimeoutError('gpt-test', 'timed out', phase='read'), 'ModelAPIError', id='timeout'),
+        pytest.param(
+            ModelConnectionError('gpt-test', 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'),
+            'ModelAPIError',
+            id='aws-credentials',
+        ),
         pytest.param(
             ModelServerError('gpt-test', 'server_error: failed', in_stream=True), 'ModelAPIError', id='server'
         ),
@@ -4439,6 +4544,103 @@ def test_payload_converter_leaves_out_what_a_compaction_replaced():
     for loaded in (loaded_record, loaded_event.record):
         assert loaded == record
         assert loaded.replaced is None
+
+
+_failed_attempt_timings: list[list[tuple[datetime, timedelta]]] = []
+"""The timing of each run's failed attempts, appended in workflow code, so each replay appends what it rebuilt."""
+
+
+async def _fail_slowly(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await asyncio.sleep(0.05)
+    raise ModelHTTPError(503, 'primary', 'unavailable')
+
+
+async def _fail_stream_slowly(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    # real-wait: the activity must take measurable time, which a replay that re-measured it wouldn't reproduce
+    await asyncio.sleep(0.05)
+    raise ModelHTTPError(503, 'primary', 'unavailable')
+    yield  # pragma: no cover
+
+
+async def _drain_failing_fallback_events(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+def _backup_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('from backup')])
+
+
+async def _stream_backup_response(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+    yield 'from backup'
+
+
+_failing_fallback_agent = Agent(
+    FunctionModel(_fail_slowly, model_name='primary'),
+    name='failing_fallback',
+    capabilities=[
+        ModelFallback('backup'),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            models={'backup': FunctionModel(_backup_response, model_name='backup')},
+        ),
+    ],
+)
+_failing_fallback_streaming_agent = Agent(
+    FunctionModel(stream_function=_fail_stream_slowly, model_name='primary'),
+    name='failing_fallback_streaming',
+    capabilities=[
+        ModelFallback('backup'),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG,
+            event_stream_handler=_drain_failing_fallback_events,
+            models={'backup': FunctionModel(stream_function=_stream_backup_response, model_name='backup')},
+        ),
+    ],
+)
+
+
+@workflow.defn
+class FailingFallbackWorkflow:
+    @workflow.run
+    async def run(self, stream: bool) -> str:
+        result = await (_failing_fallback_streaming_agent if stream else _failing_fallback_agent).run('hi')
+        _failed_attempt_timings.append(
+            [(attempt.timestamp, attempt.duration) for attempt in result.response.failed_attempts or []]
+        )
+        return result.output
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_failed_attempt_timing_is_measured_in_the_activity_and_replayed(client: Client, stream: bool):
+    """An attempt that failed with an error is timed where the request ran, so a replay, which runs no activity,
+    records the timing it had when it ran."""
+    _failed_attempt_timings.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FailingFallbackWorkflow],
+        plugins=[AgentPlugin(_failing_fallback_agent), AgentPlugin(_failing_fallback_streaming_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            FailingFallbackWorkflow.run,
+            args=[stream],
+            id=f'{FailingFallbackWorkflow.__name__}-{stream}',
+            task_queue=TASK_QUEUE,
+        )
+        assert await handle.result() == 'from backup'
+
+    replay = await Replayer(
+        workflows=[FailingFallbackWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(await handle.fetch_history())
+    assert replay.replay_failure is None
+
+    recorded, replayed = _failed_attempt_timings
+    assert len(recorded) == 1
+    assert recorded[0][1] >= timedelta(seconds=0.05)
+    assert replayed == recorded
 
 
 _response_timings: list[tuple[datetime | None, timedelta | None]] = []
