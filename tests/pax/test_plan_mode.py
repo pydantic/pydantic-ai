@@ -669,9 +669,12 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
     assert 'wrote' in str(returns[3].content)
     assert secret.read_text() == 'hacked'
 
-    # Mid-turn `/plan on` (via `pending_on` -> read-only permissions) immediately downgrades a writable sandbox mount.
+    # Re-entering `/plan on` mid-turn when `PlanMode` is bound immediately downgrades a writable sandbox mount.
     secret.write_text('guarded')
     shell, _ = _shell(tmp_path / 'mid_turn_cm', settings=Settings(model=None, code_mode=True))
+    shell.plan_mode.set_active(True)
+    shell.plan_mode.set_active(False)
+    plan_caps = shell.plan_mode.capabilities(has_planning=True, has_panels=True)
     step = 0
 
     def mid_turn_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -683,13 +686,13 @@ async def test_code_mode_mounts_read_only_in_plan_mode_and_keeps_exit_plan_mode_
             return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
         return ModelResponse(parts=[TextPart('done')])
 
-    mid_sandbox = speculative_capabilities(SpeculationCounters(), [file_system, *shell.permissions], speculate=False)
+    mid_sandbox = speculative_capabilities(SpeculationCounters(), [file_system, *plan_caps], speculate=False)
     mid_agent = Agent(
         _streamed(mid_turn_respond),
         deps_type=type(None),
-        capabilities=[file_system, *shell.permissions, *mid_sandbox, LocalWorkspace(tmp_path)],
+        capabilities=[file_system, *plan_caps, *mid_sandbox, LocalWorkspace(tmp_path)],
     )
-    with shell.plan_mode.turn(bound=False):
+    with shell.plan_mode.turn(bound=True):
         mid_result = await mid_agent.run('go')
     mid_returns = [
         part

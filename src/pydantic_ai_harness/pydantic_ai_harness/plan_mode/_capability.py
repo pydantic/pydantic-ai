@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import sys
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
@@ -26,6 +25,8 @@ from pydantic_ai.tools import (
     ToolDenied,
 )
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
+from pydantic_ai_harness._durable import in_durable_context
+from pydantic_ai_harness._ipython_code_mode_kinds import IPYTHON_RUN_CODE_KIND
 from pydantic_ai_harness._plan_mode_kinds import (
     EXIT_PLAN_MODE_KIND,
     EXIT_PLAN_MODE_TOOL_NAME,
@@ -131,6 +132,7 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
     """Stable capability ID so the `mode` instruction block supports `on_change='append'` and merging."""
 
     _approved: bool = field(default=False, init=False, repr=False, compare=False)
+    _approved_conversations: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
     _toolset: FunctionToolset[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -160,6 +162,12 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             return True
         if callable(self.active):
             return _approved_in(ctx.messages, run_id=ctx.run_id)
+        if (
+            ctx.conversation_id is not None
+            and not in_durable_context(ctx)
+            and ctx.conversation_id in self._approved_conversations
+        ):
+            return True
         return _approved_in(ctx.messages)
 
     def _is_exit_plan_mode(self, tool_def: ToolDefinition) -> bool:
@@ -212,13 +220,21 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         """Hold `exit_plan_mode` for user approval before any execute hooks run."""
         del call
         if self._is_exit_plan_mode(tool_def) and self.is_active(ctx) and not ctx.tool_call_approved:
-            summary = args.get('summary')
-            asked = _PlanAsked(
-                summary=summary.strip() if isinstance(summary, str) else '',
-                reason=_PLAN_APPROVAL_REASON,
-            )
-            raise ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
+            raise _plan_approval_required(args)
         return args
+
+    async def _approve_exit(self, ctx: RunContext[AgentDepsT]) -> None:
+        _trace(ctx, decision='approve', action='exit')
+        if self.on_approve is not None:
+            result = self.on_approve(ctx)
+            if inspect.isawaitable(result):
+                await result
+        if not callable(self.active) and ctx.conversation_id is not None and not in_durable_context(ctx):
+            self._approved_conversations.add(ctx.conversation_id)
+        # If the caller's `on_approve` already switched a dynamic `active` flag off, leave `_approved`
+        # unset so re-entering plan mode later in the same run takes effect immediately.
+        if not callable(self.active) or self.active(ctx):
+            self._approved = True
 
     async def before_tool_execute(
         self,
@@ -233,20 +249,14 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
         if not self.is_active(ctx):
             return args
         if self._is_exit_plan_mode(tool_def):
-            _trace(ctx, active=True, decision='approve', action='exit')
-            if self.on_approve is not None:
-                result = self.on_approve(ctx)
-                if inspect.isawaitable(result):
-                    await result
-            # If the caller's `on_approve` already switched a dynamic `active` flag off, leave `_approved`
-            # unset so re-entering plan mode later in the same run takes effect immediately.
-            if not callable(self.active) or self.active(ctx):
-                self._approved = True
+            if not ctx.tool_call_approved:
+                raise _plan_approval_required(args)
+            await self._approve_exit(ctx)
             return args
         denied = _denied_action(ctx, tool_def, args)
         if denied is not None:
             action, message = denied
-            _trace(ctx, active=True, decision='deny', action=action)
+            _trace(ctx, decision='deny', action=action)
             raise SkipToolExecution(ToolDenied(message))
         return args
 
@@ -354,16 +364,19 @@ class PlanMode(CombinedCapability[AgentDepsT]):
         return cls(active, planning=planning, instructions=instructions, id=id)
 
 
+def _plan_approval_required(args: dict[str, Any]) -> ApprovalRequired:
+    summary = args.get('summary')
+    asked = _PlanAsked(
+        summary=summary.strip() if isinstance(summary, str) else '',
+        reason=_PLAN_APPROVAL_REASON,
+    )
+    return ApprovalRequired(metadata=_PlanAskedMetadata(plan_mode=asked).model_dump())
+
+
 def _unwrap_capability(capability: AbstractCapability[Any] | None) -> AbstractCapability[Any] | None:
     while isinstance(capability, WrapperCapability):
         capability = capability.wrapped
     return capability
-
-
-def _is_ipython_code_mode(owner: AbstractCapability[Any] | None) -> bool:
-    mod = sys.modules.get('pydantic_ai_harness.ipython_code_mode._capability')
-    cls = getattr(mod, 'IPythonCodeMode', None)
-    return isinstance(cls, type) and isinstance(owner, cls)
 
 
 def _is_read_only_delegate(owner: SubAgents[Any], agent_name: str) -> bool:
@@ -424,13 +437,13 @@ def _denied_action(
             'Plan mode is active: shell commands are disabled until the user approves the plan. '
             'Explore with read-only file tools, update the plan, and call `exit_plan_mode` when ready.',
         )
-    owner = _unwrap_capability(ctx.capabilities.get(tool_def.capability_id or ''))
-    if _is_ipython_code_mode(owner):
+    if tool_def.tool_kind == IPYTHON_RUN_CODE_KIND.id:
         return (
             'command',
             'Plan mode is active: IPython code execution is disabled until the user approves the plan. '
             'Explore with read-only tools, update the plan, and call `exit_plan_mode` when ready.',
         )
+    owner = _unwrap_capability(ctx.capabilities.get(tool_def.capability_id or ''))
     if isinstance(owner, SubAgents):
         return _denied_delegation(owner, tool_def, args)
     return None
@@ -457,7 +470,6 @@ def _approved_in(messages: Sequence[ModelMessage], *, run_id: str | None | _AnyR
 def _trace(
     ctx: RunContext[Any],
     *,
-    active: bool,
     decision: Literal['deny', 'approve'],
     action: PlanAction,
 ) -> None:
@@ -465,7 +477,7 @@ def _trace(
     span = get_current_span()
     if isinstance(ctx.tracer, NoOpTracer) or not span.is_recording():
         return
-    span.set_attributes({'plan_mode.active': active, 'plan_mode.decision': decision, 'plan_mode.action': action})
+    span.set_attributes({'plan_mode.decision': decision, 'plan_mode.action': action})
 
 
 def plan_mode_guards(capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> tuple[PlanModeGuard[AgentDepsT], ...]:

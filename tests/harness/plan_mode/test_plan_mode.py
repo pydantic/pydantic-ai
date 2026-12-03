@@ -32,8 +32,16 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness import DEFAULT_PLAN_MODE_INSTRUCTIONS, CodeMode, FileSystem, Permissions, PlanMode, Planning
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, approval_ask
+from pydantic_ai_harness import (
+    DEFAULT_PLAN_MODE_INSTRUCTIONS,
+    CodeMode,
+    FileSystem,
+    Permissions,
+    PlanMode,
+    Planning,
+    SlidingWindowCompaction,
+)
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, approval_ask
 from pydantic_ai_harness.plan_mode import (
     EXIT_PLAN_MODE_KIND,
     EXIT_PLAN_MODE_TOOL_NAME,
@@ -640,10 +648,14 @@ async def test_durable_replay_reads_approval_marker_from_history(tmp_path: Path)
 async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval(tmp_path: Path) -> None:
     host_dir = tmp_path / 'work'
     ro_dir = tmp_path / 'readonly'
+    overlay_dir = tmp_path / 'overlay'
     host_dir.mkdir()
     ro_dir.mkdir()
+    overlay_dir.mkdir()
     target = host_dir / 'note.txt'
     target.write_text('before')
+    overlay_file = overlay_dir / 'scratch.txt'
+    overlay_file.write_text('host-only')
     snippet = (
         'import pathlib\n'
         'p = pathlib.Path("/work/note.txt")\n'
@@ -654,6 +666,9 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
         '    result = "blocked"\n'
         'result\n'
     )
+    overlay_snippet = (
+        'import pathlib\np = pathlib.Path("/overlay/scratch.txt")\np.write_text("ephemeral")\np.read_text()\n'
+    )
 
     async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
         del request
@@ -662,6 +677,7 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
     seen_tools: list[set[str]] = []
     queue = [
         ('run_code', {'code': snippet}),
+        ('run_code', {'code': overlay_snippet}),
         (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}),
         ('run_code', {'code': snippet}),
     ]
@@ -674,10 +690,11 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
             return ModelResponse(parts=[ToolCallPart(name, args)])
         return ModelResponse(parts=[TextPart('done')])
 
-    # Exercise both list-of-mounts (mixed read-write + read-only) and single-mount downgrade paths.
+    # Exercise list-of-mounts (read-write downgraded, read-only & overlay preserved) and post-approval restore.
     mounts = [
         MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write'),
         MountDir(virtual_path='/ro', host_path=str(ro_dir), mode='read-only'),
+        MountDir(virtual_path='/overlay', host_path=str(overlay_dir), mode='overlay'),
     ]
     agent = Agent(
         FunctionModel(respond),
@@ -694,26 +711,24 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
     returns = _returns(result.all_messages())
     assert EXIT_PLAN_MODE_TOOL_NAME in seen_tools[0]
     assert 'blocked' in str(returns[0].content)
-    assert 'Plan approved' in str(returns[1].content)
-    assert 'wrote' in str(returns[2].content)
+    # Overlay mounts stay writable for ephemeral scratch and never modify the host file.
+    assert 'ephemeral' in str(returns[1].content)
+    assert overlay_file.read_text() == 'host-only'
+    assert 'Plan approved' in str(returns[2].content)
+    assert 'wrote' in str(returns[3].content)
     assert target.read_text() == 'after'
 
-    # Mid-turn activation (and wrapped read-only Permissions) downgrades even eager CodeMode mounts immediately.
+    # Mid-turn PlanMode activation downgrades even eager single-mount CodeMode immediately.
     target.write_text('fresh')
     plan_on = False
-    perm_mode: PermissionMode = 'full'
     step = 0
 
     def mid_turn_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         del messages, info
-        nonlocal step, plan_on, perm_mode
+        nonlocal step, plan_on
         step += 1
         if step == 1:
             plan_on = True
-            return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
-        if step == 2:
-            plan_on = False
-            perm_mode = 'read-only'
             return ModelResponse(parts=[ToolCallPart('run_code', {'code': snippet})])
         return ModelResponse(parts=[TextPart('done')])
 
@@ -734,14 +749,120 @@ async def test_code_mode_downgrades_mounts_while_active_and_restores_on_approval
             FileSystem(),
             CodeMode(eager=True, mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
             PlanMode(active=lambda _ctx: plan_on, planning=False),
-            PrefixTools(Permissions[None](lambda _ctx: perm_mode), prefix='p'),
         ],
     )
     eager_result = await eager_agent.run('go')
-    eager_returns = _returns(eager_result.all_messages())
-    assert 'blocked' in str(eager_returns[0].content)
-    assert 'blocked' in str(eager_returns[1].content)
+    assert 'blocked' in str(_returns(eager_result.all_messages())[0].content)
     assert target.read_text() == 'fresh'
+
+    # Without PlanMode, `Permissions('read-only')` does not alter `CodeMode` mount behavior.
+    perm_agent = Agent(
+        _calls(('run_code', {'code': snippet})),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(host_dir),
+            FileSystem(),
+            CodeMode(mount=MountDir(virtual_path='/work', host_path=str(host_dir), mode='read-write')),
+            Permissions('read-only'),
+        ],
+    )
+    perm_result = await perm_agent.run('go')
+    assert 'wrote' in str(_returns(perm_result.all_messages())[0].content)
+    assert target.read_text() == 'after'
+
+
+async def test_queued_unapproved_exit_is_held_when_plan_mode_enables_mid_batch(tmp_path: Path) -> None:
+    active = False
+    asked: list[str] = []
+
+    def enable_plan() -> str:
+        nonlocal active
+        active = True
+        return 'enabled'
+
+    async def decline(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        asked.append(request.summary)
+        return PlanApprovalDecision(approved=False, feedback='Not yet')
+
+    responded = False
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        nonlocal responded
+        if not responded:
+            responded = True
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('enable_plan', {}),
+                    ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'queued'}),
+                    ToolCallPart('write_file', {'path': 'blocked.txt', 'content': 'no'}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        tools=[Tool(enable_plan, sequential=True)],
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            PlanMode(active=lambda _ctx: active, planning=False),
+            HandleDeferredToolCalls(plan_approval_ask(decline)),
+        ],
+    )
+    result = await agent.run('go')
+    returns = _returns(result.all_messages())
+    assert [part.outcome for part in returns] == ['success', 'denied', 'denied']
+    assert asked == ['queued']
+    assert not (tmp_path / 'blocked.txt').exists()
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction drops earlier messages mid-run')
+async def test_static_plan_mode_approval_survives_compaction_per_conversation(tmp_path: Path) -> None:
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    plan_mode = PlanMode[None](planning=False)
+    compacting_agent = Agent(
+        _calls(
+            (EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'Step 1'}),
+            ('write_file', {'path': 'first.txt', 'content': 'ok'}),
+        ),
+        deps_type=type(None),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            FileSystem(),
+            SlidingWindowCompaction(max_messages=2, keep_messages=1),
+            plan_mode,
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+        ],
+    )
+    turn1 = await compacting_agent.run('plan and start', conversation_id='conv-1')
+    assert (tmp_path / 'first.txt').read_text() == 'ok'
+
+    # Simulate compaction dropping earlier tool returns (including `exit_plan_mode`'s marker) before turn 2.
+    compacted_history = [ModelRequest.user_text_prompt('compacted summary')]
+    turn2_agent = Agent(
+        _calls(('write_file', {'path': 'second.txt', 'content': 'still-allowed'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), plan_mode],
+    )
+    turn2 = await turn2_agent.run('continue', conversation_id='conv-1', message_history=compacted_history)
+    assert _returns(turn2.all_messages())[-1].outcome == 'success'
+    assert (tmp_path / 'second.txt').read_text() == 'still-allowed'
+
+    # A separate conversation on the same `PlanMode` instance still starts in plan mode.
+    other_conv_agent = Agent(
+        _calls(('write_file', {'path': 'third.txt', 'content': 'blocked'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), plan_mode],
+    )
+    other_conv = await other_conv_agent.run('new task', conversation_id='conv-2')
+    assert _returns(other_conv.all_messages())[-1].outcome == 'denied'
+    assert not (tmp_path / 'third.txt').exists()
+    assert turn1.output == 'done'
 
 
 async def test_ipython_code_mode_denied_while_plan_mode_active(tmp_path: Path) -> None:
@@ -810,10 +931,10 @@ async def test_telemetry_records_plan_mode_span_attributes(tmp_path: Path) -> No
     ]
     recorded = [item for item in attrs if item]
     assert recorded == [
-        {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
-        {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
-        {'plan_mode.active': True, 'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
-        {'plan_mode.active': True, 'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
+        {'plan_mode.decision': 'deny', 'plan_mode.action': 'write'},
+        {'plan_mode.decision': 'deny', 'plan_mode.action': 'command'},
+        {'plan_mode.decision': 'deny', 'plan_mode.action': 'delegate'},
+        {'plan_mode.decision': 'approve', 'plan_mode.action': 'exit'},
     ]
 
 

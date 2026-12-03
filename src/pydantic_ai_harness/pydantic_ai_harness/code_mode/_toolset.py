@@ -18,7 +18,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
-from pydantic_ai.capabilities import AbstractCapability, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolRetryError, UsageLimitExceeded, UserError
@@ -93,8 +93,7 @@ from pydantic_ai_harness.code_mode._parts import RUN_CODE_KIND, RUN_CODE_TOOL_NA
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore, PersistentRepl
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
-from pydantic_ai_harness.permissions import Permissions
-from pydantic_ai_harness.plan_mode import is_plan_mode_active
+from pydantic_ai_harness.plan_mode import is_plan_mode_active, plan_mode_guards
 
 if TYPE_CHECKING:
     from anyio.from_thread import BlockingPortal
@@ -199,7 +198,7 @@ def as_os_handler(os_access: CodeModeOS | None) -> AbstractOS | OsHandler | None
 
 
 def _downgrade_mount(mount: MountDir) -> MountDir:
-    if mount.mode == 'read-only':
+    if mount.mode != 'read-write':
         return mount
     return MountDir(
         virtual_path=mount.virtual_path,
@@ -209,22 +208,9 @@ def _downgrade_mount(mount: MountDir) -> MountDir:
     )
 
 
-def _read_only_mount_required(ctx: RunContext[Any]) -> bool:
-    """Whether an active `PlanModeGuard` or a `read-only` `Permissions` forbids host writes through a mount."""
-    capabilities = tuple(ctx.capabilities.values())
-    if is_plan_mode_active(capabilities, ctx):
-        return True
-    for capability in capabilities:
-        while isinstance(capability, WrapperCapability):
-            capability = capability.wrapped
-        if isinstance(capability, Permissions) and capability.mode_for(ctx) == 'read-only':
-            return True
-    return False
-
-
 def _effective_mount(mount: CodeModeMount | None, ctx: RunContext[Any]) -> CodeModeMount | None:
-    """`mount`, downgraded to `'read-only'` while plan mode or `read-only` permissions forbid host writes."""
-    if mount is None or not _read_only_mount_required(ctx):
+    """`mount`, with `'read-write'` mounts downgraded to `'read-only'` while any `PlanMode` guard is active."""
+    if mount is None or not is_plan_mode_active(tuple(ctx.capabilities.values()), ctx):
         return mount
     if isinstance(mount, list):
         return [_downgrade_mount(item) for item in mount]
@@ -1537,10 +1523,11 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         if self.monty_sandbox is None or self.os_access is not None:
             return None
         mounts = self.mount if isinstance(self.mount, list) else [self.mount] if self.mount is not None else []
+        has_plan_mode = bool(plan_mode_guards(tuple(ctx.capabilities.values())))
         if any(
             mount.mode == 'overlay'
             or mount.write_bytes_limit is not None
-            or (mount.mode != 'read-only' and _read_only_mount_required(ctx))
+            or (mount.mode == 'read-write' and has_plan_mode)
             for mount in mounts
         ):
             return None

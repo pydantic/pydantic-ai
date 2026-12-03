@@ -31,6 +31,7 @@ import pickle
 import re
 import subprocess
 import sys
+import tempfile
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import timedelta
@@ -87,8 +88,14 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness import CodeMode, PlanMode
 from pydantic_ai_harness._monty_turns import from_wire, to_wire
+from pydantic_ai_harness.plan_mode import (
+    EXIT_PLAN_MODE_TOOL_NAME,
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    ask_plan_approval,
+)
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.harness.code_mode.grpc_relay import serve_monty_relay
@@ -761,6 +768,67 @@ approval_code_mode_agent = Agent(
     ],
 )
 
+_PLAN_MODE_DIR = Path(tempfile.gettempdir())
+
+
+async def _approve_temporal_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+    del request
+    return PlanApprovalDecision(approved=True)
+
+
+def _plan_mode_model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
+    """Write before approval (blocked while preserving REPL var), approve, then write in the same run."""
+    del info
+    prompt = next(
+        str(part.content)
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, UserPromptPart)
+    )
+    returns = [
+        part
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    if len(returns) == 0:
+        code = (
+            'import pathlib\n'
+            'saved = 41\n'
+            f'p = pathlib.Path("/work/{prompt}.txt")\n'
+            'try:\n'
+            '    p.write_text("early")\n'
+            '    out = "wrote"\n'
+            'except PermissionError:\n'
+            '    out = "blocked"\n'
+            'out\n'
+        )
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='pm_1')])
+    if len(returns) == 1:
+        return ModelResponse(parts=[ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'plan'}, tool_call_id='pm_2')])
+    if len(returns) == 2:
+        code = f'import pathlib\np = pathlib.Path("/work/{prompt}.txt")\np.write_text(str(saved + 1))\np.read_text()\n'
+        return ModelResponse(parts=[ToolCallPart('run_code', {'code': code}, tool_call_id='pm_3')])
+    return ModelResponse(parts=[TextPart(f'done: {returns[0].content} -> {returns[2].content}')])
+
+
+plan_mode_code_mode_agent = Agent(
+    FunctionModel(_plan_mode_model),
+    name='code_mode_temporal_plan_mode_agent',
+    capabilities=[
+        CodeMode(
+            id='code',
+            monty_sandbox=stored_session_pool,
+            mount=MountDir(virtual_path='/work', host_path=str(_PLAN_MODE_DIR), mode='read-write'),
+        ),
+        PlanMode(planning=False),
+        HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, _approve_temporal_plan)),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
 AGENTS = {
     agent.name: agent
     for agent in [
@@ -773,6 +841,7 @@ AGENTS = {
         *snippet_agents.values(),
         *module_agents.values(),
         approval_code_mode_agent,
+        plan_mode_code_mode_agent,
     ]
 }
 """The agents `AgentWorkflow` runs, by name. Built at import, so the workflow sandbox's own import of this module
@@ -1351,6 +1420,25 @@ async def test_remote_turns_stay_in_the_workflow(
     assert output == 'done: 70'
     history = await _history(client, workflow_id)
     assert 'monty_turn' not in _activity_types(history)
+
+
+async def test_plan_mode_approved_mid_run_keeps_workflow_turns_and_replays(client: Client, workflow_id: str) -> None:
+    """A `read-write` mount alongside `PlanMode` stays on workflow-side turns across mid-run approval and replays cleanly."""
+    probe = _PLAN_MODE_DIR / f'{workflow_id}.txt'
+    try:
+        output = await _run(client, workflow_id, plan_mode_code_mode_agent, prompt=workflow_id)
+        assert output == 'done: blocked -> 42'
+        assert probe.read_text() == '42'
+        history = await _history(client, workflow_id)
+        assert 'monty_turn' not in _activity_types(history)
+        replay = await Replayer(
+            workflows=[AgentWorkflow],
+            plugins=[PydanticAIPlugin()],
+            workflow_runner=_workflow_runner(),
+        ).replay_workflow(history)
+        assert replay.replay_failure is None
+    finally:
+        probe.unlink(missing_ok=True)
 
 
 async def test_remote_turns_resume_calls_in_place(

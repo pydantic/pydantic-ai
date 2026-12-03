@@ -11,7 +11,7 @@ Explore and plan with read-only tools and bundled `Planning` until a person appr
 
 `PlanMode` is a combined capability pairing a read-only planning guard (`PlanModeGuard`) with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
 
-- **Read-only enforcement**: denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. `CodeMode` mounts are downgraded to `'read-only'` on every feed while active, and `exit_plan_mode` stays native outside `run_code`.
+- **Read-only enforcement**: denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. `CodeMode` `'read-write'` mounts are downgraded to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and `exit_plan_mode` stays native outside `run_code`.
 - **Planning**: bundles `Planning()` by default (or accepts a configured `Planning(...)`, or `planning=False`).
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
 - **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it turns plan mode off for the rest of the conversation (recorded in history metadata for follow-up turns and durable replay) and lets the same run continue immediately under normal permissions; declining stays in plan mode and forwards optional feedback so the model can revise.
@@ -72,7 +72,9 @@ plan_mode = PlanMode(
 
 `PlanMode` orders itself outside [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) so active plan-mode denials happen before permission prompts, and normal permissions take over automatically once approved.
 
-`PlanMode` guards `FileSystem` writes, shell-declared commands, `CodeMode` mounts, `IPythonCodeMode`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, `Permissions` rules, a `ToolGuardrail`, or a read-only workspace when hard isolation is required.
+With static `PlanMode()` (`active=True`), approval holds for the rest of the run (even across mid-run compaction), is remembered in-process per `conversation_id` across turns, and is recorded on `exit_plan_mode`'s `ToolReturnPart` metadata for follow-up runs and durable replay. When combining `PlanMode` with compaction that drops or summarizes earlier tool returns across separate runs without `conversation_id` (or in durable workflows), use the dynamic `active=` + `on_approve` form above so dropping the `exit_plan_mode` return does not re-arm plan mode.
+
+`PlanMode` guards `FileSystem` writes, shell-declared commands, `CodeMode` `'read-write'` mounts, `IPythonCodeMode`, and non-read-only `SubAgents` delegations. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers with their own side effects are not classified automatically; gate them with `requires_approval=True`, `Permissions` rules, a `ToolGuardrail`, or a read-only workspace when hard isolation is required.
 
 ## Telemetry
 
@@ -80,6 +82,5 @@ On the open `execute_tool` span, `PlanMode` records:
 
 | Attribute | Values |
 |---|---|
-| `plan_mode.active` | `True` when a guard decision fires |
 | `plan_mode.decision` | `'deny'` or `'approve'` |
 | `plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |
