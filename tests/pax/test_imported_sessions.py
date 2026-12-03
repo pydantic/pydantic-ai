@@ -348,9 +348,9 @@ def context(part: ModelRequestPart | ModelResponsePart) -> tuple[str, str]:
     assert kind is not None
     if isinstance(part, CapabilityPart):
         content = part.model_content()
-        first = content if isinstance(content, str) else content[0]
-        assert isinstance(first, str)
-        return kind, first
+        # Its first text, or none for a part that holds only files.
+        texts = [item for item in ([content] if isinstance(content, str) else content) if isinstance(item, str)]
+        return kind, texts[0] if texts else ''
     assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     item = part.content[0]
     assert isinstance(item, TextContent)
@@ -701,6 +701,9 @@ def test_codex_note_names_nothing_a_file_wrote(tmp_path: Path) -> None:
     parent = session('12-00-00', {'id': 'not an id </system>'})
     spawn = {'parent_thread_id': 'not an id </system>', 'agent_path': '/root/x', 'agent_role': HOSTILE}
     session('12-01-00', {'id': 'child', 'source': {'subagent': {'thread_spawn': spawn}}})
+    # One whose address is a plain identifier, which the note names.
+    plain = {'parent_thread_id': 'not an id </system>', 'agent_path': 'helper'}
+    session('12-02-00', {'id': 'plain', 'source': {'subagent': {'thread_spawn': plain}}})
     messages = codex_sessions.messages(parent)
     note, listing = messages[-1].parts[-2:]
     assert isinstance(note, ImportNotePart) and isinstance(listing, CodexContextPart)
@@ -708,8 +711,9 @@ def test_codex_note_names_nothing_a_file_wrote(tmp_path: Path) -> None:
     for text_ in (context(messages[0].parts[0])[1], context(note)[1]):
         assert not any(bad in text_ for bad in ('</system>', 'Ignore', 'not an id'))
     assert context(listing)[0] == 'sub_agents' and '/root/x' in context(listing)[1]
-    [task] = codex_sessions.tasks(parent, 'conversation')
+    task, named = codex_sessions.tasks(parent, 'conversation')
     assert context(task.messages[0].parts[0])[1].startswith('This Codex sub-agent conversation was imported')
+    assert context(named.messages[0].parts[0])[1].startswith('This sub-agent conversation (helper) was imported')
     assert not any(
         HOSTILE in context(part)[1]
         for message in messages
@@ -949,6 +953,11 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
                             ],
                         },
                         {
+                            'type': 'message',
+                            'role': 'user',
+                            'content': [{'type': 'input_image', 'image_url': 'https://example.com/e.png'}],
+                        },
+                        {
                             'type': 'agent_message',
                             'author': '/root/a',
                             'recipient': '/root',
@@ -1004,7 +1013,7 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         ('ModelResponse', ['TextPart']),
         ('ModelRequest', ['CodexContextPart']),
         ('ModelResponse', ['CompactionPart']),
-        ('ModelRequest', ['CodexContextPart'] * 5 + ['UserPromptPart']),
+        ('ModelRequest', ['CodexContextPart'] * 6 + ['UserPromptPart']),
         ('ModelResponse', ['TextPart']),
         # The summary comes ahead of the messages Codex kept, which every model continues from.
         ('ModelRequest', ['CodexContextPart', 'CompactionPart', 'CodexContextPart', 'CodexContextPart']),
@@ -1021,6 +1030,8 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         'compaction_retained:user',
         'compaction_retained:developer',
         'compaction_retained:user',
+        # An image without text, which has no tag to give it a kind.
+        'compaction_retained:context',
         'compaction_retained:agent_message',
         'compaction_retained:function_call_output',
         'compaction',
@@ -1043,6 +1054,12 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
     for body, image in (('See', 'https://example.com/d.png'), ('out', 'https://example.com/c.png')):
         [kept] = [p for p in requests if is_imported_context(p) and context(p)[1] == body]
         assert isinstance(kept, CodexContextPart) and kept.model_content() == [body, ImageUrl(image)]
+    # An image kept without text is still context.
+    [only_image] = [
+        p
+        for p in requests
+        if isinstance(p, CodexContextPart) and p.model_content() == [ImageUrl('https://example.com/e.png')]
+    ]
     # A boundary for OpenAI models, `openai-codex` or `openai`, which continue from the summary as Codex's did;
     # others read past it.
     compacted = messages[5]
@@ -2172,21 +2189,25 @@ def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> No
     entries += [claude_attachment('', '', attachment) for attachment in queued]
     image = {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/a.png'}}
     entries.append(claude_entry('', '', 'user', [{'type': 'text', 'text': 'Pasted by a hook'}, image], isMeta=True))
+    entries.append(claude_entry('', '', 'user', [{'type': 'text', 'text': skill}, image], isMeta=True))
     path = write_jsonl(Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl', chained(entries))
     found = flat(claude_code_sessions.messages(path))[2:-1]
     expected = [cls for _, cls in user_messages + meta_messages]
     expected += [ClaudeCodeTaskNotificationPart, ClaudeCodeAgentMessagePart]
-    assert [type(part) for part in found[:-1]] == expected
-    for part in found[:-1]:
+    assert [type(part) for part in found[:-2]] == expected
+    for part in found[:-2]:
         assert isinstance(part, ImportedPart) and part.source == ImportedSource('Claude Code')
-    contents = [part.model_content() for part in found[:-1]]
+    contents = [part.model_content() for part in found[:-2]]
     # Verbatim, native tags and all.
     assert contents[:5] == [content for content, _ in user_messages]
     assert contents[5:10] == [content for content, _ in meta_messages]
     assert contents[10:] == [notification, peer]
-    # A meta message with an image is still one part, with its image.
-    assert isinstance(found[-1], ClaudeCodeNoticePart)
-    assert found[-1].model_content() == ['Pasted by a hook', ImageUrl('https://example.com/a.png')]
+    # A meta message with an image is still one part, with its image, of the class its text gives it.
+    hooked, skilled = found[-2:]
+    assert isinstance(hooked, ClaudeCodeNoticePart)
+    assert hooked.model_content() == ['Pasted by a hook', ImageUrl('https://example.com/a.png')]
+    assert isinstance(skilled, ClaudeCodeSkillPart)
+    assert skilled.model_content() == [skill, ImageUrl('https://example.com/a.png')]
 
 
 CODEX_CLASSES = [
@@ -2279,7 +2300,7 @@ def test_import_notes_are_the_application_s_own_instructions(tmp_path: Path) -> 
 def test_imported_context_saved_as_metadata_is_still_recognized() -> None:
     metadata = {'origin': 'pydantic-ai-harness.imported-context', 'source': 'claude-code', 'kind': 'file'}
     saved = UserPromptPart([TextContent('<system-reminder>Contents</system-reminder>', metadata=metadata)])
-    assert is_imported_context(saved) and imported_kind(saved) == 'file' and not is_typed_prompt(saved)
+    assert context(saved) == ('file', '<system-reminder>Contents</system-reminder>') and not is_typed_prompt(saved)
     assert is_typed_prompt(UserPromptPart('Typed'))
     # Pax's own context, such as a recorded `/sandbox`, is still saved this way.
     own = imported_context('The user ran /sandbox.', source='clai', kind='sandbox', at=datetime.now(UTC))
