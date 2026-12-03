@@ -27,16 +27,13 @@ Cite principles by ID ("per CORE-5") in proposals and reviews.
 - **CORE-2 One general primitive instead of several workarounds.** When special cases pile up, propose the general rule first.
 - **CORE-3 Bug fixes stay narrow.** A PR that fixes a bug doesn't also add a hook or a setting; file that separately.
 - **CORE-4 Go all the way.** Migrate our own code to the new primitive and deprecate the old path. A stopgap is fine when the proper fix is tracked, as long as the stopgap adds no surface the proper fix would have to break.
-- **CORE-5 Consistency across siblings.** A new field or behavior reaches every tool kind, run entry point, output mode and durable integration, or the PR says why not.
+- **CORE-5 Consistency across siblings.** A new field or behavior reaches every tool kind, run entry point, output mode and durable integration, or the PR says why not. Treat mechanisms that do the same job as one family: Code Mode and the MCP tool bridge are both a single tool that calls many tools, so check every fix, bug or vulnerability in one against the other, and prefer sharing the mechanism.
 - **CORE-6 New abstractions emerge from use.** A helper becomes public only when it holds non-trivial logic used in two or more places.
 - **CORE-7 Prefer an explicit API to a warning.** Warnings get missed. A warning-only fix for a foot-gun is not enough; make the intent explicit in the API.
-- **CORE-8 Keep the model's world model correct.** Whether history is appended or rewritten shapes what the model believes happened. Per-profile switches are fine for rendering details that don't change meaning, not for anything that does.
+- **CORE-8 Keep the model's world model correct.** Whether history is appended or rewritten shapes what the model believes happened. Per-profile switches are fine for rendering details that don't change meaning, not for anything that does. Send reasoning back to the model as fully as the destination allows; lost reasoning degrades its picture.
 - **CORE-9 Trace the interactions before committing a design**: compaction, UI round trips, durable execution, forks, realtime, fallback models and code mode.
 - **CORE-10 Evidence before design.** Check provider docs, peer implementations and earlier experiments. Don't re-propose an alternative that was already tested and rejected without saying what changed.
 - **CORE-11 Cache prefix stability is a constraint.** Proven reliability beats token cost.
-- **CORE-13 Bridge tools are one family.** Code Mode and the MCP tool bridge are both a single tool that calls many tools. They share how deferred calls, parallelism, hooks, spans, advertising tools to the model, and toolset changes work. Check every fix, bug or vulnerability in one against the other, and prefer sharing the mechanism.
-- **CORE-14 Send reasoning back to the model as fully as the destination allows.** Losing reasoning between turns or providers makes models worse; use whatever form the destination accepts.
-- **CORE-15 Recommend app-side conversation storage for UI apps.** The app stores the conversation (for example with `ConversationStore`) and the frontend sends only the new message, rather than the frontend sending the whole history on every request. Both are supported; design for the first.
 - **CORE-12 Cost reports what was billed.** Work the provider billed for still shows in cost, even when it was rejected or discarded.
 
 ## Harness, Pax and durable execution
