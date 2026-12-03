@@ -86,6 +86,8 @@ Reach for this when there is no need for tools, retries, or agent loop state.
 
 Use the durable execution integrations when the run must survive crashes, retries, or long-lived workflows.
 
+Hatchet: attach `HatchetDurability(hatchet)` from `pydantic_ai.durable_exec.hatchet` to the agent at module level, call the agent from a `@hatchet.durable_task`, and pass `durability.workflows` to `hatchet.worker(workflows=[...])` alongside that task. Each model request, MCP call and tool call is a child task; configure them with `task_config`, `model_task_config` and `toolset_task_config`, or a tool's `'hatchet'` metadata for run options. `event_stream=True` publishes the run's events to a durable stream that `durability.stream_agent_events(workflow_run_id)` reads. See [Hatchet](https://pydantic.dev/docs/ai/capabilities/durable_execution/hatchet/).
+
 Temporal entry points:
 
 - `Agent(..., capabilities=[TemporalDurability(...)])`
@@ -105,7 +107,7 @@ To delegate to a nested durable agent under Temporal, run the delegating async f
 
 Under DBOS, use `metadata={'dbos': {'child_workflow': ChildWorkflowConfig(...)}}` (from `pydantic_ai.durable_exec.dbos`, or through `SetToolMetadata`) on an async tool in a `FunctionToolset` with a unique `id`, set before the agent is constructed (not with a later `@agent.tool`). The child's inputs (tool arguments, serialized run context, `deps`) must be serializable.
 
-When a durable engine owns model request retries, set `model_settings={'max_retries': 0}` so the provider SDK doesn't retry inside the durable unit. A model error's `retry_after` (a provider's `Retry-After`) is then waited durably before the engine's next attempt, capped: on Temporal by the retry policy's `maximum_interval`, on DBOS (with `model_step_config` retries) by the step's backoff or a minute, whichever is longer. Prefect applies `retry_delay_seconds` whatever the provider asked for.
+When a durable engine owns model request retries, set `model_settings={'max_retries': 0}` so the provider SDK doesn't retry inside the durable unit. A model error's `retry_after` (a provider's `Retry-After`) is then waited durably before the engine's next attempt, capped: on Temporal by the retry policy's `maximum_interval`, on DBOS (with `model_step_config` retries) by the step's backoff or a minute, whichever is longer; on Hatchet (with model request task `retries`, engine v0.111.0 or later) by a minute. Prefect applies `retry_delay_seconds` whatever the provider asked for.
 
 `TemporalAgent`, `DBOSAgent`, and `PrefectAgent` are deprecated wrapper agents.
 
@@ -144,13 +146,15 @@ that fails transiently is retried at the next poll, and a history whose batch th
 
 Capability hooks that must behave differently in deterministic workflow code check `ctx.in_durable_context`: `True` inside the durable workflow or flow, `False` in Temporal activities and DBOS steps (where tools run) and outside durable execution. Prefect tasks inherit their flow's context, so it is `True` there. Don't detect the engine by module or class name.
 
+A capability that can't survive durable replay at all (a live browser, connection or process) overrides `durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None` instead of raising from `for_agent` or `before_run`: return a clause saying why, decided from the capability's options and the spec's fields (never `spec.engine_name`), or `None` (the default). The agent raises a `UserError` naming the capability and engine when an agent is built with a durability capability or a run or `override(capabilities=...)` adds one, before anything binds (deferred capabilities included), and when a run inside the workflow or flow adds it via `run(capabilities=...)`, `override(capabilities=...)`, a capability function or a `DynamicCapability`. The deprecated wrapper agents refuse it the same way.
+
 Pass every executing toolset that needs durable wrapping to the agent constructor. In particular, construct a `DynamicToolset` with an explicit `id` and pass it to `Agent(toolsets=[...])`; the `@agent.toolset` decorator registers after the engine's durable units were created. Toolsets that arrive later — via the decorator, `run(toolsets=...)`, `override(toolsets=...)`, or a per-run capability — are never wrapped for durable execution. Inside a workflow or flow, Temporal and Prefect reject runtime `MCPToolset` and `DynamicToolset` leaves, plus `FunctionToolset` leaves unless every async tool opts out of durable wrapping with `durable=False` (or the engine's own `metadata={'temporal': False}` / `metadata={'prefect': False}`, which takes precedence when set on the tool); DBOS accepts a `FunctionToolset`, whose tools it runs inline either way, but rejects `MCPToolset` and `DynamicToolset`. A custom executing `AbstractToolset` leaf is not recognized by this guard and runs unwrapped, so do not add one at run time. The deprecated wrapper agents don't run this check — inside a workflow or flow they run the toolset list frozen at wrap time, so a toolset registered that late is silently left out. A toolset added at run time also cannot reuse a construction-time toolset's `id`.
 
 Only `MCPToolset` and dynamic toolsets have both their listing and their calls wrapped on all three engines; a `FunctionToolset`'s tool calls are wrapped by Temporal and Prefect, while DBOS runs function tools in workflow code unless they are decorated with `@DBOS.step`. A custom `AbstractToolset` runs its `get_tools`/`call_tool` in workflow/flow code: fine when pure, but if it does I/O, move that I/O into function tools on a `FunctionToolset` (never into an overridden `get_tools`, which no engine wraps; an overridden `call_tool` is wrapped on Temporal and Prefect, which call the toolset's own `call_tool` inside the activity or task, but not on DBOS), or return the toolset from a dynamic toolset or `DynamicCapability`, whose listing and calls are both wrapped by Temporal, DBOS and Prefect.
 
 Temporal and DBOS register durable units before their workers start, so attach capabilities at agent construction time. Passing `run(capabilities=[...])` inside one of their workflows raises a `UserError` unless the capability is the observer-only `Instrumentation`; broader support for observer-only capabilities is tracked in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477), where users can share their use cases. Prefect creates tasks per call, so it has no such registration boundary and accepts a per-run capability that contributes no executing toolset; one that does is still rejected by the runtime-toolset guard.
 
-`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow.
+`override(capabilities=[...])` replaces the agent's capabilities, so build the list from `agent.root_capability.capabilities` to keep the bound durability capability: a list without it, or with it inside another capability, raises a `UserError`. Inside a workflow or flow, the capabilities the list adds follow the same rules as `run(capabilities=[...])`. The deprecated `TemporalAgent` refuses `override(capabilities=...)` inside a workflow. Inside a workflow or flow, the deprecated wrapper agents also refuse a `run(capabilities=[...])` capability that can't run durably at all, such as the harness's `PlaywrightBrowser`, `CDPBrowser`, `Peers` or `IPythonCodeMode`, which they also refuse on the agent they wrap.
 
 A run-time `model=` inside a workflow must be a model-name string or an instance registered in the durability capability's `models=`. An unregistered `Model` instance raises a `UserError`: it can't be serialized into the activity/step/task, and rebuilding it from its `model_id` would build a different model. To build a specific instance inside the durable unit (e.g. per-user credentials from `deps`), pass a string and use a `ResolveModelId` capability.
 
@@ -220,6 +224,15 @@ Common entry points:
 - `Case`
 - `Dataset`
 - evaluator classes from `pydantic_evals.evaluators`, or plain functions taking an `EvaluatorContext` for checks without parameters (saved to dataset files under the function's name, so pass them in `custom_evaluator_types` to load)
+
+`LLMJudge` grades an output against one rubric per request and records the judge's reason. When the user
+wants typed answers instead, or several measures of the same output, reach for `StructuredJudge`: it takes
+one question (`StructuredJudge('Is the reply polite?', output_type=bool)`, where `output_type` can also be a
+`Literal`, a string `Enum` or a `float` bounded by its type, such as `Annotated[float, Field(ge=0, le=1)]`),
+a mapping of measure name to rubric, or a Pydantic model, dataclass or `TypedDict` whose fields are the
+questions, and answers all of them in one request. A confidence the judge reports, as a decision model does,
+becomes each answer's reason. The trade is that one failed request loses every measure at once and the
+answers can shift, since each question is answered in the presence of the others.
 
 ## Build Custom Toolsets, Models, or Agents
 
