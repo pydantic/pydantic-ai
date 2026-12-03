@@ -150,13 +150,15 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     extension: bool = False
     """Drive a tab of the browser the Pydantic AI Browser Control extension is loaded in, instead of launching one.
 
-    The browser is the one you use every day, so the agent acts with every sign-in of its profile. Install the
-    extension in the browser first, and its relay with `python -m pydantic_ai_harness.cdp_browser install-relay`.
+    The browser is the one you use every day, so the agent acts as you, with every sign-in of its profile. Install
+    the extension in the browser first, and its relay with
+    `python -m pydantic_ai_harness.cdp_browser install-relay`.
 
     The run opens its own tab in the browser's default context, closes it when the run ends, and disconnects. The
-    tab, its frames and workers, and the tabs it opens are put under the egress guard; the browser's other tabs
-    are left alone. A tab the agent's tab opens can make requests before the guard reaches it, and WebSockets are
-    not covered, as with `cdp_url`.
+    egress policy is applied to the tab, its frames and dedicated workers, and the tabs it opens, but it does not
+    contain the agent here: a tab the agent's tab opens can make requests before the guard reaches it, and shared
+    workers and WebSockets are outside it. For safe access to a browser, leave `extension` off, so the run gets a
+    standalone Chrome, or attach to a hosted browser with `cdp_url`.
 
     Cannot be combined with `cdp_url` or the launch options. `chrome_sandbox` does not apply, and `headless` only
     sets the `overlay` default.

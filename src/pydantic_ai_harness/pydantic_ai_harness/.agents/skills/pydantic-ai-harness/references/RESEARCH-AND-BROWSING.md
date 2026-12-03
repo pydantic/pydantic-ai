@@ -442,9 +442,10 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - `extension=True` drives a tab of the user's everyday browser, with its sign-ins, through the Pydantic AI Browser
   Control extension. The user installs the extension from the Chrome Web Store, and registers its relay once
   with `python -m pydantic_ai_harness.cdp_browser install-relay`. It cannot be combined
-  with `cdp_url` or the launch options. The run's tab, its frames and dedicated workers are under the egress
-  guard; a tab it opens can make requests before the guard reaches it, and shared workers and WebSockets are
-  outside it.
+  with `cdp_url` or the launch options. The agent acts as the user, and the egress policy does not contain it there: a tab
+  the run's tab opens can make requests before the guard reaches it, and shared workers and WebSockets are outside
+  it. For an agent that has to be contained, launch a standalone Chrome (the default) or attach to a hosted
+  browser with `cdp_url`.
 
 - Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
   its own. A missing Chrome fails the run with `FileNotFoundError`.

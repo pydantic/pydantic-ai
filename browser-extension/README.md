@@ -34,9 +34,12 @@ Each run opens a tab of its own and closes it when the run ends. While a tab is 
 "Pydantic AI Browser Control started debugging this browser"; pressing Cancel there detaches it, and the agent's
 commands then fail.
 
-The agent acts with every sign-in of the browser. Read
-[Your own browser, through the extension](https://pydantic.dev/docs/ai/harness/cdp-browser/#your-own-browser-through-the-extension)
-before using it, for what the capability's egress policy does and does not cover here.
+Giving an agent your browser lets it act as you, with every sign-in of the browser, and `CDPBrowser`'s egress
+policy cannot contain it here: see
+[Your own browser, through the extension](https://pydantic.dev/docs/ai/harness/cdp-browser/#your-own-browser-through-the-extension).
+If you need to give an agent safe access to a browser, use a standalone Chrome, which `CDPBrowser` launches by
+default, or better, a hosted one such as
+[Browser Use Cloud](https://pydantic.dev/docs/ai/harness/cdp-browser/#browser-use-cloud).
 
 ## How it works
 

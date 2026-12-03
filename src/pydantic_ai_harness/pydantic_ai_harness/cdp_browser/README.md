@@ -270,10 +270,13 @@ the tab is attached, the browser shows "Pydantic AI Browser Control started debu
 Cancel there detaches it, and the agent's commands then fail. `extension` cannot be combined with `cdp_url` or the
 launch options, and a run fails when no browser with the extension is open.
 
-The agent acts with every sign-in of that browser, so one prompt injection reaches every account signed in there.
-Bound what it can do with `allowed_domains`, and keep `allowed_methods` at its default.
+Giving an agent your browser lets it act as you: it holds every sign-in of that browser, so one prompt injection
+reaches every account signed in there. The egress policy is still applied, but through the extension it has gaps
+that cannot be closed, so do not rely on `allowed_domains` or `block_private_addresses` to contain the agent here.
+If you need to give an agent safe access to a browser, use a standalone Chrome, which is what `CDPBrowser` launches
+by default, or better, a hosted one such as [Browser Use Cloud](#browser-use-cloud).
 
-The egress guard is weaker than on a launched browser:
+What the egress policy does not cover through the extension:
 
 - A tab the agent's tab opens is put under the guard once it exists, so it can make requests first. Over its own
   debugging port Chrome holds a new tab until it is guarded; an extension cannot. It is closed when the run ends.
@@ -439,6 +442,6 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
 - On a browser attached with `cdp_url`, WebSockets are outside the egress guard; see
   [Attaching to a running browser](#attaching-to-a-running-browser).
-- With `extension=True`, a tab the agent's tab opens can make requests before the egress guard reaches it, and
-  shared workers are outside the guard; see
+- With `extension=True` the agent acts as you, and the egress policy has gaps that cannot be closed: a tab the
+  agent's tab opens can make requests before the guard reaches it, and shared workers are outside it. See
   [Your own browser, through the extension](#your-own-browser-through-the-extension).
