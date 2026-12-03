@@ -291,9 +291,9 @@
       if (el.tagName === 'SELECT') {
         element.value = tidy([...el.selectedOptions].map((o) => o.label).join(', '))
         element.options = [...el.options]
-          .filter((o) => !o.selected && !o.disabled)
+          .filter((o) => !o.selected && !o.matches(':disabled'))
           .slice(0, MAX_OPTIONS)
-          .map((o) => ({ value: key(o.value), label: tidy(o.label) }))
+          .map((o) => ({ value: String(identity(o)), label: tidy(o.label) }))
       } else {
         const readOnly = el.readOnly || el.getAttribute('aria-readonly') === 'true'
         const takesText =
@@ -557,10 +557,11 @@
   function select() {
     const e = cache.nodes.get(id)
     if (!e || !e.isConnected) return { error: 'gone', detail: 'it is no longer on the page' }
-    // the snapshot sent each value capped, so the option is found by its capped value
-    const option = [...e.options].find((o) => key(o.value) === value)
-    if (!option) return { error: 'gone', detail: 'that option is no longer offered' }
-    e.value = option.value
+    const option = cache.nodes.get(Number(value))
+    if (!(option instanceof HTMLOptionElement) || option.closest('select') !== e || option.matches(':disabled')) {
+      return { error: 'gone', detail: 'that option is no longer offered' }
+    }
+    option.selected = true
     e.dispatchEvent(new Event('input', { bubbles: true }))
     e.dispatchEvent(new Event('change', { bubbles: true }))
     return {}

@@ -66,6 +66,7 @@ class OverlaySession(CDPSession):
         self._delay: float = OVERLAY_DELAY
         self._source = f'{OVERLAY_JS}({json.dumps({"delay": self._delay * 1000})})'
         self._armed = 0
+        self._hidden = 0
         self._cursor: Point | None = None
         self._stuck = False
         self._calls: set[asyncio.Task[object]] = set()
@@ -93,11 +94,14 @@ class OverlaySession(CDPSession):
     async def send(self, method: str, params: dict[str, object] | None = None) -> dict[str, object]:
         params = params or {}
         if method in ('Page.captureScreenshot', 'Page.printToPDF'):
+            self._hidden += 1
             try:
                 await self._call('hide')
                 return await super().send(method, params)
             finally:
-                await self._post('show')
+                self._hidden -= 1
+                if not self._hidden:
+                    await self._post('show')
         if method in ('Runtime.evaluate', 'Runtime.callFunctionOn'):
             return await self._watch(method, params, real_input=False)
         if method.startswith('Input.') or method == 'DOM.focus':

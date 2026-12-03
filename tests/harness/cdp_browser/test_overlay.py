@@ -53,6 +53,10 @@ class TestOverlay:
         await _run([EVALUATE, EVALUATE])
         assert [op for op in chrome.overlay_ops if op in ('arm', 'disarm')] == ['arm', 'arm', 'disarm']
 
+    async def test_concurrent_screenshots_show_it_once_both_finish(self, chrome: FakeChrome) -> None:
+        await _run([SCREENSHOT, SCREENSHOT])
+        assert [op for op in chrome.overlay_ops if op in ('hide', 'show')] == ['hide', 'hide', 'show']
+
     @pytest.mark.parametrize('quads', [None, [], [[1, 2]]], ids=['missing', 'none', 'short'])
     async def test_a_node_without_a_box_is_focused_without_being_shown(self, chrome: FakeChrome, quads: object) -> None:
         chrome.content_quads = quads
