@@ -242,8 +242,9 @@ DBOS runs tools sequentially when a workspace is attached and no toolset runs in
 background tools run in the foreground there too. With child-workflow toolsets, DBOS instead marks every
 other tool `sequential`, so those background tools run in the foreground without the warning.
 
-Do not call `ctx.enqueue()` inside a durable activity or task. Its messages cannot be restored during
-replay.
+A background tool's `ctx.enqueue()` inside its durable activity, step or task is carried in that unit's
+recorded result and queued when the tool finishes, on replay too, not while it runs. Other durable units,
+such as an `event_stream_handler`'s, still refuse it.
 
 ## Agent spec (YAML/JSON)
 

@@ -523,8 +523,8 @@ Gotchas:
 - The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
   cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
-- Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
-  activity.
+- Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
+  activity, step or task is queued when the tool finishes (on replay too), not while it runs.
 - A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
   DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.

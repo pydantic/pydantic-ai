@@ -1463,6 +1463,39 @@ To branch on whether a hook is running in durable workflow code, check [`ctx.in_
 
 The live-value hooks `get_toolset`, `get_wrapper_toolset`, `get_wrapper_model`, `wrap_run`, `wrap_node_run`, `wrap_model_request`, `wrap_tool_validate`, `wrap_tool_execute`, `wrap_output_validate`, `wrap_output_process`, and `wrap_run_event_stream` cannot be decorated because their handlers or values cannot cross a durable boundary. Pydantic AI raises a `UserError` naming the incompatible hook during agent construction.
 
+### Refusing durable execution {#refusing-durable-execution}
+
+A capability that can't survive durable replay, such as one holding a live browser, connection, or process, says so by overriding [`durable_unsupported_reason`][pydantic_ai.capabilities.AbstractCapability.durable_unsupported_reason]. It gets the engine's [`DurabilityEngineSpec`][pydantic_ai.durable_exec.DurabilityEngineSpec] and returns why the capability can't run under that engine, or `None` when it can, which is the default:
+
+```python {title="live_session_capability.py"}
+from dataclasses import dataclass
+
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.durable_exec import DurabilityEngineSpec
+
+
+@dataclass
+class LiveSession(AbstractCapability[None]):
+    reconnect_on_replay: bool = False
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        if self.reconnect_on_replay:
+            return None
+        return f'its live connection cannot survive {spec.durable_unit_noun} replay or worker restart'
+```
+
+Decide from the capability's own options and the spec's fields, such as `wrapped_toolset_kinds` or `toolset_lifecycles`, never from `spec.engine_name`, so a third-party engine with the same features gets the same answer. Return a clause without a trailing period: Pydantic AI words the error around it.
+
+An agent built with a [durability capability](../durable_execution/overview.md), or given one by a run or `override(capabilities=...)`, asks every capability in its tree, deferred ones included, before any of them binds, so `Agent(..., capabilities=[LiveSession(), TemporalDurability()])` raises a [`UserError`][pydantic_ai.exceptions.UserError]:
+
+```text
+`LiveSession` does not support durable execution with Temporal: its live connection cannot survive activity replay or worker restart. Use it on an agent that runs outside the workflow.
+```
+
+A run inside the durable workflow or flow asks the capabilities it adds too: those passed to `agent.run(capabilities=[...])` or added by [`agent.override(capabilities=...)`][pydantic_ai.agent.AbstractAgent.override], and what a capability function or [`DynamicCapability`][pydantic_ai.capabilities.DynamicCapability] returns. Outside one, the durability capability is transparent and nothing is refused. A [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] answers for the capability it wraps.
+
+Prefer this over raising from a hook. A `for_agent` that looks for a durability capability among its siblings can't see a deprecated wrapper agent such as `TemporalAgent`, and can't tell whether a run that adds the capability is inside the workflow. A `before_run` refusal never runs for an [on-demand capability](on-demand.md) the model loads mid-run, while `durable_unsupported_reason` was asked when the agent was built.
+
 ## Wrapping capabilities
 
 [`WrapperCapability`][pydantic_ai.capabilities.WrapperCapability] wraps another capability and delegates all methods to it — similar to [`WrapperToolset`][pydantic_ai.toolsets.WrapperToolset] for toolsets. Subclass it to override specific methods while delegating the rest:

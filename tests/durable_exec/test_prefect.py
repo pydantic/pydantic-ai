@@ -172,7 +172,6 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
 )
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.durable_exec.durable_unsupported_capability import DurableUnsupportedCapability
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 try:
@@ -245,6 +244,7 @@ from ..rejected_response_utils import (
 from ..workspace_fakes import ref_workspace
 from ..wrapped_retry_toolsets import failing_toolset
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
+from .durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from .override_rebind_cases import REBIND_CASES, RebindCase
 from .parallel_step_scenarios import VARIANTS, StepState, Variant, parallel_calls_agent
 from .preamble_text import RunAndStreamResult, plain_run_and_stream, preamble_text_agents, run_and_stream
@@ -559,41 +559,30 @@ async def test_prefect_agent_rejects_a_workspace_inside_a_flow(tmp_path: Path) -
         await run_agent()
 
 
-async def test_prefect_agent_rejects_a_durable_unsupported_run_capability_inside_a_flow() -> None:
-    """The run binds a per-run capability against the wrapped agent, which has no durability capability to refuse it."""
+def test_prefect_agent_refuses_a_durable_unsupported_capability_when_it_wraps_the_agent() -> None:
+    agent = Agent(TestModel(), name='prefect_agent_unsupported', capabilities=[DurableUnsupportedCapability()])
+    with pytest.raises(UserError) as exc_info:
+        PrefectAgent(agent)  # pyright: ignore[reportDeprecated]
+    assert str(exc_info.value) == durable_unsupported_message(PrefectDurability.engine_spec, wrapper='PrefectAgent')
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_prefect_agent_refuses_a_durable_unsupported_run_capability_inside_a_flow(case: str) -> None:
+    """The wrapper adds no durability capability, so the capability it adds to each run gives the run its spec."""
 
     @flow
     async def run_agent() -> None:
-        await simple_prefect_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+        if case == 'override':
+            with simple_prefect_agent.override(
+                capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                await simple_prefect_agent.run('Hello')
+        else:
+            await simple_prefect_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
 
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
-        ),
-    ):
+    with pytest.raises(UserError) as exc_info:
         await run_agent()
-
-
-async def test_prefect_agent_rejects_a_durable_unsupported_override_capability_inside_a_flow() -> None:
-    """An `override(capabilities=...)` addition is bound against the wrapped agent too, so it's refused like a per-run one."""
-
-    @flow
-    async def run_agent() -> None:
-        await simple_prefect_agent.run('Hello')
-
-    with pytest.raises(
-        UserError,
-        match=(
-            '`DurableUnsupportedCapability` does not support durable execution, so it cannot be added to a run of '
-            'the deprecated `PrefectAgent` inside a Prefect flow: it holds live state that a replay cannot restore'
-        ),
-    ):
-        with simple_prefect_agent.override(
-            capabilities=[*simple_agent.root_capability.capabilities, DurableUnsupportedCapability()]
-        ):
-            await run_agent()
+    assert str(exc_info.value) == durable_unsupported_message(PrefectDurability.engine_spec)
 
 
 async def test_prefect_agent_rejects_cancellation_token() -> None:
@@ -5626,11 +5615,12 @@ async def test_prefect_durability_event_stream_handler() -> None:
 
 
 async def test_prefect_durability_event_stream_handler_rejects_enqueue() -> None:
-    """An `event_stream_handler` that enqueues inside a durable task raises, like a tool would.
+    """An `event_stream_handler` that enqueues inside a durable task raises, unlike a tool.
 
     The handler runs inside a durable task for both model events (the model-request task) and
     graph events (the `Handle Stream Event` task); either task's cached result is replayed without
-    re-running it, so an enqueue would be dropped. The handler catches the error on every event so
+    re-running it and, unlike a tool call task's, doesn't carry what the handler enqueued, so an
+    enqueue would be dropped. The handler catches the error on every event so
     the run still completes, exercising both delivery paths.
     """
     enqueue_errors: list[str] = []
@@ -5902,7 +5892,24 @@ async def test_prefect_dynamic_toolset_under_two_wrappers_replays_each_listing(w
     assert outputs == ["final tools=['b_fail']"] * 2
 
 
-async def test_prefect_task_wrapped_tool_rejects_enqueue() -> None:
+def _user_prompts(messages: list[ModelMessage]) -> list[str]:
+    return [
+        part.content
+        for message in messages
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+    ]
+
+
+async def test_prefect_task_wrapped_tool_enqueue_reaches_the_model() -> None:
+    """`ctx.enqueue()` inside a task-wrapped tool is carried in the task's recorded result.
+
+    The flow queues the message when the task returns. Delivery on a cache hit, which replays the
+    recorded result without re-running the tool, isn't pinned here; `test_prefect_task_wrapped_tool_emit_is_replayed`
+    pins it for an event. Outside a flow the tool runs inline and the message is queued directly.
+    """
+
     async def enqueue(ctx: RunContext[object]) -> str:
         ctx.enqueue('later')
         return 'done'
@@ -5911,14 +5918,11 @@ async def test_prefect_task_wrapped_tool_rejects_enqueue() -> None:
     agent = Agent(TestModel(), deps_type=object, name='prefect_enqueue', tools=[enqueue], capabilities=[durability])
 
     @flow
-    async def run_agent() -> None:
-        await agent.run('run')
+    async def run_agent() -> list[str]:
+        return _user_prompts((await agent.run('run')).all_messages())
 
-    with pytest.raises(UserError, match='enqueued messages would be dropped'):
-        await run_agent()
-
-    # Outside a flow the tool runs inline and enqueueing keeps working.
-    await agent.run('run')
+    assert await run_agent() == ['run', 'later']
+    assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
 
 
 @dataclass(kw_only=True)
@@ -5931,13 +5935,12 @@ class PrefectCheckpointEvent(CapabilityEvent, namespace='prefect_test', name='ch
     label: str
 
 
-async def test_prefect_task_wrapped_tool_emit_is_not_replayed() -> None:
-    """`ctx.emit()` inside a durable task is a side effect of running it, not part of its result.
+async def test_prefect_task_wrapped_tool_emit_is_replayed() -> None:
+    """`ctx.emit()` inside a durable tool task is carried in its recorded result, and emitted again on a cache hit.
 
-    Unlike `ctx.enqueue()`, which is rejected because dropping it would change what the model sees,
-    an emitted event only notifies observers, so it's allowed. This pins what that costs: on a flow
-    retry the tool's recorded result is replayed without re-running the body, so the flow-level
-    observer sees the tool's call and result events again but not the event the tool emitted.
+    On a flow retry the tool's recorded result is replayed without re-running the body, and the flow
+    emits the event it carries, so the flow-level observer sees it again, like the tool's call and
+    result events.
     """
     attempts = 0
     tool_bodies: list[str] = []
@@ -5974,10 +5977,10 @@ async def test_prefect_task_wrapped_tool_emit_is_not_replayed() -> None:
 
     await flaky()
     assert attempts == 2
-    # One of the two attempts ran the tool body; the other completed on its replayed result. The
-    # `emit` lives in that body, so the event reached the observer once, not once per attempt.
+    # One of the two attempts ran the tool body; the other completed on its replayed result, which
+    # carried the event the body emitted on the first attempt to the observer again.
     assert tool_bodies == ['emit_progress']
-    assert len(observed) == 1
+    assert observed == ['attempt 1', 'attempt 1']
 
 
 async def test_prefect_flow_level_emit_reaches_durable_handler() -> None:
@@ -6126,7 +6129,11 @@ async def test_prefect_task_wrapped_sub_agent_self_cancel_is_a_failed_tool_retur
 
 
 async def test_prefect_mcp_task_wrapped_call_rejects_enqueue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The MCP task path guards enqueue too: a `process_tool_call=` hook receives the run context."""
+    """The `PrefectAgent` wrapper's MCP task path guards enqueue: a `process_tool_call=` hook receives the run context.
+
+    Unlike the `PrefectDurability` capability's tasks, the wrapper's task result doesn't carry what the
+    call enqueues, so the message would be dropped on a cache hit.
+    """
     mcp_toolset = MCPToolset(StdioTransport(command='python', args=['-m', 'tests.mcp_server']), id='enqueue_mcp')
 
     async def enqueue_call_tool(
