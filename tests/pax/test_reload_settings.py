@@ -33,6 +33,19 @@ def _thinking(shell: SessionRuntime[None, str]) -> object:
     return shell.context.settings.thinking
 
 
+@pytest.fixture
+def rebuilt(monkeypatch: pytest.MonkeyPatch) -> list[SessionRuntime[None, str]]:
+    """The sessions `/reload` rebuilds, built in place of reloading Pax's modules."""
+    shells: list[SessionRuntime[None, str]] = []
+
+    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        shells.append(build())
+        return shells[-1]
+
+    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    return shells
+
+
 @dataclass(frozen=True, kw_only=True)
 class Case:
     id: str
@@ -105,14 +118,9 @@ CASES = [
 
 
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in CASES])
-async def test_reload_applies_saved_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: Case) -> None:
-    rebuilt: list[SessionRuntime[None, str]] = []
-
-    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
-        rebuilt.append(build())
-        return rebuilt[-1]
-
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
+async def test_reload_applies_saved_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]], case: Case
+) -> None:
     inputs(monkeypatch, [*case.commands, '/reload', '/exit'])
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', 'test')
@@ -134,15 +142,10 @@ async def test_reload_applies_saved_settings(tmp_path: Path, monkeypatch: pytest
     assert case.read(shell) == case.expected
 
 
-async def test_reload_keeps_the_settings_a_caller_supplied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_reload_keeps_the_settings_a_caller_supplied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
+) -> None:
     """Without `settings_for`, Pax does not know what a restart would start with, so `/reload` keeps the session's."""
-    rebuilt: list[SessionRuntime[None, str]] = []
-
-    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
-        rebuilt.append(build())
-        return rebuilt[-1]
-
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
     inputs(monkeypatch, ['/config set model openai:gpt-5', '/reload', '/exit'])
     await app.chat(
         Agent(TestModel()),
@@ -157,16 +160,9 @@ async def test_reload_keeps_the_settings_a_caller_supplied(tmp_path: Path, monke
 
 
 async def test_reload_checks_project_permissions_against_the_saved_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuilt: list[SessionRuntime[None, str]]
 ) -> None:
     """A project `permissions` applied at launch, no wider than the user's mode then, waits for approval once the saved mode narrows."""
-    rebuilt: list[SessionRuntime[None, str]] = []
-
-    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
-        rebuilt.append(build())
-        return rebuilt[-1]
-
-    monkeypatch.setattr(app, 'reload_clai', rebuild)
     inputs(monkeypatch, ['/permissions read-only', '/config set run.permissions auto', '/reload', '/exit'])
     (tmp_path / '.clai').mkdir()
     (tmp_path / '.clai' / 'settings.json').write_text('{"permissions": "full"}')
