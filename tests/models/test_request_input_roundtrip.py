@@ -3,6 +3,9 @@
 Durable execution ships exactly these three, serialized, to wherever the request is made. This test pins that
 dumping and reloading them the way the Temporal transport does changes nothing a provider receives: the request
 body is the same byte for byte.
+
+A unit test rather than a VCR test: what it compares is the request body before it leaves the process, so a mock
+transport captures both bodies and no provider response is involved.
 """
 
 from __future__ import annotations as _annotations
