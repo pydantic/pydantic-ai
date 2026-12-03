@@ -7007,7 +7007,7 @@ async def _dispatch_recording_user_id(body: dict[str, Any], *, user_id: str | No
     agent = Agent(model=TestModel(), name='recorder')
 
     @agent.instructions
-    def record(ctx: RunContext[None]) -> str:
+    def record(ctx: RunContext[object]) -> str:
         seen.append(ctx.user_id)
         return ''
 

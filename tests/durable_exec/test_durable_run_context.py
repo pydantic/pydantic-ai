@@ -98,7 +98,7 @@ async def test_restore_carries_user_id():
     agent = Agent(TestModel(), name='example')
 
     @agent.tool
-    def capture(ctx: RunContext[None]) -> str:
+    def capture(ctx: RunContext[object]) -> str:
         payloads.append(_round_trip(ctx))
         return 'ok'
 
@@ -123,7 +123,7 @@ async def test_tool_run_context_scope_provides_user_id_to_nested_runs():
     inner = Agent(TestModel(), name='inner')
 
     @inner.instructions
-    def record(ctx: RunContext[None]) -> str:
+    def record(ctx: RunContext[object]) -> str:
         seen.append(ctx.user_id)
         return ''
 
@@ -131,7 +131,7 @@ async def test_tool_run_context_scope_provides_user_id_to_nested_runs():
     outer = Agent(TestModel(), name='outer')
 
     @outer.instructions
-    def capture(ctx: RunContext[None]) -> str:
+    def capture(ctx: RunContext[object]) -> str:
         payloads.append(_round_trip(ctx))
         return ''
 

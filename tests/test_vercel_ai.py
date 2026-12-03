@@ -5475,7 +5475,7 @@ async def test_adapter_dispatch_request_user_id_comes_from_the_server_only():
     agent = Agent(model=TestModel(), name='recorder')
 
     @agent.instructions
-    def record(ctx: RunContext[None]) -> str:
+    def record(ctx: RunContext[object]) -> str:
         seen.append(ctx.user_id)
         return ''
 
