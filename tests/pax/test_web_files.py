@@ -132,10 +132,11 @@ async def test_git_listing_uses_resolved_executable(
     native_cli: Path, threaded_cli: NativeCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workspace = native_cli.parent / 'workspace'
+    write(workspace, 'README.md')
     monkeypatch.setattr(files, 'native_executable', threaded_cli)
     run = AsyncMock(side_effect=FileNotFoundError)
     monkeypatch.setattr(files.anyio, 'open_process', run)
-    assert await files._git_files(workspace) is None  # pyright: ignore[reportPrivateUsage]
+    assert await list_paths(workspace) == ('README.md',)
     assert run.call_args.args[0] == [
         str(native_cli / 'git.exe'),
         '-C',
@@ -149,8 +150,9 @@ async def test_git_listing_uses_resolved_executable(
 
 
 async def test_listing_without_resolved_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(tmp_path, 'README.md')
     monkeypatch.setattr(files, 'native_executable', Mock(side_effect=FileNotFoundError))
     run = AsyncMock(side_effect=AssertionError('Process must not start.'))
     monkeypatch.setattr(files.anyio, 'open_process', run)
-    assert await files._git_files(tmp_path) is None  # pyright: ignore[reportPrivateUsage]
+    assert await list_paths(tmp_path) == ('README.md',)
     run.assert_not_called()

@@ -363,8 +363,25 @@ def test_git_made_worktree_is_reopened_and_excluded(repository: Path, monkeypatc
 
 def test_git_command_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = native_cli.parent / 'workspace'
+    path = workspace / '.worktrees' / 'feature'
+    path.mkdir(parents=True)
+    exclude = workspace / 'exclude'
+    exclude.write_text('/.worktrees/\n')
+    head = 'a' * 40
     monkeypatch.setattr(worktrees, 'native_executable', partial(native_executable, windows=True))
-    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='', stderr=''))
+    run = Mock(
+        side_effect=[
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=output, stderr='')
+            for output in (str(workspace), str(exclude), f'worktree {path}\n', 'clai-feature', head)
+        ]
+    )
     monkeypatch.setattr(subprocess, 'run', run)
-    assert worktrees._git('-C', str(workspace), 'status') == ''  # pyright: ignore[reportPrivateUsage]
-    assert run.call_args.args[0] == [str(native_cli / 'git.exe'), '-C', str(workspace), 'status']
+    assert open_worktree(name='feature') == Worktree(path=path, branch='clai-feature', head=head, created=False)
+    executable = str(native_cli / 'git.exe')
+    assert [entry.args[0] for entry in run.call_args_list] == [
+        [executable, 'rev-parse', '--show-toplevel'],
+        [executable, 'rev-parse', '--git-path', 'info/exclude'],
+        [executable, 'worktree', 'list', '--porcelain'],
+        [executable, '-C', str(path), 'branch', '--show-current'],
+        [executable, '-C', str(path), 'rev-parse', 'HEAD'],
+    ]

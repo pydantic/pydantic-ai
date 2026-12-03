@@ -26,7 +26,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -86,8 +86,6 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.e2b import E2BProvider
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import (
     SandboxBackend,
     Snapshot,
-    _git as seed_git,  # pyright: ignore[reportPrivateUsage]
-    _present,  # pyright: ignore[reportPrivateUsage]
     clone_script,
     github_clone_url,
     seed,
@@ -110,6 +108,7 @@ from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.processes import native_executable
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from tests.pax.conftest import NativeCli
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -3013,26 +3012,72 @@ def test_seed_git_command_uses_resolved_executable(native_cli: Path, monkeypatch
         'native_executable',
         partial(native_executable, windows=True),
     )
-    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='', stderr=''))
+    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout='', stderr=''))
     monkeypatch.setattr(subprocess, 'run', run)
-    assert seed_git(workspace, 'status') == ''
-    assert run.call_args.args[0] == [str(native_cli / 'git.exe'), '-C', str(workspace), 'status']
+    assert snapshot(workspace) == Snapshot()
+    run.assert_called_once()
+    assert run.call_args.args[0] == [str(native_cli / 'git.exe'), '-C', str(workspace), 'rev-parse', '--show-toplevel']
 
 
-def test_seed_object_check_uses_resolved_executable(native_cli: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@dataclass
+class RecordingSeedBackend:
+    """Record seeding commands without executing any of them."""
+
+    ref: WorkspaceRef | None = None
+    working_dir: AsyncMock = field(default_factory=AsyncMock)
+    run: AsyncMock = field(default_factory=AsyncMock)
+
+
+async def test_seed_object_check_uses_resolved_executable(
+    native_cli: Path, threaded_cli: NativeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
     workspace = native_cli.parent / 'workspace'
     monkeypatch.setattr(
         sys.modules['pydantic_ai_pax.builtin_plugins.sandbox.seed'],
         'native_executable',
-        partial(native_executable, windows=True),
+        threaded_cli,
     )
-    run = Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout='abc commit\n', stderr=''))
+    known, unknown = 'a' * 40, 'b' * 40
+    backend = RecordingSeedBackend(
+        run=AsyncMock(
+            side_effect=[
+                CommandResult(exit_code=0, stdout=f'{known}\n{unknown}\n', stderr=''),
+                CommandResult(exit_code=0, stdout='', stderr=''),
+            ]
+        )
+    )
+    run = Mock(
+        side_effect=[
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=output, stderr='')
+            for output in (f'{known} commit\n{unknown} missing\n', '', '0\n', '')
+        ]
+    )
     monkeypatch.setattr(subprocess, 'run', run)
-    assert _present(workspace, ['abc']) == ['abc']
-    assert run.call_args.args[0] == [
+    await seed(
+        backend,
+        Snapshot(clone_url='https://github.com/org/repo.git', branch='feature', head=known, work=known, root=workspace),
+    )
+    assert run.call_args_list[0].args[0] == [
         str(native_cli / 'git.exe'),
         '-C',
         str(workspace),
         'cat-file',
         '--batch-check=%(objectname) %(objecttype)',
     ]
+    assert run.call_args_list[0].kwargs['input'] == f'{known}\n{unknown}'
+    ref = run.call_args_list[1].args[0][4]
+    assert run.call_args_list[2].args[0] == [
+        str(native_cli / 'git.exe'),
+        '-C',
+        str(workspace),
+        'rev-list',
+        '--count',
+        ref,
+        '--not',
+        known,
+    ]
+    assert len(run.call_args_list) == 4
+    assert all(entry.args[0][0] == str(native_cli / 'git.exe') for entry in run.call_args_list)
+    assert backend.run.await_count == 2
+    assert all(entry.args[0][:2] == ['bash', '-c'] for entry in backend.run.call_args_list)
+    backend.working_dir.assert_not_called()
