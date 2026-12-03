@@ -6,7 +6,9 @@ binding, so these cover what the overlay does with the page's answers, including
 
 from __future__ import annotations
 
+import itertools
 import json
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -115,12 +117,14 @@ class TestOverlay:
         assert pauses == [0.4]
 
     async def test_a_script_command_waits_out_the_rest_of_the_delay(
-        self, chrome: FakeChrome, pauses: list[float]
+        self, chrome: FakeChrome, pauses: list[float], monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Each reading of the clock is 0.1 s after the last: the command starts, the page reports what it showed,
+        # and the command answers. So 0.1 s of the 0.4 s delay has passed since the page showed it.
+        ticks = itertools.count()
+        monkeypatch.setattr(overlay_module, 'time', SimpleNamespace(monotonic=lambda: next(ticks) / 10))
         await _run([EVALUATE])
-        # Shown when the page reported it, just before the command ran, so most of the delay is left to wait.
-        assert len(pauses) == 1
-        assert 0.3 < pauses[0] <= 0.4
+        assert pauses == [pytest.approx(0.3)]
 
     async def test_the_binding_is_added_once(self, chrome: FakeChrome) -> None:
         await _run([CLICK], [EVALUATE], [CLICK])

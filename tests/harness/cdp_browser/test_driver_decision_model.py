@@ -1,7 +1,8 @@
 """`drive` against a real decision model, recorded, so the probabilities its tiebreak reads come from TypeSafe's Jev.
 
 Every other `drive` test fakes the decision model's `provider_details`. This one pins the layout a real decision model
-reports for a `Choices` output, which is what `extract_probabilities` reads. Chrome stays `FakeChrome`.
+reports for a `Choices` output, which is what `extract_probabilities` reads, as `jev-latest` answered it when it
+resolved to `jev-1.14.0`. Chrome stays `FakeChrome`.
 """
 
 from __future__ import annotations
@@ -9,10 +10,14 @@ from __future__ import annotations
 import json
 
 import pytest
+from inline_snapshot import snapshot
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart, UserPromptPart
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPDriver
 from tests.conftest import try_import
 from tests.harness.cdp_browser._driver_helpers import base_snapshot, drive_report, outer_agent_model
@@ -50,7 +55,7 @@ async def test_a_split_pick_from_jev_goes_to_the_tiebreak(
         offered.append(sorted(json.loads(prompt)['options']))
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'click_2'})])
 
-    jev = TypeSafeModel('jev-latest', provider=TypeSafeProvider(api_key=typesafe_api_key))
+    jev = _Recorded(TypeSafeModel('jev-latest', provider=TypeSafeProvider(api_key=typesafe_api_key)))
     # Bars at 1 send any pick Jev splits between two or more choices to the tiebreak.
     driver = CDPDriver(
         jev, tiebreak_model=FunctionModel(tiebreak), tiebreak_below=1.0, tiebreak_margin=1.0, max_steps=1
@@ -60,3 +65,27 @@ async def test_a_split_pick_from_jev_goes_to_the_tiebreak(
     )
     assert offered == [['click_1', 'click_2']]
     assert 'Clicked button "Continue" [tiebreak]' in report
+    [answer] = jev.responses
+    assert answer.model_name == snapshot('jev-1.14.0')
+    assert answer.provider_details is not None
+    assert answer.provider_details['probabilities'] == snapshot(
+        {'response': {'click_1': 0.73, 'click_2': 0.25, 'done': 0.0, 'stuck': 0.02}}
+    )
+
+
+class _Recorded(WrapperModel):
+    """Keeps each response of the wrapped model, so the test can check what the recorded decision model answered."""
+
+    def __init__(self, wrapped: Model) -> None:
+        super().__init__(wrapped)
+        self.responses: list[ModelResponse] = []
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        response = await super().request(messages, model_settings, model_request_parameters)
+        self.responses.append(response)
+        return response

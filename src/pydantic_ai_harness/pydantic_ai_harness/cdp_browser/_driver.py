@@ -97,10 +97,6 @@ def _nested_instrumentation(ctx: RunContext[object]) -> InstrumentationSettings 
     return InstrumentationSettings(include_content=ctx.trace_include_content)
 
 
-def _default_settings(model: DriverModel) -> ModelSettings | None:
-    return {'timeout': REQUEST_TIMEOUT_SECONDS} if isinstance(model, str) else None
-
-
 _AnswerT = TypeVar('_AnswerT', bound=BaseModel)
 _OutputT = TypeVar('_OutputT')
 
@@ -166,11 +162,15 @@ class PageDriver:
         )
 
     def _settings_for(self, model: DriverModel) -> ModelSettings | None:
-        """The run's own resolved settings when reusing its model, so its choices (such as not storing) carry over."""
+        """The run's own resolved settings when reusing its model, so its choices (such as not storing) carry over.
+
+        Any other model gets a `REQUEST_TIMEOUT_SECONDS` timeout, so a hung request can't hold the tab for a
+        provider client's default timeout.
+        """
         settings = self.ctx.model_settings
         if model is self.ctx.model and settings is not None and is_request_settings(settings):
             return settings
-        return _default_settings(model)
+        return {'timeout': REQUEST_TIMEOUT_SECONDS}
 
     async def handle_dialog(self, session_id: str, params: dict[str, object]) -> None:
         """Answer a JS dialog opened during `drive`: accept an `alert`, ask the model about the rest.
@@ -209,7 +209,7 @@ class PageDriver:
             output_type=bool,
             retries=0,
             instructions=DIALOG_INSTRUCTIONS,
-            model_settings=_default_settings(self.config.model),
+            model_settings=self._settings_for(self.config.model),
         )
         agent.instrument = self._instrument
         state = StructuredContent(
@@ -348,7 +348,7 @@ class PageDriver:
             output_type=choice_type,
             retries=0,
             instructions=DRIVER_INSTRUCTIONS,
-            model_settings=_default_settings(self.config.model),
+            model_settings=self._settings_for(self.config.model),
         )
         agent.instrument = self._instrument
         state = StructuredContent(

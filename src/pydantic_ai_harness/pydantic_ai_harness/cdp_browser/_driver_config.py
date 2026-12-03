@@ -66,7 +66,7 @@ class CDPDriver:
     """
 
     max_steps: int = DEFAULT_MAX_STEPS
-    """The most actions a `drive` call takes, from `MIN_STEPS` to `MAX_STEPS`; the model can ask for fewer, not more."""
+    """The most actions a `drive` call takes, from 1 to 40; the model can ask for fewer, not more."""
 
     max_page_chars: int = DEFAULT_MAX_PAGE_CHARS
     """Maximum characters of visible page text returned at the end of a `drive` call."""
