@@ -640,6 +640,24 @@ async def test_another_sessions_saved_mode_does_not_lift_this_sessions_floor(tmp
     assert ran == []
 
 
+async def test_resetting_a_chosen_mode_brings_the_floor_back(tmp_path: Path) -> None:
+    """A choice lifts the floor only while it stands: after the setting is reset, the untrusted folder holds again."""
+    store = SettingsStore(tmp_path / 'config.db')
+    ran: list[str] = []
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, store=store)
+    shell.send_input('/permissions full')
+    shell.send_input('/exit')
+    await shell.run()
+    assert shell.live_session.setting('run.permissions') == 'full'
+    shell.context.reset_setting('run.permissions')
+    assert shell.live_session.setting('run.permissions') == 'read-only'
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    await shell.run()
+    assert ran == []
+    assert f'Tool said: {UNANSWERED}' in output.getvalue()
+
+
 async def test_a_sessions_own_permissions_choice_lifts_its_floor(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     ran: list[str] = []

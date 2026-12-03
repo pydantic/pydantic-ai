@@ -383,3 +383,22 @@ async def test_banner_keeps_brand_colours_under_every_theme(
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_chat_says_when_an_untrusted_folder_starts_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted: bool
+) -> None:
+    """The notice comes from the public entry point, after the trust question, and only in an untrusted folder."""
+    monkeypatch.chdir(tmp_path)
+    inputs(monkeypatch, ['/exit'])
+    output = io.StringIO()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=trusted)
+    await chat(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        console=Console(file=output, width=200),
+        store=store,
+    )
+    assert ('Permissions are read-only here, as this folder is untrusted' in output.getvalue()) is not trusted
