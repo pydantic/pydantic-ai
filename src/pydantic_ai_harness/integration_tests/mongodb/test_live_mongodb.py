@@ -31,6 +31,8 @@ External assumptions, verified 2026-07-28 against mongod 8.2.12 (`mongo:8`):
   round trip; the server rejects anything over 16777216 with a `WriteError`
   (code 10334). A document inside that ~16KiB window therefore fails on the
   server, not in the driver -- both loudly, but as different exception types.
+  Inside `insert_many` the server refuses both sizes, as a `BulkWriteError` and
+  an `OperationFailure`, since the driver only checks the whole batch.
   Source:
   <https://www.mongodb.com/docs/manual/reference/limits/#mongodb-limit-BSON-Document-Size>.
 """
@@ -50,9 +52,13 @@ from bson.errors import InvalidDocument
 from pydantic import TypeAdapter
 from pymongo import AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import DocumentTooLarge, DuplicateKeyError, PyMongoError, WriteError
+from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
 
-from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai import Agent, Conversation
+from pydantic_ai.conversation_store import ConversationConflict
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.conversation_store import MongoConversationStore
 from pydantic_ai_harness.media import MongoMediaStore, parse_media_uri
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
@@ -181,21 +187,20 @@ def test_live_tests_run_on_asyncio_backend(anyio_backend: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ('payload_bytes', 'expected'),
+    'payload_bytes',
     [
-        pytest.param(_SERVER_REFUSED_BYTES, WriteError, id='server-refused'),
-        pytest.param(_DRIVER_REFUSED_BYTES, DocumentTooLarge, id='driver-refused'),
+        pytest.param(_SERVER_REFUSED_BYTES, id='server-refused'),
+        pytest.param(_DRIVER_REFUSED_BYTES, id='driver-refused'),
     ],
 )
-async def test_oversized_snapshot_fails_loudly_without_media_externalization(
-    payload_bytes: int, expected: type[PyMongoError]
-) -> None:
-    """A snapshot past the 16MB BSON cap raises instead of silently truncating."""
+async def test_oversized_message_fails_loudly_without_media_externalization(payload_bytes: int) -> None:
+    """A message past the 16MB BSON cap raises instead of silently truncating, and saves no snapshot."""
     async with _live_database() as db:
         store = MongoStepStore(client=db.client, database=db.name, media_store=None)
         snapshot = _text_snapshot('run-too-large', 'x' * payload_bytes)
 
-        with pytest.raises(expected):
+        # Each message is its own document, stored with `insert_many`.
+        with pytest.raises(OperationFailure):
             await store.save_snapshot(snapshot)
 
         assert await store.latest_snapshot(run_id='run-too-large') is None
@@ -317,3 +322,69 @@ async def test_tool_effect_unique_index_is_created_and_enforced() -> None:
 
         with pytest.raises(DuplicateKeyError):
             await db['tool_effects'].insert_one({'run_id': 'run-effects', 'tool_call_id': 'call-1'})
+
+
+async def test_conversation_store_round_trips_and_stores_only_new_messages() -> None:
+    """Continuing a stored conversation appends only the messages the run added."""
+    async with _live_database() as db:
+        store = MongoConversationStore(client=db.client, database=db.name, media_store=None)
+        agent = Agent(TestModel())
+        first = (await agent.run('Hello')).conversation
+        await store.save(first)
+
+        loaded = await store.load(first.conversation_id)
+        assert loaded == first
+        second = (await agent.run('Again', conversation=loaded)).conversation
+        await store.save(second)
+
+        assert await store.load(first.conversation_id) == second
+        assert await db['conversation_entries'].count_documents({}) == len(second.messages)
+
+
+async def test_conversation_store_reads_a_long_history_in_order() -> None:
+    """`$graphLookup` reads a history of 1500 entries back in order."""
+    async with _live_database() as db:
+        store = MongoConversationStore(client=db.client, database=db.name, media_store=None)
+        conversation = Conversation(messages=[ModelRequest(parts=[UserPromptPart(str(i))]) for i in range(1500)])
+
+        await store.save(conversation)
+
+        assert await store.load(conversation.conversation_id) == conversation
+
+
+async def test_conversation_store_lets_only_one_of_two_concurrent_saves_win() -> None:
+    """Two saves from copies of the same revision race; the revision filter lets exactly one through."""
+    async with _live_database() as db:
+        store = MongoConversationStore(client=db.client, database=db.name, media_store=None)
+        conversation = Conversation(messages=[ModelRequest(parts=[UserPromptPart('a')])])
+        await store.save(conversation)
+        copies = [await store.load(conversation.conversation_id) for _ in range(2)]
+        outcomes: list[str] = []
+
+        async def save(copy: Conversation | None, text: str) -> None:
+            assert copy is not None
+            copy.messages.append(ModelResponse(parts=[TextPart(text)]))
+            try:
+                await store.save(copy)
+            except ConversationConflict:
+                outcomes.append('conflict')
+            else:
+                outcomes.append('saved')
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(save, copies[0], 'a')
+            tg.start_soon(save, copies[1], 'b')
+
+        assert sorted(outcomes) == ['conflict', 'saved']
+
+
+async def test_conversation_store_rejects_a_second_new_conversation_under_one_id() -> None:
+    """The record's `_id` makes a second insert under the same conversation id conflict."""
+    async with _live_database() as db:
+        store = MongoConversationStore(client=db.client, database=db.name, media_store=None)
+        await store.save(Conversation(conversation_id='taken'))
+        record = await store.read_record('taken')
+        assert record is not None
+
+        with pytest.raises(ConversationConflict):
+            await store.write_record(record, expected_revision=None)

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from collections.abc import AsyncIterable
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
 import anyio
 import pytest
+from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 from render.workflows import TaskContext, TaskDefinition, TaskRunMetadata, Workflows
 
@@ -32,7 +34,9 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import DynamicToolset
 from pydantic_ai_harness import RenderWorkflows, ToolOutputLimits
-from pydantic_ai_harness.tool_output_limits import Band, LocalFileStore, Spill
+from pydantic_ai_harness.tool_output_limits import Band, LocalFileOverflowStore, Spill
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
+from tests.wrapped_retry_toolsets import call_probe_once, call_while_listed, failing_toolset, snapshot_probe_toolset
 
 from .conftest import RecordingTaskContext, RecordingWorkflows, ToolTaskConcurrency, mcp_toolset, run_agent_in_task
 
@@ -136,6 +140,94 @@ async def test_agent_runs_inline_outside_render_task() -> None:
     assert render_workflows.in_durable_context is False
 
 
+class RetriedTaskContext(RecordingTaskContext):
+    """An attempt of one task run: Render gives each retry a new context with the same task run ID.
+
+    Each chained task runs under a context of its own, whose task run ID names the task.
+    """
+
+    def __init__(self, task_run_id: str = 'trn-entry') -> None:
+        super().__init__()
+        self.task_run_id = task_run_id
+
+    @property
+    def metadata(self) -> TaskRunMetadata:
+        return TaskRunMetadata(task_run_id=self.task_run_id, root_task_run_id='trn-entry')
+
+    async def run(self, task: TaskDefinition[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
+        self.task_names.append(task.name)
+        return await RecordingTaskContext.run(RetriedTaskContext(f'trn-{task.name}'), task, *args, **kwargs)
+
+
+async def test_run_identity_is_stable_across_entry_task_retries() -> None:
+    seen: list[tuple[str | None, str | None]] = []
+    crash = [True]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            return ModelResponse(parts=[ToolCallPart('probe')])
+        if crash:
+            crash.pop()
+            raise RuntimeError('crash')
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def probe(ctx: RunContext[None]) -> str:
+        seen.append((ctx.run_id, ctx.conversation_id))
+        return 'probed'
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(model_fn), name='support', deps_type=type(None), tools=[probe], capabilities=[runtime]
+    )
+
+    async def attempt() -> list[tuple[str, str]]:
+        with runtime.activate(RetriedTaskContext()):
+            results = [await agent.run('go'), await agent.run('go')]
+        return [(result.run_id, result.conversation_id) for result in results]
+
+    with pytest.raises(RuntimeError, match='crash'):
+        await attempt()
+    run, other = await attempt()
+
+    # The retry restarts the run, so the tool runs again, under the same identity.
+    assert seen == [run, run, other]
+    assert run != other
+
+
+async def test_sub_agent_in_a_tool_task_takes_its_run_id_from_that_task_run() -> None:
+    app = Workflows()
+    sub_agent = Agent[None, str](
+        TestModel(), name='sub', deps_type=type(None), capabilities=[RenderWorkflows[None](app, deps_type=type(None))]
+    )
+    sub_run_ids: list[str] = []
+
+    async def delegate() -> str:
+        result = await sub_agent.run('hi')
+        sub_run_ids.append(result.run_id)
+        return result.output
+
+    runtime = RenderWorkflows[None](app, deps_type=type(None))
+    agent = Agent[None, str](
+        TestModel(call_tools=['delegate']),
+        name='support',
+        deps_type=type(None),
+        tools=[delegate],
+        capabilities=[runtime],
+    )
+
+    for _ in range(2):
+        with runtime.activate(RetriedTaskContext()):
+            await agent.run('go')
+
+    # The sub-agent takes its default from the tool task's own task run ID, which a retry of that task run keeps.
+    assert sub_run_ids == snapshot(
+        [
+            'trn-support__function_toolset__<agent>.call_tool:sub:0',
+            'trn-support__function_toolset__<agent>.call_tool:sub:0',
+        ]
+    )
+
+
 async def test_independent_tool_calls_fan_out_as_render_child_tasks() -> None:
     both_started = anyio.Event()
     started = 0
@@ -216,10 +308,74 @@ async def test_dynamic_tool_discovery_and_call_run_as_render_child_tasks() -> No
     assert 'dynamic-support__dynamic_toolset__dynamic-tools.call_tool' in context.task_names
 
 
-async def test_dynamic_tool_cannot_opt_out_of_render_child_task() -> None:
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_prefixed_dynamic_tool_child_tasks_see_its_retry_count() -> None:
+    """A dynamic toolset's child tasks list it under the prefix the run listed it under.
+
+    `ctx.retries` is keyed by the name the model calls the tool by, so a `prepare` that runs in a child task only
+    sees `demo_fail`'s failure if the prefix crossed the task boundary with it.
+
+    See https://github.com/pydantic/pydantic-ai/issues/9741.
+    """
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(call_while_listed),
+        name='prefixed-dynamic-retries',
+        deps_type=type(None),
+        toolsets=[DynamicToolset[None](lambda ctx: failing_toolset('inner'), id='dynamic').prefixed('demo')],
+        capabilities=[runtime],
+    )
+
+    assert await run_agent_in_task(agent, runtime, RecordingTaskContext()) == 'No tools left.'
+
+
+async def test_prefixed_dynamic_tool_child_tasks_keep_context_snapshots() -> None:
+    """Under `.prefixed()`, a dynamic toolset's child tasks still answer from the snapshots serialized at dispatch.
+
+    `available_tool_names` and `active_capability_ids` are not `RunContext` fields, so every context copy made inside
+    a child task has to keep them: the ones that carry or strip the tool name path, the enqueue guard, the one a tool's
+    `prepare` gets, and the ones the inner prefix and rename make before the tool runs.
+    """
+    reads: list[tuple[str, list[str], int]] = []
+
+    def record(site: str, ctx: RunContext[None]) -> None:
+        reads.append((site, sorted(ctx.available_tool_names), len(ctx.active_capability_ids)))
+
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(call_probe_once),
+        name='prefixed-dynamic-snapshots',
+        deps_type=type(None),
+        toolsets=[DynamicToolset(snapshot_probe_toolset(record), id='dynamic').prefixed('demo')],
+        capabilities=[runtime],
+    )
+
+    assert (await run_agent_in_task(agent, runtime, RecordingTaskContext()), reads) == snapshot(
+        (
+            'Done.',
+            [
+                ('factory', [], 3),
+                ('prepare', [], 3),
+                ('instructions', [], 3),
+                ('factory', ['demo_probe'], 3),
+                ('prepare', ['demo_probe'], 3),
+                ('validator', ['demo_probe'], 3),
+                ('factory', ['demo_probe'], 3),
+                ('prepare', ['demo_probe'], 3),
+                ('body', ['demo_probe'], 3),
+                ('factory', ['demo_probe'], 3),
+                ('prepare', ['demo_probe'], 3),
+                ('instructions', ['demo_probe'], 3),
+            ],
+        )
+    )
+
+
+@pytest.mark.parametrize('metadata', [False, True])
+async def test_dynamic_tool_cannot_opt_out_of_render_child_task(metadata: bool) -> None:
     tools = FunctionToolset[None]()
 
-    @tools.tool_plain
+    @tools.tool_plain(metadata={'render_workflows': False} if metadata else None)
     async def dynamic_lookup(query: str) -> str:
         return f'found {query}'  # pragma: no cover - rejected before the tool can run
 
@@ -231,7 +387,7 @@ async def test_dynamic_tool_cannot_opt_out_of_render_child_task() -> None:
     render_workflows = RenderWorkflows[None](
         workflows,
         deps_type=type(None),
-        resolve_tool_options=lambda _operation_id, _tool, _tool_name: False,
+        resolve_tool_options=None if metadata else lambda _operation_id, _tool, _tool_name: False,
     )
     agent = Agent[None, str](
         TestModel(call_tools=['dynamic_lookup']),
@@ -248,7 +404,8 @@ async def test_dynamic_tool_cannot_opt_out_of_render_child_task() -> None:
 
     pending_result = run_agent.func(RecordingTaskContext(), 'find it')
     assert inspect.isawaitable(pending_result)
-    with pytest.raises(UserError, match='only for function tools'):
+    source = "`metadata={'render_workflows': False}`" if metadata else '`resolve_tool_options`'
+    with pytest.raises(UserError, match=f'^{re.escape(source)} can be `False` only for function tools'):
         await pending_result
 
 
@@ -604,7 +761,9 @@ async def test_explicit_overflow_reader_opt_out_reads_the_parent_tasks_spill(tmp
         name='overflow-reader',
         deps_type=type(None),
         capabilities=[
-            ToolOutputLimits(bands=[Band(over=20, action=Spill(preview_chars=10))], store=LocalFileStore(tmp_path)),
+            ToolOutputLimits(
+                bands=[Band(over=20, action=Spill(preview_chars=10))], store=LocalFileOverflowStore(tmp_path)
+            ),
             runtime,
         ],
     )
@@ -631,6 +790,15 @@ async def test_synchronous_entry_task_activates_and_resets_context() -> None:
 
     assert await context.run(entry, 4) == 5
     assert runtime.current_task_context is None
+
+
+async def test_realtime_session_is_rejected_inside_a_workflow() -> None:
+    # Refused before the realtime model is resolved, so the provider is never contacted.
+    agent, render_workflows, _ = build_agent()
+    with render_workflows.activate(RecordingTaskContext()):
+        with pytest.raises(UserError, match='Realtime sessions cannot run in Render Workflows workflow code'):
+            async with agent.realtime('openai:gpt-realtime').session():
+                pass  # pragma: no cover
 
 
 def test_binding_an_agent_inside_a_workflow_is_rejected() -> None:

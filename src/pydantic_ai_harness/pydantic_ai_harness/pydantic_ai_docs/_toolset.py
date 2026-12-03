@@ -2,21 +2,46 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from pathlib import Path
 
-import httpx
+import httpx2
+from pydantic import TypeAdapter
 
+import pydantic_ai
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._workspace import workspace_path
 
-_REMOTE_BASE = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/main/docs'
-"""Raw-markdown base for the live fallback. Tracks `pydantic/pydantic-ai:main`,
-and each topic maps to `{base}/{page}` -- byte-identical to a local checkout."""
+_REMOTE_BASE = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/{ref}/docs'
+"""Raw-markdown base for the remote fallback at a git ref; each topic maps to
+`{base}/{page}` -- byte-identical to a local checkout."""
+
+_RELEASE_VERSION_RE = re.compile(r'\A\d+\.\d+\.\d+((a|b|rc)\d+)?')
+"""A released `pydantic_ai` version, which has a `v{version}` tag. Dev and local builds have none.
+
+Anchored, so a search would not retry it from every digit of a run."""
 
 _FETCH_TIMEOUT = 30.0
 """Per-request timeout (seconds) for the remote markdown fetch."""
+
+_MODEL_ALIAS_RE = re.compile(r'\{\{ ([a-z0-9-]+:[a-z]+)(\.name)? \}\}')
+"""A model alias in a docs page, as the docs site expands it.
+
+`{{ openai:medium }}` stands for the full model string, like `openai:<model>`, and
+`{{ openai:medium.name }}` for the bare model name, like `<model>`."""
+
+_MODEL_ALIASES_FILE = 'model_aliases/aliases.json'
+"""The file, relative to the docs directory, that maps each model alias to the model it stands for."""
+
+_MODEL_ALIASES_ADAPTER = TypeAdapter(dict[str, str])
+
+
+def _installed_docs_ref() -> str:
+    """The git tag of the installed `pydantic_ai` release, or `main` for a build that has no tag."""
+    version = pydantic_ai.__version__
+    return f'v{version}' if _RELEASE_VERSION_RE.fullmatch(version) else 'main'
 
 
 # Preserve string formatting of existing public enum members.
@@ -51,9 +76,11 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
     """Exposes one `read_pyai_docs` tool that locates and returns a pyai doc.
 
     Resolution per call: a configured local checkout first (when the topic's
-    page exists there), otherwise a raw-markdown fetch from `main`. The full doc
-    is returned verbatim. Results are memoized in the run-scoped `cache` dict
-    when caching is enabled.
+    page exists there), otherwise a raw-markdown fetch at `remote_ref`. The full doc
+    is returned with its model aliases, like `{{ openai:medium }}`, replaced by the
+    models they stand for, read from the docs' alias file through the same
+    resolution. Results are memoized in the run-scoped `cache` dict when caching
+    is enabled.
     """
 
     def __init__(
@@ -61,9 +88,22 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         *,
         local_docs_path: Path | None,
         cache: dict[PydanticAIDocsTopic, str] | None,
+        remote_ref: str | None = None,
+        id: str | None = None,
     ) -> None:
-        super().__init__()
+        """Build the toolset.
+
+        Args:
+            local_docs_path: Docs checkout inside the run workspace, or `None` to always fetch.
+            cache: Dict to memoize pages in, or `None` to disable caching.
+            remote_ref: Git ref of `pydantic/pydantic-ai` to fetch from. `None` uses the
+                installed `pydantic_ai` release's tag, or `main` for a build without one.
+            id: An optional unique ID for the toolset, which durable execution
+                needs to identify it.
+        """
+        super().__init__(id=id)
         self._local_docs_path = local_docs_path
+        self._remote_ref = remote_ref
         # Shared with the run-scoped capability; `None` disables caching entirely.
         self._cache = cache
         self.add_function(self.read_pyai_docs, name='read_pyai_docs')
@@ -72,7 +112,7 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         """Return the Pydantic AI documentation for `topic` as markdown.
 
         Reads from a configured local docs checkout when available, otherwise
-        fetches the page from the live docs source. Returns the full page; call
+        fetches the page from the Pydantic AI docs on GitHub. Returns the full page; call
         it once per topic you need.
 
         Args:
@@ -82,36 +122,56 @@ class PydanticAIDocsToolset(FunctionToolset[AgentDepsT]):
         if self._cache is not None and topic in self._cache:
             return self._cache[topic]
 
-        markdown = await self._read_local(ctx, topic)
-        if markdown is None:
-            markdown = await self._fetch_remote(topic)
+        markdown = await self._read(ctx, _PAGES[topic])
+        # Only pages that use aliases need the alias file, so checkouts from before it existed keep working.
+        if _MODEL_ALIAS_RE.search(markdown):
+            try:
+                aliases = _MODEL_ALIASES_ADAPTER.validate_json(await self._read(ctx, _MODEL_ALIASES_FILE))
+            except RuntimeError:
+                # The page is still worth returning with its aliases as written.
+                aliases = {}
+
+            def resolve(match: re.Match[str]) -> str:
+                alias, bare = match.groups()
+                if (model := aliases.get(alias)) is None:
+                    return match.group()
+                return model.partition(':')[2] if bare else model
+
+            markdown = _MODEL_ALIAS_RE.sub(resolve, markdown)
 
         if self._cache is not None:
             self._cache[topic] = markdown
         return markdown
 
-    async def _read_local(self, ctx: RunContext[AgentDepsT], topic: PydanticAIDocsTopic) -> str | None:
-        """Return the local checkout's markdown for `topic`, or `None` to fall back to remote."""
+    async def _read(self, ctx: RunContext[AgentDepsT], file: str) -> str:
+        """Return `file`, relative to the docs directory, from the local checkout, else from the remote source."""
+        text = await self._read_local(ctx, file)
+        if text is None:
+            text = await self._fetch_remote(file)
+        return text
+
+    async def _read_local(self, ctx: RunContext[AgentDepsT], file: str) -> str | None:
+        """Return the local checkout's `file`, or `None` to fall back to remote."""
         if self._local_docs_path is None:
             return None
-        local_path = self._local_docs_path / _PAGES[topic]
+        local_path = self._local_docs_path / file
         path = await ctx.workspace.resolve(workspace_path(local_path))
         try:
             return await ctx.workspace.read_text(path)
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return None
 
-    async def _fetch_remote(self, topic: PydanticAIDocsTopic) -> str:
-        """Fetch `topic`'s markdown from the live source, or raise a descriptive error."""
-        url = f'{_REMOTE_BASE}/{_PAGES[topic]}'
+    async def _fetch_remote(self, file: str) -> str:
+        """Fetch `file` from the remote source, or raise a descriptive error."""
+        url = f'{_REMOTE_BASE.format(ref=self._remote_ref or _installed_docs_ref())}/{file}'
         try:
-            async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT) as client:
+            async with httpx2.AsyncClient(timeout=_FETCH_TIMEOUT) as client:
                 response = await client.get(url)
                 response.raise_for_status()
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             local = 'no local checkout configured' if self._local_docs_path is None else str(self._local_docs_path)
             raise RuntimeError(
-                f'Could not locate the {topic.value!r} docs. Local source: {local}. '
+                f'Could not locate {file!r} in the Pydantic AI docs. Local source: {local}. '
                 f'Remote fetch from {url} failed: {exc}'
             ) from exc
         return response.text

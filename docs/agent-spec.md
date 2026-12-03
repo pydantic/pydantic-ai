@@ -18,7 +18,7 @@ This is useful for:
 A spec file defines the agent's configuration in YAML or JSON:
 
 ```yaml {title="agent.yaml" test="skip"}
-model: anthropic:claude-opus-4-6
+model: {{ anthropic:large }}
 instructions: You are a helpful research assistant.
 model_settings:
   max_tokens: 8192
@@ -54,7 +54,7 @@ class UserContext:
 
 agent = Agent.from_spec(
     {
-        'model': 'anthropic:claude-opus-4-6',
+        'model': '{{ anthropic:large }}',
         'instructions': 'You are helping {{user_name}}.',
         'capabilities': [{'WebSearch': {'local': 'duckduckgo'}}],
     },
@@ -75,6 +75,12 @@ The spec may omit `model`; it can instead be supplied to `Agent.from_spec` or wh
 When `deps_type` is passed, [template strings](#template-strings) in the spec's `instructions`, `description`, and capability arguments are compiled and validated against the deps type at construction time.
 
 For more control over spec loading, use [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] to load the spec separately before passing it to `Agent.from_spec`.
+
+### Where specs come from
+
+A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on.
+
+Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`) against what that user may use before passing it to `Agent.from_spec`.
 
 ## Template strings
 
@@ -101,7 +107,7 @@ class UserProfile:
 
 
 agent = Agent(
-    'openai:gpt-5.2',
+    '{{ openai:medium }}',
     deps_type=UserProfile,
     instructions=TemplateStr('You are assisting {{name}}, who is a {{role}}.'),
 )
@@ -115,12 +121,38 @@ print(result.output)
 Capabilities in specs support three forms:
 
 * `'MyCapability'` — no arguments, calls `MyCapability.from_spec()`
-* `{'MyCapability': value}` — single positional argument, calls `MyCapability.from_spec(value)`
+* `{'MyCapability': value}` — single positional argument, calls `MyCapability.from_spec(value)`. A mapping with string keys is read as keyword arguments instead, so a single argument that is such a mapping uses the keyword arguments form below.
 * `{'MyCapability': {key: value, ...}}` — keyword arguments, calls `MyCapability.from_spec(**kwargs)`
 
-These built-in capabilities can be declared in specs: [`Thinking`][pydantic_ai.capabilities.Thinking], [`Caching`][pydantic_ai.capabilities.Caching], [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], [`WebSearch`][pydantic_ai.capabilities.WebSearch], [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration], [`XSearch`][pydantic_ai.capabilities.XSearch], [`MCP`][pydantic_ai.capabilities.MCP], [`ToolSearch`][pydantic_ai.capabilities.ToolSearch], [`PrefixTools`][pydantic_ai.capabilities.PrefixTools], [`NativeTool`][pydantic_ai.capabilities.NativeTool], [`IncludeToolReturnSchemas`][pydantic_ai.capabilities.IncludeToolReturnSchemas], [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata], [`RaiseContentFilterError`][pydantic_ai.capabilities.RaiseContentFilterError], [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt], and [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]. The other [built-in capabilities](capabilities/overview.md#available-capabilities) take non-serializable arguments (callables, toolset objects) and can only be used in Python code.
+These built-in capabilities can be declared in specs: [`Thinking`][pydantic_ai.capabilities.Thinking], [`Caching`][pydantic_ai.capabilities.Caching], [`Instrumentation`][pydantic_ai.capabilities.Instrumentation], [`WebSearch`][pydantic_ai.capabilities.WebSearch], [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration], [`XSearch`][pydantic_ai.capabilities.XSearch], [`MCP`][pydantic_ai.capabilities.MCP], [`ToolSearch`][pydantic_ai.capabilities.ToolSearch], [`PrefixTools`][pydantic_ai.capabilities.PrefixTools], [`NativeTool`][pydantic_ai.capabilities.NativeTool], [`IncludeToolReturnSchemas`][pydantic_ai.capabilities.IncludeToolReturnSchemas], [`SetToolMetadata`][pydantic_ai.capabilities.SetToolMetadata], [`RaiseContentFilterError`][pydantic_ai.capabilities.RaiseContentFilterError], [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt], [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace], [`WindowsWorkspace`][pydantic_ai.capabilities.WindowsWorkspace], [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] (see [Model Fallback](capabilities/model-fallback.md#agent-specs)), [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] (see [Retry On Model Errors](capabilities/retry-on-model-errors.md#agent-specs)), and [`BatchModelRequests`][pydantic_ai.capabilities.BatchModelRequests] (see [Batch processing](batch.md#agent-specs)). The other [built-in capabilities](capabilities/overview.md#available-capabilities) take non-serializable arguments (callables, toolset objects) and can only be used in Python code.
 
 ## Custom capabilities in specs
+
+A spec names a capability by its bare class name, such as `- Planning: {}`, and never by an import path, so the code that loads the spec decides which class each name means. Beyond the built-ins above, pass the classes themselves in `custom_capability_types`, or describe where to find them with a [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace] in `capability_namespace`:
+
+```python {title="capability_namespace.py"}
+from pydantic_ai import Agent, CapabilityNamespace
+
+namespace = CapabilityNamespace(names={'Planning': 'pydantic_ai_harness.planning:Planning'})
+
+agent = Agent.from_spec(
+    {'model': '{{ openai:medium }}', 'capabilities': ['Planning']},
+    capability_namespace=namespace,
+)
+```
+
+A namespace has four tiers. A name resolves in the first one that has it, in this order, before the built-ins:
+
+| Field | Holds | Imported |
+|---|---|---|
+| `types` | Capability classes, as in `custom_capability_types` | Already, by you |
+| `names` | Names mapped to `module:attribute` targets | When a spec uses the name |
+| `entry_points` | An [entry point](https://packaging.python.org/en/latest/specifications/entry-points/) group whose entries map names to targets, so any installed package can add to it. Packages that publish capabilities use `pydantic_ai.capabilities` | When a spec uses the name |
+| `modules` | Modules whose capability classes are all made available | When the spec is loaded |
+
+A higher tier overrides a lower one, including a built-in of the same name, while two different classes for one name within one tier raise an error. Installed packages fill the entry point tier, not you, so it can only add capability names: an entry point named like a built-in is ignored with a warning naming its package, and to use it anyway you list it under `names` or `types`. A clash within that tier, or an entry point that fails to load (say, one whose package needs an extra you didn't install), raises only when a spec uses that name and is left out of the generated JSON schema. A `names` or `types` entry for the name settles it. A `names` or entry point target must be a capability whose own name matches the name it is listed under. Pass the same namespace to [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] or [`model_json_schema_with_capabilities`][pydantic_ai.agent.AgentSpec.model_json_schema_with_capabilities] to include its capabilities in the generated JSON schema; that imports every class the namespace names.
+
+A namespace decides which classes a spec can name, not which arguments it can give them. [Where specs come from](#where-specs-come-from) still applies to every capability it makes available.
 
 See [Publishing capabilities](capabilities/custom.md#publishing-capabilities) for how to make custom capabilities work with agent specs.
 
@@ -156,7 +188,7 @@ When provided (and no `output_type` keyword argument is passed to `from_spec`), 
     The model's response is not validated against the schema's `properties` or `required` fields — it is accepted as a plain dict. The schema serves as an instruction to the model, not a runtime validation constraint.
 
 ```yaml {title="agent_with_schema.yaml" test="skip"}
-model: anthropic:claude-opus-4-6
+model: {{ anthropic:large }}
 deps_schema:
   type: object
   properties:
@@ -168,10 +200,12 @@ output_schema:
   properties:
     answer:
       type: string
-    confidence:
-      type: number
-  required: [answer, confidence]
-instructions: "You are helping {{user_name}}. Always include a confidence score."
+    sources:
+      type: array
+      items:
+        type: string
+  required: [answer, sources]
+instructions: "You are helping {{user_name}}. List the URL of every page your answer relies on in `sources`."
 capabilities:
   - WebSearch:
       local: duckduckgo
@@ -186,7 +220,7 @@ from pydantic_ai import AgentSpec
 
 spec = AgentSpec.model_validate(
     {
-        'model': 'anthropic:claude-opus-4-6',
+        'model': '{{ anthropic:large }}',
         'instructions': 'You are a helpful assistant.',
         'capabilities': [{'WebSearch': {'local': 'duckduckgo'}}],
     }

@@ -2,32 +2,53 @@ from __future__ import annotations
 
 import copy
 import gc
+import inspect
+import pickle
 import re
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Generator, Mapping
+import warnings
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from inline_snapshot import snapshot
+from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import Agent, AgentStreamEvent, ModelMessage, ModelSettings
+from pydantic_ai import Agent, AgentStreamEvent, FinalResultEvent, ModelMessage, ModelSettings
+from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import AbstractAgent, AgentRunResult
 from pydantic_ai.capabilities import (
     CAPABILITY_TYPES,
     AbstractCapability,
+    BatchModelRequests,
+    CombinedCapability,
+    FileUnderstanding,
     Instrumentation,
+    ModelFallback,
     ProcessEventStream,
     ResolveModelId,
+    SelectModel,
     WrapperCapability,
     WrapRunHandler,
     durable_operation,
 )
+from pydantic_ai.capabilities.abstract import AgentModel, CapabilityOrdering, leaf_capabilities
 from pydantic_ai.durable_exec import DurabilityEngineSpec
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import (
+    CapabilityMethodDeclaration,
     CapabilityOperationParams,
     CapabilityOperationResult,
     ModelRequestContextProjection,
@@ -36,26 +57,51 @@ from pydantic_ai.durable_exec._capability_operation import (
     collect_capability_operations,
     recover_capability,
 )
-from pydantic_ai.durable_exec._codec import JSON_CODEC
+from pydantic_ai.durable_exec._codec import IDENTITY_CODEC, JSON_CODEC
 from pydantic_ai.durable_exec._operation import CapabilityOperationId, DurableOperationId, OperationConfigRole
-from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
+from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend, in_durable_unit
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import ToolConfig
-from pydantic_ai.exceptions import ModelRetry, UserError
-from pydantic_ai.messages import CapabilityEvent, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.exceptions import ModelAPIError, ModelRetry, UserError
+from pydantic_ai.messages import (
+    CapabilityEvent,
+    DocumentUrl,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import (
+    Model,
     ModelRequestContext,
     ModelRequestParameters,
     ModelResolutionContext,
     StreamedResponse,
 )
+from pydantic_ai.models._batch_model import BatchedModel
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext
-from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.tools import RunContext, Tool, ToolDefinition
+from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, DynamicToolset, FunctionToolset
+from pydantic_ai.usage import RequestUsage, RunUsage
 
+from ..batch_utils import FAST_BATCH_SETTINGS
 from ..conftest import try_import
 from ..model_lifecycle_utils import LifecycleTrackingModel
+from ..models.conftest import scale_download_limits, serve_text_files
+from .preamble_text import (
+    RunAndStreamResult,
+    StructuredOutput,
+    plain_run_and_stream,
+    preamble_text_agents,
+    preamble_text_before_output_tool,
+    run_and_stream,
+)
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -67,6 +113,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.durable_exec.dbos import DBOSDurability
     from pydantic_ai.durable_exec.prefect import PrefectDurability
+    from pydantic_ai.durable_exec.prefect._types import default_task_config
     from pydantic_ai.durable_exec.temporal import TemporalDurability
     from pydantic_ai.durable_exec.temporal._transports import _CapabilityOperationParams, _CapabilityOperationTransport
 
@@ -86,10 +133,11 @@ else:
         from prefect import flow
 
         from pydantic_ai.durable_exec.prefect import PrefectDurability
+        from pydantic_ai.durable_exec.prefect._types import default_task_config
 
         prefect_available = True
     except ImportError:  # pragma: lax no cover
-        flow = PrefectDurability = cast(Any, None)
+        flow = PrefectDurability = default_task_config = cast(Any, None)
         prefect_available = False
 
     try:
@@ -160,7 +208,7 @@ class RecordingDurability(BaseDurabilityCapability[Any]):
 
     replay_capability_operations = False
 
-    def __init__(self, *, models: Mapping[str, TestModel] | None = None) -> None:
+    def __init__(self, *, models: Mapping[str, Model] | None = None) -> None:
         super().__init__(models=models)
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.recorded_results: dict[str, Any] = {}
@@ -292,6 +340,31 @@ def test_a_second_durable_engine_is_refused_at_construction() -> None:
     assert bound == []
 
 
+@pytest.mark.parametrize('wrap', [False, True], ids=['bare', 'wrapped'])
+def test_a_durable_engine_inside_a_capability_group_is_refused(wrap: bool) -> None:
+    """A deferred group can't hold the engine that has to wrap every toolset the agent has."""
+    bound: list[str] = []
+    engine: AbstractCapability[Any] = _BindLoggingDurability(bound)
+    with pytest.raises(UserError) as exc_info:
+        Agent(
+            TestModel(),
+            name='grouped_engine',
+            capabilities=[
+                CombinedCapability(
+                    [WrapperCapability(engine) if wrap else engine],
+                    id='infra',
+                    description='Infra.',
+                    defer_loading=True,
+                )
+            ],
+        )
+    assert str(exc_info.value) == snapshot(
+        "`_BindLoggingDurability` is inside capability 'infra', but a durable execution engine must be passed to "
+        'the agent directly, so it can wrap every toolset the agent has.'
+    )
+    assert bound == []
+
+
 async def test_two_durable_engines_for_one_run_are_refused_before_either_binds() -> None:
     bound: list[str] = []
     agent = Agent(TestModel(), name='two_engines')
@@ -383,6 +456,64 @@ async def test_capability_operation_is_direct_outside_durable_context() -> None:
     assert not any('__capability__' in name for name, _ in durability.calls)
 
 
+async def test_capability_operation_maps_serialization_failure() -> None:
+    """The engine's backend receives the error that `serialization_failure` maps an unserializable result to."""
+
+    class TerminalFailure(Exception):
+        pass
+
+    backend_errors: list[Exception] = []
+
+    def serialization_failure(exc: Exception) -> TerminalFailure:
+        return TerminalFailure()
+
+    class SerializationBackend(_RecordingBackend):
+        async def execute(
+            self,
+            *,
+            operation_id: DurableOperationId,
+            name: str,
+            body: Callable[[], Awaitable[object]],
+            cache_key: tuple[object, ...],
+            config: object,
+        ) -> object:
+            try:
+                return await super().execute(
+                    operation_id=operation_id, name=name, body=body, cache_key=cache_key, config=config
+                )
+            except Exception as exc:
+                backend_errors.append(exc)
+                raise
+
+    class SerializationDurability(RecordingDurability):
+        engine_spec = replace(RecordingDurability.engine_spec, serialization_failure=serialization_failure)
+
+        def get_durable_operation_backend(self) -> SerializationBackend:
+            return SerializationBackend(self)
+
+    class NonSerializableCapability(AbstractCapability[None]):
+        id = 'non_serializable'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.read(ctx=ctx)
+
+        @durable_operation('read')
+        async def read(self, ctx: RunContext[None]) -> object:
+            return object()
+
+    agent = Agent(
+        TestModel(),
+        deps_type=type(None),
+        name='serialization_failure',
+        capabilities=[NonSerializableCapability(), SerializationDurability()],
+    )
+    with pytest.raises(TerminalFailure) as exc_info:
+        await agent.run('test')
+
+    assert backend_errors == [exc_info.value]
+    assert isinstance(exc_info.value.__cause__, PydanticSerializationError)
+
+
 async def test_capability_operation_model_id_swap_resolves_and_manages_model() -> None:
     events: list[str] = []
     built_models: list[LifecycleTrackingModel] = []
@@ -420,6 +551,77 @@ async def test_capability_operation_registered_model_id_swap_does_not_manage_mod
 
     assert (await agent.run('test')).output == 'from-registered'
     assert events == ['request']
+
+
+async def test_fallback_attempts_dispatch_through_durable_operations() -> None:
+    """Each attempt `ModelFallback` moves to runs as a durable model operation, never inline in workflow code."""
+
+    def failing(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelAPIError(model_name='failing', message='boom')
+
+    durability = RecordingDurability(models={'registered': TestModel(custom_output_text='from-fallback')})
+    agent = Agent(
+        FunctionModel(failing),
+        name='fallback_durable',
+        capabilities=[ModelFallback('registered'), durability],
+    )
+
+    assert (await agent.run('test')).output == 'from-fallback'
+    assert [name for name, _ in durability.calls if '__model.' in name] == snapshot(
+        ['fallback_durable__model.request', 'fallback_durable__model.request.registered']
+    )
+
+
+async def test_model_fallback_supplies_the_model_of_a_durable_agent_without_one() -> None:
+    """An agent with no model of its own can be made durable when `ModelFallback` supplies its first candidate."""
+
+    def failing(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelAPIError(model_name='failing', message='boom')
+
+    models: dict[str, Model] = {
+        'primary': FunctionModel(failing),
+        'secondary': TestModel(custom_output_text='from-secondary'),
+    }
+    durability = RecordingDurability(models=models)
+    agent = Agent(name='model_less_durable', capabilities=[ModelFallback('primary', 'secondary'), durability])
+
+    assert (await agent.run('test')).output == 'from-secondary'
+    assert [name for name, _ in durability.calls if '__model.' in name] == snapshot(
+        ['model_less_durable__model.request.primary', 'model_less_durable__model.request.secondary']
+    )
+
+
+@dataclass
+class _SuppliesRegisteredModel(AbstractCapability[Any]):
+    """A capability of the user's own that supplies the agent's model."""
+
+    def get_model(self) -> AgentModel[Any] | None:
+        return 'registered'
+
+
+@pytest.mark.parametrize(
+    'supplier',
+    [
+        pytest.param(lambda: SelectModel(lambda ctx: 'registered'), id='select_model'),
+        pytest.param(_SuppliesRegisteredModel, id='custom_get_model'),
+        pytest.param(lambda: WrapperCapability(wrapped=SelectModel(lambda ctx: 'registered')), id='wrapped'),
+    ],
+)
+async def test_a_capability_supplies_the_model_of_a_durable_agent_without_one(
+    supplier: Callable[[], AbstractCapability[Any]],
+) -> None:
+    durability = RecordingDurability(models={'registered': TestModel(custom_output_text='from-registered')})
+    agent = Agent(name='capability_model_durable', capabilities=[supplier(), durability])
+
+    assert (await agent.run('test')).output == 'from-registered'
+    assert [name for name, _ in durability.calls if '__model.' in name] == [
+        'capability_model_durable__model.request.registered'
+    ]
+
+
+def test_a_durable_agent_without_a_model_or_a_capability_that_supplies_one_is_rejected() -> None:
+    with pytest.raises(UserError, match='needs to have a `model` in order to be used with recording'):
+        Agent(name='model_less', capabilities=[RecordingDurability()])
 
 
 async def test_resolved_request_model_records_are_released_with_their_models() -> None:
@@ -566,6 +768,234 @@ async def test_durable_model_scope_does_not_manage_registered_models() -> None:
     assert registered_events == ['request', 'stream-enter', 'stream-exit']
 
 
+async def test_durable_stream_replay_classifies_parts_as_the_unit_prepared_them() -> None:
+    """Text streamed before a tool call isn't the final result under any engine built on the base capability.
+
+    `DurableModel.request_stream` replays the unit's response against the parameters the unit's model prepared, in
+    which `'auto'` has resolved to tool output, so the replay finds the same final result as a plain run, and both
+    run methods replay the response's parts as the model streamed them.
+    """
+    durable = [await run_and_stream(agent) for agent in preamble_text_agents(RecordingDurability)]
+    assert durable == await plain_run_and_stream()
+    assert durable == snapshot(
+        [
+            RunAndStreamResult(
+                run_output='Paris',
+                stream_output='Paris',
+                final_result_tool_names=['final_result'],
+                run_responses=[
+                    [
+                        TextPart(content='Let me look that up.'),
+                        ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
+                    ],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
+                ],
+                stream_responses=[
+                    [
+                        TextPart(content='Let me look that up.'),
+                        ToolCallPart(tool_name='look_up_city', args='{}', tool_call_id='call_1'),
+                    ],
+                    [
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        )
+                    ],
+                ],
+            ),
+            RunAndStreamResult(
+                run_output='Paris',
+                stream_output='Paris',
+                final_result_tool_names=['final_result'],
+                run_responses=[
+                    [
+                        TextPart(content='Preamble text.'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
+                    ]
+                ],
+                stream_responses=[
+                    [
+                        TextPart(content='Preamble text.'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"response":"Paris"}',
+                            tool_call_id='call_2',
+                            tool_kind='output',
+                        ),
+                    ]
+                ],
+            ),
+        ]
+    )
+
+
+class _JournalingBackend(_RecordingBackend):
+    """Keeps what each durable unit returned, as the engine's journal would hold it."""
+
+    def __init__(self, durability: JournalingDurability) -> None:
+        super().__init__(durability)
+        self._journal = durability.journal
+
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: object,
+    ) -> object:
+        payload = await super().execute(
+            operation_id=operation_id, name=name, body=body, cache_key=cache_key, config=config
+        )
+        self._journal.append((name, payload))
+        return payload
+
+
+class JournalingDurability(RecordingDurability):
+    def __init__(self) -> None:
+        super().__init__()
+        self.journal: list[tuple[str, Any]] = []
+
+    def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
+        return _JournalingBackend(self)
+
+
+async def test_durable_stream_replay_classifies_parts_as_the_fallback_candidate_prepared_them() -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    `FallbackModel.prepare_request` leaves the output mode to the candidate that answers, so preparing the request again
+    keeps `'auto'`, which allows text output. The unit returns the mode the candidate resolved `'auto'` to with the
+    response, and the replay prepares its parameters with it, finding the same final result as a plain run. Both run
+    methods replay the response's parts as the model streamed them.
+    """
+    durable = [await run_and_stream(agent) for agent in preamble_text_agents(RecordingDurability, fallback=True)]
+    assert durable == await plain_run_and_stream()
+
+
+async def _prompted_output(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+    yield '{"response": "Paris"}'
+
+
+async def test_durable_stream_replay_prepares_a_fallback_candidates_prompted_output() -> None:
+    """Behind a `FallbackModel` whose candidate resolves `'auto'` to Prompted Output, the replay takes its text as output.
+
+    The unit returns the candidate's mode, and the replay, prepared with it, finds the same final result as a plain run.
+    `test_durable_model_replays_a_resolved_output_mode_as_the_answering_model_sent_it` checks the parameters it gets.
+    """
+
+    async def output_and_final_result_tool_names(
+        capabilities: list[AbstractCapability[object]],
+    ) -> tuple[StructuredOutput, list[str | None]]:
+        tool_names: list[str | None] = []
+
+        async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, FinalResultEvent):
+                    tool_names.append(event.tool_name)
+
+        agent = Agent(
+            FallbackModel(
+                FunctionModel(
+                    stream_function=_prompted_output, profile=ModelProfile(default_structured_output_mode='prompted')
+                )
+            ),
+            name='durability_fallback_prompted_output',
+            output_type=StructuredOutput,
+            capabilities=capabilities,
+        )
+        result = await agent.run('hello', event_stream_handler=handler)
+        return result.output, tool_names
+
+    durable = await output_and_final_result_tool_names([RecordingDurability()])
+    assert durable == await output_and_final_result_tool_names([])
+    assert durable == snapshot((StructuredOutput(response='Paris'), [None]))
+
+
+async def test_durable_stream_unit_returns_the_output_mode_only_for_a_model_answering_through_others() -> None:
+    """A streamed request's unit returns the output mode `'auto'` resolved to only when its model answers through others.
+
+    A model that resolves `'auto'` itself records the bare response, as before. A `FallbackModel` records the mode its
+    candidate resolved `'auto'` to, tool output, alongside the response.
+    """
+
+    async def stream_unit_result(model: Model) -> Any:
+        durability = JournalingDurability()
+        agent = Agent(
+            model, name='durability_served_parameters', output_type=StructuredOutput, capabilities=[durability]
+        )
+        async with agent.run_stream('hello') as result:
+            assert await result.get_output() == StructuredOutput(response='Paris')
+        [payload] = [payload for name, payload in durability.journal if '__model.request_stream' in name]
+        return payload
+
+    bare = await stream_unit_result(FunctionModel(stream_function=preamble_text_before_output_tool))
+    assert 'parts' in bare
+    assert 'output_mode' not in bare
+
+    resolved = await stream_unit_result(FallbackModel(FunctionModel(stream_function=preamble_text_before_output_tool)))
+    assert resolved.keys() == {'response', 'output_mode'}
+    assert resolved['response']['parts'] == bare['parts']
+    assert resolved['output_mode'] == 'tool'
+
+
+async def _preamble_text_before_output_tool_then_failure(
+    _messages: list[ModelMessage], _info: AgentInfo
+) -> AsyncIterator[str | DeltaToolCalls]:
+    yield 'Preamble text.'
+    yield {0: DeltaToolCall(name='final_result', json_args='{"response":"Paris"}', tool_call_id='call_1')}
+    raise ModelAPIError('function', 'stream broke')
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+async def test_durable_stream_replay_classifies_a_failed_stream_as_the_unit_prepared_it(fallback: bool) -> None:
+    """A stream that fails after text and a tool call replays them as the unit's model classified them, then raises.
+
+    The unit hands back what the stream produced before it failed, and the replay classifies those parts against the
+    parameters the unit's model prepared, so the run sees the same final result before the error as a plain run.
+    Behind a `FallbackModel`, the unit also hands back the output mode its candidate resolved `'auto'` to.
+    """
+
+    async def final_result_tool_names_until_failure(agent: Agent[object, StructuredOutput]) -> list[str | None]:
+        tool_names: list[str | None] = []
+
+        async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, FinalResultEvent):
+                    tool_names.append(event.tool_name)
+
+        with pytest.raises(ModelAPIError, match='stream broke'):
+            await agent.run('hello', event_stream_handler=handler)
+        return tool_names
+
+    def agent(capabilities: list[AbstractCapability[object]]) -> Agent[object, StructuredOutput]:
+        model: Model = FunctionModel(stream_function=_preamble_text_before_output_tool_then_failure)
+        return Agent(
+            FallbackModel(model) if fallback else model,
+            name='durability_preamble_text_then_failure',
+            output_type=StructuredOutput,
+            capabilities=capabilities,
+        )
+
+    durable = await final_result_tool_names_until_failure(agent([RecordingDurability()]))
+    assert durable == await final_result_tool_names_until_failure(agent([]))
+    assert durable == snapshot(['final_result'])
+
+
 async def test_durable_model_scope_manages_inferred_models(monkeypatch: pytest.MonkeyPatch) -> None:
     """A model inferred inside the worker has the same owned lifecycle as a resolver-built model."""
     events: list[str] = []
@@ -626,6 +1056,24 @@ class CustomModelRequestOperation(AbstractCapability[Any]):
 
     @durable_operation('rewrite_request')
     async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> ModelRequestContext:
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class UnannotatedCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context with no return annotation still returns the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext):
+        request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
+        return request
+
+
+class AnyAnnotatedCustomModelRequestOperation(CustomModelRequestOperation):
+    """A custom operation on the request context annotated as returning `Any` still returns the context."""
+
+    @durable_operation('rewrite_request')
+    async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> Any:
         request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]
         return request
 
@@ -922,6 +1370,25 @@ class UsageOperation(AbstractCapability[Any]):
         ctx.usage.details['summary_tokens'] = ctx.usage.details.get('summary_tokens', 0) + 3
         ctx.usage.details['custom_units'] = ctx.usage.details.get('custom_units', 0) + 7
         ctx.usage.cost = (ctx.usage.cost or 0) + Decimal('0.25')
+
+
+class ProviderCounterUsageOperation(AbstractCapability[Any]):
+    id = 'provider_counter_usage_operation'
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        await self.record_usage(ctx)
+
+    @durable_operation('record_usage')
+    async def record_usage(self, ctx: RunContext[Any]) -> None:
+        ctx.usage.incr(
+            RequestUsage(
+                cache_write_tokens=6,
+                cache_write_1h_tokens=4,
+                output_tokens=5,
+                output_reasoning_tokens=3,
+                web_searches=2,
+            )
+        )
 
 
 async def test_non_durable_call_is_direct_and_preserves_identity() -> None:
@@ -1291,6 +1758,174 @@ async def test_operation_run_inside_another_capabilitys_unit_emits_as_its_own_ca
     assert observed == ['emitting_operation', 'emitting_operation']
 
 
+@dataclass
+class Echo(AbstractCapability[Any]):
+    """A capability whose durable operation returns its own configuration."""
+
+    label: str
+    id: str | None = field(default='echo', kw_only=True)
+
+    @durable_operation('describe')
+    async def describe(self, ctx: RunContext[Any]) -> str:
+        return self.label
+
+
+@dataclass
+class RegisteredEcho(Echo):
+    seen: list[str] = field(default_factory=list[str])
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.seen.append(await self.describe(ctx))
+        return request_context
+
+
+@dataclass
+class EchoWithRunCopy(Echo):
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        return replace(self, label=f'{self.label} for run')
+
+
+@dataclass
+class HoldsEcho(AbstractCapability[Any]):
+    """Holds an `Echo` in a field, as `CompactOnRequest` holds its strategy, so the run doesn't register it."""
+
+    echo: Echo
+    seen: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    id: str | None = field(default='holds_echo', kw_only=True)
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.seen.append(('hook', await self.echo.describe(ctx)))
+        self.seen.append(('own operation', await self.describe_echo(ctx)))
+        return request_context
+
+    @durable_operation('describe_echo')
+    async def describe_echo(self, ctx: RunContext[Any]) -> str:
+        return await self.echo.describe(ctx)
+
+
+def _capability_units(agent: AbstractAgent[Any, Any]) -> list[str]:
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    return [name for name, _ in durability.calls if '__capability__' in name]
+
+
+async def test_an_operation_on_a_same_id_capability_in_a_field_runs_on_that_capability() -> None:
+    """The run's dispatcher runs the capability registered under the `id`, so another one with that `id` runs inline.
+
+    Dispatching it would run the registered capability's configuration instead of the caller's, from a
+    hook and from inside the holder's own unit alike, and record a unit that isn't the caller's.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    registered = RegisteredEcho('registered')
+    holder = HoldsEcho(Echo('nested'))
+    agent = Agent(TestModel(), name='same_id', capabilities=[registered, holder, RecordingDurability()])
+
+    await agent.run('test')
+
+    assert registered.seen == ['registered']
+    assert holder.seen == [('hook', 'nested'), ('own operation', 'nested')]
+    assert _capability_units(agent) == snapshot(
+        ['same_id__capability__echo.describe', 'same_id__capability__holds_echo.describe_echo']
+    )
+
+
+def _load_group(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'group'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+@dataclass(frozen=True)
+class SameIdCase:
+    id: str
+    place: Callable[[RegisteredEcho, HoldsEcho], tuple[list[AbstractCapability[Any]], list[AbstractCapability[Any]]]]
+    """The agent's capabilities and the run's, given the registered capability and its holder."""
+    expected_holder_seen: list[tuple[str, str]]
+    expected_units: list[str]
+    model: Callable[[], Model] = TestModel
+
+
+SAME_ID_CASES = [
+    SameIdCase(
+        id='wrapped',
+        place=lambda registered, holder: ([WrapperCapability(wrapped=CombinedCapability([registered])), holder], []),
+        expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
+        expected_units=snapshot(
+            ['same_id__capability__echo.describe', 'same_id__capability__holds_echo.describe_echo']
+        ),
+    ),
+    SameIdCase(
+        id='deferred_group',
+        place=lambda registered, holder: (
+            [CombinedCapability([registered], id='group', description='Group.', defer_loading=True), holder],
+            [],
+        ),
+        model=lambda: FunctionModel(_load_group),
+        # The group's hooks run once it is loaded, from the second request on.
+        expected_holder_seen=snapshot(
+            [('hook', 'nested'), ('own operation', 'nested'), ('hook', 'nested'), ('own operation', 'nested')]
+        ),
+        expected_units=snapshot(
+            [
+                'same_id__capability__holds_echo.describe_echo',
+                'same_id__capability__echo.describe',
+                'same_id__capability__holds_echo.describe_echo',
+            ]
+        ),
+    ),
+    SameIdCase(
+        id='run_capabilities',
+        place=lambda registered, holder: ([registered], [holder]),
+        expected_holder_seen=snapshot([('hook', 'nested'), ('own operation', 'nested')]),
+        # A capability added for one run isn't bound to the agent, so the holder's own operation runs inline too.
+        expected_units=snapshot(['same_id__capability__echo.describe']),
+    ),
+]
+
+
+@pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in SAME_ID_CASES])
+async def test_a_same_id_capability_in_a_field_runs_inline_wherever_the_registered_one_is(case: SameIdCase) -> None:
+    """The registered capability still dispatches when the run reaches it through a wrapper, a group or `run()`.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    registered = RegisteredEcho('registered')
+    holder = HoldsEcho(Echo('nested'))
+    capabilities, run_capabilities = case.place(registered, holder)
+    agent = Agent(case.model(), name='same_id', capabilities=[*capabilities, RecordingDurability()])
+
+    await agent.run('test', capabilities=run_capabilities)
+
+    assert registered.seen == ['registered']
+    assert holder.seen == case.expected_holder_seen
+    assert _capability_units(agent) == case.expected_units
+
+
+async def test_an_operation_on_the_agents_capability_dispatches_to_its_run_copy() -> None:
+    """A capability the agent was built with is the one the run registered, even after `for_run` copied it.
+
+    Not a VCR test: the dispatch decision is made against the run's dispatcher table, which only the
+    in-process `RecordingDurability` exposes, and no model API is involved.
+    """
+    echo = EchoWithRunCopy('registered')
+    caller = HoldsEcho(echo)
+    agent = Agent(TestModel(), name='run_copy', capabilities=[echo, caller, RecordingDurability()])
+
+    await agent.run('test')
+
+    assert caller.seen == [('hook', 'registered for run'), ('own operation', 'registered for run')]
+    assert _capability_units(agent) == snapshot(
+        ['run_copy__capability__echo.describe', 'run_copy__capability__holds_echo.describe_echo']
+    )
+
+
 @requires_temporal
 def test_wrapped_temporal_durability_registers_capability_operation() -> None:
     agent = Agent(
@@ -1329,6 +1964,27 @@ async def test_capability_operation_cache_identity_includes_context_and_model() 
     assert isinstance(inputs[2], RunContext)
 
 
+async def test_unmeasured_request_delta_is_applied_once() -> None:
+    class UnmeasuredRequestOperation(AbstractCapability[None]):
+        id = 'unmeasured'
+
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            await self.mark(ctx)
+
+        @durable_operation('mark')
+        async def mark(self, ctx: RunContext[None]) -> None:
+            ctx.usage.unmeasured_requests += 1
+
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='unmeasured_usage',
+        deps_type=type(None),
+        capabilities=[UnmeasuredRequestOperation(), RecordingDurability()],
+    )
+    result = await agent.run('hi')
+    assert result.usage.unmeasured_requests == 1
+
+
 async def test_recorded_usage_delta_is_applied_once_per_replayed_run() -> None:
     capability = UsageOperation()
     agent = Agent(TestModel(), name='replayed_usage', capabilities=[capability, ReplayingDurability()])
@@ -1345,6 +2001,27 @@ async def test_recorded_usage_delta_is_applied_once_per_replayed_run() -> None:
             usage.details['custom_units'],
         ) == (2, 2, {'summary_tokens': 3, 'custom_units': 7}, Decimal('0.25'), 7)
     assert capability.calls == 1
+
+
+async def test_usage_delta_keeps_every_counter() -> None:
+    """A replayed durable operation's usage reaches the run total with every counter, not only the common ones.
+
+    The operation's usage is recorded as the difference from a snapshot taken before it ran, and a replay
+    applies that delta to the run. So the subtraction has to keep the one-hour cache writes and reasoning
+    tokens, and the counters genai-prices extracts without a declared field, like `web_searches`.
+    """
+    agent = Agent(
+        TestModel(), name='counter_usage', capabilities=[ProviderCounterUsageOperation(), ReplayingDurability()]
+    )
+
+    # The second run replays the operation recorded by the first.
+    results = [await agent.run('test'), await agent.run('test')]
+
+    for result in results:
+        usage = result.usage
+        assert (usage.cache_write_tokens, usage.cache_write_1h_tokens) == (6, 4)
+        assert usage.output_reasoning_tokens == 3
+        assert getattr(usage, 'web_searches', 0) == 2
 
 
 @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
@@ -1402,13 +2079,11 @@ class EmittingOperation(AbstractCapability[Any]):
         await ctx.emit(OperationCheckpointEvent(label='one'))
 
 
-async def test_emit_from_capability_durable_operation_is_not_replayed() -> None:
-    """An event emitted inside a `@durable_operation` isn't part of the operation's recorded result.
+async def test_emit_from_capability_durable_operation_is_replayed() -> None:
+    """An event emitted inside a `@durable_operation` is carried in the operation's recorded result.
 
-    The operation's body is what emits, so a replayed run gets the recorded return value without the
-    event. Pinned rather than fixed: the alternative -- rejecting `emit` inside a durable unit the
-    way `ctx.enqueue()` is rejected -- would stop a capability from reporting what its own operations
-    do, and unlike an enqueued message a missed event doesn't change what the model sees.
+    A replayed run gets the recorded result without running the operation's body again, and the
+    container emits the event the result carries, so observers see it on every run.
     """
     observed: list[str] = []
 
@@ -1428,7 +2103,7 @@ async def test_emit_from_capability_durable_operation_is_not_replayed() -> None:
     await agent.run('test')
 
     assert capability.calls == 1
-    assert observed == ['one']
+    assert observed == ['one', 'one']
 
 
 def test_decorated_capability_requires_explicit_stable_id() -> None:
@@ -1439,6 +2114,20 @@ def test_decorated_capability_requires_explicit_stable_id() -> None:
 
     with pytest.raises(UserError, match='needs an explicit `id` because persisted operation identity'):
         Agent(TestModel(), name='missing_id', capabilities=[MissingId(), RecordingDurability()])
+
+
+def test_capability_can_opt_its_id_less_instances_out_of_binding() -> None:
+    class OptionalId(AbstractCapability[Any]):
+        _durable_operations_need_id = False
+
+        @durable_operation('operation')
+        async def operation(self, ctx: RunContext[Any]) -> None:
+            pass  # pragma: no cover
+
+    agent = Agent(TestModel(), name='optional_id', capabilities=[OptionalId(), RecordingDurability()])
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert durability._bound_capability_operations == {}  # pyright: ignore[reportPrivateUsage]
 
 
 def test_duplicate_operation_names_fail_during_agent_construction() -> None:
@@ -1462,6 +2151,7 @@ def test_duplicate_operation_names_fail_during_agent_construction() -> None:
     [
         'get_toolset',
         'get_wrapper_toolset',
+        'get_wrapper_model',
         'wrap_run',
         'wrap_node_run',
         'wrap_model_request',
@@ -1473,7 +2163,7 @@ def test_duplicate_operation_names_fail_during_agent_construction() -> None:
     ],
 )
 def test_never_durable_hooks_fail_at_bind(hook: str) -> None:
-    if hook in ('get_toolset', 'get_wrapper_toolset'):
+    if hook in ('get_toolset', 'get_wrapper_toolset', 'get_wrapper_model'):
 
         def sync_invalid(self: AbstractCapability[Any], *args: Any, **kwargs: Any) -> None:
             return None
@@ -1594,11 +2284,95 @@ async def test_decorated_model_request_hook_round_trips_request_only_mutation() 
     assert sent_request.parts[0].content == 'replaced'
 
 
-async def test_custom_model_request_operation_round_trips_request_only_projection() -> None:
+class EnqueueInBeforeModelRequest(AbstractCapability[Any]):
+    id = 'enqueue_before_model'
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.calls += 1
+        ctx.enqueue('later')
+        return request_context
+
+
+def _history_shape(messages: list[ModelMessage]) -> list[list[tuple[str, object]]]:
+    return [
+        [(part.part_kind, part.content) for part in message.parts if isinstance(part, UserPromptPart | TextPart)]
+        for message in messages
+    ]
+
+
+async def test_decorated_model_request_hook_enqueue_is_carried_and_replayed() -> None:
+    """A durable model request hook's enqueued message travels in the unit's recorded result.
+
+    The replay gets the recorded result without running the hook again, and the message reaches the
+    history on both runs exactly as in a plain run.
+    """
+    plain = await Agent(
+        TestModel(call_tools=[]), name='enqueue_before_model', capabilities=[EnqueueInBeforeModelRequest()]
+    ).run('test')
+    capability = EnqueueInBeforeModelRequest()
+    agent = Agent(
+        TestModel(call_tools=[]),
+        name='enqueue_before_model',
+        capabilities=[capability, ReplayingDurability()],
+    )
+
+    first = await agent.run('test')
+    replayed = await agent.run('test')
+
+    assert capability.calls == 1
+    assert _history_shape(plain.all_messages()) == snapshot(
+        [[('user-prompt', 'test')], [('user-prompt', 'later')], [('text', 'success (no tool calls)')]]
+    )
+    assert _history_shape(first.all_messages()) == _history_shape(plain.all_messages())
+    assert _history_shape(replayed.all_messages()) == _history_shape(plain.all_messages())
+
+
+class RecordModelInBeforeModelRequest(AbstractCapability[Any]):
+    id = 'record_model'
+
+    def __init__(self) -> None:
+        self.models: list[Model] = []
+
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.models.append(request_context.model)
+        return request_context
+
+
+async def test_decorated_model_request_hook_sees_the_model_before_capabilities_wrap_it() -> None:
+    """Model wrappers apply after the `before_model_request` hooks, in the durable unit too."""
+    recorder = RecordModelInBeforeModelRequest()
+    batching = BatchModelRequests(**FAST_BATCH_SETTINGS)
+    agent = Agent(
+        TestModel(call_tools=[]), name='record_model', capabilities=[recorder, batching, RecordingDurability()]
+    )
+
+    result = await agent.run('Hello')
+
+    assert result.output == 'success (no tool calls)'
+    assert recorder.models
+    assert not any(isinstance(model, BatchedModel) for model in recorder.models)
+
+
+@pytest.mark.parametrize(
+    'capability',
+    [CustomModelRequestOperation, UnannotatedCustomModelRequestOperation, AnyAnnotatedCustomModelRequestOperation],
+)
+async def test_custom_model_request_operation_round_trips_request_only_projection(
+    capability: type[CustomModelRequestOperation],
+) -> None:
     agent = Agent(
         TestModel(call_tools=[]),
         name='custom_model_request',
-        capabilities=[CustomModelRequestOperation(), RecordingDurability()],
+        capabilities=[capability(), RecordingDurability()],
     )
 
     result = await agent.run('original')
@@ -1712,6 +2486,312 @@ async def test_registered_model_replacement_is_stable_on_journal_replay() -> Non
     assert [result.output for result in results] == ['restricted', 'restricted']
 
 
+class _JournalBackend(_RecordingBackend):
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: object,
+    ) -> object:
+        durability = cast(JournalReplayingDurability, self._durability)
+        if '__capability__' not in name:
+            return await body()
+        if durability.replaying:
+            return durability.replayed(durability.journal.pop(0))
+        result = await body()
+        durability.journal.append(durability.journaled(result))
+        return result
+
+
+class JournalReplayingDurability(RecordingDurability):
+    """Records each capability operation's result in order, then replays them by position, as Temporal and DBOS do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.journal: list[Any] = []
+        self.replaying = False
+
+    def get_durable_operation_backend(self) -> CallableOperationBackend[ToolConfig]:
+        return _JournalBackend(self)
+
+    def journaled(self, result: object) -> Any:
+        """What the journal keeps of a result: the JSON-able payload the codec dumped."""
+        return result
+
+    def replayed(self, entry: Any) -> object:
+        return entry
+
+
+class IdentityCodecJournalDurability(JournalReplayingDurability):
+    """Passes results through the codec as objects and pickles them into the journal, as DBOS does.
+
+    The first run gets the operation's own result back, and a replay a copy unpickled from the journal.
+    """
+
+    engine_spec = replace(JournalReplayingDurability.engine_spec, codec=IDENTITY_CODEC)
+
+    def journaled(self, result: object) -> Any:
+        return pickle.dumps(result)
+
+    def replayed(self, entry: Any) -> object:
+        return pickle.loads(entry)
+
+
+def _change_last_request_in_place(request_context: ModelRequestContext) -> None:
+    last = request_context.messages[-1]
+    assert isinstance(last, ModelRequest)
+    last.parts = [*last.parts, UserPromptPart('INJECTED')]
+
+
+def _edit_a_part_in_place(request_context: ModelRequestContext) -> None:
+    part = request_context.messages[-1].parts[0]
+    assert type(part) is UserPromptPart or type(part) is ToolReturnPart
+    part.content = f'{part.content} (edited)'
+
+
+def _drop_a_part_in_place(request_context: ModelRequestContext) -> None:
+    # Shortens a message's parts in place, as a filter dropping a part does, which moves where later parts start.
+    for message in request_context.messages:
+        if isinstance(message, ModelResponse):
+            message.parts = message.parts[:-1]
+
+
+def _add_a_new_part_twice(request_context: ModelRequestContext) -> None:
+    last = request_context.messages[-1]
+    assert isinstance(last, ModelRequest)
+    part = UserPromptPart('TWICE')
+    last.parts = [*last.parts, part, part]
+
+
+def _append_to_messages(request_context: ModelRequestContext) -> None:
+    request_context.messages.append(ModelRequest(parts=[UserPromptPart('APPENDED')]))
+    request_context.messages += [ModelRequest(parts=[UserPromptPart('ADDED')])]
+
+
+def _assign_request_only_copy(request_context: ModelRequestContext) -> None:
+    *earlier, last = request_context.messages
+    request_context.messages = [*earlier, replace(last, parts=[*last.parts, UserPromptPart('REQUEST ONLY')])]
+
+
+_HISTORY_CHANGES: dict[str, Callable[[ModelRequestContext], None]] = {
+    'change_last_request_in_place': _change_last_request_in_place,
+    'edit_a_part_in_place': _edit_a_part_in_place,
+    'drop_a_part_in_place': _drop_a_part_in_place,
+    'add_a_new_part_twice': _add_a_new_part_twice,
+    'append_to_messages': _append_to_messages,
+    'assign_request_only_copy': _assign_request_only_copy,
+}
+
+
+class _ChangeHistory(AbstractCapability[Any]):
+    id = 'change_history'
+
+    def __init__(self, change: str) -> None:
+        self.change = change
+
+
+class ChangeHistoryBeforeModelRequest(_ChangeHistory):
+    @durable_operation('before_model_request')
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+
+class ChangeHistoryPrepareModelRequest(_ChangeHistory):
+    @durable_operation('prepare_model_request')
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+
+class PlainChangeHistory(AbstractCapability[Any]):
+    def __init__(self, change: str, hook: str) -> None:
+        self.change = change
+        self.hook = hook
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'before_model_request':
+            _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        if self.hook == 'prepare_model_request':
+            _HISTORY_CHANGES[self.change](request_context)
+        return request_context
+
+
+class ObserveHistoryIdentity(AbstractCapability[Any]):
+    """Records which of the history's own messages and parts each request holds, by position, as compaction tells them."""
+
+    def __init__(self) -> None:
+        self.requests: list[list[tuple[int | None, list[int | None]]]] = []
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        history_parts = [part for message in ctx.messages for part in message.parts]
+
+        def position(value: object, values: Sequence[object]) -> int | None:
+            return next((index for index, candidate in enumerate(values) if candidate is value), None)
+
+        self.requests.append(
+            [
+                (position(message, ctx.messages), [position(part, history_parts) for part in message.parts])
+                for message in request_context.messages
+            ]
+        )
+        return request_context
+
+
+def _without_run_values(value: Any) -> Any:
+    """`value` without what differs between two runs of the same conversation: timestamps, durations and run IDs."""
+    if isinstance(value, dict):
+        return {
+            key: _without_run_values(item)
+            for key, item in cast(dict[str, Any], value).items()
+            if key not in ('timestamp', 'request_timestamp', 'duration', 'run_id', 'conversation_id')
+        }
+    if isinstance(value, list):
+        return [_without_run_values(item) for item in cast(list[Any], value)]
+    return value
+
+
+@dataclass
+class _HistoryChangeRun:
+    model_inputs: list[Any]
+    all_messages: Any
+    identity: list[list[tuple[int | None, list[int | None]]]]
+    deprecation_warning: bool
+
+
+async def _run_history_change(
+    change: str, hook: str, durability: JournalReplayingDurability | None, *, replay: bool = False
+) -> _HistoryChangeRun:
+    model_inputs: list[Any] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_inputs.append(_without_run_values(ModelMessagesTypeAdapter.dump_python(messages, mode='json')))
+        if len(model_inputs) == 1:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id='call')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    changer: AbstractCapability[Any]
+    if durability is None:
+        changer = PlainChangeHistory(change, hook)
+    elif hook == 'before_model_request':
+        changer = ChangeHistoryBeforeModelRequest(change)
+    else:
+        changer = ChangeHistoryPrepareModelRequest(change)
+    observer = ObserveHistoryIdentity()
+    capabilities = [changer, observer] if durability is None else [changer, observer, durability]
+    agent = Agent(FunctionModel(respond), name='history_change', capabilities=capabilities)
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    bound = JournalReplayingDurability.from_agent(agent)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always', PydanticAIDeprecationWarning)
+        if replay:
+            assert bound is not None
+            await agent.run('hello')
+            assert bound.journal
+            bound.replaying = True
+            model_inputs.clear()
+            observer.requests.clear()
+            caught.clear()
+        result = await agent.run('hello')
+    # A replay returns every recorded result, so the hooks ran on the first run only.
+    assert bound is None or not bound.replaying or bound.journal == []
+    return _HistoryChangeRun(
+        model_inputs=model_inputs,
+        all_messages=_without_run_values(ModelMessagesTypeAdapter.dump_python(result.all_messages(), mode='json')),
+        identity=observer.requests,
+        deprecation_warning=any(issubclass(warning.category, PydanticAIDeprecationWarning) for warning in caught),
+    )
+
+
+@pytest.mark.parametrize(
+    ('hook', 'change'),
+    [
+        ('before_model_request', 'change_last_request_in_place'),
+        ('before_model_request', 'edit_a_part_in_place'),
+        ('before_model_request', 'drop_a_part_in_place'),
+        ('before_model_request', 'add_a_new_part_twice'),
+        ('before_model_request', 'append_to_messages'),
+        ('before_model_request', 'assign_request_only_copy'),
+        ('prepare_model_request', 'change_last_request_in_place'),
+    ],
+)
+@pytest.mark.parametrize('durability_type', [JournalReplayingDurability, IdentityCodecJournalDurability])
+@pytest.mark.parametrize('replay', [False, True], ids=['first_run', 'replay'])
+async def test_durable_model_request_hook_changes_history_as_a_plain_run_does(
+    hook: str, change: str, durability_type: type[JournalReplayingDurability], replay: bool
+) -> None:
+    """A durable hook works on copies, but history keeps its changes, and the history's own objects, as in a plain run.
+
+    The model is sent the same messages, the run's history ends the same, and each request holds the history's own
+    messages and parts where a plain run's does, which is how compaction tells a request-only change from history.
+    """
+    plain = await _run_history_change(change, hook, None)
+    durable = await _run_history_change(change, hook, durability_type(), replay=replay)
+
+    assert durable.model_inputs == plain.model_inputs
+    assert durable.all_messages == plain.all_messages
+    assert durable.identity == plain.identity
+    assert durable.deprecation_warning == plain.deprecation_warning
+
+
+@pytest.mark.parametrize('durability_type', [JournalReplayingDurability, IdentityCodecJournalDurability])
+async def test_durable_model_request_hook_result_recorded_before_history_changes_replays_as_recorded(
+    durability_type: type[JournalReplayingDurability],
+) -> None:
+    """A `before_model_request` result journaled before it carried history changes replays as it was recorded then.
+
+    The JSON journal loads it without the new fields; an engine that pickles results gets back the old class.
+    """
+    durability = durability_type()
+    hook = ChangeHistoryBeforeModelRequest('change_last_request_in_place')
+    agent = Agent(TestModel(call_tools=[]), name='history_change', capabilities=[hook, durability])
+    await agent.run('hello')
+    bound = JournalReplayingDurability.from_agent(agent)
+    assert bound is not None
+    old_fields = ['messages', 'model_settings', 'model_request_parameters', 'model_id', 'streaming', 'attempt']
+    if durability_type is IdentityCodecJournalDurability:
+        bound.journal = [
+            pickle.dumps(
+                replace(
+                    result,
+                    value=ModelRequestContextProjection(**{name: getattr(result.value, name) for name in old_fields}),
+                )
+            )
+            for result in map(pickle.loads, bound.journal)
+        ]
+    else:
+        bound.journal = [
+            {**payload, 'value': {name: payload['value'][name] for name in old_fields}} for payload in bound.journal
+        ]
+    bound.replaying = True
+
+    result = await agent.run('hello')
+
+    request = result.all_messages()[0]
+    assert isinstance(request, ModelRequest)
+    assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == ['hello']
+
+
 def test_durable_operation_requires_explicit_name() -> None:
     async def operation() -> None:
         pass
@@ -1808,6 +2888,113 @@ def test_before_model_request_context_parameter_can_have_any_name() -> None:
     assert declaration.ctx_parameter == 'run_context'
     assert declaration.model_request_hook
     assert not collect_capability_operations(Operations())['calculate'].model_request_hook
+
+
+def _define_prepare_capabilities() -> tuple[type[AbstractCapability[Any]], type[AbstractCapability[Any]]]:
+    """Define the classes afresh, as Temporal's sandbox does each time it re-imports a workflow module."""
+
+    class Prepare(AbstractCapability[Any]):
+        id = 'prepare'
+
+        @durable_operation('before_model_request')
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            request_context.messages = [ModelRequest(parts=[UserPromptPart('prepared')])]
+            return request_context
+
+    class PrepareWithNote(AbstractCapability[Any]):
+        id = 'prepare_with_note'
+
+        @durable_operation('rewrite')
+        async def rewrite(self, ctx: RunContext[Any], request: ModelRequestContext, note: str) -> ModelRequestContext:
+            raise NotImplementedError
+
+    return Prepare, PrepareWithNote
+
+
+async def test_model_request_operation_schema_is_reused_when_the_capability_is_redefined() -> None:
+    """Building an agent with a durable `before_model_request` reuses the request projection's schema.
+
+    Generating that schema covers every message type, and a module-level agent in a Temporal workflow
+    module is rebuilt on every workflow run.
+    """
+
+    def build_agent() -> Agent[None, str]:
+        prepare, _ = _define_prepare_capabilities()
+        return Agent(TestModel(), name='prepare', capabilities=[prepare(), RecordingDurability()])
+
+    def declaration(agent: Agent[None, str]) -> CapabilityMethodDeclaration:
+        durability = RecordingDurability.from_agent(agent)
+        assert durability is not None
+        return durability._capability_declarations[('prepare', 'before_model_request')]  # pyright: ignore[reportPrivateUsage]
+
+    first_agent = build_agent()
+    second_agent = build_agent()
+    first, second = declaration(first_agent), declaration(second_agent)
+
+    assert first.function is not second.function
+    assert second.schema.validator is first.schema.validator
+    assert second.schema.function is not first.schema.function
+
+    await second_agent.run('test')
+    durability = RecordingDurability.from_agent(second_agent)
+    assert durability is not None
+    model_call = next(cache_key for name, cache_key in durability.calls if name == 'prepare__model.request')
+    sent_request = cast(list[ModelMessage], model_call[1])[-1]
+    assert isinstance(sent_request, ModelRequest)
+    assert isinstance(sent_request.parts[0], UserPromptPart)
+    assert sent_request.parts[0].content == 'prepared'
+
+    # An operation that also takes a user-typed argument rebuilds its schema every time.
+    rewrites = [collect_capability_operations(_define_prepare_capabilities()[1]())['rewrite'] for _ in range(2)]
+    assert rewrites[0].schema.validator is not rewrites[1].schema.validator
+
+
+@dataclass
+class _DocumentedNote:
+    text: str
+    """What the note says."""
+
+
+class _NoteOperation(AbstractCapability[Any]):
+    id = 'note_operation'
+
+    @durable_operation('read_note')
+    async def read_note(self, note: _DocumentedNote) -> str:
+        raise NotImplementedError
+
+
+def test_operation_schema_reads_no_attribute_docstrings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building an operation's schema reads no class source for attribute docstrings, unlike a tool's.
+
+    Not a VCR test: it builds schemas offline and asserts which class sources Pydantic reads, which no request shows.
+
+    Only an operation schema's validator is used. On Python < 3.13, Pydantic re-parses a dataclass's whole module to
+    read its attribute docstrings (https://github.com/pydantic/pydantic/issues/14309), which takes seconds over every
+    message type the `ModelRequestContext` projection reaches.
+    """
+    read_classes: list[type] = []
+    getsourcelines = inspect.getsourcelines
+
+    def recording_getsourcelines(cls: type) -> tuple[list[str], int]:
+        read_classes.append(cls)
+        return getsourcelines(cls)
+
+    monkeypatch.setattr(inspect, 'getsourcelines', recording_getsourcelines)
+    # An operation that also takes a user-typed argument rebuilds its schema every time, so an earlier test's cached
+    # schema can't hide a read.
+    collect_capability_operations(_define_prepare_capabilities()[1]())
+    # An operation without a run context or a model request context builds its schema on a separate path.
+    collect_capability_operations(_NoteOperation())
+    assert read_classes == []
+
+    def take_note(note: _DocumentedNote) -> str:
+        raise NotImplementedError
+
+    tool = Tool(take_note)
+    assert read_classes == [_DocumentedNote]
+    assert tool.function_schema.json_schema['properties']['text']['description'] == 'What the note says.'
 
 
 def test_recording_config_has_no_per_tool_override() -> None:
@@ -2100,7 +3287,6 @@ def dbos(tmp_path: Any) -> Generator[DBOS, None, None]:
     config: DBOSConfig = {
         'name': 'capability_durable_operations',
         'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
-        'run_admin_server': False,
     }
     instance = DBOS(config=config)
     DBOS.launch()
@@ -2233,3 +3419,622 @@ async def test_prefect_capability_operation_cache_identity_includes_context_and_
         ('tenant-b', 'test'),
         ('tenant-b', 'alternative'),
     ]
+
+
+async def test_file_understanding_describes_through_the_engine() -> None:
+    """`FileUnderstanding` asks another model to describe a file, so that call is a durable operation."""
+    seen: list[list[ModelMessage]] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('A field guide.')])
+
+    text_only = FunctionModel(capture, profile=ModelProfile(supports_document_input=False))
+    agent = Agent(
+        text_only,
+        name='file_understanding_run',
+        capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describe)), RecordingDurability()],
+    )
+
+    result = await agent.run([DocumentUrl('https://example.com/guide.pdf')])
+    # The describing request crossed the durable boundary and still counts toward the run's usage.
+    assert result.usage.requests == 2
+
+    durability = RecordingDurability.from_agent(agent)
+    assert durability is not None
+    assert [name for name, _ in durability.calls if '__capability__' in name] == snapshot(
+        ['file_understanding_run__capability__file_understanding.describe']
+    )
+    part = seen[-1][-1].parts[-1]
+    assert isinstance(part, UserPromptPart)
+    [content] = part.content
+    assert isinstance(content, str) and 'A field guide.' in content
+
+
+async def test_file_understanding_reads_a_recorded_description_instead_of_describing_again() -> None:
+    """The description is in the history, so a run that continues it schedules no `describe` operation.
+
+    This is what keeps a recovered or replayed workflow's operations in line with its recorded ones: whether a file
+    is described depends on the history the run is given, not on what other runs in the process did before.
+    """
+
+    def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('A field guide.')])
+
+    def agent() -> Agent[None, str]:
+        text_only = FunctionModel(
+            lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+            profile=ModelProfile(supports_document_input=False),
+        )
+        return Agent(
+            text_only,
+            name='file_understanding_run',
+            capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(describe)), RecordingDurability()],
+        )
+
+    first = await agent().run([DocumentUrl('https://example.com/guide.pdf')])
+    # A fresh agent and engine, as a restarted worker would have.
+    continued = agent()
+    await continued.run('And again?', message_history=first.all_messages())
+
+    durability = RecordingDurability.from_agent(continued)
+    assert durability is not None
+    assert [name for name, _ in durability.calls if '__capability__' in name] == []
+
+
+_TEXT_DOWNLOAD_CASES = [
+    pytest.param({f'small{i}': 5 for i in range(11)}, None, id='within-the-total'),
+    pytest.param(
+        {f'doc{i}': 1000 for i in range(11)},
+        'File URL downloads for one model request exceed the total of 10240 bytes; '
+        'pass large files as `BinaryContent` instead.',
+        id='past-the-total',
+    ),
+]
+
+
+def _text_document_agent(name: str, durability: AbstractCapability[Any]) -> Agent[None, str]:
+    text_only = FunctionModel(
+        lambda messages, info: ModelResponse(parts=[TextPart('ok')]),
+        profile=ModelProfile(supports_document_input=False),
+    )
+    return Agent(
+        text_only,
+        name=name,
+        capabilities=[FileUnderstanding(fallback_subagent_model=TestModel()), durability],
+    )
+
+
+@requires_dbos
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_dbos_file_understanding_text_downloads_share_one_total(
+    dbos: DBOS, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A DBOS step runs in the workflow's context, so `describe` steps download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    agent = _text_document_agent('dbos_file_understanding', DBOSDurability())
+    workflow_id = str(uuid.uuid4())
+
+    @DBOS.workflow(name=f'file_understanding_{workflow_id}')
+    async def workflow() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    with SetWorkflowID(workflow_id):
+        if error is None:
+            await workflow()
+        else:
+            with pytest.raises(ValueError) as exc_info:
+                await workflow()
+            assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+@pytest.mark.parametrize(('sizes', 'error'), _TEXT_DOWNLOAD_CASES)
+async def test_prefect_file_understanding_text_downloads_share_one_total(
+    prefect_test_server: None, sizes: dict[str, int], error: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Prefect task runs in the flow's context, so `describe` tasks download one at a time within one total.
+
+    The limits are scaled down: 1 KiB per file and 10 KiB in total.
+    """
+    in_flight = serve_text_files(monkeypatch, sizes)
+    # A refused download cancels the request's other `describe` tasks, and Prefect leaves a task's result file open
+    # when the task is cancelled while writing it, which fails this test's teardown. The total doesn't depend on
+    # results being persisted.
+    monkeypatch.setitem(default_task_config, 'persist_result', False)
+    agent = _text_document_agent('prefect_file_understanding', PrefectDurability())
+
+    @flow
+    async def run() -> None:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    scale_download_limits(monkeypatch)
+
+    if error is None:
+        await run()
+    else:
+        with pytest.raises(ValueError) as exc_info:
+            await run()
+        assert str(exc_info.value) == error
+
+    assert in_flight == [1] * 11
+
+
+# --- Leaf toolsets a capability's `get_wrapper_toolset` adds (#14508) ---
+
+
+def _where_tool_ran() -> str:
+    return 'unit' if in_durable_unit() else 'container'
+
+
+def _call_every_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    if returns:
+        return ModelResponse(parts=[TextPart(' '.join(f'{part.tool_name}={part.content}' for part in returns))])
+    return ModelResponse(parts=[ToolCallPart(tool.name, {}) for tool in info.function_tools])
+
+
+class AddsWrapperTool(AbstractCapability[None]):
+    """Adds a tool next to the agent's in `get_wrapper_toolset`, in a toolset it builds anew each call."""
+
+    def __init__(self, toolset_id: str | None = 'wrapper-tool', tool_name: str = 'wrapper_tool') -> None:
+        self.toolset_id = toolset_id
+        self.tool_name = tool_name
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        added = FunctionToolset([Tool(_where_tool_ran, name=self.tool_name)], id=self.toolset_id)
+        return CombinedToolset([toolset, added])
+
+
+class OutermostAddsWrapperTool(AddsWrapperTool):
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position='outermost')
+
+
+class WrapperLeafRecordingDurability(RecordingDurability):
+    _records_wrapper_toolset_leaves = True
+
+
+class TransparentWrapperLeafRecordingDurability(WrapperLeafRecordingDurability):
+    @property
+    def in_durable_context(self) -> bool:
+        return False
+
+
+class FunctionsInContainerDurability(WrapperLeafRecordingDurability):
+    """Wraps no function toolsets, like DBOS."""
+
+    engine_spec = DurabilityEngineSpec(
+        engine_name='recording',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+        wrapped_toolset_kinds=frozenset({'mcp', 'dynamic'}),
+    )
+
+
+def _wrapper_tool_agent(*capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(_call_every_tool),
+        name='wrapper_leaves',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(_where_tool_ran, name='agent_tool')], id='agent-tools')],
+        capabilities=list(capabilities),
+    )
+
+
+def _units(agent: Agent[None, str], engine: type[RecordingDurability] = WrapperLeafRecordingDurability) -> list[str]:
+    durability = engine.from_agent(agent)
+    assert durability is not None
+    return [name for name, _ in durability.calls]
+
+
+async def test_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
+    """A tool a capability's wrapper adds runs in a durable unit, matched by `id` to the leaf registered at setup."""
+    adds = AddsWrapperTool()
+    agent = _wrapper_tool_agent(adds, WrapperLeafRecordingDurability())
+    # Called once at setup, around a placeholder, to find the leaf to register.
+    assert adds.wrapper_calls == 1
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+    assert adds.wrapper_calls == 2
+    assert _units(agent) == snapshot(
+        [
+            'wrapper_leaves__model.request',
+            'wrapper_leaves__function_toolset__agent-tools.call_tool:agent_tool',
+            'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool',
+            'wrapper_leaves__model.request',
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    'adds',
+    [
+        pytest.param(lambda: [CombinedCapability([AddsWrapperTool()]).prefix_tools('p')], id='wrapper-around-group'),
+        pytest.param(
+            lambda: [CombinedCapability([AddsWrapperTool()], id='group', description='Group.', defer_loading=True)],
+            id='deferred-group',
+        ),
+    ],
+)
+async def test_wrapper_toolset_leaf_of_a_nested_capability_runs_in_a_durable_unit(
+    adds: Callable[[], list[AbstractCapability[None]]],
+) -> None:
+    """The hook is called once per branch of the agent's capabilities, and the swap happens outside its wrappers."""
+    capabilities = adds()
+    agent = _wrapper_tool_agent(*capabilities, WrapperLeafRecordingDurability())
+    added = [
+        capability for capability in leaf_capabilities(agent.root_capability) if isinstance(capability, AddsWrapperTool)
+    ]
+    assert [capability.wrapper_calls for capability in added] == [1]
+
+    await agent.run('go')
+
+    assert 'wrapper_leaves__function_toolset__wrapper-tool.call_tool:wrapper_tool' in _units(agent)
+
+
+@pytest.mark.parametrize(
+    ('capabilities', 'engine', 'output'),
+    [
+        pytest.param(
+            [AddsWrapperTool(toolset_id=None)],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='without-an-id',
+        ),
+        pytest.param(
+            [AddsWrapperTool(toolset_id='agent-tools')],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='under-an-agent-toolset-id',
+        ),
+        pytest.param(
+            [AddsWrapperTool(toolset_id='shared'), AddsWrapperTool(toolset_id='shared', tool_name='other_tool')],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit other_tool=container wrapper_tool=container'),
+            id='id-shared-by-two-leaves',
+        ),
+        pytest.param(
+            [AddsWrapperTool()],
+            FunctionsInContainerDurability,
+            snapshot('agent_tool=container wrapper_tool=container'),
+            id='kind-the-engine-does-not-wrap',
+        ),
+        pytest.param(
+            [OutermostAddsWrapperTool()],
+            WrapperLeafRecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='added-by-an-outermost-capability',
+        ),
+        pytest.param(
+            [AddsWrapperTool()],
+            RecordingDurability,
+            snapshot('agent_tool=unit wrapper_tool=container'),
+            id='engine-that-does-not-record-wrapper-leaves',
+        ),
+    ],
+)
+async def test_wrapper_toolset_leaves_that_keep_running_in_the_container(
+    capabilities: list[AbstractCapability[None]], engine: type[RecordingDurability], output: str
+) -> None:
+    """A leaf without an `id` that names it alone, or one the engine doesn't wrap or record, runs where it did before."""
+    agent = _wrapper_tool_agent(*capabilities, engine())
+
+    result = await agent.run('go')
+
+    assert result.output == output
+    assert not any(name.endswith((':wrapper_tool', ':other_tool')) for name in _units(agent, engine))
+
+
+async def test_recorded_and_unrecorded_wrapper_toolset_leaves_in_one_run() -> None:
+    """Only the registered leaves are swapped; one without an `id` beside them keeps running in the container."""
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(), AddsWrapperTool(toolset_id=None, tool_name='other_tool'), WrapperLeafRecordingDurability()
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit other_tool=container wrapper_tool=unit')
+
+
+async def test_wrapper_toolset_leaf_outside_the_durable_context_runs_directly() -> None:
+    agent = _wrapper_tool_agent(AddsWrapperTool(), TransparentWrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=container')
+    assert _units(agent, TransparentWrapperLeafRecordingDurability) == []
+
+
+async def test_wrapped_engine_keeps_wrapper_toolset_leaf_in_the_container() -> None:
+    """An engine inside a wrapper capability can't have the companion that swaps the leaves in composed around it."""
+    agent = _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability().prefix_tools('p'))
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=container')
+
+
+async def test_get_wrapper_toolset_is_called_per_run_only_without_an_engine_that_records_wrapper_leaves() -> None:
+    plain = AddsWrapperTool()
+    agent = _wrapper_tool_agent(plain)
+    assert plain.wrapper_calls == 0
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=container')
+    assert plain.wrapper_calls == 1
+
+    not_recording = AddsWrapperTool()
+    _wrapper_tool_agent(not_recording, RecordingDurability())
+    assert not_recording.wrapper_calls == 0
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+async def test_prefect_wrapper_toolset_leaf_runs_in_a_task(prefect_test_server: None) -> None:
+    from prefect.context import TaskRunContext
+
+    def where() -> str:
+        return 'task' if TaskRunContext.get() is not None else 'flow'
+
+    class AddsPrefectTool(AbstractCapability[None]):
+        def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+            return CombinedToolset([toolset, FunctionToolset([Tool(where, name='wrapper_tool')], id='wrapper-tool')])
+
+    agent = Agent(
+        FunctionModel(_call_every_tool),
+        name='prefect_wrapper_leaves',
+        deps_type=type(None),
+        toolsets=[FunctionToolset([Tool(where, name='agent_tool')], id='agent-tools')],
+        capabilities=[AddsPrefectTool(), PrefectDurability()],
+    )
+
+    @flow
+    async def run() -> str:
+        return (await agent.run('go')).output
+
+    assert await run() == snapshot('agent_tool=task wrapper_tool=task')
+
+
+def _rebuilt_wrapper_leaf_message(unit: str, container: str) -> str:
+    return (
+        "A toolset a capability's `get_wrapper_toolset` added under the `id` 'wrapper-tool' isn't the one it added "
+        f"when the agent was constructed. The `id` identifies which registered toolset's {unit} a tool call is "
+        f"dispatched to inside the {container}, so this run would have called the construction-time toolset's tools "
+        'instead. Under durable execution, a toolset a wrapper adds under an `id` must not change per run: rebuild a '
+        '`FunctionToolset` with the same functions (or methods of the same object) and the same settings each time, '
+        'or return a toolset the capability holds. Or give it no `id`.'
+    )
+
+
+class AddsPerRunClosureTool(AbstractCapability[None]):
+    """Adds a tool built as a new closure each call, like one bound to the run's tenant."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        def wrapper_tool() -> str:
+            return 'closure'
+
+        return CombinedToolset([toolset, FunctionToolset([wrapper_tool], id='wrapper-tool')])
+
+
+def _wrapper_dynamic_toolset(ctx: RunContext[None]) -> FunctionToolset[None]:
+    return FunctionToolset([Tool(_where_tool_ran, name='wrapper_tool')])  # pragma: no cover
+
+
+class AddsNewDynamicToolset(AbstractCapability[None]):
+    """Adds a new `DynamicToolset` each call: only the same instance counts as the registered one."""
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return CombinedToolset([toolset, DynamicToolset(_wrapper_dynamic_toolset, id='wrapper-tool')])
+
+
+class AddsHeldTool(AbstractCapability[None]):
+    """Adds the toolset it holds, whatever its tools are."""
+
+    def __init__(self) -> None:
+        self.toolset = FunctionToolset[None]([Tool(lambda: _where_tool_ran(), name='wrapper_tool')], id='wrapper-tool')
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        return CombinedToolset([toolset, self.toolset])
+
+
+@pytest.mark.parametrize(
+    'adds',
+    [
+        pytest.param(AddsPerRunClosureTool, id='function-toolset-with-a-per-run-closure'),
+        pytest.param(AddsNewDynamicToolset, id='new-dynamic-toolset-instance'),
+    ],
+)
+async def test_wrapper_toolset_leaf_rebuilt_per_run_is_refused(adds: Callable[[], AbstractCapability[None]]) -> None:
+    """Swapping a rebuilt leaf for the registered one would silently run the construction-time tools."""
+    agent = _wrapper_tool_agent(adds(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+async def test_wrapper_toolset_leaf_rebuilt_per_run_runs_unchanged_outside_the_durable_context() -> None:
+    agent = _wrapper_tool_agent(AddsPerRunClosureTool(), TransparentWrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=container wrapper_tool=closure')
+
+
+async def test_held_wrapper_toolset_leaf_runs_in_a_durable_unit() -> None:
+    """A toolset the capability holds is the registered one, so its tools needn't be module-level functions."""
+    agent = _wrapper_tool_agent(AddsHeldTool(), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+async def test_run_capability_rebuilding_a_registered_wrapper_leaf_is_refused() -> None:
+    """A capability passed for a run that adds a different toolset under a registered `id` is refused too."""
+    agent = _wrapper_tool_agent(AddsWrapperTool(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go', capabilities=[AddsPerRunClosureTool()])
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+@requires_prefect
+@pytest.mark.xdist_group(name='prefect')
+@pytest.mark.parametrize('per_run', [False, True])
+async def test_prefect_wrapper_toolset_leaf_rebuilt_per_run_is_refused(
+    prefect_test_server: None, per_run: bool
+) -> None:
+    constructed: AbstractCapability[None] = AddsWrapperTool() if per_run else AddsPerRunClosureTool()
+    agent = _wrapper_tool_agent(constructed, PrefectDurability())
+    run_capabilities: list[AbstractCapability[None]] = [AddsPerRunClosureTool()] if per_run else []
+
+    @flow
+    async def run() -> str:
+        return (await agent.run('go', capabilities=run_capabilities)).output
+
+    with pytest.raises(UserError) as exc_info:
+        await run()
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('task', 'flow')
+
+
+async def _hide_tool(ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition | None:
+    return None  # pragma: no cover
+
+
+class AddsConfiguredTool(AbstractCapability[None]):
+    """Adds a configured toolset anew each call, changing `per_run_change` from the one built at construction."""
+
+    def __init__(self, per_run_change: str | None = None) -> None:
+        self.per_run_change = per_run_change
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        change = self.per_run_change if self.wrapper_calls > 1 else None
+        tool = Tool(
+            _where_tool_ran,
+            name='wrapper_tool',
+            metadata={'tenant': 'a'},
+            prepare=_hide_tool if change == 'prepare' else None,
+        )
+        added = FunctionToolset(
+            [tool],
+            id='wrapper-tool',
+            max_retries=3,
+            metadata={'source': 'wrapper'},
+            instructions='Use the wrapper tool.',
+            requires_approval=change == 'requires_approval',
+        )
+        return CombinedToolset([toolset, added])
+
+
+async def test_wrapper_toolset_leaf_rebuilt_with_the_same_functions_and_settings_runs_in_a_durable_unit() -> None:
+    """The option-A case: a new `FunctionToolset` each call, with the same module-level functions and settings."""
+    agent = _wrapper_tool_agent(AddsConfiguredTool(), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+@pytest.mark.parametrize('per_run_change', ['requires_approval', 'prepare'])
+async def test_wrapper_toolset_leaf_rebuilt_with_different_settings_is_refused(per_run_change: str) -> None:
+    """A setting the run changes, like turning on approval for a tenant, would be lost in the swap."""
+    agent = _wrapper_tool_agent(AddsConfiguredTool(per_run_change), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+class AddsBoundMethodTool(AbstractCapability[None]):
+    """Adds its own method as a tool, a new bound-method object each call."""
+
+    def __init__(self, with_prepare: bool = False) -> None:
+        self.with_prepare = with_prepare
+
+    def where(self) -> str:
+        return _where_tool_ran()
+
+    async def prepare_where(self, ctx: RunContext[None], tool_def: ToolDefinition) -> ToolDefinition:
+        return tool_def
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        tool = Tool(self.where, name='wrapper_tool', prepare=self.prepare_where if self.with_prepare else None)
+        return CombinedToolset([toolset, FunctionToolset([tool], id='wrapper-tool')])
+
+
+class AddsBoundMethodToolOfANewInstance(AddsBoundMethodTool):
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        return AddsBoundMethodToolOfANewInstance(self.with_prepare)
+
+
+@pytest.mark.parametrize('with_prepare', [False, True])
+async def test_wrapper_toolset_leaf_of_methods_of_the_same_object_runs_in_a_durable_unit(with_prepare: bool) -> None:
+    """Methods of the same capability instance are rebuilt as new method objects that compare equal."""
+    agent = _wrapper_tool_agent(AddsBoundMethodTool(with_prepare), WrapperLeafRecordingDurability())
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit wrapper_tool=unit')
+
+
+async def test_wrapper_toolset_leaf_of_methods_of_a_per_run_instance_is_refused() -> None:
+    """Methods of the instance `for_run` returns would be swapped for those of the construction-time instance."""
+    agent = _wrapper_tool_agent(AddsBoundMethodToolOfANewInstance(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')
+
+
+def _schema_tool(**kwargs: str) -> str:
+    return 'schema'  # pragma: no cover
+
+
+class AddsSchemaTool(AbstractCapability[None]):
+    """Adds a tool with a JSON schema it supplies, a different one for each run after construction."""
+
+    def __init__(self) -> None:
+        self.wrapper_calls = 0
+
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None]:
+        self.wrapper_calls += 1
+        parameter = 'query' if self.wrapper_calls == 1 else 'tenant_query'
+        json_schema = {'type': 'object', 'properties': {parameter: {'type': 'string'}}}
+        tool = Tool.from_schema(_schema_tool, name='wrapper_tool', description=None, json_schema=json_schema)
+        return CombinedToolset([toolset, FunctionToolset([tool], id='wrapper-tool')])
+
+
+async def test_wrapper_toolset_leaf_rebuilt_with_a_different_json_schema_is_refused() -> None:
+    """The model would be sent the construction-time parameter schema."""
+    agent = _wrapper_tool_agent(AddsSchemaTool(), WrapperLeafRecordingDurability())
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('go')
+
+    assert str(exc_info.value) == _rebuilt_wrapper_leaf_message('unit', 'journal')

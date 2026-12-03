@@ -21,12 +21,34 @@ If you only need background execution, a native Render task around `agent.run(..
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Render Workflows: each model request and tool call as its own task run
+    accDescr: Your app gets run.id at once from start_task('support', [prompt]) and status and results later from get_task_run. The Render workflow service's support root task run from @workflows.task calls agent.run. RenderWorkflows chains one task run and instance per call, support__model.request or a call_tool run under support__function_toolset__, each with its own retries, timeout and plan.
+    subgraph app["Your app"]
+        start["start_task('support',<br/>[prompt])"]
+        check["get_task_run(id)"]
+    end
+    subgraph render["Render workflow service"]
+        root["support<br/>root task run, from<br/>@workflows.task"]
+        workflows["RenderWorkflows(app)<br/>one chained task run<br/>and instance per call"]:::capability
+        request["support__model.request<br/>own retries, timeout<br/>and plan"]:::capability
+        tool["support__function_toolset__<br/>&lt;agent&gt;.call_tool<br/>own retries, timeout, plan"]:::capability
+    end
+    start <-->|"run.id back at once"| root
+    check <-->|"status and results, later"| root
+    root -->|"agent.run(prompt)"| workflows
+    workflows <-->|"model request"| request
+    workflows <-->|"tool call"| tool
+    classDef capability stroke:#E520E9,stroke-width:2px
+```
+
 ## Prerequisites
 
 The example uses Pydantic AI's `TestModel` and a mock weather tool, so it needs no LLM API key or Render deployment.
 The model generates sample tool arguments and returns fixed text rather than interpreting the prompt.
 
-You need Python 3.11 or later. Install the [Render CLI](https://render.com/docs/cli) 2.28.0 or later separately. The integration requires Render SDK 1.2.0 or later.
+You need Python 3.11 or later. Install the [Render CLI](https://render.com/docs/cli) 2.28.0 or later separately. The integration requires Render SDK 1.6.0 or later.
 
 ## 1. Install dependencies
 
@@ -127,7 +149,7 @@ pip/uv-add "pydantic-ai-slim[openai]"
 ```
 
 To make real model requests, set `OPENAI_API_KEY` in the terminal where you start the worker. In `app.py`, replace
-`TestModel(custom_output_text='The workflow completed.')` with `'openai:gpt-5.6-sol'` and remove the `TestModel` import.
+`TestModel(custom_output_text='The workflow completed.')` with `'{{ openai:medium }}'` and remove the `TestModel` import.
 Restart the server and repeat step 4; the response now comes from the model and will vary with the prompt.
 
 Replace `get_weather` with your own tool functions and update the agent's `tools` list to use them. Their arguments
@@ -168,15 +190,37 @@ updated task still runs. These settings are fixed when tasks register and cannot
 
 For task configuration, see [Task options and tool opt-out](#task-options-and-tool-opt-out).
 
-A failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
-`agent.run(...)`, so model and tool calls that already finished may run again. There is no checkpoint resume or replay
-of completed steps. The Render SDK also does not let this integration assign stable idempotency keys to chained calls.
+A chained task run whose operation raises an error a retry can't fix
+([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS], such as `UserError` or `UsageLimitExceeded`)
+isn't retried: a task's `Retry` applies to every failure, so the task run finishes with the error as its result instead,
+and the calling task run raises it again: its class, or the listed class it subclasses, with its message. A
+`FallbackExceptionGroup` whose every error is one of these, an `UnsupportedSettingWarning` raised for a `fallback_on`
+that names it, a `PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
+other attributes of the error are dropped.
+
+Any other failed chained task run can retry while the entry task run waits. Retrying the entry task run restarts
+`agent.run(...)`, so model and tool calls that already finished may run again. The Render SDK also does not let this
+integration assign stable idempotency keys to chained calls.
 Either kind of retry can repeat an external action performed before its result was recorded; use application-level
 idempotency keys or deduplication for writes and API requests that must not happen twice.
+
+Render doesn't wait the delay a model error asks for in its `retry_after` (read from a provider's `Retry-After`
+header, for example). A task's `Retry` sets the wait between its attempts when the task is registered, with no way to
+change it for one failure, and a task run can't sleep durably, so a chained model request task run is retried after
+`wait_duration_ms` and `backoff_scaling` whatever the provider asked for. Size those for your provider's rate limits,
+or give model requests no retries and let a [fallback model](../capabilities/model-fallback.md)
+take over.
 
 Render retries are separate from Pydantic AI's `ModelRetry`, which asks the model to correct or reconsider a call,
 and from retries in the provider SDK. Account for all three when setting retry limits and timeouts; see the
 [Pydantic AI retry guide](../retries.md).
+
+A run started without `run_id=` gets a default built from the entry task run's ID, the agent's `name`, and how many
+runs that agent has started in the attempt so far, and its default `conversation_id` follows from it. A retry of the
+entry task run keeps its ID, so the restarted run gets the IDs the failed attempt had. Runs are numbered in the order
+they start, so pass `run_id=` to runs of one agent that start concurrently. A run inside a chained task run, such as a
+sub-agent called from a tool, takes its default from that task run's ID in the same way, so a retry of the chained task
+run gives it the same IDs. A run in a task that Render gives no task run ID gets a random ID.
 
 ## 7. Call the agent from Python
 
@@ -271,7 +315,7 @@ to trigger the deployed task.
 
 The capability registers definitions for these operations:
 
-- model requests, buffered stream requests, compaction, and suspended-response cleanup;
+- model requests, buffered stream requests, compaction, token counts, and suspended-response cleanup;
 - per named function toolset, shared by its tools, argument validation and tool calls;
 - per MCP and dynamic toolset, discovery, instructions, validation, and calls;
 - `event_stream_handler` delivery;
@@ -308,8 +352,8 @@ that emit them inline.
 ## Large tool outputs
 
 `ToolOutputLimits` measures and reduces a tool return after the tool task run returns to its parent run.
-Configure `resolve_tool_options` to return `False` for its `read_tool_result` helper so the helper reads from the
-same task that stored the result.
+Configure `resolve_tool_options` to return `False` for its `read_tool_result` and `grep_tool_result` helpers so they
+read from the same task that stored the result.
 
 In `Spill` mode, the capability stores the full payload and gives the model a handle for a later `read_tool_result`
 call. A store backed by the parent run's local filesystem works within that run, but a retried entry task run or another
@@ -321,7 +365,7 @@ For large artifacts, return bounded JSON containing a key into object storage, a
 ## Memory
 
 `Memory` can read and write through Render task runs when its store is accessible to every worker. Use a shared
-external backend, such as `PostgresMemoryStore`, for hosted runs. `InMemoryStore` and files on an individual worker
+external backend, such as `PostgresMemoryStore`, for hosted runs. `InMemoryMemoryStore` and files on an individual worker
 do not persist across task instances.
 
 ## Task options and tool opt-out
@@ -336,7 +380,7 @@ from pydantic_ai_harness import RenderWorkflows
 
 
 def resolve_tool_options(operation_id, _tool, tool_name):
-    if tool_name in {'delegate_task', 'read_tool_result', 'read_local_cache'}:
+    if tool_name in {'delegate_task', 'read_tool_result', 'grep_tool_result', 'read_local_cache'}:
         return False
     if isinstance(operation_id, (ToolsetCallToolId, ToolsetValidateToolArgumentsId)):
         if operation_id.toolset_id == 'research_tools':
@@ -363,8 +407,63 @@ Each named toolset shares its call and validation task definitions. For the exam
 
 At registration, the resolver receives `tool=None` and `tool_name=''` for the toolset default. It also receives each statically known function tool and its name. Return the same settings for the toolset and its tools; `None` uses `tool_options`. Different per-tool settings are rejected because Render fixes task options when registering each definition.
 
-Returning `False` for a function tool runs it inside the calling task run instead of starting a chained task run. The
-shared toolset definitions remain registered. `False` is rejected for MCP and dynamic tools.
+Returning `False` for a function tool runs it inside the calling task run instead of starting a chained task run, as
+`metadata={'render_workflows': False}` on the tool does. The shared toolset definitions remain registered. `False` is
+rejected for MCP and dynamic tools. The harness `FileSystem` write tools opt out this way, so their file-change
+requests reach listeners in the parent task.
+
+An async function tool with the engine-neutral [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) also
+runs inside the calling task run, whatever the resolver returns for it. Registration only sees `durable` set on
+the tool itself, so for a tool opted out by a `prepare` function or `PrepareTools` instead, have the resolver
+return `False` or the toolset's options.
+
+## Tool arguments
+
+Function tool arguments cross into the chained task run as JSON, and the task run validates them again with the tool's schema,
+which reads each field's alias. Pydantic models and Pydantic dataclasses, and the values nested in them, cross
+by alias. A `TypedDict` or standard-library dataclass outside one crosses by Python name, so the second
+validation reads none of its aliased fields: a required one fails, and an optional one is left out or takes its
+default. Let such a type validate by name as well; the same decorator works on a standard-library dataclass:
+
+```python
+from typing import Annotated
+
+from pydantic import ConfigDict, Field, with_config
+from typing_extensions import TypedDict
+
+
+@with_config(ConfigDict(validate_by_name=True))
+class Venue(TypedDict):
+    room: Annotated[str, Field(alias='roomName')]
+```
+
+A field whose serialization alias is not a name it validates by crosses under a name the second validation
+doesn't read, with the same result. That covers a `serialization_alias` alone, a `validation_alias` that differs
+from it, an `alias_generator` that sets only serialization aliases, and any alias under `validate_by_alias=False`.
+Keep `validate_by_alias` on, and add the serialization alias to the names the field validates by, next to the
+ones it already has:
+
+```python
+from pydantic import AliasChoices, BaseModel, Field
+
+
+class Room(BaseModel):
+    room: str = Field(serialization_alias='roomOut', validation_alias=AliasChoices('room', 'roomOut'))
+    floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
+```
+
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Render stores the value in
+the task run's state in plaintext, as it already stores the model response that requested the call, for the [retention
+period](#execution-limits). A secret that isn't in the model response, because a hook added it to the arguments or a
+validator built it, say from a reference the model passed, is stored there too. Give the tool secrets your application
+owns, such as API keys, from the worker's environment rather than as tool arguments or dependencies, which Render stores
+as well, so the model never sees or chooses them. To keep a secret the model must pass out of task state, pass a value
+that your tool decrypts. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its
+retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in
+the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool
+gets the mask, and a warning says so: see [Secrets in tool
+arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 
 ## Execution limits
 
@@ -384,6 +483,10 @@ shared toolset definitions remain registered. `False` is rejected for MCP and dy
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
+- **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
+  response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
+  long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new
+  batch.
 
 Retry behavior is described in [Configure retries and timeouts](#6-configure-retries-and-timeouts).
 
@@ -399,8 +502,9 @@ schedule, use a Render cron job.
 The capability emits no additional OpenTelemetry spans. Pydantic AI traces model and tool operations, while
 Render records task runs, retries, logs, and metrics. Configure Pydantic AI instrumentation when each worker
 loads the app to use `ctx.tracer` inside chained task runs. It is a no-op when tracing is disabled. The caller's
-`trace_include_content` setting is preserved, but parent span context is not propagated across Render task
-calls, so spans from chained task runs can appear in separate traces.
+`trace_include_content` setting crosses into the task, and spans there record content only if the worker's
+instrumentation allows it too. Parent span context is not propagated across Render task calls, so spans from
+chained task runs can appear in separate traces.
 
 ## API reference
 

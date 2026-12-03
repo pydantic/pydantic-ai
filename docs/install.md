@@ -18,9 +18,10 @@ To use any other models or integrations, add the relevant extras to your install
 ## Next steps
 
 Build your first agent with the [Agents guide](agent.md), or start from one of the [examples](examples/setup.md).
-To see what your agent does, [set up Pydantic Logfire](logfire.md#using-logfire), which has a [free tier](https://pydantic.dev/pricing/) (no credit card; sign up with just a GitHub account).
+To see what your agent does, run `uvx logfire-cli wizard --task pydantic-ai` once to [set up Pydantic Logfire](logfire.md#using-logfire), which has a [free tier](https://pydantic.dev/pricing/) (no credit card; sign up with just a GitHub account); you can [use it for local development](logfire.md#local-development) even if your team uses another tool in production.
 To reach models from several providers with one API key, use the [Pydantic AI Gateway](gateway.md).
 If a coding agent is building with you, install the [Pydantic AI skill](coding-agent-skills.md).
+When you're ready to deploy, read [Going to Production](production.md).
 
 ## TLS certificates
 
@@ -86,10 +87,14 @@ pip/uv-add "pydantic-ai-slim[openai]"
 * `temporal` - installs [Temporal Durable Execution](durable_execution/temporal.md) dependency `temporalio` [PyPI ↗](https://pypi.org/project/temporalio){:target="_blank"}
 * `dbos` - installs [DBOS Durable Execution](durable_execution/dbos.md) dependency `dbos` [PyPI ↗](https://pypi.org/project/dbos){:target="_blank"}
 * `prefect` - installs [Prefect Durable Execution](durable_execution/prefect.md) dependency `prefect` [PyPI ↗](https://pypi.org/project/prefect){:target="_blank"}
+* `hatchet` - installs [Hatchet Durable Execution](durable_execution/hatchet.md) dependency `hatchet-sdk` [PyPI ↗](https://pypi.org/project/hatchet-sdk){:target="_blank"}
 * `spec` - installs [AgentSpec](agent-spec.md) dependencies `pyyaml` [PyPI ↗](https://pypi.org/project/PyYAML){:target="_blank"} and `pydantic-handlebars` [PyPI ↗](https://pypi.org/project/pydantic-handlebars){:target="_blank"}
+* `jsonschema` - installs the [`StructuredDict(validate=True)`](output.md#structured-dict) dependency `jsonschema` [PyPI ↗](https://pypi.org/project/jsonschema){:target="_blank"}
 
 You can also install dependencies for multiple models and use cases, for example:
 
 ```bash
 pip/uv-add "pydantic-ai-slim[openai,google,logfire]"
 ```
+
+With Pydantic AI installed, build your first agent with the [Agents guide](agent.md).

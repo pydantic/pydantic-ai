@@ -1,0 +1,231 @@
+name: PR Review Gates
+
+# Trusted default-branch review gates publish latest-per-context commit statuses.
+# Keep job names distinct from required checks in pull_request workflows.
+# `.github/workflows/AGENTS.md` documents the rules and trust boundaries.
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- no artifacts or upstream code are consumed; reevaluates live metadata
+    workflows: [PR Bots, PR Review Gates Events, PR Review Checks]
+    types: [completed]
+  # Review requirements are admission-only; report success on the merge-group SHA. A completed
+  # PR Review Checks run on a merge group reports it too.
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+# Each evaluation reads the live PR, so the newest wake-up for a head is enough: it replaces the
+# pending run and cancels the running one. The group names the head's branch and SHA because a
+# review wake-up reports the base repository as its head repository, even for a fork PR.
+# A wake-up that `review-target` skips takes a group of its own, so it cannot cancel an evaluation.
+# So does a merge group's wake-up, whose `review-statuses` job queues per merge-group SHA instead.
+# Concurrency cancels a wake-up only for a newer run, which wakes this workflow too. A wake-up
+# cancelled by hand has no newer run, so its head waits for the next event. Merge groups are never cancelled.
+concurrency:
+  group: >-
+    pr-review-gates-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' &&
+    github.event.workflow_run.event != 'merge_group' &&
+    (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
+    github.event.workflow_run.conclusion != 'skipped') &&
+    format('{0}-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) ||
+    format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+
+jobs:
+  review-target:
+    name: Resolve review gate target
+    # PR Review Checks skips its job for unrelated label and edit events, which change nothing the gates read.
+    # A cancelled wake-up skips too; see `concurrency`. A merge group's wake-up never skips: its statuses do not
+    # depend on how the run ended, and no newer run follows. Except for merge groups, keep this condition equal to
+    # the one that picks the head's concurrency group.
+    if: >-
+      github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group' ||
+      (github.event.workflow_run.conclusion != 'cancelled' &&
+      (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
+      github.event.workflow_run.conclusion != 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      number: ${{ steps.target.outputs.number }}
+      head: ${{ steps.target.outputs.head }}
+      repository: ${{ steps.target.outputs.repository }}
+      group: ${{ steps.target.outputs.group }}
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        id: target
+        with:
+          script: |
+            if (context.eventName === 'merge_group') {
+              core.setOutput('group', context.payload.merge_group.head_sha);
+              return;
+            }
+            let number, head, repository;
+            if (context.eventName === 'workflow_run') {
+              const {data: run} = await github.rest.actions.getWorkflowRun({
+                ...context.repo, run_id: context.payload.workflow_run.id
+              });
+              // REST name includes custom run-name titles; identify the workflow by path.
+              const events = {
+                '.github/workflows/bots.yml': ['pull_request'],
+                // Its review and findings are written with `GITHUB_TOKEN`, which wakes no observer.
+                '.github/workflows/pr-review-checks.yml': ['pull_request', 'merge_group'],
+                '.github/workflows/pr-review-gates-events.yml': ['pull_request', 'pull_request_review', 'pull_request_review_comment']
+              };
+              if (!events[run.path]?.includes(run.event) ||
+                  run.repository.full_name !== `${context.repo.owner}/${context.repo.repo}`) {
+                throw new Error('Unrecognized review gate wake-up');
+              }
+              head = run.head_sha;
+              if (run.event === 'merge_group') {
+                if (!/^[a-f0-9]{40}$/.test(head) ||
+                    !/^gh-readonly-queue\/main\/pr-[1-9][0-9]*-[a-f0-9]{40}$/.test(run.head_branch)) {
+                  throw new Error('Invalid merge group identity');
+                }
+                core.setOutput('group', head);
+                return;
+              }
+              repository = run.head_repository?.id;
+              const owner = run.head_repository?.owner?.login;
+              if (!/^[a-f0-9]{40}$/.test(head) || !Number.isSafeInteger(repository) || repository < 1 ||
+                  typeof owner !== 'string' || !owner || typeof run.head_branch !== 'string' || !run.head_branch) {
+                throw new Error('Invalid workflow head identity');
+              }
+              let matches;
+              if (['pull_request_review', 'pull_request_review_comment'].includes(run.event)) {
+                // A review run reports the base repository as its head repository, even for a
+                // fork PR. Match the open PRs from the observed branch of any repository by SHA,
+                // and take the head repository from the PR.
+                const {repository: {pullRequests: pulls}} = await github.graphql(`
+                  query($owner: String!, $name: String!, $branch: String!) {
+                    repository(owner: $owner, name: $name) {
+                      pullRequests(states: OPEN, headRefName: $branch, first: 100) {
+                        pageInfo { hasNextPage }
+                        nodes { number state headRefOid headRepository { databaseId } }
+                      }
+                    }
+                  }`, {owner: context.repo.owner, name: context.repo.repo, branch: run.head_branch});
+                if (pulls.pageInfo.hasNextPage) throw new Error('Too many open PRs share the observed head branch');
+                matches = pulls.nodes.filter(pull => pull.state === 'OPEN' && pull.headRefOid === head)
+                  .map(pull => ({number: pull.number, repository: pull.headRepository?.databaseId}));
+              } else {
+                // Fork runs may omit pull_requests. Ask the base repository for the
+                // server's PR associations, then require the exact head identity.
+                const pulls = await github.paginate(github.rest.pulls.list, {
+                  ...context.repo, state: 'open', head: `${owner}:${run.head_branch}`, per_page: 100
+                });
+                matches = pulls.filter(pull => pull.state === 'open' &&
+                  pull.head.sha === head && pull.head.repo?.id === repository)
+                  .map(pull => ({number: pull.number, repository}));
+              }
+              if (matches.length !== 1) throw new Error('Requires one open PR at the observed workflow head');
+              ({number, repository} = matches[0]);
+            } else {
+              throw new Error('Unrecognized review gate event');
+            }
+            if (!Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head) ||
+                !Number.isSafeInteger(repository) || repository < 1) throw new Error('Invalid PR identity');
+            core.setOutput('number', number);
+            core.setOutput('head', head);
+            core.setOutput('repository', repository);
+
+  review-statuses:
+    name: Publish review gates
+    needs: review-target
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: review-gates-${{ needs.review-target.outputs.number || needs.review-target.outputs.group }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+      # `Tracked in #N` reads the issue it names.
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      # Fail closed even if checkout or dependency installation fails after an earlier success.
+      - name: Mark the review gates pending
+        id: pending
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ needs.review-target.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
+          EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
+          MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
+        with:
+          script: |
+            let head = process.env.MERGE_GROUP_SHA;
+            if (!head) {
+              const number = Number(process.env.PR_NUMBER);
+              if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid PR number');
+              const {data: pull} = await github.rest.pulls.get({...context.repo, pull_number: number});
+              if (pull.state !== 'open' || pull.head.sha !== process.env.EXPECTED_HEAD_SHA ||
+                  pull.head.repo?.id !== Number(process.env.EXPECTED_HEAD_REPOSITORY_ID)) {
+                core.notice('Observed PR head is no longer open/current; no statuses written.');
+                return;
+              }
+              head = pull.head.sha;
+            }
+            for (const gate of ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
+                                'Gate: review findings dispositioned']) {
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: head, context: gate,
+                state: 'pending', description: 'Reading current files, size and reviews.',
+                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+              });
+            }
+            core.setOutput('active', 'true');
+      - name: Checkout trusted default-branch gate
+        if: steps.pending.outputs.active == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_gates.py
+            .github/scripts/review_gates.py
+            .github/scripts/publish_douwebot_review.py
+            .github/scripts/publish_pr_review_checks.py
+            .github/scripts/pr_size.sh
+            .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
+          sparse-checkout-cone-mode: false
+      - name: Install pinned script dependencies
+        if: steps.pending.outputs.active == 'true'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Reevaluate live size and review requirements
+        if: steps.pending.outputs.active == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.review-target.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
+          EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
+          MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
+        run: python3 .github/scripts/review_gates.py
+      # `Log the merge queue's entries` records what the merge queue reports for each group; the change that reads those
+      # entries here removes the step.
+      - name: Log the merge queue's entries
+        if: github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {repository: {mergeQueue: queue}} = await github.graphql(`
+              query($owner: String!, $name: String!) {
+                repository(owner: $owner, name: $name) {
+                  mergeQueue(branch: "main") {
+                    entries(first: 100) {
+                      nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }
+                    }
+                  }
+                }
+              }`, {owner: context.repo.owner, name: context.repo.repo});
+            if (!queue) throw new Error('No merge queue returned for main');
+            for (const entry of queue.entries.nodes) core.info(JSON.stringify(entry));

@@ -21,7 +21,7 @@ The [`Embedder`][pydantic_ai.embeddings.Embedder] class is the high-level interf
 ```python {title="embeddings_quickstart.py"}
 from pydantic_ai import Embedder
 
-embedder = Embedder('openai:text-embedding-3-small')
+embedder = Embedder('{{ openai:embedding }}')
 
 
 async def main():
@@ -57,7 +57,7 @@ For convenience, you can access embeddings either by index (`result[0]`) or by t
 ```python {title="embedding_result.py"}
 from pydantic_ai import Embedder
 
-embedder = Embedder('openai:text-embedding-3-small')
+embedder = Embedder('{{ openai:embedding }}')
 
 
 async def main():
@@ -88,7 +88,7 @@ The best embedding model depends on your language, domain, latency, deployment, 
 
 | If you want…                         | For example                                                                                                                                                                                                                                      |
 |--------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| A managed API                        | `openai:text-embedding-3-small` (cheap default), `openai:text-embedding-3-large`, `voyageai:voyage-3.5`, or `cohere:embed-v4.0`                                                                                                                  |
+| A managed API                        | `{{ openai:embedding }}`, `google:gemini-embedding-2`, `voyageai:voyage-4`, or `cohere:embed-v4.0`                                                                                                                                            |
 | No API key, private, free            | `sentence-transformers:google/embeddinggemma-300m`, `sentence-transformers:lightonai/DenseOn`, `sentence-transformers:Qwen/Qwen3-Embedding-0.6B`, or any other [Hugging Face model](https://huggingface.co/models?library=sentence-transformers) |
 | Multilingual                         | `cohere:embed-multilingual-v3.0`, `sentence-transformers:jinaai/jina-embeddings-v5-text-small-retrieval`, or `sentence-transformers:Snowflake/snowflake-arctic-embed-l-v2.0`                                                                     |
 | Specialized domain                   | `voyageai:voyage-code-3`, `voyageai:voyage-law-2`, `voyageai:voyage-finance-2`, `sentence-transformers:nomic-ai/CodeRankEmbed`, or `sentence-transformers:TechWolf/JobBERT-v3`                                                                   |
@@ -155,6 +155,13 @@ Use [Pydantic Evals](evals.md) to track retrieval quality across a dataset of re
 
 ## Providers
 
+### Cloudflare Workers AI
+
+Use [`CloudflareEmbeddingModel`][pydantic_ai.embeddings.cloudflare.CloudflareEmbeddingModel]
+or the `cloudflare:` prefix through `Embedder`. The adapter uses Cloudflare's OpenAI-compatible
+embedding endpoint. See [Cloudflare](models/cloudflare.md#embeddings) for account authentication
+and model selection.
+
 ### OpenAI
 
 [`OpenAIEmbeddingModel`][pydantic_ai.embeddings.openai.OpenAIEmbeddingModel] works with OpenAI's embeddings API and any [OpenAI-compatible provider](models/overview.md#openai-compatible-providers).
@@ -180,7 +187,7 @@ You can then use the model:
 ```python {title="openai_embeddings.py"}
 from pydantic_ai import Embedder
 
-embedder = Embedder('openai:text-embedding-3-small')
+embedder = Embedder('{{ openai:embedding }}')
 
 
 async def main():
@@ -202,7 +209,7 @@ from pydantic_ai import Embedder
 from pydantic_ai.embeddings import EmbeddingSettings
 
 embedder = Embedder(
-    'openai:text-embedding-3-small',
+    '{{ openai:embedding }}',
     settings=EmbeddingSettings(dimensions=256),
 )
 
@@ -233,7 +240,7 @@ azure_client = AsyncAzureOpenAI(
     api_key='your-azure-key',
 )
 model = OpenAIEmbeddingModel(
-    'text-embedding-3-small',
+    '{{ openai:embedding.name }}',
     provider=OpenAIProvider(openai_client=azure_client),
 )
 embedder = Embedder(model)
@@ -301,6 +308,8 @@ async def main():
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
 See the [Google Embeddings documentation](https://ai.google.dev/gemini-api/docs/embeddings) for available models.
+
+When the Gemini API omits token usage, [`result.usage.unmeasured_requests`][pydantic_ai.usage.UsageBase.unmeasured_requests] is `1`, so instrumentation omits an automatic `operation.cost` estimate. Explicit [`result.cost()`][pydantic_ai.embeddings.EmbeddingResult.cost] uses the zero token counts and can return a zero estimate when pricing data is available.
 
 ##### Google Cloud
 
@@ -514,6 +523,8 @@ Authentication with AWS Bedrock uses standard AWS credentials. See the [Bedrock 
 
 Ensure your AWS account has access to the Bedrock embedding models you want to use. See [AWS Bedrock model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html) for details.
 
+boto3 retries a failed request as its client is [configured to](models/bedrock.md#configuring-retries), and starts no further retry once the request is cancelled.
+
 #### Basic Usage
 
 ```python {title="bedrock_embeddings.py" test="skip"}
@@ -618,7 +629,7 @@ embedder = Embedder(
 
 #### Concurrency Settings
 
-Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. By default, these requests run concurrently with a maximum of 5 parallel requests.
+Models that don't support batch embedding (Titan and Nova) make individual API requests for each input text. Cohere models accept up to 96 texts per request, so a longer input is split into requests of 96 texts. The embeddings are returned in input order, and a split call has no [`provider_response_id`][pydantic_ai.embeddings.EmbeddingResult.provider_response_id]. By default, Titan and Nova requests, and the requests of a split Cohere call, run concurrently with a maximum of 5 parallel requests. Each request runs in an AnyIO worker thread, from the pool that [Bedrock chat requests share](models/bedrock.md#concurrent-requests), which allows 40 at a time per event loop by default.
 
 You can adjust this with the `bedrock_max_concurrency` setting:
 
@@ -638,6 +649,8 @@ embedder = Embedder(
     settings=BedrockEmbeddingSettings(bedrock_max_concurrency=2),
 )
 ```
+
+When a request fails, the requests already sent still finish, and those still waiting for a slot aren't sent. The call then raises that failure. When several requests failed, it raises the first [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] among them, with all the failures in an `ExceptionGroup` as its `__context__`, or that `ExceptionGroup` itself when none of them is a `ModelAPIError`.
 
 #### Regional Prefixes (Cross-Region Inference)
 
@@ -787,7 +800,7 @@ from pydantic_ai.embeddings import EmbeddingSettings
 
 # Default settings for all calls
 embedder = Embedder(
-    'openai:text-embedding-3-small',
+    '{{ openai:embedding }}',
     settings=EmbeddingSettings(dimensions=512),
 )
 
@@ -811,7 +824,7 @@ You can check token counts before embedding to avoid exceeding model limits:
 ```python {title="token_counting.py"}
 from pydantic_ai import Embedder
 
-embedder = Embedder('openai:text-embedding-3-small')
+embedder = Embedder('{{ openai:embedding }}')
 
 
 async def main():
@@ -830,6 +843,15 @@ async def main():
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
 
+## Handling Errors
+
+When a request to an embedding provider fails, Pydantic AI raises the same errors as when a
+[model request fails](models/overview.md#handling-model-api-errors): a
+[`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] that is also an instance of an error category like
+[`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] or
+[`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] when the provider says what went wrong, so
+the same `except` clauses handle failures from agents and embedders alike.
+
 ## Testing
 
 Use [`TestEmbeddingModel`][pydantic_ai.embeddings.TestEmbeddingModel] for testing without making API calls:
@@ -840,7 +862,7 @@ from pydantic_ai.embeddings import TestEmbeddingModel
 
 
 async def test_my_rag_system():
-    embedder = Embedder('openai:text-embedding-3-small')
+    embedder = Embedder('{{ openai:embedding }}')
     test_model = TestEmbeddingModel()
 
     with embedder.override(model=test_model):
@@ -869,13 +891,13 @@ from pydantic_ai import Embedder
 logfire.configure()
 
 # Instrument a specific embedder
-embedder = Embedder('openai:text-embedding-3-small', instrument=True)
+embedder = Embedder('{{ openai:embedding }}', instrument=True)
 
 # Or instrument all embedders globally
 Embedder.instrument_all()
 ```
 
-See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
+See the [Debugging and Monitoring guide](logfire.md#using-logfire) for Logfire setup and more details on using it with Pydantic AI.
 
 ## Two-stage retrieval with rerankers
 

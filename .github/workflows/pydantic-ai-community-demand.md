@@ -8,6 +8,11 @@ on:
     # Weekly, offset from the Monday stale-issues finder.
     - cron: '40 9 * * 3'
   workflow_dispatch:
+    inputs:
+      recovery_issue:
+        type: string
+        required: false
+        description: 'Open workflow incident to verify with this run'
 if: ${{ needs.provider_health.outputs.ready == 'true' && (github.repository == 'pydantic/pydantic-ai') }}
 permissions:
   contents: read
@@ -21,8 +26,15 @@ network:
     - defaults
     - python
     - api.z.ai
+    # Logfire ingestion endpoints used by shared/otel-logfire.md.
+    - logfire-api.pydantic.dev
+    - logfire-eu.pydantic.dev
+    - logfire-us.pydantic.dev
+    - logfire-api.pydantic.info
+    - logfire-eu.pydantic.info
+    - logfire-us.pydantic.info
 tools:
-  bash: []
+  # No shell: gh-aw rejects `bash: []` for this engine, so NO_SHELL_WORKFLOWS in pydantic_ai_gh_aw_shim/agent.py withholds it.
   cli-proxy: false
   github: false
 safe-outputs:
@@ -30,6 +42,7 @@ safe-outputs:
   activation-comments: false
   # Keep transient engine failures in Actions instead of filing report issues.
   report-failure-as-issue: false
+  report-failed-jobs: false
   noop:
     report-as-issue: false
   missing-tool:
@@ -76,11 +89,12 @@ safe-outputs:
               .github/scripts/community_demand.py
               .github/scripts/issue_pr_attention_monitor.py
               .github/scripts/triage_models.py
+              .github/scripts/requirements.txt
             sparse-checkout-cone-mode: false
         - name: Install the typed-boundary dependency
           # Pinned exactly: this job holds a write-scoped token, so a
           # compromised new release must never reach it.
-          run: python3 -m pip install --quiet 'pydantic==2.13.4'
+          run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
         - name: Restore exact candidate allowlist
           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
           with:
@@ -106,16 +120,13 @@ pre-agent-steps:
       repository: ${{ job.workflow_repository }}
       ref: ${{ job.workflow_sha }}
       persist-credentials: false
-  - name: Stage Pydantic AI gh-aw shim launcher
-    run: |
-      mkdir -p /tmp/gh-aw/bin
-      install -m 755 .github/scripts/pydantic-ai-runner-launch.sh /tmp/gh-aw/bin/pydantic-ai-runner-launch
+  - name: Install repository workflow policy
+    id: workflow-policy
+    run: bash .github/scripts/stage-gh-aw-agent.sh
   - name: Install tools for AWF sandbox (ripgrep)
     run: bash .github/scripts/install-sandbox-tools.sh
-  - name: Pre-warm Pydantic AI gh-aw shim uv environment
-    run: bash .github/scripts/prewarm-pydantic-ai-runner.sh
   - name: Install the typed-boundary dependency
-    run: python3 -m pip install --quiet 'pydantic==2.13.4'
+    run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
   - name: Build bounded community demand snapshot
     env:
       GITHUB_TOKEN: ${{ github.token }}
@@ -127,13 +138,17 @@ pre-agent-steps:
       path: community-candidates.json
       retention-days: 1
       overwrite: true
+engine:
+  model: anthropic/${{ vars.GH_AW_ZAI_MODEL }}
+# Keep in this file, not an import: see `daily-aic-guardrail` in `.github/workflows/AGENTS.md`.
+max-daily-ai-credits: -1
 imports:
+  - shared/otel-logfire.md
   - shared/tool-hints.md
   - shared/repo-context.md
   - shared/rigor.md
   - shared/engine-zai.md
   - shared/provider-health.md
-  - shared/pre-steps.md
 ---
 <!-- provider_health must run before activation: ${{ needs.provider_health.outputs.ready }} -->
 

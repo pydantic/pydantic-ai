@@ -1,41 +1,51 @@
 """The `search_conversation_history` toolset with dependency-free BM25 ranking.
 
-The ranking and rendering core is ported from VStorm's `pydantic-deepagents`
-(`pydantic_deep/features/history_archive/toolset.py`). BM25 tuning is dependency-free
-(`math` + `re`) and takes its parameters from the owning capability instead of module
-constants, so a caller can tune ranking without editing the port. The corpus comes
-from a `HistorySource` (one document per persisted message, across the runs selected
-by the configured scope); ranking is global within that scope, while context windows
-around a match stay within the match's run.
+The rendering core is ported from VStorm's `pydantic-deepagents`
+(`pydantic_deep/features/history_archive/toolset.py`); ranking is `_history_bm25`, with BM25
+parameters taken from the owning capability. The corpus comes from a `HistorySource` (one document per
+persisted message, across the runs selected by the configured scope); ranking is global
+within that scope, while context windows around a match stay within the match's run.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
-import re
+import typing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, assert_never
 
+from pydantic_core import ErrorDetails
+
 from pydantic_ai import RunContext
 from pydantic_ai.messages import (
+    CapabilityLoadDeltaPart,
+    CapabilityPart,
+    CompactionPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
-    RetryPromptPart,
+    ModelSettingsDeltaPart,
+    RetryFeedbackPart,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]  # TODO(v3): remove RetryPromptPart
     SpeechPart,
     SystemPromptPart,
-    TextContent,
     TextPart,
     ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    error_details_ta,
 )
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._history_bm25 import Bm25Params, bm25_rank, check_query, clip, tokenize
+from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_texts
 from pydantic_ai_harness._warn import warn_default_changed
-from pydantic_ai_harness.conversation_search._source import SUMMARY_PREFIX, HistorySource
+from pydantic_ai_harness.conversation_search._source import SUMMARY_PREFIX, HistorySource, message_hash
 
 SEARCH_HISTORY_DESCRIPTION = """\
 Search persisted conversation history: earlier turns of this conversation \
@@ -76,222 +86,236 @@ from other conversations in the store.
 
 SCOPE_DEFAULT_CHANGE_IMPACT = (
     "Searches are now limited to the calling run's conversation instead of every run in the store, "
-    'so a caller relying on the old default silently stops seeing other conversations rather than erroring. '
+    'so a caller relying on the old default stops seeing other conversations without an error. '
     'This transitional warning will be removed in the next breaking release; the conversation-scoped default will remain.'
 )
 """Why the `scope` default change matters, for the deprecation warning both public entry points emit."""
 
-_TOKENIZE_RE = re.compile(r'\w+')
-"""Tokenizer regex: word runs (unicode letters, digits, underscore)."""
+_EXCERPT_CHARS = 500
+"""Display cap for conversational text: prompts, replies, tool returns, retries, transcripts."""
+
+_SHORT_EXCERPT_CHARS = 200
+"""Display cap for system text and tool-call arguments."""
+
+_ECHOED_QUERY_CHARS = 200
+"""How much of the query the result header repeats back."""
+
+DEFAULT_MAX_SCANNED_MESSAGES = 2_000
+"""How many of the newest indexed messages one search scores by default.
+
+Scoring runs synchronously on the event loop, so this bounds how long one search holds it:
+a 32-term query over 2,000 short messages takes tens of milliseconds.
+"""
 
 
-@dataclass(frozen=True)
-class _Bm25Params:
-    """BM25 tuning supplied by the owning capability."""
-
-    k1: float
-    b: float
+def _echo_query(query: str) -> str:
+    """The query as the result header repeats it, cut to `_ECHOED_QUERY_CHARS`."""
+    return query if len(query) <= _ECHOED_QUERY_CHARS else query[:_ECHOED_QUERY_CHARS] + '...'
 
 
-def _tokenize(text: str) -> list[str]:
-    return [match.group().lower() for match in _TOKENIZE_RE.finditer(text)]
+def _retry_text(content: list[ErrorDetails] | str) -> str:
+    """Retry feedback as text: the plain message, or its validation errors as compact JSON.
 
-
-def _compute_idf(term: str, doc_tokens: list[list[str]]) -> float:
-    """Inverse document frequency, standard BM25 form `ln((N - df + 0.5)/(df + 0.5) + 1)`."""
-    n = len(doc_tokens)
-    df = sum(1 for tokens in doc_tokens if term in set(tokens))
-    if df == 0:
-        return 0.0
-    return math.log((n - df + 0.5) / (df + 0.5) + 1.0)
-
-
-def _bm25_score(
-    query_tokens: list[str],
-    doc_tokens: list[str],
-    idf_scores: dict[str, float],
-    avgdl: float,
-    params: _Bm25Params,
-) -> float:
-    dl = len(doc_tokens)
-    if dl == 0 or avgdl == 0:
-        return 0.0
-
-    tf_map: dict[str, int] = {}
-    for token in doc_tokens:
-        tf_map[token] = tf_map.get(token, 0) + 1
-
-    score = 0.0
-    for qt in query_tokens:
-        tf = tf_map.get(qt, 0)
-        if tf == 0:
-            continue
-        idf = idf_scores.get(qt, 0.0)
-        numerator = tf * (params.k1 + 1.0)
-        denominator = tf + params.k1 * (1.0 - params.b + params.b * dl / avgdl)
-        score += idf * numerator / denominator
-
-    return score
-
-
-def _bm25_rank(query: str, documents: list[str], params: _Bm25Params) -> list[tuple[int, float]]:
-    """Rank documents by BM25 relevance, descending; only scores greater than zero."""
-    query_tokens = _tokenize(query)
-    if not query_tokens or not documents:
-        return []
-
-    doc_tokens = [_tokenize(doc) for doc in documents]
-    avgdl = sum(len(tokens) for tokens in doc_tokens) / len(doc_tokens)
-
-    unique_query_tokens = list(dict.fromkeys(query_tokens))
-    idf_scores = {qt: _compute_idf(qt, doc_tokens) for qt in unique_query_tokens}
-
-    results: list[tuple[int, float]] = []
-    for index, tokens in enumerate(doc_tokens):
-        score = _bm25_score(unique_query_tokens, tokens, idf_scores, avgdl, params)
-        if score > 0:
-            results.append((index, score))
-
-    results.sort(key=lambda item: item[1], reverse=True)
-    return results
-
-
-def _user_prompt_text(part: UserPromptPart) -> str:
-    """Render only the textual content of a user prompt.
-
-    `UserPromptPart.content` can interleave text with binary and URL parts
-    (`BinaryContent`, `ImageUrl`, ...). Only `str` and `TextContent` carry
-    searchable text; str()-ing the whole content would fold a `BinaryContent`
-    part's byte representation into the BM25 corpus (a 70 KiB image renders as
-    hundreds of thousands of escaped-byte characters). Mirrors the text
-    extraction in `pydantic_ai_harness.compaction._shared`.
+    Serialized with core's `error_details_ta`, without `ctx`, like the errors of a retried
+    `ToolReturnPart` (which core also strips of an `input` repeated across root-level errors).
+    `RetryFeedbackPart.model_response()` would also add the fence and the line that says the
+    application is speaking, which do not help a search. The excerpt is clipped like the rest.
     """
-    if isinstance(part.content, str):
-        return part.content
-    texts: list[str] = []
-    for item in part.content:
-        if isinstance(item, str):
-            texts.append(item)
-        elif isinstance(item, TextContent):
-            texts.append(item.content)
-    return ' '.join(texts)
+    if isinstance(content, str):
+        return content
+    return error_details_ta.dump_json(content, exclude={'__all__': {'ctx'}}).decode()
 
 
-def _format_request_part(part: ModelRequestPart, *, truncate: bool) -> str | None:
+def _format_request_part(part: ModelRequestPart, *, terms: frozenset[str] | None) -> str | None:
     """Render one request part to a searchable line, or `None` for non-content parts."""
-    if isinstance(part, UserPromptPart):
-        content = _user_prompt_text(part)
-        if truncate and len(content) > 500:
-            content = content[:500] + '...'
-        return f'User: {content}'
-    if isinstance(part, SystemPromptPart):
-        content = part.content
-        # Defensive for sources that do not filter compaction artifacts;
-        # `SnapshotHistorySource` already excludes them from the corpus.
-        if content.startswith(SUMMARY_PREFIX):
-            return '[Compaction summary]'
-        if truncate:
-            content = content[:200]
-        return f'System: {content}'
-    # Match the discriminator so this remains importable before the new core part is released.
-    if part.part_kind == 'instruction-delta':  # pyright: ignore[reportUnnecessaryComparison]
-        content = part.render()  # pragma: lax no cover - requires core instruction updates
-        return f'System: {content[:200] if truncate else content}'  # pragma: lax no cover
-    if isinstance(part, ToolReturnPart):
-        content = str(part.content)
-        if truncate and len(content) > 500:
-            content = content[:500] + '...'
-        return f'Tool [{part.tool_name}]: {content}'
-    if isinstance(part, RetryPromptPart):
-        # A retry or validation-error prompt is worth recalling, so index it in full.
-        return f'Retry [{part.tool_name}]: {part.content}'
-    if isinstance(part, SpeechPart):
-        # A realtime user turn: index the spoken transcript so speech is searchable, not the
-        # raw audio. `transcript` is optional, so an audio-only part contributes no text.
-        if not part.transcript:
+    match part:
+        case UserPromptPart():
+            return f'User: {clip(" ".join(user_prompt_texts(part)), _EXCERPT_CHARS, terms)}'
+        case SystemPromptPart():
+            # Defensive for sources that do not filter compaction artifacts;
+            # `SnapshotHistorySource` already excludes them from the corpus.
+            if part.content.startswith(SUMMARY_PREFIX):
+                return '[Compaction summary]'
+            return f'System: {clip(part.content, _SHORT_EXCERPT_CHARS, terms)}'
+        case InstructionDeltaPart():
+            return f'System: {clip(part.render(), _SHORT_EXCERPT_CHARS, terms)}'
+        case ToolReturnPart():
+            if part.outcome == 'retried':
+                # A retried call reads as a retry rather than a return: why a run changed course is what
+                # makes it worth recalling. `model_response_str` renders a validation failure's serialized
+                # errors the way the model was shown them, unwrapped because the `{"error": ...}` envelope
+                # is a wire detail; `str(part.content)` would put a Python repr in the index.
+                retry = part.model_response_str(wrap_if_error=False)
+                return f'Retry [{part.tool_name}]: {clip(retry, _EXCERPT_CHARS, terms)}'
+            # `tool_return_text` names each file instead of spelling out its bytes.
+            return f'Tool [{part.tool_name}]: {clip(tool_return_text(part), _EXCERPT_CHARS, terms)}'
+        case RetryFeedbackPart():
+            # The same feedback for a response that answered no particular call. No tool name: it is
+            # never bound to a call.
+            return f'Retry: {clip(_retry_text(part.content), _EXCERPT_CHARS, terms)}'
+        # TODO(v3): remove RetryPromptPart
+        case RetryPromptPart():  # pyright: ignore[reportDeprecated]
+            # The part the two above replaced. A stored history loads as one of them, but code that
+            # builds one by hand and passes it as `message_history` still puts an instance here, and
+            # this reads the history before the model translates it.
+            return f'Retry [{part.tool_name}]: {clip(_retry_text(part.content), _EXCERPT_CHARS, terms)}'
+        case CompactionPart():
+            # An application's own summary is conversation content; `SummarizingCompaction`'s are dropped upstream.
+            return f'Summary: {clip(part.content, _EXCERPT_CHARS, terms)}' if part.content else None
+        case SpeechPart():
+            # A realtime user turn: index the spoken transcript so speech is searchable, not the
+            # raw audio. `transcript` is optional, so an audio-only part contributes no text.
+            if not part.transcript:
+                return None
+            return f'Speech [{part.speaker}]: {clip(part.transcript, _EXCERPT_CHARS, terms)}'
+        case CapabilityPart():
+            return _format_capability_part(part, terms=terms)
+        # Tool-list, capability, instruction and effort bookkeeping rather than conversation. Listed explicitly so the
+        # fallback below stays a real runtime branch.
+        case (
+            ToolAvailabilityDeltaPart()
+            | CapabilityLoadDeltaPart()
+            | InstructionBaselinePart()
+            | ModelSettingsDeltaPart()
+        ):
             return None
-        transcript = part.transcript
-        if truncate and len(transcript) > 500:  # cap the display excerpt like `UserPromptPart`
-            transcript = transcript[:500] + '...'
-        return f'Speech [{part.speaker}]: {transcript}'
-    # Tool-list bookkeeping rather than conversation, so there is no line to contribute.
-    # Redundant against the union as it stands today, but kept explicit so the fallthrough
-    # below stays a real branch at runtime rather than dead code.
-    if isinstance(part, ToolAvailabilityDeltaPart):
+        # Reachable only on a pydantic-ai release newer than this one: a part type newer than this code contributes
+        # nothing. `assert_never` under `TYPE_CHECKING` keeps the match exhaustive for pyright without crashing at
+        # runtime on a newer pydantic-ai.
+        case _:  # pragma: no cover
+            if TYPE_CHECKING:
+                assert_never(part)
+            return None
+
+
+def _format_capability_part(part: CapabilityPart, *, terms: frozenset[str] | None) -> str | None:
+    """What a capability told the model, such as a sub-agent's report or a background tool's result, or `None`.
+
+    Labeled with its kind, never as the user's, the way `SummarizingCompaction` shows it. A request-scoped part applied
+    to its own request only, so it isn't conversation.
+    """
+    if part.scope == 'request':
         return None
-    # A part pydantic-ai added after this was written. Indexing it would mean guessing which
-    # of its fields read as conversation, and a search index is not worth failing a run over,
-    # so it contributes nothing. `assert_never` under `TYPE_CHECKING` keeps the chain
-    # exhaustive at type-check time -- a new upstream part fails `make typecheck` -- without
-    # crashing a user who upgrades pydantic-ai ahead of us.
-    if TYPE_CHECKING:
-        assert_never(part)
-    return None  # pragma: no cover - reachable only on a pydantic-ai release newer than this one
+    return f'[{part.kind}]: {clip(capability_part_text(part), _EXCERPT_CHARS, terms)}'
 
 
-def _format_message(message: ModelMessage, *, truncate: bool) -> str:
+def _format_message(message: ModelMessage, *, terms: frozenset[str] | None) -> str:
     """Render one message to text.
 
-    `truncate=False` keeps content full-length so the BM25 index matches terms past the
-    display cutoff; `truncate=True` produces the shorter excerpt shown to the model.
+    `terms=None` keeps content full-length so the BM25 index matches terms past the display
+    cutoff; otherwise each part is clipped for display around the first of `terms` it contains.
     """
     lines: list[str] = []
 
     if isinstance(message, ModelRequest):
         for part in message.parts:
-            line = _format_request_part(part, truncate=truncate)
+            line = _format_request_part(part, terms=terms)
             if line is not None:
                 lines.append(line)
     else:
         for part in message.parts:
             if isinstance(part, TextPart):
-                content = part.content
-                if truncate and len(content) > 500:
-                    content = content[:500] + '...'
-                lines.append(f'Assistant: {content}')
+                lines.append(f'Assistant: {clip(part.content, _EXCERPT_CHARS, terms)}')
             elif isinstance(part, ToolCallPart):
                 args = json.dumps(part.args_as_dict(), ensure_ascii=False)
-                if truncate and len(args) > 200:
-                    args = args[:200] + '...'
-                lines.append(f'Tool Call [{part.tool_name}]: {args}')
+                lines.append(f'Tool Call [{part.tool_name}]: {clip(args, _SHORT_EXCERPT_CHARS, terms)}')
             elif isinstance(part, SpeechPart) and part.transcript:
                 # `SpeechPart` is in the response union too: a realtime assistant turn. Index the
                 # transcript so spoken replies are searchable. Any other response part (thinking,
                 # file, native-tool bookkeeping) is deliberately skipped rather than misrendered,
                 # so a new upstream part degrades to "not indexed" instead of crashing the run.
-                transcript = part.transcript
-                if truncate and len(transcript) > 500:  # cap like the `TextPart` branch above
-                    transcript = transcript[:500] + '...'
-                lines.append(f'Speech [{part.speaker}]: {transcript}')
+                lines.append(f'Speech [{part.speaker}]: {clip(part.transcript, _EXCERPT_CHARS, terms)}')
 
     return '\n'.join(lines)
 
 
-def _format_messages(messages: list[ModelMessage], *, truncate: bool) -> list[str]:
-    """Render messages to text lines, index-aligned with `messages`."""
-    return [_format_message(message, truncate=truncate) for message in messages]
-
-
-def _display_lines(messages: list[ModelMessage]) -> list[str]:
-    """Render the numbered excerpt lines shown to the model.
-
-    The `[index]` prefix lives only here, not in the indexed rendering: BM25
-    would otherwise treat each ordinal as a rare, high-IDF token, letting a
-    numeric query match a message by position instead of content. A message
-    with no renderable text (e.g. a thinking-only response) gets a placeholder
-    so excerpts do not show bare numbered blanks.
-    """
-    lines = _format_messages(messages, truncate=True)
-    return [f'[{index}] {line or "[no text content]"}' for index, line in enumerate(lines)]
-
-
 @dataclass
 class _RunSection:
-    """One run's slice of the corpus, index-aligned per run."""
+    """One run's slice of the corpus.
+
+    `messages` and `index_lines` are index-aligned. `first_index` is the position of
+    `messages[0]` in the run's full record, so excerpt numbering matches a `run_id` search
+    even when history inherited from earlier runs was left out of this section.
+    """
 
     label: str
+    messages: list[ModelMessage]
     index_lines: list[str]
-    display_lines: list[str]
+    first_index: int
+
+    def display_line(self, index: int, terms: frozenset[str]) -> str:
+        """The numbered excerpt line for `messages[index]`.
+
+        The `[index]` prefix lives only here, not in the indexed rendering: BM25 would
+        otherwise treat each ordinal as a rare, high-IDF token, letting a numeric query match
+        a message by position instead of content. A message with no renderable text (e.g. a
+        thinking-only response) gets a placeholder so excerpts do not show bare numbered blanks.
+        """
+        line = _format_message(self.messages[index], terms=terms)
+        return f'[{self.first_index + index}] {line or "[no text content]"}'
+
+
+def _adds_instruction_change(message: ModelMessage, earlier: ModelMessage) -> bool:
+    """Whether `message` carries an instruction change that `earlier`, its hash-equal copy, lacks."""
+    return isinstance(message, ModelRequest) and any(
+        isinstance(part, InstructionDeltaPart) and part not in earlier.parts for part in message.parts
+    )
+
+
+def _inherited_prefix(messages: list[ModelMessage], hashes: list[str], seen: dict[str, ModelMessage]) -> int:
+    """How many leading `messages` are in `seen` without an instruction change the copy there lacks."""
+    inherited = 0
+    while (
+        inherited < len(hashes)
+        and hashes[inherited] in seen
+        and not _adds_instruction_change(messages[inherited], seen[hashes[inherited]])
+    ):
+        inherited += 1
+    return inherited
+
+
+def _newest_sections(loaded: list[tuple[str, list[ModelMessage], int]], limit: int) -> tuple[list[_RunSection], int]:
+    """Sections holding the newest `limit` of the `(label, messages, first_index)` runs, and the total message count.
+
+    Runs arrive oldest first, so this walks them backwards and cuts the oldest run that crosses
+    `limit`, keeping its numbering. Only kept messages are rendered for the index.
+    """
+    total = sum(len(messages) for _, messages, _ in loaded)
+    sections: list[_RunSection] = []
+    for label, messages, first_index in reversed(loaded):
+        if limit == 0:
+            break
+        skipped = max(0, len(messages) - limit)
+        kept = messages[skipped:]
+        limit -= len(kept)
+        sections.append(
+            _RunSection(
+                label=label,
+                messages=kept,
+                index_lines=[_format_message(message, terms=None) for message in kept],
+                first_index=first_index + skipped,
+            )
+        )
+    sections.reverse()
+    return sections, total
+
+
+def _construction_stacklevel() -> int:
+    """The `warn_default_changed` stacklevel that reaches the code constructing the toolset.
+
+    Called from `ConversationSearchToolset.__init__`. Constructing through a subscripted
+    generic (`ConversationSearchToolset[Deps](...)`) adds a `typing` frame between `__init__`
+    and that code, which a fixed level would blame instead.
+    """
+    # 1 is `warn_default_changed`, 2 is `__init__`, 3 is whatever called `__init__`.
+    level = 3
+    frame = inspect.currentframe()
+    caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+    while caller is not None and caller.f_code.co_filename == typing.__file__:
+        level += 1
+        caller = caller.f_back
+    del frame, caller
+    return level
 
 
 class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
@@ -307,6 +331,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
         bm25_k1: float,
         bm25_b: float,
         scope: SearchScope | None = None,
+        max_scanned_messages: int = DEFAULT_MAX_SCANNED_MESSAGES,
     ) -> None:
         # `None` means the caller did not choose. It resolves to `conversation` and warns once
         # here, for the same reason `ConversationSearch` does: this default was `all`, and the
@@ -319,7 +344,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 old='all',
                 new='conversation',
                 impact=SCOPE_DEFAULT_CHANGE_IMPACT,
-                stacklevel=3,
+                stacklevel=_construction_stacklevel(),
             )
             scope = 'conversation'
         super().__init__(id=tool_id)
@@ -327,7 +352,7 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             raise ValueError(f'max_matches must be non-negative, got {max_matches!r}.')
         if context_lines < 0:
             raise ValueError(f'context_lines must be non-negative, got {context_lines!r}.')
-        # A negative k1 can zero `_bm25_score`'s denominator (k1=-1, b=0, tf=1); `nan`
+        # A negative k1 can zero `bm25_score`'s denominator (k1=-1, b=0, tf=1); `nan`
         # and `inf` slip past an ordering check (`nan < 0` is false) and turn every
         # score into `nan`, which the `score > 0` filter then drops as a non-match.
         # The `bm25_b` range check already excludes both.
@@ -335,10 +360,13 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             raise ValueError(f'bm25_k1 must be a non-negative finite number, got {bm25_k1!r}.')
         if not 0.0 <= bm25_b <= 1.0:
             raise ValueError(f'bm25_b must be between 0.0 and 1.0, got {bm25_b!r}.')
+        if max_scanned_messages < 1:
+            raise ValueError(f'max_scanned_messages must be positive, got {max_scanned_messages!r}.')
         self._source = source
+        self._max_scanned_messages = max_scanned_messages
         self._max_matches = max_matches
         self._context_lines = context_lines
-        self._params = _Bm25Params(k1=bm25_k1, b=bm25_b)
+        self._params = Bm25Params(k1=bm25_k1, b=bm25_b)
         self._scope: SearchScope = scope
         description = SEARCH_HISTORY_DESCRIPTION
         if scope == 'conversation':
@@ -361,9 +389,14 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
             ctx: The active run context.
             query: Text to search for. Multi-word queries search each word
                 independently -- rare terms score higher than common ones.
+                At most 1,000 characters and 32 unique terms.
             run_id: Search only this run's history. Use it to resolve a run
                 another tool or a compaction receipt referenced.
         """
+        check_query(query)
+        return await self._search(ctx, query, run_id)
+
+    async def _search(self, ctx: RunContext[AgentDepsT], query: str, run_id: str | None) -> str:
         conversation_id: str | None = None
         if self._scope == 'conversation':
             # Fail closed. Filtering on `conversation_id is None` would match every
@@ -377,12 +410,11 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 )
             conversation_id = ctx.conversation_id
 
-        sections = await self._load_sections(run_id, conversation_id)
+        sections, total_messages = await self._load_sections(run_id, conversation_id)
         if run_id is not None and not sections:
             # Same answer whether the run is absent or out of scope: a distinct
             # message would tell the model which run ids exist in other conversations.
             return f"No persisted history for run '{run_id}'."
-        total_messages = sum(len(section.display_lines) for section in sections)
         if total_messages == 0:
             if conversation_id is not None:
                 # Naming the scope keeps the "pair with `StepPersistence`" advice below from
@@ -401,59 +433,80 @@ class ConversationSearchToolset(FunctionToolset[AgentDepsT]):
                 'on a shared store).'
             )
 
+        return self._render_matches(query, sections, total_messages)
+
+    def _render_matches(self, query: str, sections: list[_RunSection], total_messages: int) -> str:
         # Rank on the untruncated rendering so terms past the display cutoff stay
-        # findable, then show the truncated rendering. Documents are index-aligned
-        # across the flattened sections; context windows stay within one section.
+        # findable, then show excerpts clipped around the query terms. Documents are
+        # index-aligned across the flattened sections; context windows stay within one section.
         flat_index_lines: list[str] = []
         locations: list[tuple[int, int]] = []
-        for section_idx, section in enumerate(sections):
-            for line_idx, line in enumerate(section.index_lines):
+        for section_index, section in enumerate(sections):
+            for line_index, line in enumerate(section.index_lines):
                 flat_index_lines.append(line)
-                locations.append((section_idx, line_idx))
+                locations.append((section_index, line_index))
 
-        ranked = _bm25_rank(query, flat_index_lines, self._params)
+        ranked = bm25_rank(query, flat_index_lines, self._params)
+        echoed = _echo_query(query)
+        searched = f'{total_messages} persisted messages'
+        if len(flat_index_lines) < total_messages:
+            # Say the corpus was cut, so the model never reads "no matches" as "never said".
+            searched = (
+                f'the newest {len(flat_index_lines)} of {total_messages} persisted messages; '
+                'older messages were not searched'
+            )
         if not ranked:
-            return f"No matches for '{query}' in {total_messages} persisted messages."
+            return f"No matches for '{echoed}' in {searched}."
 
+        terms = frozenset(tokenize(query))
         results: list[str] = []
         shown: set[tuple[int, int]] = set()
-        for doc_idx, score in ranked:
+        for doc_index, score in ranked:
             if len(results) == self._max_matches:
                 break
-            section_idx, line_idx = locations[doc_idx]
-            if (section_idx, line_idx) in shown:
+            section_index, line_index = locations[doc_index]
+            if (section_index, line_index) in shown:
                 continue
-            section = sections[section_idx]
-            start = max(0, line_idx - self._context_lines)
-            end = min(len(section.display_lines), line_idx + self._context_lines + 1)
+            section = sections[section_index]
+            start = max(0, line_index - self._context_lines)
+            end = min(len(section.messages), line_index + self._context_lines + 1)
             # Record the whole emitted window so a neighbouring match whose context
             # overlaps this one is skipped instead of repeating the same lines.
-            shown.update((section_idx, idx) for idx in range(start, end))
-            excerpt = '\n'.join(section.display_lines[start:end])
+            shown.update((section_index, index) for index in range(start, end))
+            excerpt = '\n'.join(section.display_line(index, terms) for index in range(start, end))
             results.append(f'[score: {score:.1f} | {section.label}]\n{excerpt}')
 
-        header = f"Found {len(results)} match(es) for '{query}' in {total_messages} persisted messages:\n\n"
+        header = f"Found {len(results)} match(es) for '{echoed}' in {searched}:\n\n"
         return header + '\n\n---\n\n'.join(results)
 
-    async def _load_sections(self, run_id: str | None, conversation_id: str | None) -> list[_RunSection]:
+    async def _load_sections(self, run_id: str | None, conversation_id: str | None) -> tuple[list[_RunSection], int]:
+        """The sections to score, newest `max_scanned_messages` only, and how many messages are in scope in total."""
         runs = await self._source.list_runs()
         if conversation_id is not None:
             runs = [run for run in runs if run.conversation_id == conversation_id]
         if run_id is not None:
             runs = [run for run in runs if run.run_id == run_id]
-        sections: list[_RunSection] = []
+        loaded: list[tuple[str, list[ModelMessage], int]] = []
+        # A run started with `message_history` persists that history again as the head of its
+        # own record, so without this each inherited message would be indexed once per later
+        # run, crowding `max_matches` with copies. Runs arrive in `started_at` order, so only
+        # the leading messages an earlier run already holds are left out; everything from the
+        # first new message on stays, repeats included. The hash ignores instruction changes, so
+        # an inherited request that core gave a new one in this run counts as new, and is indexed
+        # whole: its other parts repeat once. `seen` keeps each hash's latest copy, so a run that
+        # branches from before a change, followed by one continuing past it, re-indexes from the
+        # changed request onward once more.
+        seen: dict[str, ModelMessage] = {}
         for run in runs:
             messages = await self._source.run_history(run_id=run.run_id)
+            hashes = [message_hash(message) for message in messages]
+            inherited = _inherited_prefix(messages, hashes, seen)
+            seen.update(zip(hashes, messages))
+            messages = messages[inherited:]
             if not messages:
                 continue
             label = f'run: {run.run_id}'
             if run.conversation_id is not None:
                 label += f' | conversation: {run.conversation_id}'
-            sections.append(
-                _RunSection(
-                    label=label,
-                    index_lines=_format_messages(messages, truncate=False),
-                    display_lines=_display_lines(messages),
-                )
-            )
-        return sections
+            loaded.append((label, messages, inherited))
+        return _newest_sections(loaded, self._max_scanned_messages)

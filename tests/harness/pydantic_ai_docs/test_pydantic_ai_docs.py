@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from pydantic import TypeAdapter
 
+import pydantic_ai
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -17,6 +20,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsToolset, PydanticAIDocsTopic
+from tests.docs_model_aliases import ALIAS_RE, resolve_model_aliases
 
 
 def _run_context(workspace: Workspace | None = None) -> RunContext[None]:
@@ -38,20 +42,29 @@ async def _call_docs_tool(
     return result
 
 
+@pytest.fixture(autouse=True)
+def dev_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin a dev build, which has no release tag, so remote fetches read `main` whatever is installed."""
+    monkeypatch.setattr(pydantic_ai, '__version__', '2.69.1.dev17+gc6ea71910b')
+
+
 @pytest.fixture
 def workspace(tmp_path: Path) -> Workspace:
     return Workspace(LocalWorkspaceBackend(working_dir=tmp_path))
 
 
 class _FakeClient:
-    """Stand-in for `httpx.AsyncClient` that returns a canned response or raises."""
+    """Stand-in for `httpx2.AsyncClient` that returns a canned response or raises.
+
+    `text` is the body for every URL, or a body per URL.
+    """
 
     def __init__(
         self,
         *,
-        text: str = '',
+        text: str | Mapping[str, str] = '',
         status: int = 200,
-        error: httpx.HTTPError | None = None,
+        error: httpx2.HTTPError | None = None,
         requested: list[str],
     ) -> None:
         self._text = text
@@ -65,27 +78,28 @@ class _FakeClient:
     async def __aexit__(self, *exc: object) -> bool:
         return False
 
-    async def get(self, url: str) -> httpx.Response:
+    async def get(self, url: str) -> httpx2.Response:
         self._requested.append(url)
         if self._error is not None:
             raise self._error
-        return httpx.Response(self._status, text=self._text, request=httpx.Request('GET', url))
+        text = self._text if isinstance(self._text, str) else self._text[url]
+        return httpx2.Response(self._status, text=text, request=httpx2.Request('GET', url))
 
 
 def _install_fake_httpx(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    text: str = '',
+    text: str | Mapping[str, str] = '',
     status: int = 200,
-    error: httpx.HTTPError | None = None,
+    error: httpx2.HTTPError | None = None,
 ) -> list[str]:
-    """Replace `httpx.AsyncClient` with a factory yielding a `_FakeClient`; return the URLs it is asked for."""
+    """Replace `httpx2.AsyncClient` with a factory yielding a `_FakeClient`; return the URLs it is asked for."""
     requested: list[str] = []
 
     def factory(*args: object, **kwargs: object) -> _FakeClient:
         return _FakeClient(text=text, status=status, error=error, requested=requested)
 
-    monkeypatch.setattr(httpx, 'AsyncClient', factory)
+    monkeypatch.setattr(httpx2, 'AsyncClient', factory)
     return requested
 
 
@@ -98,6 +112,11 @@ _UPSTREAM_DOCS_LAYOUT = {
     PydanticAIDocsTopic.toolsets: 'toolsets.md',
     PydanticAIDocsTopic.agent: 'agent.md',
 }
+
+_REMOTE_DOCS = 'https://raw.githubusercontent.com/pydantic/pydantic-ai/main/docs'
+_ALIASES_JSON = json.dumps({'openai:medium': 'openai:some-model'})
+_ALIASED_PAGE = "Agent('{{ openai:medium }}')  # {{ openai:medium.name }}"
+_RESOLVED_PAGE = "Agent('openai:some-model')  # some-model"
 
 
 class TestPydanticAIDocsToolset:
@@ -154,7 +173,7 @@ class TestPydanticAIDocsToolset:
         assert result == '# Agent remote'
 
     async def test_remote_error_without_local_checkout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _install_fake_httpx(monkeypatch, error=httpx.ConnectError('boom'))
+        _install_fake_httpx(monkeypatch, error=httpx2.ConnectError('boom'))
         toolset = PydanticAIDocsToolset[object](local_docs_path=None, cache=None)
 
         with pytest.raises(RuntimeError, match='no local checkout configured'):
@@ -210,6 +229,80 @@ class TestPydanticAIDocsToolset:
         assert requested == [
             f'https://raw.githubusercontent.com/pydantic/pydantic-ai/main/docs/{_UPSTREAM_DOCS_LAYOUT[topic]}'
         ]
+
+    @pytest.mark.parametrize(
+        ('version', 'ref'),
+        [('2.69.0', 'v2.69.0'), ('2.0.0b7', 'v2.0.0b7'), ('2.69.1.dev17+gc6ea71910b', 'main')],
+    )
+    async def test_fetches_from_the_installed_release_tag(
+        self, version: str, ref: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Not a VCR test: the URL depends on the patched installed version, so a fake client records it."""
+        monkeypatch.setattr(pydantic_ai, '__version__', version)
+        requested = _install_fake_httpx(monkeypatch, text='# remote')
+        toolset = PydanticAIDocsToolset[object](local_docs_path=None, cache=None)
+
+        await _call_docs_tool(toolset, None, 'read_pyai_docs', topic=PydanticAIDocsTopic.hooks)
+
+        assert requested == [f'https://raw.githubusercontent.com/pydantic/pydantic-ai/{ref}/docs/hooks.md']
+
+    async def test_resolves_model_aliases_like_the_docs_site(self) -> None:
+        # The repository's own docs, so a moved alias file or a changed alias syntax fails here.
+        root = Path(__file__).parents[3]
+        page = (root / 'docs' / 'agent.md').read_text(encoding='utf-8')
+        assert ALIAS_RE.search(page)
+        toolset = PydanticAIDocsToolset[object](local_docs_path=Path('docs'), cache=None)
+        workspace = Workspace(LocalWorkspaceBackend(working_dir=root))
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+
+        assert result == resolve_model_aliases(page)
+
+    async def test_resolves_model_aliases_from_the_remote_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page_url = f'{_REMOTE_DOCS}/agent.md'
+        aliases_url = f'{_REMOTE_DOCS}/model_aliases/aliases.json'
+        requested = _install_fake_httpx(monkeypatch, text={page_url: _ALIASED_PAGE, aliases_url: _ALIASES_JSON})
+        toolset = PydanticAIDocsToolset[object](local_docs_path=None, cache=None)
+
+        result = await _call_docs_tool(toolset, None, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+
+        assert result == _RESOLVED_PAGE
+        assert requested == [page_url, aliases_url]
+
+    async def test_leaves_unknown_model_aliases_as_written(self, tmp_path: Path, workspace: Workspace) -> None:
+        (tmp_path / 'agent.md').write_text('{{ openai:huge }} or ' + _ALIASED_PAGE, encoding='utf-8')
+        (tmp_path / 'model_aliases').mkdir()
+        (tmp_path / 'model_aliases' / 'aliases.json').write_text(_ALIASES_JSON, encoding='utf-8')
+        toolset = PydanticAIDocsToolset[object](local_docs_path=tmp_path, cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+
+        assert result == '{{ openai:huge }} or ' + _RESOLVED_PAGE
+
+    async def test_returns_aliases_as_written_without_the_alias_file(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace: Workspace
+    ) -> None:
+        requested = _install_fake_httpx(monkeypatch, error=httpx2.ConnectError('offline'))
+        (tmp_path / 'agent.md').write_text(_ALIASED_PAGE, encoding='utf-8')
+        toolset = PydanticAIDocsToolset[object](local_docs_path=tmp_path, cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+
+        assert result == _ALIASED_PAGE
+        assert requested == [f'{_REMOTE_DOCS}/model_aliases/aliases.json']
+
+    async def test_page_without_model_aliases_reads_no_alias_file(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workspace: Workspace
+    ) -> None:
+        # A checkout from before the alias file existed: nothing is fetched to make up for it.
+        requested = _install_fake_httpx(monkeypatch)
+        (tmp_path / 'agent.md').write_text("Agent('openai:gpt-5')", encoding='utf-8')
+        toolset = PydanticAIDocsToolset[object](local_docs_path=tmp_path, cache=None)
+
+        result = await _call_docs_tool(toolset, workspace, 'read_pyai_docs', topic=PydanticAIDocsTopic.agent)
+
+        assert result == "Agent('openai:gpt-5')"
+        assert requested == []
 
     async def test_relative_local_path_uses_workspace_working_dir(self, tmp_path: Path, workspace: Workspace) -> None:
         (tmp_path / 'hooks.md').write_text('# Hooks home', encoding='utf-8')
@@ -282,6 +375,22 @@ class TestThroughAgent:
             if isinstance(part, ToolReturnPart) and part.tool_name == 'read_pyai_docs'
         ]
         assert returns == ['# Capabilities doc']
+
+    async def test_remote_ref_overrides_the_installed_release(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Not a VCR test: the assertion is the requested URL, which a fake client records without network."""
+        monkeypatch.setattr(pydantic_ai, '__version__', '2.69.0')
+        monkeypatch.delenv('PYDANTIC_AI_HARNESS_DOCS_PATH', raising=False)
+        requested = _install_fake_httpx(monkeypatch, text='# remote')
+
+        def call_then_finish(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('read_pyai_docs', {'topic': 'agent'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(call_then_finish), capabilities=[PydanticAIDocs(remote_ref='main')])
+
+        assert (await agent.run('go')).output == 'done'
+        assert requested == [f'{_REMOTE_DOCS}/agent.md']
 
     async def test_local_path_without_workspace_fails_the_run(self, tmp_path: Path) -> None:
         agent = Agent(TestModel(call_tools=[]), capabilities=[PydanticAIDocs(local_docs_path=tmp_path)])

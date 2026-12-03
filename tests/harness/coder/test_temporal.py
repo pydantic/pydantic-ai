@@ -6,6 +6,7 @@ These tests start a local Temporal dev server via `WorkflowEnvironment.start_loc
 from __future__ import annotations
 
 import shutil
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -17,7 +18,7 @@ try:
     from temporalio.client import Client
     from temporalio.common import RetryPolicy
     from temporalio.testing import WorkflowEnvironment
-    from temporalio.worker import Worker
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
     from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
     from temporalio.workflow import ActivityConfig
 
@@ -25,14 +26,14 @@ try:
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentRunResultEvent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.filesystem import FileSystem
+from pydantic_ai_harness.file_system import FileReadEvent, FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
-from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.shell import CommandFinishedEvent, CommandStartedEvent, Shell
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -96,6 +97,25 @@ class CoderWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         return (await coder_agent.run(prompt)).output
+
+
+_activity_events_observed: list[list[tuple[str, bool]]] = []
+
+
+@workflow.defn
+class ActivityEventsWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> list[tuple[str, bool]]:
+        async with coder_agent.run_stream_events(prompt) as stream:
+            events = [event async for event in stream if not isinstance(event, AgentRunResultEvent)]
+        observed = [
+            (type(event).__name__, event.tool_call_id is not None)
+            for event in events
+            if isinstance(event, FileReadEvent | CommandStartedEvent | CommandFinishedEvent)
+        ]
+        # Unsandboxed, so this reaches the test's list on the first run and on the replay alike.
+        _activity_events_observed.append(observed)
+        return observed
 
 
 def _delegate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -197,6 +217,47 @@ async def test_file_and_shell_tools_run_as_activities(client: Client, workspace:
     assert edited == 'Edited notes.txt.'
     assert read.endswith('1\thello from temporal\n')
     assert shell.startswith('hello from temporal\ndone\n')
+
+
+async def test_file_and_shell_tool_events_arrive_when_their_activity_completes(client: Client, workspace: Path) -> None:
+    """`read_file` and `shell` run in activities, whose results carry their events to the workflow (#7971).
+
+    Each event reaches the run's event stream once, and a replay of the history emits the same events from the
+    recorded results without running the tools again.
+    """
+    _activity_events_observed.clear()
+    workflow_id = f'test_coder_temporal_events_{uuid.uuid4()}'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ActivityEventsWorkflow],
+        plugins=[AgentPlugin(coder_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        await client.execute_workflow(
+            ActivityEventsWorkflow.run,
+            'edit the notes',
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=60),
+        )
+        history = await client.get_workflow_handle(workflow_id).fetch_history()
+
+    expected = [
+        ('FileReadEvent', True),
+        ('CommandStartedEvent', True),
+        ('CommandFinishedEvent', True),
+    ]
+    assert _activity_events_observed == [expected]
+
+    _activity_events_observed.clear()
+    replay = await Replayer(
+        workflows=[ActivityEventsWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history)
+    assert replay.replay_failure is None
+    assert _activity_events_observed == [expected]
 
 
 async def test_delegation_to_self_runs_in_the_workflow(client: Client, workspace: Path) -> None:

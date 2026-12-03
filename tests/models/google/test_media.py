@@ -33,6 +33,8 @@ from ..._inline_snapshot import snapshot
 from ...conftest import try_import
 
 with try_import() as imports_successful:
+    from google.genai.types import Part
+
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
@@ -158,6 +160,21 @@ MEDIA_RESOLUTION_CASES = [
             'video_metadata': {'start_offset': '10s', 'end_offset': '30s'},
         },
     ),
+    MediaResolutionCase(
+        id='uploaded_video_without_media_type',
+        content=UploadedFile(
+            file_id='https://generativelanguage.googleapis.com/v1beta/files/video123',
+            provider_name='google',
+            vendor_metadata={'start_offset': '10s', 'end_offset': '30s'},
+        ),
+        expected={
+            'file_data': {
+                'file_uri': 'https://generativelanguage.googleapis.com/v1beta/files/video123',
+                'mime_type': 'application/octet-stream',
+            },
+            'video_metadata': {'start_offset': '10s', 'end_offset': '30s'},
+        },
+    ),
 ]
 
 
@@ -177,6 +194,110 @@ async def test_media_resolution_forwarding(
 
     assert content == [case.expected]
     assert case.content.vendor_metadata == original_vendor_metadata
+
+
+@pytest.mark.parametrize(
+    'file,expected',
+    [
+        pytest.param(
+            BinaryContent(data=b'\x89PNG', media_type='image/png', vendor_metadata={'detail': 'high'}),
+            {'inline_data': {'data': b'\x89PNG', 'mime_type': 'image/png'}},
+            id='binary_image',
+        ),
+        pytest.param(
+            BinaryContent(data=b'%PDF', media_type='application/pdf', vendor_metadata={'detail': 'high'}),
+            {'inline_data': {'data': b'%PDF', 'mime_type': 'application/pdf'}},
+            id='binary_document',
+        ),
+        pytest.param(
+            UploadedFile(
+                file_id='https://generativelanguage.googleapis.com/v1beta/files/image123',
+                provider_name='google',
+                media_type='image/png',
+                vendor_metadata={'detail': 'high'},
+            ),
+            {
+                'file_data': {
+                    'file_uri': 'https://generativelanguage.googleapis.com/v1beta/files/image123',
+                    'mime_type': 'image/png',
+                }
+            },
+            id='uploaded_image',
+        ),
+    ],
+)
+async def test_non_video_vendor_metadata_not_sent_as_video_metadata(
+    file: BinaryContent | UploadedFile, expected: dict[str, object], mapping_model: GoogleModel
+):
+    """Image and document parts don't get `video_metadata`, which google-genai rejects before sending,
+    so there is no request to record.
+    """
+    content = await mapping_model._map_user_prompt(UserPromptPart(content=[file]))  # pyright: ignore[reportPrivateUsage]
+
+    assert content == [expected]
+
+
+@pytest.mark.parametrize(
+    'video',
+    [
+        pytest.param(
+            VideoUrl(
+                url='https://www.youtube.com/watch?v=lCdaVNyHtjU',
+                vendor_metadata={'media_processing': 'AGENTIC'},
+            ),
+            id='url',
+        ),
+        pytest.param(
+            BinaryContent(data=b'video', media_type='video/mp4', vendor_metadata={'media_processing': 'AGENTIC'}),
+            id='binary',
+        ),
+        pytest.param(
+            UploadedFile(
+                file_id='https://generativelanguage.googleapis.com/v1beta/files/video123',
+                provider_name='google',
+                media_type='video/mp4',
+                vendor_metadata={'media_processing': 'AGENTIC'},
+            ),
+            id='uploaded',
+        ),
+    ],
+)
+async def test_media_processing_forwarding(
+    video: BinaryContent | VideoUrl | UploadedFile, mapping_model: GoogleModel
+) -> None:
+    """`media_processing` is forwarded for every supported video input without mutating its metadata."""
+    original_vendor_metadata = deepcopy(video.vendor_metadata)
+
+    content = await mapping_model._map_user_prompt(UserPromptPart(content=[video]))  # pyright: ignore[reportPrivateUsage]
+
+    assert content[0].get('media_processing') == 'AGENTIC'
+    assert video.vendor_metadata == original_vendor_metadata
+
+
+async def test_media_processing_composes_with_media_resolution(mapping_model: GoogleModel) -> None:
+    video = VideoUrl(
+        url='https://www.youtube.com/watch?v=lCdaVNyHtjU',
+        vendor_metadata={
+            'media_processing': 'AGENTIC',
+            'media_resolution': {'level': 'MEDIA_RESOLUTION_LOW'},
+        },
+    )
+
+    content = await mapping_model._map_user_prompt(UserPromptPart(content=[video]))  # pyright: ignore[reportPrivateUsage]
+
+    assert content == snapshot(
+        [
+            {
+                'file_data': {
+                    'file_uri': 'https://www.youtube.com/watch?v=lCdaVNyHtjU',
+                    'mime_type': 'video/mp4',
+                },
+                'media_processing': 'AGENTIC',
+                'media_resolution': {'level': 'MEDIA_RESOLUTION_LOW'},
+            }
+        ]
+    )
+    Part.model_validate(content[0])
 
 
 # =============================================================================

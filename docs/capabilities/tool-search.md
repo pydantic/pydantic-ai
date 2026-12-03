@@ -14,9 +14,31 @@ Pass an explicit [`ToolSearch`][pydantic_ai.capabilities.ToolSearch] to pick a s
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import ToolSearch
 
-agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[ToolSearch(strategy='keywords')])
+agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(strategy='keywords')])
 ```
 
-When the local `search_tools` function tool is used, its retry budget follows the agent's tool budget — so `Agent(retries={'tools': N})` gives the model `N` attempts to correct a malformed `queries` argument, on the same [precedence ladder](../tools-advanced.md#which-retry-limit-wins) as any other tool. A search that finds no matches returns normally and never spends a retry.
+A custom callable takes the run context, the model's queries and the searchable tool definitions, and returns the names of the matching tools. [`keywords_search`][pydantic_ai.capabilities.keywords_search] is the `'keywords'` algorithm as such a function, for a custom search to wrap or fall back to:
+
+```python {title="tool_search_fallback.py"}
+from collections.abc import Sequence
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import ToolSearch, keywords_search
+from pydantic_ai.tools import ToolDefinition
+
+
+def search(ctx: RunContext, queries: Sequence[str], tools: Sequence[ToolDefinition]) -> list[str]:
+    exact = [tool.name for tool in tools if tool.name in queries]
+    return exact or keywords_search(ctx, queries, tools)
+
+
+agent = Agent('{{ anthropic:medium }}', capabilities=[ToolSearch(strategy=search)])
+```
+
+When the local `search_tools` function tool is used, its retry budget follows the agent's tool budget — so `Agent(retries={'tools': N})` gives the model `N` attempts to correct a malformed `queries` argument. A search that finds no matches returns normally and never spends a retry.
+
+!!! note
+
+    Keyword matching works in any script: queries and tool names and descriptions are split into whole words and compared case-insensitively. Scripts written without spaces, such as Chinese and Japanese, form one word per run of their characters, so a query matches only that whole run, not a word inside it. A word in ASCII or accented Latin letters, or a number, ends such a run and is a word of its own, so `调用GitHub接口` holds the words `调用`, `GitHub` and `接口`. Words written with combining marks, such as Hindi and Thai, are split at each mark, so a query can match a tool through a piece of a word. Use a custom [`strategy`][pydantic_ai.capabilities.ToolSearch.strategy] for such corpora.
 
 See [Tool Search](../tools-advanced.md#tool-search) for when to reach for it, the full strategy table, and provider support details.

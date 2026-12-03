@@ -8,27 +8,38 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
-from opentelemetry.context import attach as _otel_attach, detach as _otel_detach
+from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
 from opentelemetry.trace import StatusCode, get_current_span
 from pydantic_core import ValidationError, to_json
 
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
+from pydantic_ai._durable_replay import start_as_current_span
 from pydantic_ai._instrumentation import (
+    AGENT_NAME_BAGGAGE_KEY,
+    CONVERSATION_ID_BAGGAGE_KEY,
     DEFAULT_INSTRUMENTATION_VERSION,
+    RUN_ID_BAGGAGE_KEY,
     InstrumentationNames,
     MessageJsonCache,
     get_agent_run_baggage_attributes,
     get_instructions,
     has_stale_message_json,
+    mcp_telemetry_history_ids,
+    mcp_telemetry_url_ids,
+    model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
     record_exception as _record_exception,
     record_uncaught_errors as _record_uncaught_errors,
     redact_binary_content,
+    root_conversation_attributes,
     safe_to_json,
     serialize_any,
+    tool_result_otel_value,
+    track_top_level_conversation,
 )
+from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._utils import UNSET, Unset
 from pydantic_ai.exceptions import (
     ApprovalRequired,
@@ -39,7 +50,16 @@ from pydantic_ai.exceptions import (
     ToolFailedError,
     ToolRetryError,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse, RetryPromptPart, ToolCallPart, tool_return_ta
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    RetryFeedbackCause,
+    RetryInfo,
+    ToolCallPart,
+    ToolRetryCause,
+    ToolReturnPart,
+    tool_return_ta,
+)
 from pydantic_ai.models._continuation import observe_continuation_segments
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -57,8 +77,11 @@ from .abstract import (
 
 
 def _usage_response(request_context: ModelRequestContext) -> ModelResponse | None:
-    """Represent the usage committed at the provider boundary without changing semantic output."""
-    responses = request_context._usage_responses  # pyright: ignore[reportPrivateUsage]
+    """Represent the usage committed at the provider boundary without changing semantic output.
+
+    A response a hook rejected to make another attempt is left out: its failed attempt's span reports it.
+    """
+    responses = request_context._unrejected_usage_responses  # pyright: ignore[reportPrivateUsage]
     if not responses:
         return None
     usage = RequestUsage()
@@ -68,6 +91,8 @@ def _usage_response(request_context: ModelRequestContext) -> ModelResponse | Non
 
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
     from pydantic_ai._run_context import RunContext
     from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
     from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -82,6 +107,17 @@ _CACHE_COLLAPSE_EVENT_REASONS: frozenset[CollapseReason] = frozenset({'unexpecte
 _conversation_cache_marks = ConversationCacheMarkStore()
 """Process-wide, because the `Instrumentation` capability can't carry the marks across runs: the one
 `Agent(instrument=...)` and `Agent.instrument_all()` inject is built afresh for every run."""
+
+
+def _agent_run_baggage(agent_name: str, ctx: RunContext[Any]) -> Context:
+    """Return the OTel context to run an agent in.
+
+    It holds the agent name, run ID and conversation ID as baggage, so the model request and tool
+    spans started inside the run can copy them as attributes.
+    """
+    otel_ctx = _otel_set_baggage(AGENT_NAME_BAGGAGE_KEY, agent_name)
+    otel_ctx = _otel_set_baggage(RUN_ID_BAGGAGE_KEY, ctx.run_id or '', context=otel_ctx)
+    return _otel_set_baggage(CONVERSATION_ID_BAGGAGE_KEY, ctx.conversation_id or '', context=otel_ctx)
 
 
 def _default_settings() -> InstrumentationSettings:
@@ -113,7 +149,10 @@ class Instrumentation(AbstractCapability[Any]):
     continues a conversation is judged against what the previous run cached. A request long enough
     to cache on a model that needs prompt caching configured, but has none configured, sets
     `pydantic_ai.cache.not_enabled` and emits a `pydantic_ai.cache.not_enabled` span event, once per
-    conversation.
+    conversation. An Anthropic request with cache breakpoints records the ones it asked for and the ones that
+    fit the provider's limit as `pydantic_ai.cache.requested_breakpoints` and
+    `pydantic_ai.cache.applied_breakpoints`, as paths into the request as sent to Anthropic (after consecutive
+    request parts are merged into one message), not into the message history.
     """
 
     _safe_at_runtime: ClassVar[bool] = True
@@ -132,7 +171,8 @@ class Instrumentation(AbstractCapability[Any]):
     # a run — if the agent loop ever issues concurrent model requests, accesses to
     # these fields would race.
     _agent_name: str = field(default='agent', repr=False, init=False)
-    _new_message_index: int = field(default=0, repr=False, init=False)
+    _run_start: int = field(default=0, repr=False, init=False)
+    """How many messages the run's history held when it started."""
     _run_usage: RunUsage = field(default_factory=RunUsage, repr=False, init=False)
     """Usage this run recorded while its span was open, credited by `_usage_attribution`.
 
@@ -140,6 +180,8 @@ class Instrumentation(AbstractCapability[Any]):
     what a delegate records is the delegate's; this holds only what this run recorded itself.
     """
     _last_messages: list[ModelMessage] | None = field(default=None, repr=False, init=False)
+    _last_added_messages: list[ModelMessage] = field(default_factory=list[ModelMessage], repr=False, init=False)
+    """The messages this run had added when it sent `_last_messages`, including any a capability left out of it."""
     _last_model_request_parameters: ModelRequestParameters | None = field(default=None, repr=False, init=False)
     _last_formatted_instructions: str | None | Unset = field(default=UNSET, repr=False, init=False)
     """Last formatted instructions sent to the model, or `UNSET` before the first request."""
@@ -179,6 +221,11 @@ class Instrumentation(AbstractCapability[Any]):
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
+
+    def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
+        # A realtime session builds its own session and response spans from these settings.
+        # Measured against this class, so a subclass that adds its own hooks still warns.
+        return self._realtime_uncalled_hooks_overriding(Instrumentation)
 
     @classmethod
     def from_spec(
@@ -225,7 +272,7 @@ class Instrumentation(AbstractCapability[Any]):
         """Return a fresh copy for per-run state isolation."""
         inst = replace(self)
         inst._agent_name = (ctx.agent.name if ctx.agent else None) or 'agent'
-        inst._new_message_index = len(ctx.messages)
+        inst._run_start = len(ctx.messages)
         # Usage this run's span is accountable for, credited by `_usage_attribution` for as long as
         # the span is open in `wrap_run`; see `_run_span_end_attributes`.
         inst._run_usage = RunUsage()
@@ -263,6 +310,7 @@ class Instrumentation(AbstractCapability[Any]):
             'gen_ai.operation.name': 'invoke_agent',
             'logfire.msg': f'{agent_name} run',
         }
+        span_attributes.update(root_conversation_attributes(ctx.conversation_id))
 
         if (workspace_ref := ctx.workspace.ref) is not None:
             span_attributes['pydantic_ai.workspace.provider'] = workspace_ref.provider
@@ -274,7 +322,10 @@ class Instrumentation(AbstractCapability[Any]):
                 span_attributes['gen_ai.agent.description'] = rendered
 
         with (
-            settings.tracer.start_as_current_span(
+            # Entered before the span starts, so the span can't take the attribute from baggage.
+            track_top_level_conversation(ctx.conversation_id),
+            start_as_current_span(
+                settings.tracer,
                 names.get_agent_run_span_name(agent_name),
                 attributes=span_attributes,
                 record_exception=False,
@@ -285,10 +336,7 @@ class Instrumentation(AbstractCapability[Any]):
             # the usage this run recorded — nested runs report their own on their own spans.
             _usage_attribution.accumulate(self._run_usage),
         ):
-            otel_ctx = _otel_set_baggage('gen_ai.agent.name', agent_name)
-            otel_ctx = _otel_set_baggage('gen_ai.agent.call.id', ctx.run_id or '', context=otel_ctx)
-            otel_ctx = _otel_set_baggage('gen_ai.conversation.id', ctx.conversation_id or '', context=otel_ctx)
-            token = _otel_attach(otel_ctx)
+            token = _otel_attach(_agent_run_baggage(agent_name, ctx))
             result: AgentRunResult[Any] | None = None
             try:
                 result = await handler()
@@ -306,56 +354,103 @@ class Instrumentation(AbstractCapability[Any]):
                 return result
             finally:
                 _otel_detach(token)
-                if span.is_recording():
-                    # A lazy sandbox may acquire its ref only after the span starts.
-                    if (workspace_ref := ctx.workspace.ref) is not None:
-                        span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
-                        span.set_attribute('pydantic_ai.workspace.id', workspace_ref.id)
-                    # Get current messages and metadata from the result (which holds the up-to-date state).
-                    # ctx.messages/ctx.metadata may be stale because the run state is mutated during execution.
-                    if result is not None:
-                        message_history = result.all_messages()
-                        metadata = result.metadata
-                    else:
-                        # On error, use the last messages seen during model requests.
-                        message_history = self._last_messages or ctx.messages
-                        metadata = ctx.metadata
-                    span.set_attributes(self._run_span_end_attributes(ctx, message_history, metadata))
-                    if result is not None:
-                        # One O(history) pass per run: turn any silent staleness the per-request
-                        # fragment cache may have recorded into a loud signal. Skipped when the run
-                        # errored: with warnings configured as errors, warning here in the `finally`
-                        # would displace the propagating run exception.
-                        if self._message_json_cache and has_stale_message_json(
-                            settings, message_history, self._message_json_cache
-                        ):
-                            warnings.warn(
-                                'In-place mutation of messages already in the history was detected during this run: '
-                                "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
-                                'not match the messages actually sent to the model. Mutating history messages in '
-                                'place is not supported; build new message or part objects instead, e.g. via a '
-                                'history processor.',
-                                MessageHistoryMutatedWarning,
-                            )
+                if self._finish_run_span(span, ctx, result):
+                    warnings.warn(
+                        'In-place mutation of messages already in the history was detected during this run: '
+                        "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
+                        'not match the messages actually sent to the model. Mutating history messages in '
+                        'place is not supported; build new message or part objects instead, e.g. via a '
+                        'history processor.',
+                        MessageHistoryMutatedWarning,
+                    )
+
+    def _finish_run_span(self, span: Span, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> bool:
+        """Record the end of the run on its span, from `wrap_run`'s `finally`; `result` is `None` when the run errored.
+
+        Returns whether `wrap_run` should warn that the run mutated messages already in its history in place.
+        """
+        if not span.is_recording():
+            return False
+        # A lazy sandbox may acquire its ref only after the span starts.
+        if (workspace_ref := ctx.workspace.ref) is not None:
+            span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
+            span.set_attribute('pydantic_ai.workspace.id', workspace_ref.id)
+        # Get current messages and metadata from the result (which holds the up-to-date state).
+        # ctx.messages/ctx.metadata may be stale because the run state is mutated during execution.
+        if result is not None:
+            message_history = result.all_messages()
+            new_messages = result.new_messages()
+            metadata = result.metadata
+        else:
+            # On error, use the last messages seen during model requests.
+            message_history = self._last_messages or ctx.messages
+            new_messages = None
+            metadata = ctx.metadata
+        span.set_attributes(self._run_span_end_attributes(ctx, message_history, new_messages, metadata))
+        # One O(history) pass per run: turn any silent staleness the per-request
+        # fragment cache may have recorded into a loud signal. Skipped when the run
+        # errored: with warnings configured as errors, warning in the `finally`
+        # would displace the propagating run exception.
+        return (
+            result is not None
+            and bool(self._message_json_cache)
+            and has_stale_message_json(self.settings, message_history, self._message_json_cache)
+        )
 
     def _run_span_end_attributes(
         self,
         ctx: RunContext[Any],
         message_history: list[ModelMessage],
+        new_messages: list[ModelMessage] | None,
         metadata: dict[str, Any] | None,
     ) -> dict[str, str | int | float | bool]:
-        """Compute the end-of-run span attributes."""
+        """Compute the end-of-run span attributes.
+
+        `new_messages` is the messages a successful run added, which end `message_history`, or `None`
+        when the run failed.
+        """
         settings = self.settings
-        new_message_index = self._new_message_index
 
         last_instructions = get_instructions(message_history, self._last_model_request_parameters)
+        mcp_url_ids = (
+            frozenset(model_request_telemetry_url_ids(self._last_model_request_parameters))
+            if self._last_model_request_parameters is not None
+            else frozenset(
+                mcp_telemetry_url_ids(
+                    ctx.capabilities.values(), ctx.tool_manager.toolset if ctx.tool_manager is not None else None
+                )
+            )
+        )
+        history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
+        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
         attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(
-                settings.messages_to_otel_messages(list(message_history))
-            ).decode(),
+            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
             **settings.system_instructions_attributes(last_instructions),
         }
 
+        if new_messages is None:
+            # A failed run records the last request it sent, which ends with the run's own messages. They start at the
+            # first message carrying this run's `run_id` or a part the run added, like a request that merged the run's
+            # first request into an earlier one, or at the length of the history the run started with if that comes
+            # first, as when a history processor rebuilt the run's first message without either. There are never more
+            # of them than the run added, and that wins: a processor can put messages ahead of the history, and a
+            # request the run resumed without a prompt carries its `run_id` too.
+            added = self._last_added_messages
+            added_parts = {id(part) for message in added for part in message.parts}
+            first = next(
+                (
+                    index
+                    for index, message in enumerate(message_history)
+                    if message.run_id == ctx.run_id or any(id(part) in added_parts for part in message.parts)
+                ),
+                len(message_history),
+            )
+            new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
+        # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
+        # per role, so a system prompt and a user prompt make two.
+        new_message_index = len(otel_messages) - len(
+            settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+        )
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -399,6 +494,8 @@ class Instrumentation(AbstractCapability[Any]):
     ) -> ModelResponse:
         def track_request(context: ModelRequestContext) -> None:
             self._last_messages = context.messages
+            added = ctx._appended_messages  # pyright: ignore[reportPrivateUsage]
+            self._last_added_messages = (added.messages or [])[added.new_message_index :]
             self._last_model_request_parameters = context.model_request_parameters
             current_instructions = get_instructions(context.messages, context.model_request_parameters)
             if not isinstance(self._last_formatted_instructions, Unset):
@@ -417,7 +514,7 @@ class Instrumentation(AbstractCapability[Any]):
 
             segments: list[ModelResponse] = []
 
-            def capture_response(response: ModelResponse, time_to_first_chunk: float | None) -> None:
+            def capture_response(response: ModelResponse | None, time_to_first_chunk: float | None) -> None:
                 nonlocal captured_response, captured_time_to_first_chunk
                 captured_response = response
                 captured_time_to_first_chunk = time_to_first_chunk
@@ -530,11 +627,15 @@ class Instrumentation(AbstractCapability[Any]):
         `pydantic_ai.tool.failure_stage: 'validation'` to distinguish it from execution
         failures.
 
-        With content capture enabled, the span records the retry prompt built from the
-        error as the tool result. That is the exact message the model receives when the
-        agent loop handles the failure; raw-mode callers (e.g. sandboxed dispatch via
+        The span also carries the retry the failure becomes, as the `pydantic_ai.tool.retry.*`
+        attributes: its cause, and its attempt against the tool's budget unless that budget is
+        exhausted, in which case the run ends instead and only the cause is recorded.
+
+        With content capture enabled, the span records the retried tool result built from
+        the error. That is the exact result the model receives when the agent loop handles
+        the failure; raw-mode callers (e.g. sandboxed dispatch via
         `handle_call(wrap_validation_errors=False)`) surface the raw exception to the
-        calling code instead, and the recorded prompt is just the rendered description
+        calling code instead, and the recorded result is just the rendered description
         of the failure.
         """
         names = self._instrumentation_names
@@ -543,15 +644,20 @@ class Instrumentation(AbstractCapability[Any]):
         # span, but say so in the message and mark the failure stage for querying.
         attributes['logfire.msg'] = f'invalid tool call: {call.tool_name}'
         attributes[names.tool_failure_stage_attr] = 'validation'
-        with self.settings.tracer.start_as_current_span(
+        with start_as_current_span(
+            self.settings.tracer,
             names.get_tool_span_name(call.tool_name),
             attributes=attributes,
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
+            # Like any retry, recorded whether or not content is captured: why and which attempt, never what.
+            _record_retry(span, names, error, ctx)
             if self.settings.include_content and span.is_recording():
-                retry = RetryPromptPart.from_error(error, tool_name=call.tool_name, tool_call_id=call.tool_call_id)
-                span.set_attribute(names.tool_result_attr, retry.model_response())
+                retry = build_retried_tool_return(
+                    error, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
+                )
+                span.set_attribute(names.tool_result_attr, retry.model_response_str(wrap_if_error=False))
             _record_exception(span, error, include_content=self.settings.include_content)
             span.set_status(StatusCode.ERROR)
         raise error
@@ -598,6 +704,7 @@ class Instrumentation(AbstractCapability[Any]):
         attributes: dict[str, Any],
         action: Callable[[], Awaitable[Any]],
         serialize_result: Callable[[Any], str],
+        run_context: RunContext[Any],
         handle_tool_control_flow: bool = False,
     ) -> Any:
         """Open a `gen_ai`-flavoured tool/output span around `action`.
@@ -609,6 +716,8 @@ class Instrumentation(AbstractCapability[Any]):
         error. When `handle_tool_control_flow` is True, the helper additionally special-cases
         `CallDeferred`/`ApprovalRequired` (deferrals are control flow, not errors) and records
         `ToolRetryError`'s retry prompt as the tool result before re-raising.
+        Either way, a failure that makes the call or output be retried sets the retry attributes
+        (see `_set_retry_attributes`).
         Output-function spans leave that flag off — `ToolRetryError` is treated as a
         plain error there because the retry prompt is recorded on the surrounding
         request/agent spans, and `CallDeferred`/`ApprovalRequired` never reach output
@@ -618,7 +727,8 @@ class Instrumentation(AbstractCapability[Any]):
         names = self._instrumentation_names
         include_content = settings.include_content
 
-        with settings.tracer.start_as_current_span(
+        with start_as_current_span(
+            settings.tracer,
             span_name,
             attributes=attributes,
             record_exception=False,
@@ -627,37 +737,23 @@ class Instrumentation(AbstractCapability[Any]):
             try:
                 result = await action()
             except (CallDeferred, ApprovalRequired) as exc:
-                if not handle_tool_control_flow:
-                    _record_exception(span, exc, include_content=include_content)
-                    span.set_status(StatusCode.ERROR)
-                    raise
-                # Deferrals are control flow, not errors: capture the deferral name (and
-                # metadata when available) as span attributes, and only mark the span
-                # ERROR for older instrumentation versions that expected that shape.
-                span.set_attribute(names.tool_deferral_name_attr, type(exc).__name__)
-                if include_content and span.is_recording() and exc.metadata is not None:
-                    redacted_metadata = redact_binary_content(exc.metadata, settings)
-                    try:
-                        metadata_str = to_json(redacted_metadata).decode()
-                    except (TypeError, ValueError):
-                        metadata_str = repr(redacted_metadata)
-                    span.set_attribute(names.tool_deferral_metadata_attr, metadata_str)
-                if settings.version < 5:
-                    _record_exception(span, exc, include_content=include_content)
-                    span.set_status(StatusCode.ERROR)
+                self._record_deferral(span, exc, handle_tool_control_flow=handle_tool_control_flow)
                 raise
             except SkipToolExecution as e:
-                if include_content and span.is_recording():
-                    span.set_attribute(
-                        names.tool_result_attr,
-                        e.result if isinstance(e.result, str) else serialize_result(e.result),
-                    )
+                self._record_tool_result(span, e.result, serialize_result)
                 raise
             except ToolRetryError as e:
+                _record_retry(span, names, e, run_context)
                 if handle_tool_control_flow and include_content and span.is_recording():
-                    # Tool retries are surfaced as model-visible errors; record the prompt
+                    # Tool retries are surfaced as model-visible errors; record the feedback
                     # the model will see as the tool result before re-raising.
-                    span.set_attribute(names.tool_result_attr, e.tool_retry.model_response())
+                    retry_part = e.tool_retry
+                    span.set_attribute(
+                        names.tool_result_attr,
+                        retry_part.model_response_str(wrap_if_error=False)
+                        if isinstance(retry_part, ToolReturnPart)
+                        else retry_part.model_response(),
+                    )
                 _record_exception(span, e, include_content=include_content)
                 span.set_status(StatusCode.ERROR)
                 raise
@@ -668,17 +764,48 @@ class Instrumentation(AbstractCapability[Any]):
                 span.set_status(StatusCode.ERROR)
                 raise
             except BaseException as e:
+                _record_retry(span, names, e, run_context)
                 _record_exception(span, e, include_content=include_content)
                 span.set_status(StatusCode.ERROR)
                 raise
 
-            if include_content and span.is_recording():
-                span.set_attribute(
-                    names.tool_result_attr,
-                    result if isinstance(result, str) else serialize_result(result),
-                )
+            self._record_tool_result(span, result, serialize_result)
 
         return result
+
+    def _record_deferral(
+        self, span: Span, exc: CallDeferred | ApprovalRequired, *, handle_tool_control_flow: bool
+    ) -> None:
+        """Record a deferral that `_run_tool_span` re-raises: as an error unless `handle_tool_control_flow` is True."""
+        settings = self.settings
+        names = self._instrumentation_names
+        include_content = settings.include_content
+        if not handle_tool_control_flow:
+            _record_exception(span, exc, include_content=include_content)
+            span.set_status(StatusCode.ERROR)
+            return
+        # Deferrals are control flow, not errors: capture the deferral name (and
+        # metadata when available) as span attributes, and only mark the span
+        # ERROR for older instrumentation versions that expected that shape.
+        span.set_attribute(names.tool_deferral_name_attr, type(exc).__name__)
+        if include_content and span.is_recording() and exc.metadata is not None:
+            redacted_metadata = redact_binary_content(exc.metadata, settings)
+            try:
+                metadata_str = to_json(redacted_metadata).decode()
+            except (TypeError, ValueError):
+                metadata_str = repr(redacted_metadata)
+            span.set_attribute(names.tool_deferral_metadata_attr, metadata_str)
+        if settings.version < 5:
+            _record_exception(span, exc, include_content=include_content)
+            span.set_status(StatusCode.ERROR)
+
+    def _record_tool_result(self, span: Span, result: Any, serialize_result: Callable[[Any], str]) -> None:
+        """Record a tool or output function's result, or a `SkipToolExecution` replacement, on its span."""
+        if self.settings.include_content and span.is_recording():
+            span.set_attribute(
+                self._instrumentation_names.tool_result_attr,
+                result if isinstance(result, str) else serialize_result(result),
+            )
 
     async def wrap_tool_execute(
         self,
@@ -700,8 +827,9 @@ class Instrumentation(AbstractCapability[Any]):
             attributes=attributes,
             action=lambda: handler(args),
             serialize_result=lambda value: tool_return_ta.dump_json(
-                redact_binary_content(value, self.settings)
+                tool_result_otel_value(value, self.settings)
             ).decode(),
+            run_context=ctx,
             handle_tool_control_flow=True,
         )
 
@@ -770,6 +898,60 @@ class Instrumentation(AbstractCapability[Any]):
             attributes=attributes,
             action=lambda: handler(output),
             serialize_result=lambda value: safe_to_json(
-                serialize_any(redact_binary_content(value, self.settings))
+                serialize_any(tool_result_otel_value(value, self.settings))
             ).decode(),
+            run_context=ctx,
         )
+
+
+def _record_retry(span: Span, names: InstrumentationNames, error: BaseException, run_context: RunContext[Any]) -> None:
+    """Set the retry attributes when `error` makes the call or output be retried.
+
+    A `ToolRetryError` carries the retry it becomes. A `ValidationError` or `ModelRetry` raised by a
+    hook or an output function is turned into one outside the span, as is the attempt on any retry
+    the agent loop charges after the span closes, so those come from `run_context`.
+    """
+    answers_call = run_context.tool_name is not None
+    if isinstance(error, ToolRetryError):
+        retry = error.tool_retry.retry
+        if retry is None:  # pragma: no cover - only a legacy part whose cause its content can't tell
+            return
+        answers_call = isinstance(error.tool_retry, ToolReturnPart)
+        if retry.attempt is None:
+            retry = _pending_retry(retry.cause, run_context)
+    elif isinstance(error, ValidationError | ModelRetry):
+        retry = _pending_retry('validation_error' if isinstance(error, ValidationError) else 'model_retry', run_context)
+    else:
+        return
+    _set_retry_attributes(span, names, retry, answers_call=answers_call)
+
+
+def _pending_retry(cause: ToolRetryCause | RetryFeedbackCause, run_context: RunContext[Any]) -> RetryInfo:
+    """The retry a failure in this span becomes once the agent loop charges it, after the span closes.
+
+    `run_context.retry` and `max_retries` are the counter the retry is charged to: the tool's own for a
+    tool or output tool call, the run's output-retry count for any other output. A failure past the
+    budget ends the run instead of retrying, so it records the cause alone.
+    """
+    attempt = run_context.retry + 1
+    if attempt > run_context.max_retries:
+        return RetryInfo(cause=cause)
+    return RetryInfo(cause=cause, attempt=attempt, max_retries=run_context.max_retries)
+
+
+def _set_retry_attributes(span: Span, names: InstrumentationNames, retry: RetryInfo, *, answers_call: bool) -> None:
+    """Record why a tool call or output has to be made again, and which attempt that is.
+
+    A retry that answers a tool call, including an output tool's, takes the `pydantic_ai.tool.retry.*`
+    attributes, and one for output that answers no call takes `pydantic_ai.output.retry.*`.
+    """
+    cause_attr, attempt_attr, max_attr = (
+        (names.tool_retry_cause_attr, names.tool_retry_attempt_attr, names.tool_retry_max_retries_attr)
+        if answers_call
+        else (names.output_retry_cause_attr, names.output_retry_attempt_attr, names.output_retry_max_retries_attr)
+    )
+    span.set_attribute(cause_attr, retry.cause)
+    if retry.attempt is not None:
+        span.set_attribute(attempt_attr, retry.attempt)
+    if retry.max_retries is not None:
+        span.set_attribute(max_attr, retry.max_retries)

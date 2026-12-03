@@ -5,9 +5,31 @@ It works in the run's workspace, on this machine or in a sandbox. It is a regula
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+> [!WARNING]
+> **`LocalWorkspace(root)` does not confine `Coder`'s shell.** With `capabilities=[LocalWorkspace(root), Coder()]`, only `Coder`'s file tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass `unrestricted_filesystem=True`). The `shell` tool is not confined to `root`: commands run unrestricted on your machine as you and can reach paths outside it. When you need confinement, use a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) to require approval or rules for `shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file tools scoped to `root`.
+
+```mermaid
+flowchart LR
+    accTitle: Coder: a coding agent assembled from harness capabilities
+    accDescr: The model calls the Coder capability and gets results. Coder bundles FileSystem with read_file, write_file, edit_file, list_files and grep, Shell with shell, SubAgents with delegate_task, and RepoContext with AGENTS.md and CLAUDE.md. Coder works in the workspace, which is LocalWorkspace('.') or a cloud sandbox.
+    model(["model"])
+    subgraph coder["Coder()"]
+        direction LR
+        fs["FileSystem<br/>read_file, write_file,<br/>edit_file, list_files, grep"]:::capability
+        shell["Shell<br/>shell"]:::capability
+        sub["SubAgents<br/>delegate_task"]:::capability
+        repo["RepoContext<br/>AGENTS.md,<br/>CLAUDE.md"]:::capability
+    end
+    workspace["workspace<br/>LocalWorkspace('.')<br/>or a cloud sandbox"]:::external
+    model <--> coder
+    coder --> workspace
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+```
+
 ## Usage
 
-Install the Coder extra to include ripgrep (`rg`), which backs the `list_files` and `grep` tools:
+Install the Coder extra. It includes `json-repair`, which `RepairToolArguments` needs, ripgrep (`rg`), which backs the `list_files` and `grep` tools, and Pillow, which downscales large images `read_file` returns. Without the extra, importing `Coder` raises an `ImportError` naming it, and without Pillow, constructing `Coder` does, unless you pass `max_image_side=None`:
 
 uv:
 
@@ -22,9 +44,6 @@ pip install "pydantic-ai-harness[coder]"
 ```
 
 The extra installs `ripgrep==14.1.0` except on Android, where `rg` must be supplied separately on `PATH`.
-In a workspace without `rg`, such as a sandbox image that lacks it, `list_files` and `grep` use a single POSIX git/grep/find command instead.
-
-For remote workspaces, use file tools (`grep`, `find_files`, `read_file`) instead of sending whole files through shell `cat`. Install `rg` and `git` in the sandbox image for fast search (the Coder extra installs `rg` on the agent host, not in a remote image). For large or generated trees, run `rg -n 'pattern' path` or `rg --files` through Shell and cap its output. Without `rg`, command-capable POSIX workspaces use one in-sandbox git/grep/find command for `grep`, `list_files`, and `search_files` (after an initial `rg` probe). Backends that are filesystem-only use bounded file walks. The POSIX fallback honors nested `.gitignore` in repositories and search-root `.ignore` with git available; nested `.ignore` rules are not applied by the POSIX fallback, and rg-specific regex features require `rg`. Without git, the POSIX fallback cannot apply ignore files. Searches report output and result caps rather than presenting partial results as complete.
 Add a provider extra such as `[coder,anthropic]` when needed.
 `Coder` works in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/). Here that is the current directory on your machine:
 
@@ -43,7 +62,7 @@ result = agent.run_sync('Find out why tests/test_parser.py fails and fix the bug
 print(result.output)
 ```
 
-File paths resolve from the workspace's working directory, and commands start there. To work in an isolated cloud machine instead, swap `LocalWorkspace` for a sandbox capability (Modal, E2B, or Sprites); the rest of the code stays the same. Commands run without an allowlist, and the file tools' path limits don't apply to them.
+File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, or boxd); the rest of the code stays the same.
 
 With [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/), for example:
 
@@ -56,11 +75,19 @@ agent = Agent('anthropic:claude-opus-5-5', capabilities=[ModalSandbox(), Coder()
 With `LocalWorkspace`, [`agent.to_cli_sync()`](https://pydantic.dev/docs/ai/cli/) and [`agent.to_web()`](https://pydantic.dev/docs/ai/web/) work in the same directory. With a sandbox, the CLI keeps one sandbox for the session, but `to_web()` starts a new one for each message because the web protocol does not carry the workspace ref, so use `LocalWorkspace` when files must persist between web messages.
 
 The exported `pydantic_ai_harness.coder:coder_agent` is the same agent, model-less and named `coder`, working in the directory that is current when it is imported.
-Use it with the Pydantic AI CLI:
+[Pax](https://pydantic.dev/docs/ai/pax/) runs this agent in your terminal, with `--agent` taking the import path. It loads no plugins, and needs a model because the export carries none:
 
 ```bash
-uvx --with "pydantic-ai-harness[coder]" clai -a pydantic_ai_harness.coder:coder_agent -m anthropic:claude-opus-5-5
+uvx pydantic-ai-pax --agent pydantic_ai_harness.coder:coder_agent -m anthropic:claude-opus-5-5
 ```
+
+For a coding agent rather than this export, plain `uvx pydantic-ai-pax` builds its own `Coder` with Pax's plugins.
+
+### Search in a sandbox
+
+The Coder extra installs `rg` on the agent host, not in a sandbox image, so install `rg` and `git` in the image for fast search. Prefer the file tools (`grep`, `list_files`, `read_file`) to sending whole files through shell `cat`.
+
+In a workspace without `rg`, `grep` and `list_files` fall back to `git`, `grep`, and `find` where the workspace can run commands, and to a bounded file walk on filesystem-only workspaces. The fallback applies `.gitignore` only when `git` is available, and doesn't support rg-specific regex features. Searches report when output was capped rather than presenting partial results as complete.
 
 ### The command environment
 
@@ -97,6 +124,8 @@ result = agent.run_sync('Document the new flag in the README.', message_history=
 
 Message history can't move a `LocalWorkspace` to another directory.
 
+When you keep `result.workspace` after a run on a sandbox backend that has `aclose()`, call `await result.workspace.backend.aclose()` when you're done with it to release its client session. This closes the client, not necessarily the sandbox; use the provider's deletion API for sandboxes you own.
+
 To hand the work to another agent, or start a fresh conversation in the same files, pass the workspace itself:
 
 ```python {names="defined"}
@@ -112,34 +141,56 @@ result = coder.run_sync('Add a --verbose flag to the CLI.')
 review = reviewer.run_sync('Review the new --verbose flag.', workspace=ReadOnlyWorkspace(result.workspace))
 ```
 
-The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/#hand-the-workspace-to-another-agent) refuses commands and file changes, so the reviewer gets `read_file`, `list_files`, and `grep` but no shell or editing tools; pass `result.workspace` itself to let it run commands and edit files. With a sandbox, this is how several agents share one isolated machine. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) needs nothing extra: each delegate runs in the parent's workspace.
+The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/#hand-the-workspace-to-another-agent) refuses commands and file changes, so the reviewer gets `read_file`, `list_files`, `grep`, and `delegate_task` but no shell or editing tools; pass `result.workspace` itself to let it run commands and edit files. With a sandbox, this is how several agents share one isolated machine. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) needs nothing extra: each delegate runs in the parent's workspace.
 
 ## Composition
 
 `Coder()` is these capabilities, in this order:
 
 1. A `Capability` carrying the default instructions, plus any `instructions=` you pass.
-2. [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/)`(content_hashes=False, max_read_chars=50000, tools=FILE_TOOL_NAMES, max_retries=5)`, where
+2. [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/)`(content_hashes=False, max_read_chars=50000, tools=FILE_TOOL_NAMES, max_retries=5, max_image_side=1024)`, where
    `FILE_TOOL_NAMES` is `read_file`, `write_file`, `edit_file`, `list_files`, and `grep`. Its `root_dir` is the workspace's working directory.
    Each file tool allows five consecutive retries (for a denied path or a stale edit) rather than the agent's default one,
-   so a repeated correctable mistake does not end a long run.
+   so a repeated correctable mistake does not end a long run. Images over 1024 pixels on the longest side are downscaled;
+   `Coder(max_image_side=None)` sends them at full size and drops the Pillow requirement.
 3. [`Shell`](https://pydantic.dev/docs/ai/harness/shell/)`(denied_commands=[], allow_interactive=True, default_timeout=270, tools=['shell'])`.
-4. [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/)`(expose_inventory_tool=False)` for repository instructions and structure.
-   Pass `repo_context=False` to leave it out when the agent already binds its own `RepoContext`, so the
+4. [`RepoContext`](https://pydantic.dev/docs/ai/harness/repo-context/)`(walk_up='repo_root')`
+   for repository instructions: the instruction file of each directory (`AGENTS.md`, else `CLAUDE.md`) from the repository root down to the working directory
+   at run start, and those in subdirectories when the agent first reads, lists, writes or edits something under them. A
+   subdirectory file that would take the conversation past `RepoContext`'s default budget of 32,000 characters of inlined
+   instructions is replaced by a pointer to the file.
+   Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
+   it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
 5. [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
-   sub-task to a fresh run of itself (see below). Pass `sub_agents=False` to leave it out.
+   sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
+   one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
 
-Then the plumbing, which the agent never calls directly:
+Then capabilities that shape the run without adding tools:
 
 6. [`ClearToolResults`](https://pydantic.dev/docs/ai/harness/compaction/)`(max_fraction=0.7)`.
 7. A private [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) specialization that truncates any tool result over 64,000 characters
    without adding a spill-retrieval tool. Its stable ID, `coder_tool_output_limits`, lets durability
    capabilities bind its inherited operations without colliding with a separately configured `ToolOutputLimits`.
-8. [`RepairToolArguments`](../repair_tool_arguments/) repairs malformed JSON tool arguments before normal validation (see below).
-9. Prompt caching, the same as [`Caching()`](https://pydantic.dev/docs/ai/capabilities/caching/) unless the model, the agent, or a capability listed before
+8. [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) repairs malformed JSON tool arguments before normal validation (see below).
+9. Once a tool's retries run out while it executes, its last error goes back to the model as a failed tool result
+   with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
+   included, so consecutive delegate failures do not abort the parent. Running out on argument validation
+   (see item 8) still ends the run, and usage limits still bound a model that never changes course.
+10. [`DetectLoops`](https://pydantic.dev/docs/ai/harness/detect-loops/)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
+   repeats the same calls with unchanged results or repeats text without progress (see
+   [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in `Coder().capabilities`.
+   Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
+11. [`WrapUpAtLimits`](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/)`()`, which makes the last request a usage limit allows give a final answer
+   instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
+   `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
+   the parent to raise. Pass `wrap_up_at_limits=False` to leave it out (including when you bind a capability that
+   spends from the run's usage before a request, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it),
+   or your own `WrapUpAtLimits` to use it in its place.
+12. Prompt caching, the same as [`Caching()`](https://pydantic.dev/docs/ai/capabilities/caching/) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
+13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
 
 Every tool comes from `FileSystem`, `Shell`, or `SubAgents`; those pages document each one in full. Build the same
 agent from the pieces to change any setting, for example to keep content hashes, add `list_directory`,
@@ -149,7 +200,7 @@ or allowlist commands.
 
 | Tool | Behavior |
 | --- | --- |
-| `read_file(path, offset=0, limit=None)` | Zero-based line offset, one-based displayed line numbers, 2,000 lines unless `limit` says otherwise, and at most 50,000 characters of complete lines; the continuation hint names the exact next offset, and a line too long for the window is named and skippable. No hash header. |
+| `read_file(path, offset=1, limit=None)` | 1-indexed line offset, matching the displayed line numbers, 2,000 lines unless `limit` says otherwise, and at most 50,000 characters of complete lines; the continuation hint names the exact next offset, and a line too long for the window is named and skippable. No hash header. |
 | `write_file(path, content)` | Create a file in an existing directory, or replace one. No `expected_hash`. |
 | `edit_file(path, old_text, new_text)` or `edit_file(path, replacements=[...])` | Exact replacements, each matching once; a batch is checked in memory and written only if every replacement matches. |
 | `list_files(path='.', glob=None)` | `rg --files`, sorted by path, respecting ignore files and skipping hidden files. |
@@ -168,15 +219,30 @@ these rules. Coder does not include planning or the `run_command` family.
 With `sub_agents=True` (the default), `Coder` adds [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/)`(include_self=True, agent_folders=None)`,
 which gives the agent `delegate_task` and one delegate, `self`: a fresh run of the same agent `Coder` is bound
 to. The delegate starts without this conversation, so the agent passes it everything it needs, and it has
-everything the agent has -- the same model, workspace, instructions, and capabilities, including an approval
+everything the agent has: the same model, workspace, instructions, and capabilities, including an approval
 gate, guardrail, or audit hook bound next to `Coder`, so those see the commands a delegate runs too. A
 delegate can delegate in turn, up to three levels counting the top-level run (`SubAgents.max_depth`).
 
+On OpenAI's GPT models, `Coder`'s instructions tell the agent not to spawn sub-agents with `delegate_task`
+unless the user or `AGENTS.md` asks, the rule Codex gives its models for `spawn_agent`. Without it, GPT models delegate
+work nobody asked for, and Claude, measured the same way, doesn't. The rule goes to models whose profile sets
+`delegates_unprompted`, and follows the model handling each request: after a fallback with the
+[`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) capability, or a later run on another
+model, the new model is sent the instructions it would have had from the start, with or without the rule. A `FallbackModel` gets no model-specific instructions, and `Coder` warns once
+when it runs on one. See
+[Instructions for specific models](https://pydantic.dev/docs/ai/core-concepts/agent/#model-specific-instructions).
+A delegate explores the project again from a fresh context, so delegation the user did not ask for multiplies tool
+calls and cost. To have the agent delegate, ask for it in the prompt, in `AGENTS.md`, or in `instructions=`.
+
 Only what is bound to the `Agent` carries over to a delegate; capabilities, toolsets, instructions, and model
 settings passed to `run()` do not. So bind `Coder` with `Agent(capabilities=[...])`: passing it to `run()`
-raises a `UserError` unless you also pass `sub_agents=False`. Disk agent definitions are not loaded. Pass
-`sub_agents=False` to drop `delegate_task`, or compose [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) yourself for a different roster,
-per-delegate budgets, or a model menu.
+raises a `UserError` unless you also pass `sub_agents=False`. Disk agent definitions load only with `agent_folders=`. Pass
+`sub_agents=False` to drop `delegate_task`, or pass your own [`SubAgents`](https://pydantic.dev/docs/ai/harness/subagents/) as `sub_agents=` for a different roster,
+per-delegate budgets, or a model menu while keeping `Coder`'s delegation guidance.
+
+Pass `task_control=TaskControl()` to let the agent run delegations as tasks it manages: in the background, steered with
+`message_task`, answered when they ask with `ask_parent`, cancelled, and resumed. See
+[task control](https://pydantic.dev/docs/ai/harness/subagents/#task-control). It requires `sub_agents=True`.
 
 ## Filesystem scope
 
@@ -197,27 +263,61 @@ is no completion notification or automatic wake-up after a final response. The S
 supervisor, cleanup, and the `CommandStartedEvent`, `CommandOutputEvent`, and `CommandFinishedEvent` progress
 events a UI can subscribe to.
 
-The default instructions tell the agent to finish required work before giving a final response: do other
-useful work, then poll status and output until completion or a genuine blocker.
-Servers may remain running after startup and readiness are verified. Commands get only the environment
+The default instructions tell the agent to finish long-running work before replying, polling until it is done or
+blocked. Servers the task needs may keep running; it stops the rest. Commands get only the environment
 the workspace passes (see [The command environment](#the-command-environment)); host files remain
 accessible to commands in a local workspace.
 
 ## Instructions
 
-The default instructions keep engineering guidance brief: autonomous investigation and completion,
-focused changes and verification, and pragmatic DRY, YAGNI, SOLID, and the Zen of Python.
-They also ask the agent to leave only the requested change in the project: check behavior with inline
-shell scripts rather than new files, add tests only where the project already has them, and delete
-scratch files before finishing.
+The default instructions are short: match the surrounding code's style, structure, and imports; read
+files with `read_file`; confirm each stated requirement and edge case explicitly; check behavior with
+heredocs rather than new files; and finish long-running work before replying. Guidance that only helps
+on benchmarks is opt-in; see [Benchmarking](#benchmarking).
+
+`autonomy` sets how far the agent works on its own:
+
+| `autonomy` | The agent |
+|---|---|
+| `'low'` | Proposes a plan and waits for approval before editing. |
+| `'medium'` | Works until done, asking when a choice really matters. |
+| `'high'` (default) | Works until done, asking only for credentials, approvals, or real ambiguity, and measures results against any numeric target the task states. |
+| `'max'` | Never asks: chooses sensible defaults, measures against numeric targets, deletes its scratch files, and treats a stated criterion it cannot meet as a sign it misread the task rather than settling for a partial answer. Use it for runs nobody can answer, such as CI jobs. |
+
+At `'max'`, OpenAI's GPT models (not gpt-oss or the o-series) get three sentences of their own, each sent to models
+whose profile sets a flag for the behavior it corrects:
+
+- `reinterprets_malformed_inputs`: refines the misread check. First look for a rule in the task that classifies
+  inconsistent inputs, for example as malformed or rejected, and apply it before assuming a misreading.
+- `omits_handoff_evidence`: notes and handoffs use headed sections with each decision, the verification commands and
+  their results, the remaining risk, and what was left out.
+- `ignores_stated_runtime_constraints`: when a task constrains where or how its code will run, such as a restricted
+  interpreter or a specific Python version, the agent finds out what's allowed before writing code.
+
+Like the rule against
+unrequested delegation (see [Sub-agents](#sub-agents)), each is its own instruction block that follows the model
+handling each request: after a fallback with the
+[`ModelFallback`](https://pydantic.dev/docs/ai/capabilities/model-fallback/) capability, or a later run on another
+model, the new model is sent the instructions it would have had from the start, with or without the sentences. Models
+without the flags get only the shared `'max'` guidance. See
+[Instructions for specific models](https://pydantic.dev/docs/ai/core-concepts/agent/#model-specific-instructions).
+
+`autonomy` is guidance to the model, not a limit on its tools. Nothing stops the agent from editing
+or running commands if it ignores the sentence. To require approval before writes or commands, add
+[`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/).
+
+A delegate, whether started by `delegate_task` or used as another agent's sub-agent, was handed its task by its parent,
+so, whatever the level, it is told to choose sensible defaults and finish, and to measure results against any numeric
+target the task states.
+
 Tool descriptions supply tool usage; `RepoContext` supplies repository instructions and structure.
-The instructions also name the workspace's working directory as the project, where shell commands start and the file tools work.
+The instructions also name the workspace's working directory, through [`AnnounceWorkingDirectory`](../announce_working_directory/).
 `Coder(instructions='...')` appends project-specific guidance rather than replacing defaults.
 Use it for additional policy, such as file-size limits or a preferred verification workflow.
 
 ## Tool argument repair
 
-`Coder` composes [`RepairToolArguments`](../repair_tool_arguments/), which uses `json-repair` for malformed JSON before Pydantic AI validates the tool schema.
+`Coder` composes [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/), which uses `json-repair` for malformed JSON before Pydantic AI validates the tool schema.
 Valid JSON and already-parsed arguments pass through unchanged. Missing fields and invalid types still
 follow normal validation and retry behavior. Repair applies to tools added alongside Coder too.
 If the repair parser raises a value or recursion error, original arguments go through normal validation.
@@ -227,6 +327,20 @@ intent. It does not supply a schema to the repair library or bypass exact edit m
 Each attempt emits a `repair_tool_arguments` span through `ctx.tracer`, without arguments or file
 contents. Other Coder operations rely on core tool spans and on the events its `FileSystem` and `Shell`
 capabilities emit.
+
+## Strict tool schemas
+
+`Coder` turns off [strict mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode) for its own tools by setting their `strict` to `False`.
+Left unset, OpenAI constrains tool-call arguments to the schema whenever it is strict-compatible, and
+Gemini 2.5 and newer uses its `VALIDATED` function-calling mode. `Coder` relies on [tool argument
+repair](#tool-argument-repair) and validation retries instead, so a malformed or invalid argument is repaired
+or corrected from the error message. Anthropic and Bedrock leave strict mode off unless a tool asks
+for it, so nothing changes there.
+
+`Coder(strict=True)` forces strict mode on its tools, and `Coder(strict=None)` leaves the choice to the
+provider. Tools bound next to `Coder`, and tools that set `strict` themselves, keep their own value.
+Gemini's mode is request-wide: while a `Coder` tool has `strict=False`, the whole request stays on
+`AUTO`, including tools bound next to `Coder`.
 
 ## Prompt caching
 
@@ -254,38 +368,93 @@ agent = Agent(
 Provider-specific cache settings, such as `anthropic_cache`, take precedence over `cache` as usual.
 `Coder(caching=False)` leaves the default out.
 
+## Loops and usage limits
+
+`Coder` bundles two capabilities that keep a long autonomous run from failing badly. Neither makes a model call,
+and neither adds anything to a request or changes what the prompt cache sees until it acts, so a run that doesn't
+trigger them sends the same requests it would send without them.
+
+- [`DetectLoops`](https://pydantic.dev/docs/ai/harness/detect-loops/) notices when the agent repeats the same tool calls without changing results or
+  repeats text without making progress, and adds a reminder to the conversation asking the model to change its
+  approach. `Coder` sets `repeated_call_threshold=None` so edit-then-rerun test cycles don't false-positive while
+  `repeated_result` still catches stalled calls. A false positive costs one reminder, not the run.
+- [`WrapUpAtLimits`](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/) makes the run's last request a final answer when a `UsageLimits` limit,
+  or the run's `timeout=`, is about to stop the run. That request keeps the tool definitions but lets the model
+  call none of them, and asks it to answer with what it has and say what is left unfinished. Without it, the run
+  raises `UsageLimitExceeded` and its work is lost. `wrapped_up_by(result.new_messages())` names the limit that
+  ended a run early. Because `Coder`'s `delegate_task` child shares the parent's usage budget, reaching a limit
+  inside a delegation still raises `UsageLimitExceeded` on the parent once the child spends the last request.
+
+Pass your own instance to configure either, or `False` to leave it out. `WrapUpAtLimits` has a default `id`, so a
+second `WrapUpAtLimits()` listed after `Coder` [combines into one](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/#usage) at the later position
+(keeping the later custom `prompt` and the larger `timeout_margin`; pass `Coder(wrap_up_at_limits=...)` or
+`wrap_up_at_limits=False` to turn off timeout wrap-up with `timeout_margin=None`). When you bind a capability after
+`Coder` that spends from the run's usage before a request (such as `SummarizingCompaction`), list `WrapUpAtLimits()`
+after it (with `wrap_up_at_limits=False` or combined) so it decides after that request is counted:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness import DetectLoops, WrapUpAtLimits
+from pydantic_ai_harness.coder import Coder
+from pydantic_ai_harness.compaction import SummarizingCompaction
+
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    capabilities=[
+        LocalWorkspace('.'),
+        Coder(detect_loops=DetectLoops(action='error'), wrap_up_at_limits=False),
+        SummarizingCompaction(max_fraction=0.8),
+        WrapUpAtLimits(),
+    ],
+)
+```
+
+[`ReportRemainingBudget`](https://pydantic.dev/docs/ai/harness/report-remaining-budget/) is not bundled: it adds the remaining budget to every
+request, which costs tokens on every step of a run that is nowhere near its limits. Bind it next to `Coder` if
+the model should plan around its budget.
+
 ## Durable execution
 
-`Coder` works under Temporal, DBOS, and Prefect. [Durable execution](https://pydantic.dev/docs/ai/harness/durable-execution/) shows an example for each engine and what works on each.
+`Coder` works under Temporal, DBOS, and Prefect: attach it next to the workspace and the durability capability, as the [workspace guide](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) shows with what works on each engine. On Temporal, `delegate_task` delegates to `self` only; see [delegation on Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#harness-workspace-capabilities).
 
 ## Upgrading
 
-`Coder` now turns on prompt caching; pass `caching=False` or set `cache` yourself to keep the old behavior (see [Prompt caching](#prompt-caching)).
+Recent releases changed these `Coder` defaults and harness-wide conventions. Removed arguments still emit a `HarnessDeprecationWarning` naming the fix, and are ignored. Migration notes for other capabilities are in the release notes.
 
-This release makes the workspace the single place that decides where an agent works. Removed arguments are still accepted, emit a `HarnessDeprecationWarning` naming the fix, and are ignored.
-
-- **Attach a workspace.** `Coder`, `FileSystem`, `Shell`, `RepoContext`, and `Macroscope` fail at run start without one, as do `Skills`, `PydanticAIDocs` (with a local checkout), and `ToolOutputLimits` (when it can spill) unless given their own `workspace=` or store. Add `LocalWorkspace('.')` to the agent's capabilities, as in [Usage](#usage).
-- **Set the directory on the workspace.** `Coder('dir')`, `Shell(cwd=)`, `FileSystem(cwd=)`, `Macroscope(cwd=)`, and `RepoContext(workspace_dir=)` are ignored; use `LocalWorkspace('./dir')`.
-- **Pass the command environment.** Commands used to inherit your whole environment (`Coder` removed LLM API keys from it). Now they get only your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, plus the workspace's `env` and `Shell(env=)`. Pass what they need, such as an SSH agent socket, a `gh` token or proxy settings, with `LocalWorkspace('.', env={...})` (see [The command environment](#the-command-environment)).
-- **`denied_env_patterns` does not filter `LocalWorkspace(env=)`.** It only drops names from `Shell(env=)`, so don't pass all of `os.environ` to the workspace.
-- **`FileSystem(root_dir=)`** defaults to the working directory and resolves relative values from it. It must contain the working directory, symlinks that lead outside it are refused, and `root_dir='/'` turns the checks off.
-- **Harness files moved into the working directory.** Tool-output spills and Shell background-job files are under `.pydantic-ai-harness/` (git-ignored) instead of `$TMPDIR`. Spills in `.pydantic-ai-harness/tool-output/` are never pruned; delete the directory when you no longer need them. `ToolOutputLimits(store=LocalFileStore())` keeps spills in a temp directory on this machine, without a workspace.
-- **Background commands outlive the run.** `start_command` jobs are no longer killed when the run ends, so a later run in the conversation can check them; stop them with `stop_command` or your own cleanup.
-- **Local file and shell tools need a POSIX host.** `LocalWorkspace` does not run on Windows; use a sandbox capability there, or WSL.
-- **Skills** are read from the workspace at run start and loaded as deferred capabilities. [`Skills(workspace=LocalWorkspaceBackend('/app'))`](https://pydantic.dev/docs/ai/harness/skills/) reads them from somewhere else.
-- **[`Researcher`](https://pydantic.dev/docs/ai/harness/researcher/)** spills oversized tool results to the workspace instead of `$TMPDIR`, so it needs one too. A web-only agent can keep the old behaviour with `Researcher(store=LocalFileStore())`.
-- **Sub-agent definitions** are read from the workspace at run start, and `~/.agents/agents/` is no longer read. [`SubAgents(workspace=LocalWorkspaceBackend('/app'))`](https://pydantic.dev/docs/ai/harness/subagents/) reads them from somewhere else.
-- **[Memory's `FileStore`](https://pydantic.dev/docs/ai/harness/memory/)** keeps its files in the workspace, and receipts in `.memory-operations.json` replace its SQLite journal. `FileStore('.', workspace=LocalWorkspaceBackend('/path'))` keeps them on this machine.
-- **Capability Creation** runs only when the workspace is a writable `LocalWorkspace`.
-- **Durable runs in flight.** Adding a workspace changes what a durable run records at its start, so Temporal and DBOS runs started before the change no longer replay. Let them finish or version the deployment first; see [deploying changes](https://pydantic.dev/docs/ai/harness/durable-execution/#engine-notes) and the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
-
-When retaining `result.workspace` after a run with a provider backend that exposes `aclose()`, finish using it and call `await result.workspace.backend.aclose()` to release its client session. This closes the client, not necessarily the sandbox; follow that provider's deletion API for owned sandboxes.
-
-Sandbox refs identify existing environments; provider-specific cleanup should use an ID-only delete API for refs your application owns (where that provider offers one). Do not create or attach a backend merely to delete a sandbox. Directory upload and preview URLs depend on the provider SDK.
-
-With a remote sandbox such as `ModalSandbox(working_dir='/workspace')`, `Coder` loads repo instructions at run start, which creates the sandbox before the model's first tool call. Use `Coder(repo_context=False)` if the sandbox should be created lazily; the instructions then do not name the working directory. A new sandbox creates its `working_dir` for you.
+- **Keyword-only constructors.** Harness capability constructors take only their subject positionally; pass every other argument by keyword. Until 1.0, a call that passes the others positionally still works and emits a `HarnessDeprecationWarning`. A `@dataclass` subclass that adds non-`KW_ONLY` fields places those fields positionally ahead of the parent's keyword-only fields immediately; add `_: KW_ONLY` before subclass fields to keep them keyword-only too.
+- **Extras.** `json-repair` and Pillow moved into the `coder` extra. Without `json-repair`, importing `Coder` raises an `ImportError`; without Pillow, constructing `Coder` raises one. Install `pydantic-ai-harness[coder]`, or pass `Coder(max_image_side=None)` to skip Pillow and keep full-size images.
+- **Workspace.** `Coder` fails at run start without a workspace: add `LocalWorkspace('.')`, or `WindowsWorkspace('.')` on Windows, as in [Usage](#usage). `Coder('dir')` is ignored; use `LocalWorkspace('./dir')`.
+- **Command environment.** Commands get only your `PATH`, `HOME`, `LANG`, `LC_ALL` and `LC_CTYPE`, plus the workspace's `env`. Pass what they need with `LocalWorkspace('.', env={...})` (see [The command environment](#the-command-environment)). `denied_env_patterns` doesn't filter `LocalWorkspace(env=)`, so don't pass all of `os.environ` to the workspace.
+- **Repository instructions.** The bundled `RepoContext` is `RepoContext(walk_up='repo_root')`: it loads instruction files from the repository root down to the working directory, and a subdirectory's file the first time the agent works under it. To get close to the old behavior, pass `Coder(repo_context=RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False))`.
+- **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](../announce_working_directory/), which creates the sandbox before the model's first request.
+- **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
+- **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
+- **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` next to `Coder`, move your instance into `Coder(detect_loops=...)` or pass `detect_loops=False` so both copies don't run and enqueue duplicate reminders. Two `WrapUpAtLimits` on one agent [combine into one](https://pydantic.dev/docs/ai/harness/wrap-up-at-limits/#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `wrap_up_at_limits=False` if you set `timeout_margin=None`, since combining with `Coder`'s default `0.0` keeps timeout wrap-up on.
+- **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).
+- **Durable runs in flight.** The workspace and repository-instruction changes alter what a durable run records at its start, so Temporal and DBOS runs started before the upgrade no longer replay. Bundling `DetectLoops` and `WrapUpAtLimits` also runs their hooks during Temporal, DBOS, and Prefect replay, which can enqueue a nudge or wrap-up prompt that an earlier run never sent. Let in-flight runs finish or version the deployment first; see the workspace guide's [Durable execution](https://pydantic.dev/docs/ai/core-concepts/workspace/#durable-execution) section.
 
 ## Benchmarking
+
+A benchmark verifier grades only the files a task asked for, in a clean directory, and benchmark data
+is built so that every field matters. Neither holds for everyday work in a project, so `Coder` leaves
+that guidance out. Benchmark runs opt in by binding `BenchmarkInstructions` next to `Coder`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.coder import BenchmarkInstructions, Coder
+
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    capabilities=[LocalWorkspace('.'), Coder(), BenchmarkInstructions()],
+)
+```
+
+It tells the agent to make deliverables self-contained and check them from a clean directory, and to use
+every field the provided data supplies. `delegate_task`'s `self` delegate re-runs the same agent, so it
+gets this guidance too. It adds no spans of its own; on an instrumented run, the guidance appears with the
+other instructions. Record whether a run used `BenchmarkInstructions` with its score.
 
 See the [Terminal-Bench 2.1 playbook](TERMINAL_BENCH.md) for running Coder
 inside Harbor, pinning the adapter and harness, and inspecting trial results.

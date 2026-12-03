@@ -2,18 +2,32 @@ from __future__ import annotations as _annotations
 
 import os
 import warnings
+from collections.abc import Iterator, Mapping
+from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TypeAlias, overload
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._http import AsyncHTTPClient, create_async_httpx2_client
+from pydantic_ai.native_tools import ComputerTool
 from pydantic_ai.profiles import merge_profile
-from pydantic_ai.profiles.anthropic import AnthropicModelProfile, anthropic_model_profile
+from pydantic_ai.profiles.anthropic import (
+    _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
+    _INLINE_SYSTEM_PROMPT_MODEL_PREFIXES,  # pyright: ignore[reportPrivateUsage]
+    AnthropicComputerToolVersion,
+    AnthropicModelProfile,
+    anthropic_model_profile,
+)
 from pydantic_ai.providers import Provider, missing_api_key_error
 from pydantic_ai.providers._bedrock_model_names import split_bedrock_model_id
+from pydantic_ai.providers._model_deprecations import ANTHROPIC_MODEL_DEPRECATIONS
 
 from .._json_schema import JsonSchema, JsonSchemaTransformer
+from .._json_schema_keywords import Subschema, iter_subschemas
+from .._utils import is_str_dict
+from ..exceptions import UserError
 
 try:
     from anthropic import (
@@ -37,31 +51,6 @@ AsyncAnthropicClient: TypeAlias = (
     AsyncAnthropic | AsyncAnthropicBedrock | AsyncAnthropicBedrockMantle | AsyncAnthropicFoundry | AsyncAnthropicVertex
 )
 
-_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES = (
-    'claude-fable-5',
-    'claude-mythos-5',
-    'claude-opus-4-8',
-    'claude-opus-5',
-    'claude-sonnet-5-5',
-    'claude-haiku-5-5',
-)
-"""Models that honor a `{'role': 'system'}` entry inside the Messages API's `messages` array.
-
-This is the list Anthropic publishes for the feature, and accepting the entry is not the same as
-honoring it. Older models reject it outright (`role 'system' is not supported on this model`), but
-`claude-sonnet-5` returns 200 and then ignores it — the docs say the feature "is not available on
-Claude Sonnet 5; use the top-level `system` field instead", and measuring agrees: asked to lift a
-restriction the top-level prompt set, it refuses every time where Opus 5 complies every time, and on
-a plain formatting instruction the `<system>`-tagged fallback actually lands more often than the
-entry does. So Sonnet 5 is deliberately absent, and a 200 is not evidence for adding a model here.
-
-`claude-sonnet-5-5` is published as supported and stays in although, asked to lift a restriction the
-top-level prompt set, it refuses every time. It refuses the `<system>`-tagged fallback every time too,
-so the entry costs nothing measurable and keeps the instruction's operator authority.
-
-`claude-mythos-5` is published as supported but isn't reachable with our credentials.
-"""
-
 _TOOL_AVAILABILITY_DELTA_MODEL_PREFIXES = (
     'claude-fable-5',
     'claude-mythos-5',
@@ -72,9 +61,10 @@ _TOOL_AVAILABILITY_DELTA_MODEL_PREFIXES = (
 )
 """Models that accept `tool_addition` / `tool_removal` blocks on a `{'role': 'system'}` entry.
 
-The list Anthropic publishes for the `mid-conversation-tool-changes-2026-07-01` beta, and it happens
-to match `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES` — the two remain separate settings because they're
-separate features, one GA and one beta, that could diverge again. Models predating the beta reject
+The list Anthropic publishes for the `mid-conversation-tool-changes-2026-07-01` beta. It matches the published list
+for `{'role': 'system'}` entries, but not `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`, which leaves out `claude-haiku-5-5`
+for its sealed `<system>` rendering: the two are separate features, one GA and one beta. Haiku 5.5 keeps these
+blocks, which were measured alongside that rendering. Models predating the beta reject
 the blocks with `requires a model that supports ...`, and `claude-sonnet-5` rejects them outright
 (`tool_addition/tool_removal is not supported on this model`) rather than accepting and ignoring them
 the way it does a plain system entry. Verified live per model, including `claude-haiku-5-5`, except
@@ -82,11 +72,121 @@ the way it does a plain system entry. Verified live per model, including `claude
 """
 
 
+_REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES = (
+    'claude-fable-5',
+    'claude-mythos-5',
+    'claude-opus-4-8',
+    'claude-opus-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+)
+"""Models that take a request-scoped `{'role': 'system'}` entry with `clear_at`.
+
+The list Anthropic publishes for the `mid-conversation-system-clear-at-2026-08-21` beta. It's separate from
+`_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`, which leaves out `claude-sonnet-5-5` and `claude-haiku-5-5` for their sealed
+`<system>` rendering of lasting system messages. Both bind thinking blocks, and a block that's gone from the next
+request invalidates every thinking block after it, while a cleared entry left in place doesn't. So these two get the
+entry, with the sealed block inside it. `claude-sonnet-5` accepts and clears these entries too (verified live), but it's
+left out because it ignores the role: see `_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES`.
+"""
+
+
+_MID_CONVERSATION_EFFORT_MODEL_PREFIXES = (
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-1',
+    'claude-mythos-5-2',
+    'claude-opus-5',
+    'claude-sonnet-5-5',
+    'claude-haiku-5-5',
+)
+"""Models that accept an effort-only `{'role': 'system'}` entry with a per-message `output_config`.
+
+The list Anthropic publishes for the `mid-conversation-output-config-2026-07-01` beta on the Claude API and
+Google Cloud: Claude Fable 5.1 and 5.2, Mythos 5.1 and 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5. `claude-fable-5`
+(5.0) rejects it with `requires a model that supports per-turn effort`. Amazon Bedrock serves fewer, which
+`AnthropicModel.profile` narrows per client. https://platform.claude.com/docs/en/build-with-claude/effort
+"""
+
+_ON_DEMAND_COMPACTION_MODEL_PREFIXES = (
+    'claude-fable-5',
+    'claude-mythos-5',
+    'claude-mythos-preview',
+    'claude-opus-4-6',
+    'claude-opus-4-7',
+    'claude-opus-4-8',
+    'claude-opus-5',
+    'claude-sonnet-4-6',
+    'claude-sonnet-5',
+    'claude-haiku-5-5',
+)
+"""Models that accept the `compaction` request parameter of the `compact-2026-09-04` beta, and the block it returns.
+
+The models whose `capabilities.compaction.summarize.supported` is true on Anthropic's Models API, which is `false` for
+Claude Opus 4.5, Sonnet 4.5 and Haiku 4.5. The Mythos models aren't reachable with our credentials; Anthropic's
+on-demand compaction docs list them. https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand
+
+No client narrows it. Besides the Claude API, the legacy Bedrock InvokeModel API and the Bedrock Messages API
+(`AsyncAnthropicBedrockMantle`) compact and accept the block back live, although the docs don't list Bedrock. Vertex AI
+and Microsoft Foundry are documented as supported, but weren't reachable with our credentials.
+"""
+
+
+_COMPUTER_TOOLSET_MODEL_PREFIXES = (
+    'claude-fable-5',
+    'claude-mythos-5',
+    'claude-opus-5',
+    'claude-sonnet-5',
+    'claude-haiku-5',
+    'claude-opus-4-8',
+)
+"""The models that take Anthropic's `computer_toolset_20260801`."""
+
+
+def _computer_tool_version(model_name: str) -> AnthropicComputerToolVersion | None:
+    """The model's computer use tool from Anthropic's compatibility table, or `None` if it gets the function tool.
+
+    Claude 5.5 and later take only the toolset. Retired and retiring models (Opus 4 and 4.1, Sonnet 4 and 4.5) get the
+    function tool.
+    https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool#earlier-tool-versions
+    """
+    if model_name.startswith(_COMPUTER_TOOLSET_MODEL_PREFIXES):
+        return 'computer_toolset_20260801'
+    if model_name.startswith(('claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-opus-4-5')):
+        return 'computer_20251124'
+    if model_name.startswith('claude-haiku-4-5'):
+        return 'computer_20250124'
+    return None
+
+
+def _computer_use_profile(model_name: str, profile: ModelProfile | None) -> AnthropicModelProfile:
+    """The computer use facts to merge onto `profile`, the model's profile from `anthropic_model_profile()`.
+
+    Only `AnthropicProvider` adds these, since the tool is part of Anthropic's own request format. The Bedrock Converse
+    API and OpenAI-compatible gateways that share `anthropic_model_profile()` get the `computer` function tool.
+    """
+    computer_tool_version = _computer_tool_version(model_name)
+    if computer_tool_version is None:
+        return AnthropicModelProfile()
+    # `anthropic_model_profile()` always sets `supported_native_tools`, so the empty fallback is never used.
+    supported_native_tools = (profile or {}).get('supported_native_tools', frozenset())
+    return AnthropicModelProfile(
+        supported_native_tools=supported_native_tools | {ComputerTool},
+        anthropic_computer_tool_version=computer_tool_version,
+    )
+
+
 class AnthropicProvider(Provider[AsyncAnthropicClient]):
     """Provider for Anthropic API."""
 
     @property
     def name(self) -> str:
+        return 'anthropic'
+
+    @property
+    def canonical_system(self) -> str:
+        # Fixed, so a subclass that only renames itself keeps sharing thinking signatures. Every client (the
+        # Anthropic API, Bedrock, Claude Platform on AWS, Vertex AI and Foundry) verifies the same ones.
         return 'anthropic'
 
     @property
@@ -99,6 +199,8 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
+        # The Claude API's deprecations are looked up by the unstripped name, so a Bedrock id never matches one.
+        deprecation = ANTHROPIC_MODEL_DEPRECATIONS.get(model_name)
         # When the underlying client is `AsyncAnthropicBedrock`/`AsyncAnthropicBedrockMantle`, the model
         # name carries a Bedrock `anthropic.` provider segment (and, on the legacy InvokeModel API, a
         # `-v<n>(:<m>)?` version suffix and optional cross-region geo prefix), e.g.
@@ -119,10 +221,14 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             # rendering, as it did before this was supported anywhere.
             AnthropicModelProfile(
                 supports_inline_system_prompts=model_name.startswith(_INLINE_SYSTEM_PROMPT_MODEL_PREFIXES),
+                supports_request_scoped_system_prompts=model_name.startswith(
+                    _REQUEST_SCOPED_SYSTEM_PROMPT_MODEL_PREFIXES
+                ),
             ),
             # Prompt caching is likewise a fact about the Messages API rather than the model family.
-            # `AnthropicModel` narrows `supports_auto_cache` per client (the Bedrock and Vertex SDK clients don't
-            # support the top-level automatic caching parameter), and `supported_cache_retentions` on Bedrock, which
+            # `AnthropicModel` narrows `supports_auto_cache` per client and model (the legacy Bedrock SDK client only
+            # takes the top-level automatic caching parameter on some models), before the user's `profile=` so an
+            # explicit value still wins, and `supported_cache_retentions` on Bedrock, which
             # grants the 1-hour TTL to only a subset of Claude models. Anthropic documents the 1-hour TTL on Vertex
             # for all active models: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
             AnthropicModelProfile(
@@ -134,11 +240,28 @@ class AnthropicProvider(Provider[AsyncAnthropicClient]):
             if model_name.startswith(_TOOL_AVAILABILITY_DELTA_MODEL_PREFIXES)
             else AnthropicModelProfile(),
             AnthropicModelProfile(
+                supports_mid_conversation_effort=model_name.startswith(_MID_CONVERSATION_EFFORT_MODEL_PREFIXES)
+            ),
+            # Verified live on the Messages API and both Bedrock transports; `AnthropicModel` narrows it per client.
+            AnthropicModelProfile(anthropic_enforces_strict_schema_limits=True),
+            # On-demand compaction is likewise a Messages API feature, so the Bedrock Converse API and the
+            # OpenAI-compatible gateways that share `anthropic_model_profile()` don't get it. Its `instructions`
+            # replace Anthropic's summarization prompt.
+            AnthropicModelProfile(
+                supports_compaction_on_demand=True,
+                compaction_instructions='replaces_prompt',
+            )
+            if model_name.startswith(_ON_DEMAND_COMPACTION_MODEL_PREFIXES)
+            else AnthropicModelProfile(supports_compaction_on_demand=False),
+            _computer_use_profile(model_name, profile),
+            AnthropicModelProfile(
                 # Anthropic-managed caches have a 5-minute minimum TTL refreshed on use across the direct,
                 # Bedrock, and Vertex SDK paths. Paid 1-hour cache points are handled by `prompt_cache_outlook`.
                 # https://platform.claude.com/docs/en/docs/build-with-claude/prompt-caching#cache-lifetime
                 default_cache_retention=timedelta(minutes=5)
             ),
+            # `AnthropicModel` drops it for the clients of platforms that retire Claude models on their own schedule.
+            AnthropicModelProfile() if deprecation is None else AnthropicModelProfile(deprecation=deprecation),
         )
 
     @overload
@@ -248,7 +371,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
 
     def _handle_object(self, schema: JsonSchema) -> JsonSchema:
         schema = super()._handle_object(schema)
-        if self.strict is True:
+        if self.strict is True and not _COUNTING_STRICT_SCHEMAS.get():
             additional_properties = schema.get('additionalProperties')
             if isinstance(additional_properties, dict) or additional_properties is True:
                 warnings.warn(
@@ -266,4 +389,120 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     def transform(self, schema: JsonSchema) -> JsonSchema:
         schema.pop('title', None)
         schema.pop('$schema', None)
+        if self.strict is True:
+            _const_to_typed_enum(schema)
         return schema
+
+
+class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyright: ignore[reportUnusedClass]
+    """Moves a root draft-07 `definitions` under `$defs` in strict schemas, for plain `AsyncAnthropic` clients.
+
+    Anthropic's SDK `transform_schema()` keeps only `$defs`, so with `strict=True`, once a `$ref` outside `definitions`
+    points into one of its entries, every entry is moved under `$defs` first. If the moved schema fails, the schema is
+    transformed as written.
+
+    The move is verified on the Claude API only, so `AnthropicModel` gives it to plain `AsyncAnthropic` clients alone,
+    proxies and the Pydantic AI Gateway included.
+    """
+
+    def walk(self) -> JsonSchema:
+        # `transform_schema()` keeps only `$defs`: it moves draft-07 `definitions`, where zod v4 and `pydantic.v1` put
+        # subschemas, into the description, leaving the `$ref`s into them pointing at nothing. Anthropic also rejects a
+        # strict schema that has both keys. So once a `$ref` outside `definitions` points into one of its entries,
+        # every entry goes under `$defs`, as if the schema had been written with `$defs`, and an entry whose name
+        # `$defs` already uses gets a fresh `<name>_<n>`. A `definitions` that nothing outside points into is left to
+        # `transform_schema()`, which Anthropic accepts, while an untyped entry under `$defs` would make it raise.
+        # What Anthropic accepts and rejects, here and below, is from live requests to `claude-haiku-4-5`:
+        # https://github.com/pydantic/pydantic-ai/pull/15392
+        definitions = self.schema.get('definitions')
+        outside = {key: value for key, value in self.schema.items() if key != 'definitions'}
+        defs = outside.get('$defs', {})
+        if (
+            self.strict is True
+            and is_str_dict(definitions)
+            and is_str_dict(defs)
+            and any(self._refs_into_definitions(outside, definitions))
+        ):
+            defs = dict(defs)
+            targets: dict[str, str] = {}
+            for name, definition in definitions.items():
+                target, suffix = name, 1
+                while target in defs or (target != name and target in definitions):
+                    target, suffix = f'{name}_{suffix}', suffix + 1
+                defs[target] = definition
+                targets[name] = target
+            moved: JsonSchema = deepcopy({**outside, '$defs': defs})
+            for node, name, rest in self._refs_into_definitions(moved, definitions):
+                escaped = targets[name].replace('~', '~0').replace('/', '~1')
+                node['$ref'] = f'#/$defs/{escaped}{rest}'
+            # The move is best effort. When the moved schema fails, because a moved entry isn't a schema the walk can
+            # take or one `transform_schema()` can type (such as `{}`), or a subclass takes other constructor
+            # arguments, the schema is transformed as written instead: `definitions` folds into the description and its
+            # `$ref`s dangle, which Anthropic accepts in a tool sent without `strict` and rejects with a 400 in a tool
+            # sent with it. The moved schema has no `definitions` left, so its own walk moves nothing. Its first walk is
+            # a trial, so that a moved schema that fails doesn't warn about the `dict` fields of a schema that isn't
+            # sent. A walk changes its transformer's definitions in place, so the second one has its own transformer.
+            with suppress(UserError, ValueError, TypeError):
+                trial, final = (
+                    type(self)(
+                        moved,
+                        strict=True,
+                        prefer_inlined_defs=self.prefer_inlined_defs,
+                        simplify_nullable_unions=self.simplify_nullable_unions,
+                    )
+                    for _ in range(2)
+                )
+                token = _COUNTING_STRICT_SCHEMAS.set(True)
+                try:
+                    trial.walk()
+                finally:
+                    _COUNTING_STRICT_SCHEMAS.reset(token)
+                return final.walk()
+
+        return super().walk()
+
+    @staticmethod
+    def _refs_into_definitions(
+        schema: Subschema, definitions: Mapping[str, object]
+    ) -> Iterator[tuple[dict[str, object], str, str]]:
+        """Each node under `schema` whose `$ref` points into an entry of root `definitions`.
+
+        Yields the node, the entry's name, and the rest of the `$ref`'s JSON pointer past the entry. A `$ref` in data
+        like `examples` is skipped, and so is one to a name `definitions` doesn't have, which would otherwise bind to a
+        `$defs` entry of that name.
+        """
+        pending: list[Subschema] = [schema]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                if isinstance(ref := node.get('$ref'), str) and ref.startswith('#/definitions/'):
+                    token, slash, rest = ref.removeprefix('#/definitions/').partition('/')
+                    if (name := token.replace('~1', '/').replace('~0', '~')) in definitions:
+                        yield node, name, f'{slash}{rest}'
+                pending.extend(iter_subschemas(node))
+
+
+def _const_to_typed_enum(schema: JsonSchema) -> None:
+    """Rewrite a scalar `const` as a typed one-value `enum`, which Anthropic's `transform_schema()` keeps.
+
+    Before SDK 2.7.0, `transform_schema()` moves a `const` into the description, leaving the value unconstrained,
+    while it keeps an `enum`. Pydantic emits a typed `const` for a single-value `Literal`, such as a discriminator
+    field. A described `Enum`, `Choices()` and `BoolCriteria` render their options as `anyOf` of untyped `const`s,
+    which get the type of their value, as older SDKs reject a node without a `type`. SDK 2.7.0 and later keep
+    the `enum` and drop its redundant `type`; retain this conversion for supported older SDKs.
+    """
+    const = schema.get('const')
+    # `bool` before `int`, which it subclasses.
+    if isinstance(const, bool):
+        type_ = 'boolean'
+    elif isinstance(const, str):
+        type_ = 'string'
+    elif isinstance(const, int):
+        type_ = 'integer'
+    elif isinstance(const, float):
+        type_ = 'number'
+    else:
+        return
+    del schema['const']
+    schema.setdefault('type', type_)
+    schema['enum'] = [const]

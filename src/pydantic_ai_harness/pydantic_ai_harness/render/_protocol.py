@@ -33,6 +33,8 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import AgentStreamEvent, CapabilityEvent, CustomEvent, ModelResponse
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness._non_retryable import failure_record, rebuild_failure
+from pydantic_ai_harness._typeguards import is_object_dict
 
 from ._compat import (
     JSONObject as JsonObject,
@@ -94,6 +96,13 @@ class RenderProtocolError(ValueError):
 
 class RenderPayloadTooLargeError(RenderProtocolError):
     """Raised before dispatch when task arguments exceed Render's limit."""
+
+
+class UnsupportedInChildTaskError(UserError):
+    """Raised in a child task for something Render can't carry back to the parent run.
+
+    The task finishes with a permanent error instead of being retried, as a retry would be refused the same way.
+    """
 
 
 @dataclass(frozen=True)
@@ -169,11 +178,11 @@ class EffectRecorder:
         if usage is None or before is None:
             return None
         delta = usage - before
-        return delta if delta.has_values() else None
+        return delta if delta.has_values() or delta.unmeasured_requests else None
 
 
 _EFFECT_RECORDER: ContextVar[EffectRecorder | None] = ContextVar(
-    'pydantic_ai_harness_render_effect_recorder', default=None
+    'pydantic_ai_harness.render.effect_recorder', default=None
 )
 
 
@@ -289,6 +298,15 @@ def permanent_error(
     return {'version': PROTOCOL_VERSION, 'status': 'error', 'error': error}
 
 
+def non_retryable_error(exc: Exception) -> OperationPermanentError:
+    """Finish a task whose operation raised an error a retry can't fix, which the caller raises again.
+
+    Render retries a failed task run whatever the error, so the run ends with the error instead of failing.
+    """
+    error: JsonObject = {'kind': 'non-retryable', **failure_record(exc)}
+    return {'version': PROTOCOL_VERSION, 'status': 'error', 'error': error}
+
+
 def read_outcome(value: object) -> OperationOutcome:
     """Decode a task result and its effects, recreating expected Pydantic AI control flow."""
     envelope = _object(value, label='operation result')
@@ -350,6 +368,14 @@ def _raise_control_flow(value: object) -> None:
 
 def _raise_permanent_error(value: object) -> None:
     error = _object(value, label='operation error')
+    if error.get('kind') == 'non-retryable':
+        _check_keys(error, required={'kind', 'type', 'message'}, label='non-retryable operation error')
+        raise rebuild_failure(
+            {
+                'type': _string(error['type'], label='non-retryable error type'),
+                'message': _string(error['message'], label='non-retryable error message'),
+            }
+        )
     _check_keys(error, required={'kind', 'message'}, label='operation error')
     kind = error['kind']
     if kind not in ('invalid-request', 'invalid-result'):
@@ -384,15 +410,11 @@ def _contains_negative_count(value: object) -> bool:
         return False
     if isinstance(value, int):
         return value < 0
-    if _is_object_dict(value):
+    if is_object_dict(value):
         return any(_contains_negative_count(item) for item in value.values())
     if _is_object_list(value):
         return any(_contains_negative_count(item) for item in value)
     return False
-
-
-def _is_object_dict(value: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(value, dict)
 
 
 def _is_object_list(value: object) -> TypeGuard[list[object]]:
