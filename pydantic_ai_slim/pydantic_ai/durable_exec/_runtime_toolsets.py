@@ -15,24 +15,15 @@ Classification mirrors the engines' own wrapping: only the leaf types the wrappe
 are rejected. A custom `AbstractToolset` leaf that executes I/O isn't recognized and passes through —
 the same blind spot the constructor-time `dbosify`/`prefectify`/`temporalize` wrapping already has for
 unknown leaf types.
-
-The deprecated durable wrapper agents also check their agent's capabilities here at construction time, in
-`reject_durable_unsupported_capabilities`, and the capabilities a run inside their workflow or flow adds, in
-`reject_durable_unsupported_run_capabilities`, since they add no durability capability for one to refuse.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
-from typing import TYPE_CHECKING, Any, Literal, NoReturn
+from collections.abc import Collection, Sequence
+from typing import Any, Literal, NoReturn
 
-from ..capabilities.abstract import AbstractCapability, leaf_capabilities
 from ..exceptions import UserError
 from ..toolsets import AbstractToolset
-
-if TYPE_CHECKING:
-    from ..agent.abstract import AbstractAgent
-    from ..capabilities import AgentCapability
 
 RuntimeToolsetKind = Literal['function', 'mcp', 'dynamic']
 """A leaf toolset kind that a durable execution engine may need to reject when passed per-run."""
@@ -77,57 +68,6 @@ def realtime_in_container_error(*, engine: str, container_noun: str, unit_noun: 
         f'which send provider requests. Use them outside the {container_noun}, or inside a durable {unit_noun}. '
         'See https://pydantic.dev/docs/ai/realtime/deployment/#durable-execution'
     )
-
-
-def _durable_unsupported(capabilities: Iterable[AbstractCapability[Any]]) -> tuple[str, str] | None:
-    """The name of the first leaf capability that cannot run durably, and why, or `None` when every leaf can."""
-    for capability in capabilities:
-        for leaf in leaf_capabilities(capability):
-            reason = leaf._durable_unsupported_reason  # pyright: ignore[reportPrivateUsage]
-            if reason is not None:
-                return type(leaf).__name__, reason
-    return None
-
-
-def reject_durable_unsupported_capabilities(agent: AbstractAgent[Any, Any], *, wrapper: str) -> None:
-    """Reject a capability that cannot run durably when a deprecated durable wrapper agent wraps `agent`.
-
-    Such a capability refuses durable execution itself, but the wrapper adds no durability capability for it to see,
-    and the capabilities of the agent it wraps are already bound, so the wrapper refuses them itself.
-    """
-    if unsupported := _durable_unsupported([agent.root_capability]):
-        name, reason = unsupported
-        raise UserError(
-            f'`{name}` does not support durable execution, so the deprecated `{wrapper}` cannot wrap an agent that '
-            f'uses it: {reason}. Use it on an agent that runs outside the durable workflow or flow.'
-        )
-
-
-def reject_durable_unsupported_run_capabilities(
-    agent: AbstractAgent[Any, Any],
-    capabilities: Sequence[AgentCapability[Any]] | None,
-    *,
-    wrapper: str,
-    container_noun: str,
-) -> None:
-    """Reject a per-run capability that cannot run durably inside a deprecated wrapper agent's workflow or flow.
-
-    The run binds it, and any capability an active `override(capabilities=...)` on the wrapped `agent` adds,
-    against the wrapped agent, which has no durability capability for it to refuse. A capability function
-    resolves only once the run starts, so it isn't checked.
-    """
-    from ..agent import Agent
-
-    run_capabilities: list[AbstractCapability[Any]] = [
-        *(capability for capability in capabilities or () if isinstance(capability, AbstractCapability)),
-        *(agent._override_added_capabilities() if isinstance(agent, Agent) else ()),  # pyright: ignore[reportPrivateUsage]
-    ]
-    if unsupported := _durable_unsupported(run_capabilities):
-        name, reason = unsupported
-        raise UserError(
-            f'`{name}` does not support durable execution, so it cannot be added to a run of the deprecated '
-            f'`{wrapper}` inside a {container_noun}: {reason}. Use it on an agent that runs outside the {container_noun}.'
-        )
 
 
 def _runtime_toolset_kind(toolset: AbstractToolset[Any]) -> RuntimeToolsetKind | None:

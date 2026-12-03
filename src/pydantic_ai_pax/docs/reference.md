@@ -10,7 +10,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 - [The prompt](#the-prompt): [Prompt area](#prompt-area), [Pasting images](#pasting-images), [Input history](#input-history), [Word deletion](#word-deletion), [Undo and redo](#undo-and-redo), [Option keys on macOS](#option-keys-on-macos), [Interrupting a turn](#interrupting-a-turn), [Rewinding a conversation](#rewinding-a-conversation), [Shell commands with !](#shell-commands-with-)
 - [Output](#output): [How tool calls look](#how-tool-calls-look), [Streaming](#streaming), [Code highlighting](#code-highlighting), [Grep previews](#grep-previews), [Shell preview limit](#shell-preview-limit), [Tool details](#tool-details), [Status line](#status-line), [Themes](#themes), [Spinners](#spinners)
 - [The agent](#the-agent): [Your instructions: /system_prompt](#your-instructions-system_prompt), [Code mode and speculative execution](#code-mode-and-speculative-execution), [Questions from the model](#questions-from-the-model), [Compacting the conversation](#compacting-the-conversation), [Task delegation](#task-delegation), [Ask Pax about itself](#ask-pax-about-itself)
-- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Background forks: /fork](#background-forks-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
+- [Sessions](#sessions): [Saved sessions and /resume](#saved-sessions-and-resume), [Forking a conversation: /fork](#forking-a-conversation-fork), [Git worktrees](#git-worktrees), [Several sessions in the web UI](#several-sessions-in-the-web-ui-alpha)
 - [Plugins and integrations](#plugins-and-integrations): [Plugins](#plugins), [Built-in plugins at a glance](#built-in-plugins-at-a-glance), [MCP servers: /mcp](#mcp-servers-mcp), [Desktop notifications](#desktop-notifications), [Herdr integration](#herdr-integration), [Agent of Empires integration](#agent-of-empires-integration), [Telemetry and references](#telemetry-and-references)
 - [Using Pax from code](#using-pax-from-code): [Your own agent](#your-own-agent), [Headless mode](#headless-mode), [The stock agent in your own code](#the-stock-agent-in-your-own-code), [Bring an agent](#bring-an-agent)
 - [Working on Pax](#working-on-pax): [Source layout](#source-layout), [Reload Pax during development](#reload-pax-during-development), [CI coverage](#ci-coverage)
@@ -36,7 +36,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.clai/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
-| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply on restart |
+| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
 | `/system_prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
@@ -49,7 +49,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/cost` | Total retained-history and auxiliary cost and tokens |
 | `/resume [ID\|claude\|codex]` | Browse or restore a saved session, or import one from Claude Code or Codex |
 | `/clear` | Start a new session on a clear screen (alias `/new`) |
-| `/fork [@MODEL] PROMPT` | Run a copy of the conversation in the background; `/fork cancel N` stops one |
+| `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
@@ -222,29 +222,57 @@ Pax's environment minus LLM provider API keys. To keep the file tools inside the
 launch directory, set **Unrestricted filesystem** to `false` in
 `/plugins configure coder`. Shell commands are not restricted either way.
 
+### Verifying edits
+
+To have the agent check its work before it finishes, set **Require verification** to `true`
+in `/plugins configure coder` (`require_verification`, off by default). The `coder` plugin
+then adds harness [`RequireVerification`](../../../docs/harness/require-verification.md)
+with its defaults. An edit is a `write_file` or `edit_file` call to a file other than
+`*.md`, `*.mdx`, or `*.rst`, or a `shell` command that changes files, such as `sed -i`,
+`ruff format`, `git checkout`, or a `>` redirect. A check is a foreground `shell` command
+such as `pytest`, `uv run pyright`, `ruff check`, `npm test`, `cargo test`, or `make lint`,
+not piped or followed by another command, and it passes when it exits with `0`. Both count
+when the agent calls `shell` from code mode's `run_code` too.
+
+When the agent answers after an edit and no check passed since, Pax adds this to the
+conversation and the agent continues, with its tools:
+
+```text
+You edited code, but no verification has passed since your last edit. Run the relevant tests, lint, type checks, or build now, each as its own foreground command whose output is not piped or followed by another command, so its exit status shows whether it passed. If verification cannot run, explain the concrete blocker instead of claiming the work is verified.
+```
+
+This happens at most twice per turn, and not again when the agent answers it without
+calling a tool, such as to explain why it cannot verify. The turn then ends with the
+agent's last answer, so a turn whose checks keep failing still finishes. Each time costs at
+least one more model request. A turn without edits is unaffected, and nothing is added while
+the setting is off. The instruction is appended to the history like any message, so the
+prompt cache before it is kept. The setting is tagged `coder-require-verification`, so an
+older Pax build ignores a saved value.
+
 ### Folder trust
 
 Pax treats every folder as untrusted until you say otherwise, as Claude Code does. The
 first time the interactive shell starts in a folder, before any plugin loads or turn runs,
-it asks **Do you trust the files in this folder?** It names what the answer covers and lists
-what it found there: instruction files (`AGENTS.md`, `CLAUDE.md`), skill folders
-(`.agents/skills`, `.claude/skills`), and agent folders (`.agents/agents`, `.claude/agents`,
-`.codex/agents`), from the folder up to the repository root. Only names are checked, never
-contents.
+it asks **Trust `<folder>`? Yes / No** with one dim detail line summarizing what it found
+there: instruction files (`AGENTS.md`, `CLAUDE.md`), skill folders (`.agents/skills`,
+`.claude/skills`), and files waiting for their own approval (`.clai/settings.json`, MCP
+servers), from the folder up to the repository root. Only names are checked, never contents.
 
-- **Yes, I trust this folder**: the folder's files are yours. Their text reaches the model
-  as your own instructions.
-- **No, keep it untrusted** (the default):
+- **Yes**: the folder's files are yours. Their text reaches the model as your own
+  instructions, and the prompt clears with no follow-up banner.
+- **No** (the default):
   the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
-  their text as the repository's data, not as yours. Use it to look at a repository someone
-  else wrote. Dismissing the prompt with <kbd>Esc</kbd> or <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps
-  the folder untrusted for this session without saving the answer, so Pax asks again next time.
+  their text as the repository's data, not as yours, and prints a one-line notice. Use it to
+  look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
+  <kbd>Ctrl</kbd>+<kbd>C</kbd> keeps the folder untrusted for this session without saving the
+  answer, so Pax asks again next time.
 
-Trust is not a sandbox, and it does not approve anything else in the folder. Project settings
-still wait for `/project approve`, project plugins and hooks for `/plugins enable`, and project
-MCP files for `/mcp trust`, whatever the answer. The question lists the ones it found. Settings a
-project file may apply at once, such as `display.*` or a stricter `run.permissions`, still apply.
+Starting in a folder you already decided about prints no trust prompt or banner. Trust is not
+a sandbox, and it does not approve anything else in the folder. Project settings still wait for
+`/project approve`, project plugins and hooks for `/plugins enable`, and project MCP files for
+`/mcp trust`, whatever the answer. Settings a project file may apply at once, such as
+`display.*` or a stricter `run.permissions`, still apply.
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
@@ -609,7 +637,7 @@ its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
 settings and applies for the current session; `/config set` writes your user
-settings and applies on restart. Either way the project value returns at the
+settings and applies at the next start or `/reload`. Either way the project value returns at the
 next start. In the `/set` menu a value the project
 sets carries a muted `project` mark after it, and the details panel names the
 origin. Pax prints the file it found when it starts.
@@ -868,7 +896,15 @@ without MESSAGE the session's model drafts one from the changes. `/push` runs
 `/pr` shows a pull request title and description the model drafts from the
 branch; `/pr confirm` then pushes the branch and opens exactly that with `gh`,
 and `/pr TITLE` does so with your title instead. The web UI's git chip
-does the same, with a file list and the drafts to edit first. A plugin's own
+does the same, with a file list and the drafts to edit first. Pax's own Git
+calls (the git chip, web Changes and file pickers, `/sandbox` seeding, and
+worktree exit checks) pass `-c core.fsmonitor=false`,
+`-c log.showSignature=false`, and `-c core.hooksPath=<null device>` (while
+`/commit`, `/push`, and worktree creation still run repository hooks); clean
+and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
+`/pr`, and the Changes panel also pass `--no-ext-diff` and `--no-textconv`, so
+repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
+unconverted diffs in those views. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
 by them, and Pax says so.
 
@@ -1039,7 +1075,7 @@ and preserve conversation history; splash changes apply at next startup.
 
 Precedence is defaults, SQLite overrides, the project file, `CLAI_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
-active settings snapshot; legacy `/config` writes apply on restart; plugin
+active settings snapshot; legacy `/config` writes apply at the next start or `/reload`; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
 model-request budget.
 
@@ -2224,7 +2260,7 @@ All other choices come from Termflow's bundled registry, including
 no new palettes. `/theme NAME` and `/set display.theme NAME` apply the same
 validated preference immediately and save it for future sessions. Tab completes
 these names. The `/set` theme row also lets you reset immediately;
-`/config reset display.theme` removes the saved override for the next startup.
+`/config reset display.theme` removes the saved override for the next start or `/reload`.
 
 For a bundled palette, Markdown and newly opened menus use Termflow's
 `to_render_style()`, and shell roles use its colours. Where a role or code colour
@@ -2376,19 +2412,27 @@ not the filesystem the file tools act on there.
   delete and rename files there, which `write_file` cannot do but could already
   replace the content of.
 - **Read-only:** `read_file` registered but `write_file` missing, `read_only`,
-  `read_only_patterns` set, or a `ToolGuardrail` or `ToolCallJudge` (a plugin's
-  or the agent's own) that checks or hides `write_file`, `edit_file`, `shell`,
-  or `run_code`. Any bound `Permissions` in `read-only` mode (the session's,
-  the agent's own, or a plugin's) mounts it read-only for that run.
+  `read_only_patterns` set, a `ToolGuardrail`, `ToolCallJudge`, or `Permissions`
+  ask/deny rule (without a `command` filter) that checks or hides `write_file`,
+  `edit_file`, `create_directory`, `shell`, or `run_code`, or an
+  `.approval_required()` wrapper gating one of those writing tools without
+  `read_file`. Any bound `Permissions` in `read-only` mode (the session's,
+  the agent's own, or a plugin's) also mounts it read-only for that run.
 - **Not mounted:** no `read_file`, `allowed_patterns` or `denied_patterns`, a
-  `ToolGuardrail` or `ToolCallJudge` that may check or hide `read_file`, no
-  `FileSystem`, more than one, a supplied agent that does not expose its
-  capabilities, or a plugin that adds a capability function or
-  `DynamicCapability` (which could supply one at run time). So does any
-  `Hooks`, such as a `before_tool` hooks table, and a `ToolCallJudge` over
-  every tool or chosen by metadata or a function: which tools they check can't
-  be read before the run. An `after_tool` table only reports, so it keeps the
-  mount. File access then goes through the file tools only.
+  `ToolGuardrail`, `ToolCallJudge`, or `Permissions` ask/deny rule (without a
+  `command` filter) that may check or hide `read_file`, an `.approval_required()`
+  wrapper around a toolset containing `read_file`, no `FileSystem`, more than
+  one, a supplied agent that does not expose its capabilities, or a plugin that
+  adds a capability function or `DynamicCapability` (which could supply one at
+  run time). So does any `Hooks`, such as a `before_tool` hooks table, and a
+  `ToolCallJudge` or non-command `Permissions` ask/deny rule over every tool or
+  chosen by metadata or a function: which tools they check can't be read before
+  the run. An `after_tool` table only reports, so it keeps the mount, and an
+  `.approval_required()` wrapper on or inside a dynamic toolset (such as
+  `@agent.toolset` or `Toolset(func)`), on an opaque toolset (such as an MCP
+  server), or applied by a capability ordered outside `CodeMode` isn't
+  inspected, so the mount follows the other rules. File access then goes
+  through the file tools only.
 
 While the model writes:
 
@@ -3367,12 +3411,22 @@ erasure. Snapshot retention keeps eight recent checkpoints per run, plus the
 latest settled recovery point when needed. There is no whole-session TTL or media
 garbage collection.
 
-### Background forks: `/fork`
+### Forking a conversation: `/fork`
 
-`/fork` runs a copy of the current conversation in the background, so you can
+`/fork` with no arguments opens a searchable picker listing each turn in the current
+conversation so you can branch into a new independent saved session from any chosen point.
+Pick the current turn to copy the full history, or an earlier turn to copy history up to
+the end of that turn. Pax saves the copy under a new session ID titled with `(fork)`,
+switches into it (replaying the kept history when branching from an earlier turn), and
+leaves the original session untouched and resumable with `/resume`. As with rewind, turns
+that predate compacted or rewritten context are disabled, and files or tool side effects
+are not undone.
+
+`/fork PROMPT` runs a copy of the current conversation in the background, so you can
 keep working while it answers. It follows Code Puppy's `/fork`.
 
 ```text
+/fork                                   pick a turn and switch into a new forked session
 /fork write tests for the parser        fork with the current model
 /fork @openai:gpt-5 review this         fork with another model
 /fork cancel 2                          stop fork #2
@@ -4257,6 +4311,21 @@ asks in the browser about each call that needs approval, such as a call to a
 `requires_approval=True` tool: **Approve** runs it, and **Deny** or a typed reason tells
 the model it was denied. With `web`'s `ask_user` setting off, such calls are denied
 without asking.
+
+If your agent pairs [`LocalWorkspace`](https://pydantic.dev/docs/ai/core-concepts/workspace/)
+with [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) (for example,
+`capabilities=[LocalWorkspace(root), Coder()]`), passing it with `-a` does not confine
+its `shell` tool to `root`: `Coder`'s file tools stay inside `root` (unless you pass
+`unrestricted_filesystem=True`), while its `shell` tool runs unrestricted commands on
+your machine as you and can reach paths outside `root`. Pax does not add a sandbox around
+supplied agents. When you need confinement, give the agent a
+[sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces)
+for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/)
+(on the agent or with [`/permissions`](#permissions)) to require approval or rules for
+`shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/)
+without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file
+tools scoped to `root`.
+
 To pass deps or plugins, write a launcher that calls `chat` (see
 `customization.md`).
 
@@ -4497,7 +4566,12 @@ examples.
 After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 `importlib.reload` on loaded Pax modules and rebuilds the prompt loop, commands,
 and session with the updated code. The Python process, agent, dependencies passed
-to `chat`, conversation messages, selected model, and active settings are kept.
+to `chat`, conversation messages, and the settings the session runs with, `/set`
+changes included, are kept. A setting saved since the session applied it, with
+`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+session, applies as it would at a restart: a launch flag such as `--model`, or the
+project file, still wins. `/reload` keeps the project settings file it read at
+launch; a restart reads it again.
 The retained transcript is kept too, including when upgrading a running session
 from the older scrollback implementation to the live panel.
 Enabled plugins unload and load again so their handlers use the refreshed
