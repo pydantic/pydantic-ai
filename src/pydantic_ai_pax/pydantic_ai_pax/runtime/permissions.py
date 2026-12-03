@@ -42,7 +42,7 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
-from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING, Settings
+from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
@@ -62,23 +62,29 @@ _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
 
-def untrusted_floor(store: SettingsStore, trust: WorkspaceTrust | None) -> bool:
-    """Whether `read-only` applies because the folder is untrusted, undecided or not, and you never chose a mode.
+def chose_mode(store: SettingsStore) -> bool:
+    """Whether your settings hold a `run.permissions` mode: what a session starts out knowing about your choice.
 
-    Only a mode saved in your settings is a choice: `/permissions`, `/config` and `/set` save it. A project
-    file's `run.permissions` is the repository's, so it is no choice, and the floor already is the strictest mode.
+    Only a saved mode is a choice: `/permissions`, `/config` and `/set` save it. A project file's `run.permissions`
+    is the repository's, so it is no choice. A running session then tracks its own choice
+    (`CommandContext.chose_permissions`), so a mode another session saves never lifts its floor.
     """
-    return trust is not None and not trust.trusted and SETTING not in store.overrides()
+    return SETTING in store.overrides()
 
 
-def effective_permissions(settings: Settings, store: SettingsStore, trust: WorkspaceTrust | None) -> PermissionMode:
-    """The mode a session runs in: `settings.permissions`, or `read-only` while `untrusted_floor` holds."""
-    return 'read-only' if untrusted_floor(store, trust) else settings.permissions
+def untrusted_floor(chose: bool, trust: WorkspaceTrust | None) -> bool:
+    """Whether `read-only` applies because the folder is untrusted, undecided or not, and you never chose a mode."""
+    return trust is not None and not trust.trusted and not chose
 
 
-def floor_notice(store: SettingsStore, trust: WorkspaceTrust | None) -> str | None:
+def effective_permissions(context: CommandContext, trust: WorkspaceTrust | None) -> PermissionMode:
+    """The mode a session runs in: its `settings.permissions`, or `read-only` while `untrusted_floor` holds."""
+    return 'read-only' if untrusted_floor(context.chose_permissions, trust) else context.settings.permissions
+
+
+def floor_notice(chose: bool, trust: WorkspaceTrust | None) -> str | None:
     """One line saying the untrusted folder made this session `read-only`, or `None` when `untrusted_floor` does not hold."""
-    if not untrusted_floor(store, trust):
+    if not untrusted_floor(chose, trust):
         return None
     return (
         'Permissions are read-only here, as this folder is untrusted: file writes and commands ask first '

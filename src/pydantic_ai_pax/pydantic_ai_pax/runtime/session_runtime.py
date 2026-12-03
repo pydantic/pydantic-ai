@@ -489,7 +489,7 @@ def create_shell(
             name='permissions',
             description='Choose what runs without asking: /permissions [full|auto|read-only]',
             handler=lambda args: permissions_command(
-                context, args, mode=lambda: effective_permissions(context.settings, context.store, session.trust)
+                context, args, mode=lambda: effective_permissions(context, session.trust)
             ),
             complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
             during_turn=True,
@@ -623,7 +623,7 @@ def create_shell(
 
     status = Status(
         fields=lambda: context.settings.footer_fields,
-        permissions=lambda: effective_permissions(context.settings, context.store, session.trust),
+        permissions=lambda: effective_permissions(context, session.trust),
     )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
     status.restore_text_age(session.messages)
@@ -643,9 +643,7 @@ def create_shell(
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
         setting=lambda key: (
-            effective_permissions(context.settings, context.store, session.trust)
-            if key == PERMISSIONS
-            else context.setting(key)
+            effective_permissions(context, session.trust) if key == PERMISSIONS else context.setting(key)
         ),
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
         workspace=lambda: Path(session.workspace),
@@ -1127,9 +1125,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
         self.refresh_cost()
-        self.permissions = session_permissions(
-            lambda: effective_permissions(self.context.settings, self.context.store, self.session.trust)
-        )
+        self.permissions = session_permissions(lambda: effective_permissions(self.context, self.session.trust))
 
     def refresh_cost(self) -> None:
         """Update the footer cost from the retained history and recorded auxiliary usage."""

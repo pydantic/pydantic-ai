@@ -379,7 +379,7 @@ async def _decide_trust(
 
 def _say_read_only(shell: SessionRuntime[DepsT, OutputT], *, console: Console) -> None:
     """Say that the untrusted folder made `shell`'s session `read-only`, once the trust question is answered."""
-    if (notice := floor_notice(shell.context.store, shell.session.trust)) is not None:
+    if (notice := floor_notice(shell.context.chose_permissions, shell.session.trust)) is not None:
         console.print(notice, style=theme.color(theme.INFO), markup=False)
 
 

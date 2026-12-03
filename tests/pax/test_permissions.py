@@ -48,6 +48,7 @@ from pydantic_ai_pax.runtime.permissions import (
     approval_question,
     ask_call_approvals,
     call_approval_question,
+    chose_mode,
     decision,
     floor_notice,
     proposed_diff,
@@ -105,6 +106,7 @@ def runtime(
     *,
     trusted: bool = True,
     settings: Settings | None = None,
+    store: SettingsStore | None = None,
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     shell = create_shell(
@@ -119,7 +121,7 @@ def runtime(
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
+        process=ClaiProcess.open(store or SettingsStore(tmp_path / 'config.db')),
         signals=False,
         trust=WorkspaceTrust(scope=trust_scope(tmp_path), trusted=trusted),
     )
@@ -538,7 +540,7 @@ async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
     if trust_decision is not None:
         store.set_workspace_trust(tmp_path.resolve(), trusted=trust_decision)
     trust = WorkspaceTrust.saved(store, tmp_path.resolve())
-    notices = {'undecided': undecided_notice(trust), 'floor': floor_notice(store, trust)}
+    notices = {'undecided': undecided_notice(trust), 'floor': floor_notice(chose_mode(store), trust)}
     ran: list[str] = []
     code = await headless.run_headless(
         text='clean up',
@@ -618,3 +620,33 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+async def test_another_sessions_saved_mode_does_not_lift_this_sessions_floor(tmp_path: Path) -> None:
+    """Session B saves `/permissions full` in the shared store; untrusted session A, which chose nothing, still asks."""
+    store = SettingsStore(tmp_path / 'config.db')
+    ran: list[str] = []
+    first, _ = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, store=store)
+    second, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=False, store=store)
+    second.send_input('/permissions full')
+    second.send_input('/exit')
+    await second.run()
+    assert store.overrides()['run.permissions'] == 'full'
+    assert second.live_session.setting('run.permissions') == 'full'
+    assert first.live_session.setting('run.permissions') == 'read-only'
+    first.send_input('clean up')
+    first.send_input('/exit')
+    await first.run()
+    assert ran == []
+
+
+async def test_a_sessions_own_permissions_choice_lifts_its_floor(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    ran: list[str] = []
+    shell, _ = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, store=store)
+    shell.send_input('/permissions full')
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    await shell.run()
+    assert shell.live_session.setting('run.permissions') == 'full'
+    assert ran == [COMMAND]

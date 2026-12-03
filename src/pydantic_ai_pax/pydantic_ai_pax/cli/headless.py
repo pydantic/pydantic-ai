@@ -21,7 +21,7 @@ from pydantic_ai_pax.plugins import SessionEndReason, TurnEnd, TurnStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
-from pydantic_ai_pax.runtime.permissions import floor_notice
+from pydantic_ai_pax.runtime.permissions import chose_mode, floor_notice
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -53,7 +53,7 @@ def _resume_warning(notice: str) -> str | None:
 
 def _report_trust(store: SettingsStore, trust: WorkspaceTrust | None) -> None:
     """Say on stderr what the folder's trust did; nobody is asked in a headless run, so an undecided folder stays untrusted."""
-    for notice in (undecided_notice(trust), floor_notice(store, trust)):
+    for notice in (undecided_notice(trust), floor_notice(chose_mode(store), trust)):
         if notice is not None:
             print(notice, file=sys.stderr)
 

@@ -19,7 +19,7 @@ from pydantic_ai_pax.cli import agent_import, cli, headless
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.permissions import floor_notice
+from pydantic_ai_pax.runtime.permissions import chose_mode, floor_notice
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 
@@ -31,7 +31,7 @@ def untrusted_notice(store: SettingsStore) -> str:
     trust = WorkspaceTrust.saved(store, Path.cwd())
     notice = undecided_notice(trust)
     assert notice is not None
-    return ''.join(f'{line}\n' for line in (notice, floor_notice(store, trust)) if line is not None)
+    return ''.join(f'{line}\n' for line in (notice, floor_notice(chose_mode(store), trust)) if line is not None)
 
 
 @pytest.mark.parametrize('supplied', [False, True])
