@@ -411,7 +411,7 @@ async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: C
     assert 'in the same process as the run itself' in activity_error.cause.message
 
 
-async def _user_id_tool(ctx: RunContext[None]) -> str:
+async def _user_id_tool(ctx: RunContext[object]) -> str:
     return f'user: {ctx.user_id}'
 
 
@@ -423,7 +423,7 @@ def _call_user_id_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
     return ModelResponse(parts=[ToolCallPart('_user_id_tool', {})])
 
 
-user_id_toolset = FunctionToolset[None](id='user_id_tools')
+user_id_toolset = FunctionToolset[object](id='user_id_tools')
 user_id_toolset.add_function(_user_id_tool)
 user_id_durable_agent = Agent(
     FunctionModel(_call_user_id_tool),
@@ -463,7 +463,7 @@ user_id_inner_agent = Agent(
 )
 
 
-async def _delegate_tool(ctx: RunContext[None]) -> str:
+async def _delegate_tool(ctx: RunContext[object]) -> str:
     return (await user_id_inner_agent.run('Who am I?')).output
 
 
@@ -475,7 +475,7 @@ def _call_delegate_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelR
     return ModelResponse(parts=[ToolCallPart('_delegate_tool', {})])
 
 
-delegate_toolset = FunctionToolset[None](id='user_id_delegate_tools')
+delegate_toolset = FunctionToolset[object](id='user_id_delegate_tools')
 delegate_toolset.add_function(_delegate_tool)
 user_id_delegating_agent = Agent(
     FunctionModel(_call_delegate_tool),

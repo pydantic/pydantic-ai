@@ -545,7 +545,8 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
             with _run_user.bind_user_id(self.ctx.state.user_id):
                 return await self._wrap_and_advance_streaming_unbound(run_context, node, step_fn, events_handler)
         finally:
-            del self
+            # See _node_error: cached tracebacks must not retain this run or bound callbacks.
+            del self, run_context, node, step_fn, events_handler
 
     async def _wrap_and_advance_streaming_unbound(
         self,
@@ -621,7 +622,7 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
                 return await self._run_node_with_hooks_unbound(node, step_fn, events_handler)
         finally:
             # See _node_error: cached tracebacks must not retain this run or bound callbacks.
-            del self
+            del self, node, step_fn, events_handler
 
     async def _run_node_with_hooks_unbound(
         self,

@@ -21,11 +21,11 @@ from pydantic_ai.settings import ModelSettings
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
 
-def _recording_agent(seen: list[str | None]) -> Agent[None, str]:
+def _recording_agent(seen: list[str | None]) -> Agent[object, str]:
     agent = Agent(TestModel(call_tools=['read_user']), name='recorder')
 
     @agent.tool
-    def read_user(ctx: RunContext[None]) -> str:
+    def read_user(ctx: RunContext[object]) -> str:
         seen.append(ctx.user_id)
         return 'ok'
 
@@ -73,18 +73,20 @@ async def test_run_stream_events_user_id():
     assert seen == ['u-5']
 
 
-def _delegating_agents(seen: list[tuple[str, str | None]], *, delegate_user_id: str | None = None) -> Agent[None, str]:
+def _delegating_agents(
+    seen: list[tuple[str, str | None]], *, delegate_user_id: str | None = None
+) -> Agent[object, str]:
     inner = Agent(TestModel(call_tools=['read_user']), name='inner')
 
     @inner.tool
-    def read_user(ctx: RunContext[None]) -> str:
+    def read_user(ctx: RunContext[object]) -> str:
         seen.append(('inner', ctx.user_id))
         return 'ok'
 
     outer = Agent(TestModel(call_tools=['delegate']), name='outer')
 
     @outer.tool
-    async def delegate(ctx: RunContext[None]) -> str:
+    async def delegate(ctx: RunContext[object]) -> str:
         seen.append(('outer', ctx.user_id))
         result = await inner.run('delegated', user_id=delegate_user_id)
         return result.output
@@ -123,7 +125,7 @@ async def test_user_id_is_not_read_from_message_history_or_metadata():
     agent = Agent(TestModel(), name='recorder')
 
     @agent.instructions
-    def record(ctx: RunContext[None]) -> str:
+    def record(ctx: RunContext[object]) -> str:
         seen.append(ctx.user_id)
         return ''
 
@@ -138,14 +140,14 @@ async def test_concurrent_runs_keep_their_own_user_id():
     inner = Agent(TestModel(call_tools=['read_user']), name='inner')
 
     @inner.tool
-    def read_user(ctx: RunContext[None]) -> str:
+    def read_user(ctx: RunContext[object]) -> str:
         seen.append(('inner', ctx.user_id))
         return 'ok'
 
     outer = Agent(TestModel(call_tools=['delegate']), name='outer')
 
     @outer.tool
-    async def delegate(ctx: RunContext[None]) -> str:
+    async def delegate(ctx: RunContext[object]) -> str:
         # Both outer runs are active before either starts its inner run.
         if ctx.user_id == 'u-1':
             await gate.wait()
@@ -177,19 +179,19 @@ async def test_wrapper_agent_forwards_user_id():
     assert seen == ['u-w', 'u-w']
 
 
-def _delegating_agent(seen: list[tuple[str | None, str | None]]) -> Agent[None, str]:
+def _delegating_agent(seen: list[tuple[str | None, str | None]]) -> Agent[object, str]:
     """An agent whose tool starts a nested run without a `user_id`, recording who each run is."""
     inner = Agent(TestModel(call_tools=['read_user']), name='inner')
 
     @inner.tool
-    def read_user(ctx: RunContext[None]) -> str:
+    def read_user(ctx: RunContext[object]) -> str:
         seen.append(('inner', ctx.user_id))
         return 'ok'
 
     outer = Agent(TestModel(call_tools=['delegate']), name='outer')
 
     @outer.tool
-    async def delegate(ctx: RunContext[None]) -> str:
+    async def delegate(ctx: RunContext[object]) -> str:
         await inner.run('delegated')
         return 'done'
 
@@ -225,8 +227,8 @@ async def test_for_run_hook_starting_a_run_inherits_user_id():
     inner = _recording_agent(seen)
 
     @dataclass
-    class StartsRun(AbstractCapability[None]):
-        async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+    class StartsRun(AbstractCapability[object]):
+        async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
             await inner.run('from for_run')
             return self
 
@@ -241,9 +243,9 @@ async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_ru
     inner = _recording_agent(seen)
 
     @dataclass
-    class StartsRun(AbstractCapability[None]):
+    class StartsRun(AbstractCapability[object]):
         async def before_model_request(
-            self, ctx: RunContext[None], request_context: ModelRequestContext
+            self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             await inner.run('from the hook')
             return request_context

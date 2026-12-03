@@ -254,6 +254,7 @@ _UNFORWARDED_BY_DESIGN: dict[tuple[str, str], frozenset[str] | None] = {
             'capabilities',
             'usage_limits',
             'metadata',
+            'user_id',
             'run_id',
         }
     ),
