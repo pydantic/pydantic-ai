@@ -797,6 +797,20 @@ async def _partial_cancellation_stream_model(messages: list[ModelMessage], info:
     await asyncio.Event().wait()
 
 
+async def _fallback_partial_cancellation_stream_model(
+    messages: list[ModelMessage], info: AgentInfo
+) -> AsyncIterator[str]:
+    yield 'The partial '
+    assert _partial_cancellation_activity_started is not None
+    _partial_cancellation_activity_started.set()
+    try:
+        # Block until the run's cancellation cancels the model activity.
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        # The stream ends normally as the run's cancellation reaches the activity, which then returns what it streamed.
+        yield 'reply'
+
+
 async def _partial_cancellation_event_stream_handler(
     ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]
 ) -> None:
@@ -804,9 +818,9 @@ async def _partial_cancellation_event_stream_handler(
         pass
 
 
-_partial_cancellation_agents: dict[bool, Agent[None, str]] = {
+_partial_cancellation_agents: dict[str, Agent[None, Any]] = {
     # Opted in to keeping what was streamed. A short heartbeat timeout delivers the cancellation to the activity quickly.
-    True: Agent(
+    'opted_in': Agent(
         FunctionModel(stream_function=_partial_cancellation_stream_model),
         name='partial_cancellation_agent',
         deps_type=type(None),
@@ -821,11 +835,27 @@ _partial_cancellation_agents: dict[bool, Agent[None, str]] = {
         ],
     ),
     # The default config, with the default `heartbeat_timeout`, so waiting for the activity would show.
-    False: Agent(
+    'default': Agent(
         FunctionModel(stream_function=_partial_cancellation_stream_model),
         name='default_partial_cancellation_agent',
         deps_type=type(None),
         capabilities=[TemporalDurability(event_stream_handler=_partial_cancellation_event_stream_handler)],
+    ),
+    # Opted in, with a `FallbackModel` and `'auto'` output, whose activity returns a `ResolvedOutputModeResult`.
+    'fallback': Agent(
+        FallbackModel(FunctionModel(stream_function=_fallback_partial_cancellation_stream_model)),
+        name='fallback_partial_cancellation_agent',
+        deps_type=type(None),
+        output_type=int,
+        capabilities=[
+            TemporalDurability(
+                event_stream_handler=_partial_cancellation_event_stream_handler,
+                model_activity_config=ActivityConfig(
+                    heartbeat_timeout=timedelta(seconds=1),
+                    cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
+                ),
+            )
+        ],
     ),
 }
 
@@ -846,9 +876,9 @@ class PartialCancellationWorkflow:
         self._cancelled_at: datetime | None = None
 
     @workflow.run
-    async def run(self, prompt: str, opted_in: bool) -> str:
+    async def run(self, prompt: str, scenario: str) -> str:
         try:
-            await _partial_cancellation_agents[opted_in].run(prompt, cancellation_token=self._token)
+            await _partial_cancellation_agents[scenario].run(prompt, cancellation_token=self._token)
         except RunCancelled as exc:
             assert self._cancelled_at is not None
             _partial_cancellation_waits[:] = [workflow.now() - self._cancelled_at]
@@ -870,7 +900,7 @@ class PartialCancellationWorkflow:
 
 
 async def _run_partial_cancellation_workflow(
-    client: Client, *, by_signal: bool, opted_in: bool = True
+    client: Client, *, by_signal: bool, scenario: str = 'opted_in'
 ) -> tuple[list[ModelMessage], WorkflowHistory]:
     global _partial_cancellation_activity_started
 
@@ -887,7 +917,7 @@ async def _run_partial_cancellation_workflow(
     ):
         handle = await client.start_workflow(
             PartialCancellationWorkflow.run,
-            args=['Write a reply.', opted_in],
+            args=['Write a reply.', scenario],
             id=f'{PartialCancellationWorkflow.__name__}-{uuid.uuid4()}',
             task_queue=TASK_QUEUE,
         )
@@ -952,7 +982,7 @@ async def test_temporal_run_cancelled_by_signal_loses_streamed_partial_by_defaul
     `test_temporal_marked_stream_activity_keeps_partial_only_for_a_requested_cancel` runs the activity without the
     header and pins it.
     """
-    messages, history = await _run_partial_cancellation_workflow(client, by_signal=True, opted_in=False)
+    messages, history = await _run_partial_cancellation_workflow(client, by_signal=True, scenario='default')
 
     response = messages[-1]
     assert isinstance(response, ModelResponse)
@@ -1015,7 +1045,7 @@ async def test_temporal_marked_stream_activity_keeps_partial_only_for_a_requeste
     """
     global _partial_cancellation_activity_started
 
-    durability = TemporalDurability.from_agent(_partial_cancellation_agents[True])
+    durability = TemporalDurability.from_agent(_partial_cancellation_agents['opted_in'])
     assert durability is not None
     [registration] = [
         registered
@@ -1075,98 +1105,16 @@ async def test_temporal_stream_cancellation_replays_history_recorded_without_the
     await _replay_partial_cancellation(history)
 
 
-_fallback_cancellation_activity_started: asyncio.Event | None = None
-
-
-async def _fallback_cancellation_stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-    yield 'The partial '
-    assert _fallback_cancellation_activity_started is not None
-    _fallback_cancellation_activity_started.set()
-    try:
-        # Block until the run's cancellation cancels the model activity.
-        await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        # The stream ends normally as the run's cancellation reaches the activity, which then returns what it streamed.
-        yield 'reply'
-
-
-_fallback_cancellation_agent = Agent(
-    # A `FallbackModel` leaves `'auto'` to the model that answers, so the activity returns a `ResolvedOutputModeResult`.
-    FallbackModel(FunctionModel(stream_function=_fallback_cancellation_stream_model)),
-    name='fallback_partial_cancellation_agent',
-    deps_type=type(None),
-    output_type=int,
-    capabilities=[
-        TemporalDurability(
-            event_stream_handler=_cancellation_event_stream_handler,
-            model_activity_config=ActivityConfig(
-                heartbeat_timeout=timedelta(seconds=1),
-                cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-            ),
-        )
-    ],
-)
-
-_fallback_cancellation_messages: list[ModelMessage] = []
-"""What the cancelled run recorded."""
-
-
-@workflow.defn
-class FallbackPartialCancellationWorkflow:
-    def __init__(self) -> None:
-        self._token = CancellationToken()
-
-    @workflow.run
-    async def run(self, prompt: str) -> str:
-        try:
-            await _fallback_cancellation_agent.run(prompt, cancellation_token=self._token)
-        except RunCancelled as exc:
-            _fallback_cancellation_messages[:] = exc.all_messages()
-            return 'run cancelled'
-        return 'completed'  # pragma: no cover
-
-    @workflow.signal
-    def cancel(self) -> None:
-        self._token.cancel()
-
-
 async def test_temporal_run_cancelled_by_signal_keeps_fallback_model_stream_response(client: Client) -> None:
     """A run cancelled as its `FallbackModel` stream's activity completes keeps the response, with `'auto'` output.
 
     The activity returns the response with the output mode the answering model resolved `'auto'` to, which the run
     unwraps to record the response, as it records a bare `ModelResponse`.
     """
-    global _fallback_cancellation_activity_started
+    messages, history = await _run_partial_cancellation_workflow(client, by_signal=True, scenario='fallback')
 
-    _fallback_cancellation_activity_started = asyncio.Event()
-    _fallback_cancellation_messages.clear()
-    async with Worker(
-        client,
-        task_queue=TASK_QUEUE,
-        workflows=[FallbackPartialCancellationWorkflow],
-        plugins=[AgentPlugin(_fallback_cancellation_agent)],
-        workflow_runner=UnsandboxedWorkflowRunner(),
-    ):
-        handle = await client.start_workflow(
-            FallbackPartialCancellationWorkflow.run,
-            args=['Write a reply.'],
-            id=f'{FallbackPartialCancellationWorkflow.__name__}-{uuid.uuid4()}',
-            task_queue=TASK_QUEUE,
-        )
-        await _fallback_cancellation_activity_started.wait()
-        await handle.signal(FallbackPartialCancellationWorkflow.cancel)
-        assert await handle.result() == 'run cancelled'
-        history = await handle.fetch_history()
-
-    response = _fallback_cancellation_messages[-1]
-    assert isinstance(response, ModelResponse)
-    assert response.parts == [TextPart(content='The partial reply')]
-    assert response.state == 'interrupted'
-    await Replayer(
-        workflows=[FallbackPartialCancellationWorkflow],
-        workflow_runner=UnsandboxedWorkflowRunner(),
-        plugins=[PydanticAIPlugin()],
-    ).replay_workflow(history)
+    _assert_streamed_partial_kept(messages)
+    await _replay_partial_cancellation(history)
 
 
 async def _migration_event_stream_handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
