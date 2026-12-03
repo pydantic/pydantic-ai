@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, _SystemVoiceLeak  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 
@@ -709,17 +710,40 @@ Sent = tuple[Channel, SourceKind, Authority]
 """A stream as a run sends it: the channel it reached the model in, who wrote it, and the authority it carried."""
 
 
+_SEEN_BY_MODEL = (
+    'name',
+    'description',
+    'parameters_json_schema',
+    'strict',
+    'kind',
+    'include_return_schema',
+    'return_schema',
+)
+"""The `ToolDefinition` fields that reach the model; the rest, such as `metadata`, stay with the application."""
+
+
+def _as_the_model_sees_it(tool: ToolDefinition) -> tuple[object, ...]:
+    return tuple(getattr(tool, name) for name in _SEEN_BY_MODEL)
+
+
+@cache
+def _plain_echo() -> tuple[object, ...]:
+    """The `echo` stand-in's definition as the model sees it when no capability changed it."""
+    return _as_the_model_sees_it(echo_toolset().tools[echo.__name__].tool_def)
+
+
 def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> set[Sent]:
     """Every stream a run sent, read from what its model received and what it added to the history.
 
-    The `echo` tool `with_echo` adds is the case's stand-in, not a stream of the capability beside it.
+    The `echo` tool `with_echo` adds is the case's stand-in, not a stream of the capability beside it, unless the
+    capability changed how the model sees its definition.
     """
     sent: set[Sent] = set()
     for request in requests:
         parameters = request.model_request_parameters
         if parameters.instruction_parts:
             sent.add(('instructions', 'operator', 'operator'))
-        if any(tool.name != echo.__name__ for tool in parameters.function_tools):
+        if any(_as_the_model_sees_it(tool) != _plain_echo() for tool in parameters.function_tools):
             sent.add(('tool_definitions', 'operator', 'operator'))
     for message in messages:
         if not isinstance(message, ModelRequest):
@@ -786,6 +810,16 @@ async def test_a_capability_sends_only_the_streams_it_declares(
     _assert_holds(
         SENDS_ONLY_ITS_STREAMS, name, _stream_breaks(PUBLIC[name].load(), case.streams, _sent(requests, messages))
     )
+
+
+async def test_a_capability_that_changes_the_stand_in_tool_sends_tool_definitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`echo` is left out of what a case sends only while no capability changed it, as `IncludeToolReturnSchemas` does."""
+    case = CASES['IncludeToolReturnSchemas']
+    _prepare('IncludeToolReturnSchemas', case, monkeypatch)
+    requests, messages = await _run_for_streams('IncludeToolReturnSchemas', case, tmp_path / 'run', monkeypatch)
+    assert ('tool_definitions', 'operator', 'operator') in _sent(requests, messages)
 
 
 @dataclass(kw_only=True)
