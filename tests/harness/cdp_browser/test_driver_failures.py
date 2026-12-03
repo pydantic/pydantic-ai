@@ -82,12 +82,15 @@ class TestDriveFailures:
         assert 'Type into "Search" failed: readonly' in report
         assert not [m for _, m, _ in chrome.received if m == 'Input.insertText']
 
-    async def test_typing_without_enter_sends_no_key(self, chrome: FakeChrome) -> None:
+    async def test_typing_without_enter_clears_the_field_and_presses_no_enter(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page()
         cap = CDPBrowser(driver=CDPDriver(choice_model(['type_2', 'done']), text_model=text_entry_model('shoes')))
         report = await _drive(cap)
         assert 'Typed \'shoes\' into "Search"\n' in report
-        assert [p['key'] for _, m, p in chrome.received if m == 'Input.dispatchKeyEvent'] == ['Backspace', 'Backspace']
+        keys = [p['key'] for _, m, p in chrome.received if m == 'Input.dispatchKeyEvent']
+        # A Backspace down and up clears the field before the text is inserted; nothing submits it.
+        assert keys == ['Backspace', 'Backspace']
+        assert 'Enter' not in keys
 
     async def test_an_option_the_menu_refuses_fails_the_select_step(self, chrome: FakeChrome) -> None:
         chrome.driver_op_handler = _page(select={'error': 'missing', 'detail': 'no option m'})
