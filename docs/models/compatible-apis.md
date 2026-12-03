@@ -305,6 +305,8 @@ print(result.output)
 #> The capital of France is Paris.
 ```
 
+[`NativeOutput`][pydantic_ai.output.NativeOutput] is supported on a best-effort basis: Pydantic AI sends the output schema as a `json_schema` response format without `strict`, as SambaNova's `strict` option currently has no behavioral effect, so the model is guided by the schema but not guaranteed to follow it. The output is still validated, and the model is asked to retry if it doesn't match. [`PromptedOutput`][pydantic_ai.output.PromptedOutput] uses SambaNova's `json_object` response format.
+
 For a complete list of available models, see the [SambaNova supported models documentation](https://docs.sambanova.ai/docs/en/models/sambacloud-models).
 
 ## Stav
