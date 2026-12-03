@@ -64,6 +64,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -81,7 +82,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import TrustScope, WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -516,6 +517,22 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
             if not resolved_working_dir.is_relative_to(expanded.resolve()):
                 authority[str(expanded)] = 'operator'
     return authority or None
+
+
+def personal_files_authority(
+    paths: Sequence[str], *, workspace: str | Path, scope: TrustScope, authority: Authority
+) -> dict[str, Authority]:
+    """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
+
+    The longest matching path wins, so the folder, its repository root, and its trust scope are named at `authority`
+    too: a folder cloned inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while
+    `paths` beside it keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
+    """
+    if authority == 'operator':
+        return {}
+    folder = Path(workspace).resolve()
+    folders = {folder, repository_directories(folder)[-1], scope.key}
+    return {**dict.fromkeys(paths, 'operator'), **{str(path): authority for path in folders}}
 
 
 def local_workspace(
@@ -1376,8 +1393,12 @@ class Session(Generic[DepsT, OutputT]):
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
         # Only files below the folder's level need naming: a trusted folder's are all `'operator'` already.
-        personal_files: dict[str, Authority] = (
-            {path: 'operator' for path in self.operator_paths()} if authority != 'operator' else {}
+        personal_files = (
+            {}
+            if self.trust is None
+            else personal_files_authority(
+                self.operator_paths(), workspace=self.workspace, scope=self.trust.scope, authority=authority
+            )
         )
         path_authority = {
             **(global_files_authority(self.global_instruction_files(), working_dir=self.workspace) or {}),
