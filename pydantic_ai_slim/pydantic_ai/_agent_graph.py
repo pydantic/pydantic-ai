@@ -1296,28 +1296,21 @@ def _latest_context_tokens(messages: Sequence[_messages.ModelMessage]) -> int | 
     return (context_tokens(latest) or None) if latest is not None else None
 
 
-class _UserBoundEvents:
+async def _user_bound_events(
+    events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None
+) -> AsyncGenerator[_messages.AgentStreamEvent]:
     """A node's event stream whose every step runs with the run's `user_id` bound.
 
     The consumer drives the stream, so the hooks and tools it runs start nested runs as the run's user
     however the consumer's own context is bound, and nothing stays bound across the consumer's own code.
     """
-
-    def __init__(self, events: AsyncIterator[_messages.AgentStreamEvent], user_id: str | None) -> None:
-        self._events = events
-        self._user_id = user_id
-
-    def __aiter__(self) -> _UserBoundEvents:
-        return self
-
-    async def __anext__(self) -> _messages.AgentStreamEvent:
-        with _run_user.bind_user_id(self._user_id):
-            return await self._events.__anext__()
-
-    async def aclose(self) -> None:
-        aclose: Callable[[], Awaitable[None]] | None = getattr(self._events, 'aclose', None)
-        if aclose is not None:  # pragma: no branch
-            await aclose()
+    while True:
+        with _run_user.bind_user_id(user_id):
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
+        yield event
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -5890,7 +5883,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
             )
         stream = self._wrapped_stream(ctx)
         try:
-            yield _UserBoundEvents(stream, ctx.state.user_id)
+            yield _user_bound_events(stream, ctx.state.user_id)
 
             # Run the stream to completion if it was not finished:
             async for _event in stream:
