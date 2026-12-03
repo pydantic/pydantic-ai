@@ -6934,7 +6934,7 @@ _JSON_TOO_DEEP = '[[[1]]]'
     ],
 )
 async def test_json_string_for_object_or_array_gets_a_retry_hint(
-    field: str, first: Any, expected_hint: str | None, monkeypatch: pytest.MonkeyPatch
+    field: str, first: str | list[int], expected_hint: str | None, monkeypatch: pytest.MonkeyPatch
 ):
     real_loads = json.loads
 
@@ -6970,8 +6970,7 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
         if part.outcome == 'retried'
     ]
     assert len(retries) == 1
-    assert isinstance(retries[0].content, list)
-    (detail,) = retries[0].content
+    (detail,) = TypeAdapter(list[dict[str, Any]]).validate_python(retries[0].content)
     if expected_hint is None:
         assert detail['msg'].count('containing JSON') == 0
     else:
