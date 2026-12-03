@@ -206,8 +206,8 @@ def _coder_host(
     )
 
 
-async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_path: Path) -> None:
-    """Repo recall includes main, subdir, verified worktrees, submodules, verified removed checkouts, and archived sessions; excludes other/nested/forged repos."""
+async def test_recalls_same_repo_worktree_subdir_and_removed_excludes_archived_and_other_repos(tmp_path: Path) -> None:
+    """Repo recall includes main, subdir, verified worktrees, submodules, and verified removed checkouts; excludes archived, other, nested, and forged repos."""
     store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     steps = step_store(store)
     catalog = _StoreCatalog(store)
@@ -297,7 +297,8 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
         ('conv-main', str(repo), None, 'run-main', 'alpha-main-token', False),
         ('conv-main-2', str(repo), None, 'run-main-2', 'alpha-cached-workspace-token', False),
         ('conv-subdir', str(subdir), None, 'run-subdir', 'alpha-subdir-token', False),
-        ('conv-wt', str(wt), None, 'run-wt', 'alpha-worktree-token', True),
+        ('conv-wt', str(wt), None, 'run-wt', 'alpha-worktree-token', False),
+        ('conv-archived', str(repo), None, 'run-archived', 'alpha-archived-token', True),
         (
             'conv-removed-pax-wt',
             str(removed_pax_wt),
@@ -470,6 +471,7 @@ async def test_recalls_same_repo_worktree_subdir_removed_and_archived_only(tmp_p
     ):
         assert expected in output
     for forbidden in (
+        'alpha-archived-token',
         'alpha-submodule-token',
         'alpha-submodule-gone-token',
         'alpha-other-repo-token',
