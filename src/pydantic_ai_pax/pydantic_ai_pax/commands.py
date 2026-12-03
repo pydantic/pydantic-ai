@@ -303,7 +303,7 @@ def config_command(store: SettingsStore, args: list[str]) -> str:
         store.set(args[1], _typed(args[1], args[2]))
     else:
         raise ValueError('Usage: config show|get KEY|set KEY VALUE|reset KEY')
-    return 'Saved. Applies when you restart Pax.'
+    return 'Saved. Applies when you restart Pax or run /reload.'
 
 
 def _typed(key: str, raw: str) -> JsonValue:

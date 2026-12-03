@@ -36,7 +36,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.clai/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
-| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply on restart |
+| `/config show\|get\|set\|reset` | Read or write saved settings; writes apply at the next start or `/reload` |
 | `/system_prompt` | View the system prompt and edit your own instructions |
 | `/theme [NAME]` | Pick a colour palette |
 | `/spinner [NAME [SECONDS]]` | Pick the working animation; `/spinner init` writes a starter `spinners.json` |
@@ -221,6 +221,33 @@ function that supplies none leaves the launch directory in use. Commands get
 Pax's environment minus LLM provider API keys. To keep the file tools inside the
 launch directory, set **Unrestricted filesystem** to `false` in
 `/plugins configure coder`. Shell commands are not restricted either way.
+
+### Verifying edits
+
+To have the agent check its work before it finishes, set **Require verification** to `true`
+in `/plugins configure coder` (`require_verification`, off by default). The `coder` plugin
+then adds harness [`RequireVerification`](../../../docs/harness/require-verification.md)
+with its defaults. An edit is a `write_file` or `edit_file` call to a file other than
+`*.md`, `*.mdx`, or `*.rst`, or a `shell` command that changes files, such as `sed -i`,
+`ruff format`, `git checkout`, or a `>` redirect. A check is a foreground `shell` command
+such as `pytest`, `uv run pyright`, `ruff check`, `npm test`, `cargo test`, or `make lint`,
+not piped or followed by another command, and it passes when it exits with `0`. Both count
+when the agent calls `shell` from code mode's `run_code` too.
+
+When the agent answers after an edit and no check passed since, Pax adds this to the
+conversation and the agent continues, with its tools:
+
+```text
+You edited code, but no verification has passed since your last edit. Run the relevant tests, lint, type checks, or build now, each as its own foreground command whose output is not piped or followed by another command, so its exit status shows whether it passed. If verification cannot run, explain the concrete blocker instead of claiming the work is verified.
+```
+
+This happens at most twice per turn, and not again when the agent answers it without
+calling a tool, such as to explain why it cannot verify. The turn then ends with the
+agent's last answer, so a turn whose checks keep failing still finishes. Each time costs at
+least one more model request. A turn without edits is unaffected, and nothing is added while
+the setting is off. The instruction is appended to the history like any message, so the
+prompt cache before it is kept. The setting is tagged `coder-require-verification`, so an
+older Pax build ignores a saved value.
 
 ### Folder trust
 
@@ -609,7 +636,7 @@ its commands (the listing keeps `project_hooks` until you remove it).
 
 The project file is read-only from inside Pax. `/set KEY VALUE` writes your user
 settings and applies for the current session; `/config set` writes your user
-settings and applies on restart. Either way the project value returns at the
+settings and applies at the next start or `/reload`. Either way the project value returns at the
 next start. In the `/set` menu a value the project
 sets carries a muted `project` mark after it, and the details panel names the
 origin. Pax prints the file it found when it starts.
@@ -1039,7 +1066,7 @@ and preserve conversation history; splash changes apply at next startup.
 
 Precedence is defaults, SQLite overrides, the project file, `CLAI_MODEL`, then
 explicit CLI flags. Settings are validated before writes. `/set` updates the
-active settings snapshot; legacy `/config` writes apply on restart; plugin
+active settings snapshot; legacy `/config` writes apply at the next start or `/reload`; plugin
 changes apply on the next prompt. `--request-limit` controls the full prompt's
 model-request budget.
 
@@ -2224,7 +2251,7 @@ All other choices come from Termflow's bundled registry, including
 no new palettes. `/theme NAME` and `/set display.theme NAME` apply the same
 validated preference immediately and save it for future sessions. Tab completes
 these names. The `/set` theme row also lets you reset immediately;
-`/config reset display.theme` removes the saved override for the next startup.
+`/config reset display.theme` removes the saved override for the next start or `/reload`.
 
 For a bundled palette, Markdown and newly opened menus use Termflow's
 `to_render_style()`, and shell roles use its colours. Where a role or code colour
@@ -4497,7 +4524,12 @@ examples.
 After editing `pydantic_ai_pax` source, run `/reload` without arguments. It uses
 `importlib.reload` on loaded Pax modules and rebuilds the prompt loop, commands,
 and session with the updated code. The Python process, agent, dependencies passed
-to `chat`, conversation messages, selected model, and active settings are kept.
+to `chat`, conversation messages, and the settings the session runs with, `/set`
+changes included, are kept. A setting saved since the session applied it, with
+`/config set`, `pax config set`, or `/set model` or `/set run.*` in another live
+session, applies as it would at a restart: a launch flag such as `--model`, or the
+project file, still wins. `/reload` keeps the project settings file it read at
+launch; a restart reads it again.
 The retained transcript is kept too, including when upgrading a running session
 from the older scrollback implementation to the live panel.
 Enabled plugins unload and load again so their handlers use the refreshed

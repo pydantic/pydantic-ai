@@ -341,7 +341,14 @@ durability = AzureDurableTaskDurability(
 
 `event_options` and `capability_options` cover event handler activities and other capabilities'
 `@durable_operation` methods. [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] and deferred calls
-are agent control flow, not activity failures. `UserError` and serialization failures are not retried.
+are agent control flow, not activity failures. Serialization failures and errors a retry can't fix
+([`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS], such as `UserError` or
+`UsageLimitExceeded`) are not retried: a `RetryPolicy` retries every activity failure, so the
+activity completes with the error instead, and the orchestration raises it again: its class, or the
+listed class it subclasses, with its message. A `FallbackExceptionGroup` whose every error is one of
+these, an `UnsupportedSettingWarning` raised for a `fallback_on` that names it, a
+`PydanticUserError` or a `WorkspaceOutputLimitError` comes back as a `UserError` that names it, and
+other attributes of the error are dropped.
 
 When `model_options` allows retries (`max_number_of_attempts > 1`) and a model error includes a
 `retry_after` delay (such as from a provider's `Retry-After` header), the orchestration waits on a

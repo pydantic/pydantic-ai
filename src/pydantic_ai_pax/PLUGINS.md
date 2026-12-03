@@ -1346,6 +1346,14 @@ tagged `coder-delegate-models` and `coder-review-agent`, so older builds ignore 
 deleting them. The [reference](docs/reference.md#delegate-models-and-review-directory) covers directory
 selection and saved model chains.
 
+`require_verification=true` adds harness `RequireVerification` beside `Coder`, so a turn that
+edited code and answers without a passing check since its last edit is sent back, at most twice,
+to run its tests, lint, type checks, or build. While it is on, a separate harness
+`RequireVerification` plugin stays off (`included in coder`). It is off by default, and with it off
+the requests are unchanged. The setting is tagged `coder-require-verification`, so older builds
+ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
+counts as an edit and a check, and the instruction the model gets.
+
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
 `.claude/<name>`, and `.codex/<name>` in the project, then your home directory;
@@ -2664,7 +2672,8 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/reload` | reload Pax's own Python modules for development and rebuild the shell without restarting the process |
 
 `/reload` takes no arguments. It uses `importlib.reload`, preserves the conversation,
-agent, selected model, and active settings, and reloads enabled plugins against
+agent, and the session's settings, applies settings saved since the session applied
+them as a restart would, and reloads enabled plugins against
 the refreshed shell types. Each loaded plugin receives `session_end` before reload
 and `session_start` when loaded again. Plugin hosts and their registrations are
 recreated, but installed module globals not overwritten by the new source can
