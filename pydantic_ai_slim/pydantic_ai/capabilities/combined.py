@@ -366,7 +366,8 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
 
     def get_state(self, ctx: RunContext[AgentDepsT]) -> Mapping[str, Any] | None:
         merged: dict[str, Any] = {}
-        for capability in self._dispatch:
+        # The composition view, as `_collect_state` walks, so a nested container that took `get_state` over is asked.
+        for capability in self._ordered_instruction_sources():
             if capability._states_now(ctx):
                 merged.update(capability.get_state(ctx._attributed_to(capability)) or {})  # pyright: ignore[reportPrivateUsage]
         return merged or None

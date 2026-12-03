@@ -271,7 +271,7 @@ def record_state(
     changes: list[ModelRequestPart] = [
         _statement(visible.values.statements.get(key), visible, part)
         for key, part in wanted.items()
-        if _needs_statement(part, visible.values.statements.get(key), live=key in live)
+        if _needs_statement(part, visible.values.statements.get(key), visible.parts.get(key), live=key in live)
     ]
     for target in targets:
         target.parts = [*target.parts, *changes]
@@ -329,14 +329,21 @@ def _statement_part(statement: StateStatement) -> StatePart:
     return replace(template, source=source, capability_id=statement.capability_id, base_hash=None, change=None)
 
 
-def _needs_statement(part: StatePart, previous: _state.Statement | None, *, live: bool) -> bool:
+def _needs_statement(
+    part: StatePart, previous: _state.Statement | None, previous_part: StatePart | None, *, live: bool
+) -> bool:
     """Whether `part` has to be recorded, given the statement `previous` the model last received for its key.
 
     A withdrawal is when the model has something to forget, or history still has the key live, so it doesn't come back.
+    A key that switches to `on_change='rewrite'` is stated again even when its value didn't change, so the statements
+    before it stop being sent.
     """
     if part.content is None:
         return live or (previous is not None and previous.text is not None)
-    if not _state.differs(previous, part.text, effective_authority(part)):
+    switched_to_rewrite = (
+        part.on_change == 'rewrite' and previous_part is not None and previous_part.on_change != 'rewrite'
+    )
+    if not switched_to_rewrite and not _state.differs(previous, part.text, effective_authority(part)):
         return False
     if effective_authority(part) == 'operator':
         check_operator_text(part.text or '', what=f'The state {part.key!r}')

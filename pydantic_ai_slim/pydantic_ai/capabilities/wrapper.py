@@ -29,6 +29,7 @@ from pydantic_ai.toolsets import AbstractToolset, AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._on_event import collect_on_event_methods, marked_listens_to
+from ._ordering import collect_leaves
 from .abstract import (
     AbstractCapability,
     AgentModel,
@@ -318,7 +319,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         if not self._states_now(ctx):
             return []
         if type(self).get_state is not WrapperCapability.get_state:
-            return await super()._collect_state(ctx)
+            # What it says can be the wrapped tree's state, so it's stated at no more authority than any capability in
+            # that tree has, as a container's override is.
+            authority = self._effective_authority
+            for leaf in collect_leaves(self.wrapped):
+                authority = _lower_authority(authority, leaf._effective_authority)
+            return [_StateSource(self, self.get_state(ctx._attributed_to(self)) or {}, authority)]  # pyright: ignore[reportPrivateUsage]
         return [
             replace(source, authority=_lower_authority(source.authority, self._effective_authority))
             for source in await self.wrapped._collect_state(ctx)

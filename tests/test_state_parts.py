@@ -601,6 +601,40 @@ async def test_rewrite_leaves_the_earlier_statements_off_the_request():
     assert texts[:2] == ['One', 'Two']
 
 
+async def test_a_key_that_switches_to_rewrite_is_stated_again_and_its_earlier_statements_dropped():
+    received = Received()
+    deps = Deps({'a': 1})
+    first = await state_agent(received).run('One', deps=deps)
+    deps.state = {'a': 2}
+    second = await state_agent(received).run('Two', deps=deps, message_history=first.all_messages())
+
+    # The value didn't change, but the policy did: it's stated again, and the model is sent only that statement.
+    third = await state_agent(received, on_change='rewrite').run(
+        'Three', deps=deps, message_history=second.all_messages()
+    )
+    assert [(part.text, part.on_change) for part in records(third.all_messages())] == [
+        ('{"a":1}', 'append'),
+        ('{"a":2}', 'append'),
+        ('{"a":2}', 'rewrite'),
+    ]
+    sent = [
+        part.content
+        if isinstance(part.content, str)
+        else ''.join(item.content if isinstance(item, TextContent) else '' for item in part.content)
+        for message in received.messages[-1]
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, UserPromptPart)
+    ]
+    assert [text for text in sent if text.startswith('<state')] == ['<state key="cart">{"a":2}</state>']
+
+    # Once it's a rewrite key, an unchanged value adds nothing.
+    fourth = await state_agent(received, on_change='rewrite').run(
+        'Four', deps=deps, message_history=third.all_messages()
+    )
+    assert len(records(fourth.all_messages())) == 3
+
+
 async def test_rewrite_of_a_withdrawn_key_sends_nothing():
     received = Received()
     agent = state_agent(received, on_change='rewrite')
@@ -781,6 +815,27 @@ async def test_get_state_through_combined_and_wrapper_capabilities_keeps_the_low
         ('doc', 'user'),
     ]
 
+    # Around a container, it says what it says at no more authority than any capability in the wrapped tree has.
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[
+            Overriding(
+                wrapped=CombinedCapability(
+                    [ContextState(key='doc', value=lambda ctx: 'The document.', authority='none')]
+                )
+            )
+        ],
+    )
+    result = await agent.run('One')
+    assert [(part.key, part.source.authority) for part in records(result.all_messages())] == [
+        ('own', 'none'),
+        ('doc', 'none'),
+    ]
+
 
 async def test_a_key_can_carry_its_own_source_capped_by_the_capabilitys_authority():
     @dataclass
@@ -869,7 +924,8 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     # The same key of the core kind is its own stream: it isn't a change to the other kind's, and each reads back apart.
     history = first.all_messages()
     history.append(ModelRequest(parts=[StatePart(key='cart', content='core cart', source=UserSource())]))
-    assert StatePart.current(history, 'cart').content == 'core cart'  # type: ignore[union-attr]
+    core = StatePart.current(history, 'cart')
+    assert core is not None and core.content == 'core cart'
     shop = CartPart.current(history, 'cart')
     assert shop is not None and isinstance(shop.content, StructuredContent)
 
@@ -1073,6 +1129,23 @@ async def test_a_combined_capability_that_overrides_get_state_says_what_it_state
         ('own', 'user'),
         ('doc', 'user'),
     ]
+
+    # An outer override that relays its children's state keeps what a nested override says.
+    @dataclass
+    class Inner(CombinedCapability[Any]):
+        def get_state(self, ctx: RunContext[Any]) -> Mapping[str, Any] | None:
+            return {'inner': 'Inner.', **(super().get_state(ctx) or {})}
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=INLINE,
+        ),
+        capabilities=[Overriding([Inner([Stated()])])],
+    )
+    result = await agent.run('One')
+    assert [part.key for part in records(result.all_messages())] == ['own', 'inner', 'doc']
 
 
 async def test_special_tokens_in_a_change_are_broken_on_a_route_that_may_tokenize_them():
