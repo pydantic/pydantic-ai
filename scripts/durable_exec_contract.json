@@ -1715,14 +1715,15 @@
   "pydantic_ai_slim/pydantic_ai/_unsupported_settings.py": {
     "raised_for_fallback": {
       "engines": [
+        "durable_exec",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>"
       ]
     },
     "suppress_warnings": {
@@ -3798,6 +3799,7 @@
     },
     "FallbackExceptionGroup": {
       "engines": [
+        "durable_exec",
         "hatchet",
         "temporal"
       ],
@@ -3805,6 +3807,7 @@
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/__init__.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
@@ -4103,15 +4106,13 @@
     },
     "SuspendedResponseExpired": {
       "engines": [
-        "prefect",
-        "temporal"
+        "durable_exec"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>"
       ]
     },
     "ToolFailed": {
@@ -4140,45 +4141,43 @@
     },
     "UnexpectedModelBehavior": {
       "engines": [
+        "durable_exec",
         "hatchet",
-        "prefect",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>"
       ]
     },
     "UnsupportedSettingWarning": {
       "engines": [
+        "durable_exec",
         "temporal"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_model_errors.py::<module>"
       ]
     },
     "UsageLimitExceeded": {
       "engines": [
-        "hatchet",
-        "prefect",
-        "temporal"
+        "durable_exec",
+        "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>"
       ]
     },
     "UserError": {
@@ -4199,6 +4198,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_capability_operation.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_runtime_toolsets.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_spec.py::<module>",
@@ -8965,18 +8965,15 @@
     "WorkspaceOutputLimitError": {
       "engines": [
         "durable_exec",
-        "hatchet",
-        "prefect",
-        "temporal"
+        "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>"
       ]
     },
     "WorkspaceOutputLimitError.limit": {
@@ -9018,35 +9015,29 @@
     "WorkspaceReadOnlyError": {
       "engines": [
         "durable_exec",
-        "hatchet",
-        "prefect",
-        "temporal"
+        "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>"
       ]
     },
     "WorkspaceTimeoutError": {
       "engines": [
         "durable_exec",
-        "hatchet",
-        "prefect",
-        "temporal"
+        "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>"
       ]
     },
     "WorkspaceTimeoutError.stderr": {
@@ -9076,18 +9067,15 @@
     "WorkspaceUnavailableError": {
       "engines": [
         "durable_exec",
-        "hatchet",
-        "prefect",
-        "temporal"
+        "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_non_retryable.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_toolset.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_toolset.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>"
       ]
     }
   },

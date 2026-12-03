@@ -100,6 +100,15 @@ result and skips the call.
 - A tool that raises `ModelRetry` or `ToolFailed`, or a sub-agent run inside a tool that cancels
   itself or times out (`RunCancelled`), has that outcome saved too, so after a crash the model gets
   the same error and the tool doesn't run again.
+- A tool that raises an error a retry can't fix, such as `UserError` or `UsageLimitExceeded` (any of
+  `pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`), has that failure saved: the
+  task fails with the error, and each attempt of the retried task raises it again from the saved step
+  instead of running the tool. pgtask can't be told not to retry a task for one error, so the task still
+  uses its remaining attempts. A model request or any other step that raises one is saved the same way. Only
+  an error of one of those classes itself, which can be rebuilt from its message, is saved, so workflow code that
+  caught it the first time catches it again: a subclass such as `ContentFilterError`, and a
+  `FallbackExceptionGroup`, `PydanticUserError` or `WorkspaceOutputLimitError`, are not, and the step runs again
+  as before.
 - A tool that raises any other exception has nothing saved, so it runs again when pgtask retries the
   task.
 - An MCP server is only connected when a call needs it. If every call to it already has a saved
