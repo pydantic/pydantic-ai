@@ -20,11 +20,14 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-task-control',
         'coder-delegate-models',
         'coder-review-agent',
+        'coder-require-verification',
+        'coder-session-recall',
         'logfire-variables-key',
         'compaction-background',
         'compaction-threshold-tokens',
         'mcp-defer-loading',
         'aoe-titles',
+        'repo-context-global-files',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""
