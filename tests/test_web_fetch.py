@@ -18,16 +18,20 @@ import httpx2
 import pytest
 from markdownify import MarkdownConverter, markdownify
 
+from pydantic_ai import Agent
 from pydantic_ai._utils import run_in_executor, using_thread_executor
 from pydantic_ai.common_tools.web_fetch import (
     _HTML_CONVERSION_LIMITER,  # pyright: ignore[reportPrivateUsage]
     _MAX_HTML_CONVERSION_COST,  # pyright: ignore[reportPrivateUsage]
     _MAX_HTML_TEXT_SCAN_COST,  # pyright: ignore[reportPrivateUsage]
+    OutgoingRequest,
     WebFetchLocalTool,
     _convert_html,  # pyright: ignore[reportPrivateUsage]
     web_fetch_tool,
 )
 from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 _CPU_SECONDS_BUDGET = 60
@@ -448,6 +452,7 @@ class TestWebFetchLocalTool:
             allowed_domains=None,
             blocked_domains=None,
             max_bytes=50 * 1024 * 1024,
+            per_request_headers=None,
         )
 
     async def test_safe_download_error_raises_model_retry(self):
@@ -1922,3 +1927,35 @@ class TestWebFetchToolFactory:
             max_content_length=10_000, timeout=60, allow_local_urls=True, max_download_bytes=1_000_000
         )
         assert tool.name == 'web_fetch'
+
+    async def test_per_request_headers_reach_the_request(self, monkeypatch: pytest.MonkeyPatch):
+        """`web_fetch_tool(per_request_headers=...)` adds the headers the function computes to the request it sends.
+
+        Served through the real `safe_download` with a mock transport, so the assertion is on the wire request.
+        """
+        monkeypatch.setattr('pydantic_ai._ssrf.resolve_hostname', AsyncMock(return_value=['93.184.215.14']))
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, text='ok', headers={'content-type': 'text/plain'}, request=request)
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(handle_request))
+
+        def create_http_client(*, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
+            return client
+
+        monkeypatch.setattr('pydantic_ai._ssrf.create_async_httpx2_client', create_http_client)
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            return {'Signature': f'sig1=:{request.headers["Host"]}:'}
+
+        def fetch_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('web_fetch', {'url': 'https://example.com/page'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(fetch_then_answer), tools=[web_fetch_tool(per_request_headers=sign)])
+        await agent.run('Fetch the page.')
+
+        assert [(r.headers['host'], r.headers['signature']) for r in sent] == [('example.com', 'sig1=:example.com:')]

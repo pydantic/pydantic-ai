@@ -30,6 +30,7 @@ from pydantic_ai._ssrf import (
     _DEFAULT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]
     _MAX_REDIRECTS,  # pyright: ignore[reportPrivateUsage]
     DownloadTooLargeError,
+    OutgoingRequest,
     ResolvedUrl,
     _domain_key,  # pyright: ignore[reportPrivateUsage]
     build_url_with_ip,
@@ -42,6 +43,7 @@ from pydantic_ai._ssrf import (
     validate_and_resolve_url,
     validate_url_protocol,
 )
+from pydantic_ai.exceptions import UserError
 
 
 @pytest.fixture
@@ -2150,6 +2152,131 @@ class TestSafeDownload:
                 'https://evil.com/page', allowed_domains=allowed_domains, blocked_domains=blocked_domains
             )
         mock_dns.assert_not_awaited()
+
+    @pytest.mark.parametrize('is_async', [False, True], ids=['sync', 'async'])
+    async def test_per_request_headers_computed_for_each_request(
+        self, serve_requests: Callable[[RequestHandler], None], is_async: bool
+    ) -> None:
+        """Each request, a cross-host redirect included, gets the headers computed for its own host.
+
+        The function sees the host the URL names, not the IP the request connects to, and nothing it
+        returned for one request reaches the next. A mock transport rather than VCR, because no real
+        endpoint redirects across hosts on demand and the claim is about what we send.
+        """
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            if request.headers['host'] == 'a.example':
+                return httpx2.Response(302, headers={'location': 'https://b.example/landing'}, request=request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+        seen: list[tuple[str, str, str]] = []
+
+        def sign(request: OutgoingRequest) -> dict[str, str]:
+            seen.append((request.method, request.url, request.headers['Host']))
+            return {'Signature': f'sig1=:{request.headers["Host"]}:'}
+
+        async def sign_async(request: OutgoingRequest) -> dict[str, str]:
+            return sign(request)
+
+        await safe_download('https://a.example/start?q=1#part', per_request_headers=sign_async if is_async else sign)
+
+        assert seen == [
+            ('GET', 'https://a.example/start?q=1', 'a.example'),
+            ('GET', 'https://b.example/landing', 'b.example'),
+        ]
+        assert [(r.url.host, r.headers['host'], r.headers.get_list('signature')) for r in sent] == [
+            ('93.184.215.14', 'a.example', ['sig1=:a.example:']),
+            ('93.184.215.14', 'b.example', ['sig1=:b.example:']),
+        ]
+
+    @pytest.mark.parametrize(
+        'added,accept_encoding',
+        [(None, ['identity, gzip']), ({'ACCEPT-ENCODING': 'gzip'}, ['gzip'])],
+        ids=['none', 'replaces'],
+    )
+    async def test_per_request_headers_replace_headers_of_the_same_name(
+        self,
+        serve_requests: Callable[[RequestHandler], None],
+        added: dict[str, str] | None,
+        accept_encoding: list[str],
+    ) -> None:
+        """A header the function returns replaces one of the same name, in any case; `None` adds nothing."""
+        sent: list[httpx2.Request] = []
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            return httpx2.Response(200, content=b'ok', request=request)
+
+        serve_requests(handle_request)
+
+        await safe_download('https://a.example/', max_bytes=10, per_request_headers=lambda request: added)
+
+        assert sent[0].headers.get_list('accept-encoding') == accept_encoding
+
+    async def test_per_request_headers_cannot_set_host(self, mock_dns: AsyncMock) -> None:
+        """`Host` stays the host the URL names, so the function cannot address another virtual host.
+
+        The error is raised before the request is built, so nothing is sent.
+        """
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+
+        with pytest.raises(UserError, match='`per_request_headers` cannot set `Host`'):
+            await safe_download('https://a.example/', per_request_headers=lambda request: {'host': 'internal.example'})
+
+    async def test_per_request_headers_drop_sensitive_headers_after_cross_origin_redirect(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """The function's `Authorization`, `Cookie` and `Proxy-Authorization` follow the rule for `headers`.
+
+        Once a redirect crossed origins they are dropped for the rest of the chain, the return hop to
+        the first host included; its other headers still go out.
+        """
+        sent: list[httpx2.Request] = []
+        locations = {'a.example': 'https://b.example/', 'b.example': 'https://a.example/back'}
+
+        def handle_request(request: httpx2.Request) -> httpx2.Response:
+            sent.append(request)
+            if request.url.path == '/back':
+                return httpx2.Response(200, content=b'ok', request=request)
+            return httpx2.Response(302, headers={'location': locations[request.headers['host']]}, request=request)
+
+        serve_requests(handle_request)
+
+        await safe_download(
+            'https://a.example/',
+            per_request_headers=lambda request: {
+                'Authorization': 'Bearer SECRET',
+                'cookie': 'session=abc',
+                'Proxy-Authorization': 'Basic abc',
+                'Signature': 'sig1=:abc:',
+            },
+        )
+
+        names = ('authorization', 'cookie', 'proxy-authorization', 'signature')
+        assert [[name for name in names if name in r.headers] for r in sent] == [
+            ['authorization', 'cookie', 'proxy-authorization', 'signature'],
+            ['signature'],
+            ['signature'],
+        ]
+
+    async def test_per_request_headers_not_called_for_a_refused_host(
+        self, serve_requests: Callable[[RequestHandler], None]
+    ) -> None:
+        """The function runs only once a request's host has passed the domain lists and address checks."""
+        serve_requests(
+            lambda request: httpx2.Response(302, headers={'location': 'https://evil.example/'}, request=request)
+        )
+        seen: list[str] = []
+
+        def record(request: OutgoingRequest) -> None:
+            seen.append(request.url)
+
+        with pytest.raises(ValueError, match=r"Domain 'evil\.example' is blocked"):
+            await safe_download('https://a.example/', blocked_domains=['evil.example'], per_request_headers=record)
+        assert seen == ['https://a.example/']
 
 
 class TestSensitiveHeaderStrippingOnRedirects:
