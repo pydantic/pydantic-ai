@@ -1341,7 +1341,7 @@ def test_strict_removed_constraint_warns_on_agent_function_tool(
     monkeypatch.setattr(model, '_messages_create', fake_messages_create)
 
     def lookup_order(order_id: Annotated[str, Field(pattern='^ORD-[0-9]{6}$')]) -> str:
-        return order_id
+        return order_id  # pragma: no cover
 
     agent = Agent(model, tools=[Tool(lookup_order, strict=True)])
 
@@ -1422,3 +1422,19 @@ def test_strict_removed_constraint_default_key(properties: dict[str, Any], warns
         warnings.simplefilter('always')
         model.customize_request_parameters(parameters)
     assert any('removed constraint information' in str(w.message) for w in caught) is warns
+
+
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [
+        pytest.param({'enum': ['a', 'b']}, {'enum': ['a']}, id='shorter-list'),
+        pytest.param({'enum': ['a', 'b']}, {'enum': 'a'}, id='list-replaced'),
+    ],
+)
+def test_lossy_check_counts_a_shortened_or_replaced_list(before: dict[str, Any], after: dict[str, Any]):
+    """A list the transformation shortens or replaces counts as removed information.
+
+    A unit test of the comparison: `transform_schema()` keeps lists as they are today, so no real schema reaches
+    this guard, which stops the positional comparison from indexing past the end of a shorter list.
+    """
+    assert AnthropicJsonSchemaTransformer._has_removed_schema_information(before, after)  # pyright: ignore[reportPrivateUsage]
