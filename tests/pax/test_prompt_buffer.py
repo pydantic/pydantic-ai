@@ -158,6 +158,13 @@ def test_rows_wrap_at_word_boundaries_with_character_fallback() -> None:
     assert tabbed == ['a abcdefg', '    \x1b[7m \x1b[27m']
     assert all(visible_length(row) <= 10 for row in tabbed)
 
+    # A word that fits keeps its row when the space or the cursor's blank after it overflows.
+    assert PromptBuffer(text='one two three', cursor=13).rows(width=7, limit=4) == [
+        'one two',
+        ' three\x1b[7m \x1b[27m',
+    ]
+    assert PromptBuffer(text='one two', cursor=7).rows(width=7, limit=4) == ['one two', '\x1b[7m \x1b[27m']
+
 
 @pytest.mark.parametrize('key', ['backspace', 'ctrl-w', 'x'])
 def test_any_edit_to_recalled_history_becomes_the_restored_draft(key: str) -> None:

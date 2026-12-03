@@ -284,10 +284,12 @@ class PromptBuffer:
             is_cursor = index == cursor
             if index == len(text) and not is_cursor:
                 break
-            display = _painted(char, is_cursor)
+            display = _painted(char, is_cursor=is_cursor)
             size = visible_length(display)
             if cells + size > width:
-                cells, cursor_pos = _wrap_row(rows, cells, size, width, break_at, cursor_pos)
+                cells, cursor_pos = _wrap_row(
+                    rows, char=char, cells=cells, size=size, width=width, break_at=break_at, cursor_pos=cursor_pos
+                )
                 break_at = None
             if is_cursor:
                 cursor_pos = (len(rows) - 1, len(rows[-1]))
@@ -306,15 +308,23 @@ class PromptBuffer:
 
 
 def _wrap_row(
-    rows: list[str], cells: int, size: int, width: int, break_at: tuple[int, int] | None, cursor_pos: tuple[int, int]
+    rows: list[str],
+    *,
+    char: str,
+    cells: int,
+    size: int,
+    width: int,
+    break_at: tuple[int, int] | None,
+    cursor_pos: tuple[int, int],
 ) -> tuple[int, tuple[int, int]]:
     """Start a new row for a character that does not fit, returning its cells so far and the cursor position.
 
     The last word moves to the new row whole when it fits there with the character, otherwise it is
-    split at the cell edge. `break_at` is where the last space or tab ended, as (row length, cells).
+    split at the cell edge. A separator (or the cursor's blank after the text) ends a word that already
+    fits, so it wraps alone. `break_at` is where the last space or tab ended, as (row length, cells).
     """
     # The moved word plus the character must fit the new row: a tab can be wider than what moved.
-    if break_at is None or cells - break_at[1] + size > width:
+    if char in (' ', '\t', '\n') or break_at is None or cells - break_at[1] + size > width:
         rows.append('')
         return 0, cursor_pos
     cut, moved = break_at
@@ -326,7 +336,7 @@ def _wrap_row(
     return cells - moved, cursor_pos
 
 
-def _painted(char: str, is_cursor: bool) -> str:
+def _painted(char: str, *, is_cursor: bool) -> str:
     """What a character paints as: a tab as four spaces, a newline as a blank under the cursor and nothing elsewhere."""
     if char == '\n':
         return ' ' if is_cursor else ''
