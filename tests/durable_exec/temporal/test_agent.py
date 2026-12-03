@@ -4264,6 +4264,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             '_compaction_requests',
             '_dispatched_tool_name',
             '_durable_operations',
+            '_ephemeral_restricts_tools',
             '_run_capabilities_by_id',
             '_run_held_toolsets',
             '_tool_name_path',

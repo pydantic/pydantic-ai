@@ -354,6 +354,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
     account against the parent conversation while mutable per-run state stays isolated on
     `ctx.conversation_id`. Not inherited by nested runs.
     """
+    _ephemeral_restricts_tools: bool = dataclasses.field(default=False, repr=False)
+    """Whether this ephemeral side turn restricts tools (not `'all'`); read by models to drop passthrough native tools."""
     run_id: str | None = None
     """Unique identifier for the agent run.
 

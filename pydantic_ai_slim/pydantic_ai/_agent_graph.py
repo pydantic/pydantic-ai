@@ -39,7 +39,6 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
-from pydantic_ai._ephemeral import strip_ephemeral_provider_native_tools
 from pydantic_ai._fallback import AttemptLog
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
@@ -4878,9 +4877,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         model = request_context.model
         messages = request_context.messages
         model_settings = request_context.model_settings
-        if ctx.deps.ephemeral_restricts_tools:
-            model_settings = strip_ephemeral_provider_native_tools(model_settings, model=model)
-            request_context.model_settings = model_settings
         self._inferred_output_params = _inferred_output_params(request_context.model_request_parameters)
         # Per attempt, since the default output mode a request keeps is that of the model serving it.
         model_request_parameters = models._with_framing_announcement(  # pyright: ignore[reportPrivateUsage]
@@ -6497,6 +6493,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         run_step=ctx.state.run_step,
         ephemeral=ctx.deps.ephemeral,
         ephemeral_grounding_conversation_id=ctx.deps.ephemeral_grounding_conversation_id,
+        _ephemeral_restricts_tools=ctx.deps.ephemeral_restricts_tools,
         run_id=ctx.state.run_id,
         conversation_id=ctx.state.conversation_id,
         metadata=ctx.state.metadata,

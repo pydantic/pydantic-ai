@@ -5,7 +5,10 @@ Offline unit tests rather than VCR recordings:
 - `test_openai_codex_session_affinity_preserved_during_run_ephemeral` pins the exact rendered headers and
   `prompt_cache_key` sent to Codex, which cassette matching does not verify.
 - `test_openai_native_tools_stripped_during_restricted_run_ephemeral` pins the rendered Responses API `tools`
-  and `tool_choice` payload across model defaults, static/callable settings, capabilities, and wrapper/fallback models.
+  and `tool_choice` payload across model defaults, static/callable settings, capabilities, wrapper/fallback models,
+  and nested sub-agent runs.
+- `test_google_interactions_native_tools_stripped_during_restricted_run_ephemeral` pins the rendered Interactions
+  API request body for `google_interactions_native_tools` across restricted and unrestricted ephemeral runs.
 """
 
 from __future__ import annotations
@@ -13,7 +16,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import httpx2
 import pytest
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext, UserError
 from pydantic_ai.capabilities import AbstractCapability
@@ -24,6 +29,7 @@ from pydantic_ai.settings import ModelSettings
 from ..conftest import try_import
 
 with try_import() as openai_imports_successful:
+    from openai import AsyncOpenAI
     from openai.types import responses as resp
 
     from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
@@ -32,6 +38,10 @@ with try_import() as openai_imports_successful:
     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 
     from .mock_openai import MockOpenAIResponses, get_mock_responses_kwargs
+
+with try_import() as google_imports_successful:
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel, GoogleInteractionsModelSettings
+    from pydantic_ai.providers.google import GoogleProvider
 
 
 _MINIMAL_CODEX_RESPONSE: dict[str, Any] = {
@@ -160,7 +170,7 @@ async def test_openai_native_tools_stripped_during_restricted_run_ephemeral(allo
     file_search: resp.FileSearchToolParam = {'type': 'file_search', 'vector_store_ids': ['vs_secret']}
     native_settings = OpenAIResponsesModelSettings(openai_native_tools=[file_search])
 
-    def make_responses_model(count: int, *, with_default: bool = False) -> tuple[OpenAIResponsesModel, Any]:
+    def make_responses_model(count: int, *, with_default: bool = False) -> tuple[OpenAIResponsesModel, AsyncOpenAI]:
         payloads = [resp.Response.model_validate(_MINIMAL_CODEX_RESPONSE) for _ in range(count)]
         mock_client = MockOpenAIResponses.create_mock(payloads)
         model = OpenAIResponsesModel(
@@ -218,3 +228,76 @@ async def test_openai_native_tools_stripped_during_restricted_run_ephemeral(allo
     fallback_sent = get_mock_responses_kwargs(fallback_client)[0]
     assert 'tools' not in fallback_sent
     assert 'tool_choice' not in fallback_sent
+
+    # 4. A nested `sub_agent.run()` inside a selected tool keeps its own `openai_native_tools`, while
+    # the outer restricted ephemeral run drops its own `openai_native_tools` on every step.
+    sub_model, sub_client = make_responses_model(1, with_default=True)
+    sub_agent = Agent(sub_model)
+
+    call_payload = resp.Response.model_validate(
+        {
+            **_MINIMAL_CODEX_RESPONSE,
+            'output': [
+                {
+                    'type': 'function_call',
+                    'id': 'fc_1',
+                    'call_id': 'call_1',
+                    'name': 'delegate',
+                    'arguments': '{}',
+                    'status': 'completed',
+                }
+            ],
+        }
+    )
+    final_payload = resp.Response.model_validate(_MINIMAL_CODEX_RESPONSE)
+    parent_client = MockOpenAIResponses.create_mock([call_payload, final_payload])
+    parent_model = OpenAIResponsesModel(
+        'gpt-6.1-sol', provider=OpenAIProvider(openai_client=parent_client), settings=native_settings
+    )
+    parent_agent = Agent(parent_model)
+
+    @parent_agent.tool_plain
+    async def delegate() -> str:
+        return (await sub_agent.run('nested')).output
+
+    await parent_agent.run_ephemeral('Delegate question', tools=['delegate'])
+
+    parent_step1, parent_step2 = get_mock_responses_kwargs(parent_client)
+    assert [t['type'] for t in parent_step1['tools']] == ['function']
+    assert [t['type'] for t in parent_step2['tools']] == ['function']
+    assert get_mock_responses_kwargs(sub_client)[0]['tools'] == [file_search]
+
+
+@pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+async def test_google_interactions_native_tools_stripped_during_restricted_run_ephemeral(
+    allow_model_requests: None,
+) -> None:
+    """`GoogleInteractionsModel` drops `google_interactions_native_tools` on restricted ephemeral runs and keeps them on `tools='all'`."""
+    json_adapter = TypeAdapter(dict[str, JsonValue])
+    sent_bodies: list[dict[str, JsonValue]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent_bodies.append(json_adapter.validate_json(request.read()))
+        return httpx2.Response(
+            200,
+            json={
+                'status': 'completed',
+                'steps': [{'type': 'model_output', 'content': [{'type': 'text', 'text': 'ok'}]}],
+            },
+        )
+
+    native_settings: GoogleInteractionsModelSettings = {'google_interactions_native_tools': [{'type': 'google_maps'}]}
+    provider = GoogleProvider(
+        api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    )
+    model = GoogleInteractionsModel('gemini-3.8-flash', provider=provider, settings=native_settings)
+    agent = Agent(model)
+
+    await agent.run_ephemeral('Empty selector', tools=[])
+    await agent.run_ephemeral('Default none')
+    await agent.run_ephemeral('All tools', tools='all')
+
+    empty_body, none_body, all_body = sent_bodies
+    assert 'tools' not in empty_body
+    assert 'tools' not in none_body
+    assert all_body['tools'] == [{'type': 'google_maps'}]

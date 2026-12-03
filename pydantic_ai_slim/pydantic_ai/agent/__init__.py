@@ -90,7 +90,6 @@ from .._ephemeral import (
     filter_ephemeral_native_tools,
     in_ephemeral_run,
     restricts_ephemeral_tools,
-    strip_ephemeral_provider_native_tools,
 )
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
@@ -902,7 +901,6 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
     cap_model_settings: AgentModelSettings[AgentDepsT] | None
     run_model_settings: AgentModelSettings[AgentDepsT] | None
     force_tool_choice_none: bool = False
-    strip_provider_native_tools: bool = False
     _thinking_checked_model_ids: set[int] = dataclasses.field(default_factory=set[int], init=False)
     """The ids of the models this run has checked for a thinking override, so each warns once per run."""
 
@@ -948,17 +946,11 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
         )
         if self.force_tool_choice_none:
             layers = (*layers, ModelSettings(tool_choice='none'))
-        step_settings = _resolve_layered_model_settings(
+        return _resolve_layered_model_settings(
             run_context,
             layers,
             base=step_model.settings if isinstance(step_model, models.Model) else None,
         )
-        if self.strip_provider_native_tools:
-            merged = strip_ephemeral_provider_native_tools(step_settings.merged, model=run_context.model)
-            layered = strip_ephemeral_provider_native_tools(step_settings.layered, model=run_context.model)
-            run_context.model_settings = merged
-            return _agent_graph.StepModelSettings(merged=merged, layered=layered)
-        return step_settings
 
 
 @dataclasses.dataclass(init=False)
@@ -2341,6 +2333,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             run_step=0,
             ephemeral=ephemeral,
             ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
+            _ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
@@ -2438,7 +2431,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cap_model_settings=cap_model_settings,
             run_model_settings=run_model_settings,
             force_tool_choice_none=ephemeral_tools == 'none',
-            strip_provider_native_tools=restricts_ephemeral_tools(ephemeral_tools),
         )
 
         # Build toolset with per-run capability contributions

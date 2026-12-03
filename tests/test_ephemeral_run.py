@@ -633,23 +633,6 @@ async def test_ephemeral_tools_all_and_selectors():
     await agent.run_ephemeral('By async predicate', tools=async_select)
     assert seen == [(['tool_b'], [])]
 
-    # Provider-native tool settings (e.g. `google_interactions_native_tools`) are stripped under restricted tools
-    # and preserved under `tools='all'`.
-    seen_settings: list[dict[str, Any]] = []
-
-    def inspect_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen_settings.append(dict(info.model_settings or {}))
-        return ModelResponse(parts=[TextPart('ok')])
-
-    provider_native_settings: Any = {'google_interactions_native_tools': [{'type': 'google_search'}]}
-    gi_agent = Agent(FunctionModel(inspect_settings), model_settings=provider_native_settings)
-    await gi_agent.run_ephemeral('Restricted', tools=[])
-    await gi_agent.run_ephemeral('All', tools='all')
-    assert seen_settings == [
-        {'google_interactions_native_tools': []},
-        {'google_interactions_native_tools': [{'type': 'google_search'}]},
-    ]
-
 
 async def test_ephemeral_validation_and_error_cases():
     """Refuses conflicting args, pending deferred tools, invalid tool mode, empty summary, and non-Agent wrappers."""
@@ -826,9 +809,11 @@ def test_durable_run_context_ephemeral_serialization():
     serialized_normal = DurableRunContext.serialize_run_context(normal_ctx)
     assert 'ephemeral' not in serialized_normal
     assert 'ephemeral_grounding_conversation_id' not in serialized_normal
+    assert '_ephemeral_restricts_tools' not in serialized_normal
     restored_normal = DurableRunContext.deserialize_run_context(serialized_normal, deps=None)
     assert restored_normal.ephemeral is False
     assert restored_normal.ephemeral_grounding_conversation_id is None
+    assert restored_normal._ephemeral_restricts_tools is False  # pyright: ignore[reportPrivateUsage]
 
     ephemeral_ctx = RunContext(
         deps=None,
@@ -836,13 +821,16 @@ def test_durable_run_context_ephemeral_serialization():
         usage=RunUsage(),
         ephemeral=True,
         ephemeral_grounding_conversation_id='conv-parent',
+        _ephemeral_restricts_tools=True,
     )
     serialized_ephemeral = DurableRunContext.serialize_run_context(ephemeral_ctx)
     assert serialized_ephemeral['ephemeral'] is True
     assert serialized_ephemeral['ephemeral_grounding_conversation_id'] == 'conv-parent'
+    assert serialized_ephemeral['_ephemeral_restricts_tools'] is True
     restored_ephemeral = DurableRunContext.deserialize_run_context(serialized_ephemeral, deps=None)
     assert restored_ephemeral.ephemeral is True
     assert restored_ephemeral.ephemeral_grounding_conversation_id == 'conv-parent'
+    assert restored_ephemeral._ephemeral_restricts_tools is True  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_ephemeral_inherits_from_ambient_durable_run_context():
