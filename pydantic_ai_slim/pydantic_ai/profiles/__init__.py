@@ -25,6 +25,7 @@ __all__ = [
     'ModelProfile',
     'ModelProfileSpec',
     'ToolAdditionMode',
+    'CompactionInstructionsMode',
     'ToolDeferralMode',
     'DEFAULT_PROFILE',
     'DEFAULT_PROMPTED_OUTPUT_TEMPLATE',
@@ -38,6 +39,8 @@ __all__ = [
 
 ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
 ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
+CompactionInstructionsMode: TypeAlias = Literal['replaces_prompt', 'system_prompt']
+"""How a model's on-demand compaction takes instructions; see [`ModelProfile.compaction_instructions`][pydantic_ai.profiles.ModelProfile.compaction_instructions]."""
 
 
 DEFAULT_PROMPTED_OUTPUT_TEMPLATE = dedent(
@@ -220,9 +223,15 @@ class ModelProfile(TypedDict, total=False):
     the entry past intervening user turns and gives it a minimal user turn to follow when nothing
     legal precedes it.
 
+    Whether the API accepts the role is a fact about the provider, and whether the model gives it system authority
+    is a fact about the model, so a model profile can set this to `False` for a host that accepts the role. gpt-oss's
+    profile does, on every host: it gives a native mid-conversation `system` message little more weight than the
+    user's own words, so a user message written to look like an application frame can override the application's
+    rule, while `<system>` blocks in a user turn hold on every host measured.
+
     `Provider.model_profile` is resolved from the model name alone, so when support also turns on
     something it can't see — which SDK client the provider was built with, say — the adapter narrows
-    this in its own `Model.profile` override, as Anthropic does for Microsoft Foundry. Narrowing the
+    this in its own `Model.profile` override. Narrowing the
     flag rather than special-casing the adapter's own rendering keeps `Model.prepare_messages` the
     only place that knows the `<system>...</system>` fallback.
     """
@@ -232,22 +241,23 @@ class ModelProfile(TypedDict, total=False):
 
     When `True`, the request starts with exactly one system message holding the standing system prompts, the
     framing announcement and the instructions, in that order and joined with two newlines. On the Responses API, that
-    means the instructions go in that message instead of the top-level `instructions` field, except on a request that
-    continues a stored response (`openai_previous_response_id`, including an `'auto'` chain after its first request),
-    adds to a conversation (`openai_conversation_id`) or continues a compacted history, whose stored input already
-    starts with its system messages. With the `'user'`
+    means the instructions go in that message instead of the top-level `instructions` field. A request that continues
+    an `openai_previous_response_id='auto'` chain leaves them out, since the chain's stored input already starts with
+    them, and the chain only continues while they're unchanged. A request that continues a given
+    `openai_previous_response_id`, adds to a conversation (`openai_conversation_id`) or continues a compacted history
+    sends them in the top-level field, since its stored input may already start with system messages. With the `'user'`
     [`openai_system_prompt_role`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_system_prompt_role],
     nothing is merged, as a system prompt sent as a user message can't be told apart from a real one.
 
-    Set for gpt-oss, whose reference chat template keeps only the first system message as the developer message and
-    drops the rest. Some of its hosts drop the `instructions` field too: Bedrock Mantle's Responses endpoint ignored
-    `gpt-oss-120b`'s instructions there, and followed them as one leading system message.
+    Set by [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] for gpt-oss on its
+    Responses endpoint, which ignores the top-level `instructions` field for `gpt-oss-120b` and follows only one
+    leading system message.
 
-    Use this key when the model only follows its first system message, on either API. When it's the backend's Chat
-    Completions endpoint that rejects more than one leading system message, whatever the model, and Responses
-    requests should stay as they are, set
+    Use this key when the host's Responses endpoint follows only the first system message or ignores the top-level
+    `instructions` field. When only Chat Completions requests need the merge, set
     [`openai_chat_supports_multiple_system_messages=False`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_supports_multiple_system_messages]
-    instead, as `VLLMProvider` does for every model, since some vLLM chat templates reject more than one.
+    instead, as `VLLMProvider` does for every model, since some vLLM chat templates reject more than one, and as the
+    gpt-oss family profile does, since gpt-oss's reference chat template keeps only the first system message.
 
     Supported by [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] and
     [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel].
@@ -566,6 +576,24 @@ class ModelProfile(TypedDict, total=False):
     Set it explicitly for custom or local models, e.g. `profile={'context_window': 128_000}`.
     """
 
+    supports_compaction_on_demand: bool
+    """Whether the model can compact a conversation when asked, with [`Model.compact_messages`][pydantic_ai.models.Model.compact_messages]. Default: `False`.
+
+    [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction] compacts only for a model with it. It's set for the
+    OpenAI Responses API on OpenAI and Azure OpenAI, and for the Claude models Anthropic's Messages API compacts
+    on demand: see Anthropic's [on-demand compaction docs](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand)
+    for the models.
+    """
+
+    compaction_instructions: CompactionInstructionsMode | None
+    """How the model's on-demand compaction takes instructions, such as a focus for the summary. Default: `None` (it takes none).
+
+    - `'replaces_prompt'`: the instructions replace the provider's summarization prompt, so a focus is sent inside
+      a full summarization prompt. Anthropic works this way.
+    - `'system_prompt'`: the instructions are the system prompt of the compaction request, in place of the agent's,
+      so the request no longer starts with the prefix the provider cached for the conversation. OpenAI works this way.
+    """
+
     deprecation: ModelDeprecation | None
     """The provider's deprecation of this model on the API the model class sends requests to. Default: `None`.
 
@@ -668,6 +696,7 @@ _LEGACY_PROVIDER_PROFILE_KEYS: dict[str, str] = {
     'openai_supports_forced_tool_choice_with_thinking': 'supports_forced_tool_choice_with_thinking',
     'openrouter_supports_forced_tool_choice_with_thinking': 'supports_forced_tool_choice_with_thinking',
     'openai_reasoning_enabled_by_default': 'thinking_enabled_by_default',
+    'anthropic_supports_on_demand_compaction': 'supports_compaction_on_demand',
     'openai_responses_tool_call_ids_are_response_scoped': 'tool_call_ids_are_response_scoped',
 }
 """Provider-prefixed profile keys that moved to `ModelProfile`, mapped to their current spelling."""
@@ -756,6 +785,8 @@ DEFAULT_PROFILE: ModelProfile = {
     'ignore_streamed_leading_whitespace': False,
     'supported_native_tools': SUPPORTED_NATIVE_TOOLS,
     'context_window': None,
+    'supports_compaction_on_demand': False,
+    'compaction_instructions': None,
     'tool_call_id_length': None,
     'tool_call_ids_are_response_scoped': False,
     'tool_deferral_mode': None,

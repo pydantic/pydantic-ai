@@ -642,9 +642,11 @@ Some OpenAI-compatible APIs can close a Chat Completions stream cleanly without 
 reason, it gets a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `'stop'`. If your provider guarantees that complete
 streams include a finish reason, set
 [`openai_chat_streaming_requires_finish_reason=True`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_streaming_requires_finish_reason]
-in the model profile. Pydantic AI will then raise [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError]
-when the stream reaches EOF without one. The option defaults to `False` because some compatible APIs
-do not guarantee the field.
+in the model profile. Pydantic AI will then treat a stream that reaches EOF without one as cut off, and raise
+[`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] with `phase='read'`, the error a dropped
+stream raises. Like any transient error, [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors] retries
+it and [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falls back on it when the stream ended before any of
+its output reached you. The option defaults to `False` because some compatible APIs do not guarantee the field.
 
 ### Tool call IDs that repeat across responses
 
@@ -656,11 +658,11 @@ Some models are served with a chat template (applied server-side, for example by
 
 Set `openai_chat_supports_multiple_system_messages=False` on the model's [`OpenAIModelProfile`][pydantic_ai.profiles.openai.OpenAIModelProfile] (as shown in [Model profile](#model-profile)) to merge the leading run of system messages into one, joined with two newlines, before the request is sent. The merge is lossless, so it's safe to enable whenever a backend rejects multiple system messages. It applies to `OpenAIChatModel` only.
 
-If the host also ignores the top-level `instructions` field on the Responses API, set [`honors_only_first_system_message=True`][pydantic_ai.profiles.ModelProfile.honors_only_first_system_message] instead. On both APIs, the request then starts with exactly one system message: the system prompts, the framing announcement and the instructions, in that order. gpt-oss models get this by default, since their reference chat template keeps only the first system message, and Bedrock Mantle's Responses endpoint ignores the `instructions` field for them.
+If the host also ignores the top-level `instructions` field on the Responses API, set [`honors_only_first_system_message=True`][pydantic_ai.profiles.ModelProfile.honors_only_first_system_message] instead. On both APIs, the request then starts with exactly one system message: the system prompts, the framing announcement and the instructions, in that order. [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] sets it for gpt-oss models, since its Responses endpoint ignores the `instructions` field for them and follows only one leading system message.
 
 ### Mid-conversation system messages
 
-Many OpenAI-compatible servers accept a `system` message only at the start of the conversation, and reject one that comes later, such as after a tool result, with a `400` that may name no reason: `{'message': 'Invalid request', 'type': 'Bad Request', 'code': 400}`. So a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts), such as a reminder a capability adds partway through a run, goes to these endpoints as a `<system>` block in a user message, and the system prompt says what the tag means. gpt-oss models get that explanation from the first request, as their [measurements](../message-history.md#what-each-rendering-gives-up) favor. The explanation is a system message of its own at the start of the conversation, so an endpoint that also follows only one leading system message needs the merge described [above](#models-that-accept-only-one-leading-system-message). gpt-oss models get that merge by default, since their reference chat template keeps only the first system message.
+Many OpenAI-compatible servers accept a `system` message only at the start of the conversation, and reject one that comes later, such as after a tool result, with a `400` that may name no reason: `{'message': 'Invalid request', 'type': 'Bad Request', 'code': 400}`. So a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts), such as a reminder a capability adds partway through a run, goes to these endpoints as a `<system>` block in a user message, and the system prompt says what the tag means. gpt-oss models get that explanation from the first request, as their [measurements](../message-history.md#what-each-rendering-gives-up) favor. The explanation is a system message of its own at the start of the conversation, so a Chat Completions endpoint that also accepts only one leading system message needs the merge described [above](#models-that-accept-only-one-leading-system-message). gpt-oss models get that merge by default, since their reference chat template keeps only the first system message.
 
 If your endpoint accepts a `system` message at any position, set [`supports_inline_system_prompts`][pydantic_ai.profiles.ModelProfile.supports_inline_system_prompts] to `True` in the model's profile to send the prompt as one:
 

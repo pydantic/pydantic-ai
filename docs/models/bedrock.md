@@ -20,9 +20,9 @@ AWS [recommends the `bedrock-runtime` endpoint for new applications](https://doc
 
 ## OpenAI model routes {#bedrock-openai-model-routes}
 
-GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, and GPT-6.1 Sol/Terra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
+GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
 
-On Converse, GPT-5.6 requires a cross-region inference-profile model ID. Sol supports `us.openai.gpt-5.6-sol` and `global.openai.gpt-5.6-sol`. Luna and Terra support `us.`, `in.`, and `global.` IDs. GPT-6 Sol, Luna, Astra, and GPT-6.1 Sol/Terra support `us.` and `global.` IDs, such as `global.openai.gpt-6-sol`. See the AWS model cards for [GPT-5.6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html), [GPT-5.6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html), [GPT-5.6 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html), [GPT-6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html), [GPT-6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html), [GPT-6 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html), [GPT-6.1 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html), and [GPT-6.1 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html) for current endpoint and regional availability.
+On Converse, GPT-5.6 requires a cross-region inference-profile model ID. Sol supports `us.openai.gpt-5.6-sol` and `global.openai.gpt-5.6-sol`. Luna and Terra support `us.`, `in.`, and `global.` IDs. GPT-6 Sol, Luna, Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra support `us.` and `global.` IDs, such as `global.openai.gpt-6-sol`. See the AWS model cards for [GPT-5.6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-sol.html), [GPT-5.6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html), [GPT-5.6 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html), [GPT-6 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-sol.html), [GPT-6 Luna](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-luna.html), [GPT-6 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html), [GPT-6.1 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-sol.html), [GPT-6.1 Terra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-1-terra.html), [GPT-6.2 Sol](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-sol.html), and [GPT-6.2 Astra](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-2-astra.html) for current endpoint and regional availability.
 
 ## Bedrock Converse
 
@@ -39,6 +39,8 @@ pip/uv-add "pydantic-ai-slim[bedrock]"
 ### Configuration
 
 To use [AWS Bedrock](https://aws.amazon.com/bedrock/), you'll need an AWS account with Bedrock enabled and appropriate credentials. You can use either AWS credentials directly or a pre-configured boto3 client.
+
+If the ECS container or EC2 instance metadata endpoint doesn't answer, or a `credential_process` command exits with an error, when botocore refreshes expired temporary credentials for a request, the request raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], so a configured [fallback model](overview.md#fallback-model) takes over by default. Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the botocore error instead.
 
 [`BedrockModelName`][pydantic_ai.models.bedrock.BedrockModelName] lists the latest Bedrock models for autocomplete, one id per model, including models from Anthropic, Amazon, Meta, Mistral and OpenAI. Any other model id Bedrock accepts works too.
 
@@ -149,6 +151,10 @@ For Claude, Bedrock compiles strict schemas with Anthropic's
 structured `output_type` whose schema is over them keeps tool output, and explicitly strict schemas over them raise a
 [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before the request is sent.
 
+[Amazon Ergo 1.0](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html)
+supports [`NativeOutput`][pydantic_ai.output.NativeOutput] on Converse. The global and US cross-region inference
+profiles are `bedrock:global.amazon.ergo-1.0` and `bedrock:us.amazon.ergo-1.0`.
+
 Native Output is sent as Converse's `outputConfig`, which a `botocore` released before Bedrock added it rejects before
 sending. That can happen on AWS Lambda, where the runtime's bundled `botocore` can shadow a newer one. With such a
 `botocore`, Pydantic AI treats Native Output as unsupported: a bare structured `output_type` uses the output mode it
@@ -159,20 +165,34 @@ The output mode is chosen on the run's first request and kept for the rest of th
 [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], where each model chooses on every request), so a thinking
 setting that changes from step to step doesn't add or remove the output tool between requests and
 [invalidate the prompt cache](../capabilities/caching.md#what-invalidates-a-cache). A Claude run that starts with tool
-output keeps it once thinking turns on, with the output tool offered under `toolChoice={'auto': {}}`. OpenAI GPT-5.6
-and GPT-6 accept output tools while they think, so they keep tool output (offered without a forced `toolChoice`, as
-for these models without thinking). Models other than Claude, xAI Grok, and OpenAI GPT-5.6 and GPT-6 don't accept
-output tools alongside thinking, so there a request that thinks switches to
-[`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
+output keeps it once thinking turns on, with the output tool offered under `toolChoice={'auto': {}}`. OpenAI GPT-5.6,
+GPT-6, GPT-6.1 and GPT-6.2 accept output tools while they think, so they keep tool output, with the same `toolChoice`
+as without thinking (see [OpenAI GPT tool choice](#openai-gpt-tool-choice)). Models other than Claude, xAI Grok, and
+OpenAI GPT-5.6, GPT-6, GPT-6.1 and GPT-6.2 don't accept output tools alongside thinking, so there a request that thinks switches
+to [`NativeOutput`][pydantic_ai.output.NativeOutput] or [`PromptedOutput`][pydantic_ai.output.PromptedOutput].
 
 xAI Grok 4.6 and 4.7 (`us.xai.grok-4.6`, `global.xai.grok-4.6`, `us.xai.grok-4.7`, `global.xai.grok-4.7`) always
 reason, and Pydantic AI keeps forcing tool choice with them, since Converse accepts a forced tool choice with Grok 4.6
 while it reasons. A `thinking` setting does not change this: `tool_choice='required'`, a single forced tool, and
 [`ToolOutput`][pydantic_ai.output.ToolOutput] keep working.
 
+### OpenAI GPT tool choice
+
+On Converse, Pydantic AI sends a `toolChoice` to GPT-5.6 Sol, GPT-6 Sol and Astra, GPT-6.1 Sol and Terra, and GPT-6.2
+Sol and Astra, with or without thinking: `tool_choice='required'`, a single forced tool, and an output tool send a forced `toolChoice`, and
+function tools in a run that can end with text are offered under `toolChoice={'auto': {}}`.
+
+GPT-5.6 Terra, GPT-5.6 Luna and GPT-6 Luna accept a forced `toolChoice` too, but Pydantic AI doesn't send one to them:
+in live runs, forcing made GPT-5.6 Terra (at `thinking='low'` and `'high'`) and GPT-6 Luna (at `thinking='low'`)
+answer wrong more often, and GPT-5.6 Luna take extra requests to finish runs with both function tools and an output
+tool. Their output tool is offered without a forced `toolChoice`, and `tool_choice='required'` or a single forced tool
+raises a [`UserError`][pydantic_ai.exceptions.UserError] unless you set the profile opt-in, which forces tool use with
+them as with the other seven:
+`BedrockConverseModel('global.openai.gpt-6-luna', profile={'bedrock_supports_tool_choice': True})`.
+
 ### Claude thinking from other platforms
 
-Claude's thinking signatures and redacted thinking are verified on every platform, so history from [`AnthropicModel`](anthropic.md#history-across-platforms), on the Anthropic API or any other client, continues on a Claude model here with its thinking, and the other way round: for Claude models, `BedrockConverseModel` has the `anthropic` [canonical system](../message-history.md#sending-history-to-another-provider). It recognizes them by the profile's `bedrock_thinking_variant`, which you can set to `'anthropic'` in `profile=` for a model the name doesn't identify, such as an [application inference profile](#using-aws-application-inference-profiles). Other models keep their reasoning to Bedrock. For an application inference profile that routes to GPT-5.6, GPT-6 or GPT-6.1 Sol, set it to `'openai_responses'`, so their encrypted reasoning isn't sent to Claude models on Bedrock.
+Claude's thinking signatures and redacted thinking are verified on every platform, so history from [`AnthropicModel`](anthropic.md#history-across-platforms), on the Anthropic API or any other client, continues on a Claude model here with its thinking, and the other way round: for Claude models, `BedrockConverseModel` has the `anthropic` [canonical system](../message-history.md#sending-history-to-another-provider). It recognizes them by the profile's `bedrock_thinking_variant`, which you can set to `'anthropic'` in `profile=` for a model the name doesn't identify, such as an [application inference profile](#using-aws-application-inference-profiles). Other models keep their reasoning to Bedrock. For an application inference profile that routes to GPT-5.6, GPT-6, GPT-6.1 or GPT-6.2, set it to `'openai_responses'`, so their encrypted reasoning isn't sent to Claude models on Bedrock.
 
 ### Array constraints in structured output
 

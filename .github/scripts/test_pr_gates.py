@@ -242,7 +242,8 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     assert set(workflow.on) == {'workflow_run', 'merge_group'}
     assert workflow.on['workflow_run'].workflows == ['PR Bots', 'PR Review Gates Events', 'PR Review Checks']
     assert workflow.jobs['review-target'].condition == (
-        "github.event_name != 'workflow_run' || (github.event.workflow_run.event != 'merge_group' && "
+        "github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion != 'cancelled' && "
+        "github.event.workflow_run.event != 'merge_group' && "
         "(github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' || "
         "github.event.workflow_run.conclusion != 'skipped'))"
     )
@@ -566,6 +567,10 @@ class ReviewGitHub:
     files: list[ChangedFile] = field(
         default_factory=lambda: [ChangedFile(filename='pydantic_ai_slim/pydantic_ai/agent.py')]
     )
+    # `None`: the author created the branch at the head.
+    pushes: list[review_gates.Push] | None = None
+    trees: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    on_base: set[str] = field(default_factory=lambda: {OLD_HEAD})
     statuses: list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]] = field(
         default_factory=list[tuple[str, review_gates.ReviewGate, review_gates.CommitStatus]]
     )
@@ -577,8 +582,8 @@ class ReviewGitHub:
                 'number': 7,
                 'html_url': 'https://github.com/o/r/pull/7',
                 'user': {'id': 5, 'login': self.author[0], 'type': self.author[1]},
-                'head': {'sha': self.head, 'repo': {'id': self.repository}},
-                'base': {'sha': OLD_HEAD, 'repo': {'id': 888}},
+                'head': {'sha': self.head, 'ref': 'feature', 'repo': {'id': self.repository, 'full_name': 'head/r'}},
+                'base': {'sha': OLD_HEAD, 'ref': 'main', 'repo': {'id': 888, 'full_name': 'o/r'}},
                 'changed_files': 1,
                 'labels': [{'name': label} for label in self.labels if label]
                 if self.labels is not None
@@ -608,6 +613,19 @@ class ReviewGitHub:
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]:
         return {sha for sha in shas if any(commit.startswith(sha) for commit in self.commits)}
 
+    def merge_base(self, base: str, head: str) -> str:
+        return head if head in self.on_base else base
+
+    def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
+        assert (repo, ref) == ('head/r', 'feature')
+        if self.pushes is None:
+            author = review_gates.ReviewUser(id=5, login=self.author[0], type=self.author[1])
+            return [push(review_gates.NO_COMMIT, self.head, author)]
+        return self.pushes.copy()
+
+    def github_dir_files(self, sha: str) -> dict[str, str]:
+        return self.trees[sha]
+
     def issue_created_at(self, number: int) -> datetime | None:
         return self.issues.get(number)
 
@@ -620,6 +638,10 @@ class ReviewGitHub:
         self, head: str, gate: review_gates.ReviewGate, state: review_gates.CommitStatus, description: str, url: str
     ) -> None:
         self.statuses.append((head, gate, state))
+
+
+def push(before: str, after: str, actor: review_gates.ReviewUser | None) -> review_gates.Push:
+    return review_gates.Push(before=before, after=after, actor=actor)
 
 
 def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Verdict]:
@@ -1330,6 +1352,148 @@ def test_a_rename_out_of_the_github_directory_needs_a_maintainer() -> None:
     assert verdicts(github)['github-dir'].failures == [
         'Only a maintainer may change `.github/`; this PR changes .github/workflows/ci.yml.'
     ]
+
+
+SCRIPT = '.github/scripts/pr_gates.py'
+CI = '.github/workflows/ci.yml'
+BRANCHED = 'c' * 40
+PUSHED = 'd' * 40
+NEWER = 'e' * 40
+APP = review_gates.ReviewUser(id=9, login='helper[bot]', type='Bot')
+DEPENDABOT = review_gates.ReviewUser(id=11, login='dependabot[bot]', type='Bot')
+WRITER = review_gates.ReviewUser(id=13, login='writer', type='User')
+NO_COMMIT = review_gates.NO_COMMIT
+APP_PUSHED = 'Only a maintainer may change `.github/`; @helper[bot] pushed .github/scripts/pr_gates.py.'
+
+
+@pytest.mark.parametrize(
+    ('pushes', 'trees', 'failure'),
+    [
+        (
+            [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+            {BRANCHED: {SCRIPT: 'v1'}, HEAD: {SCRIPT: 'v2'}},
+            APP_PUSHED,
+        ),
+        ([push(BRANCHED, HEAD, DEPENDABOT), push(NO_COMMIT, BRANCHED, MAINTAINER)], {}, None),
+        (
+            [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+            {BRANCHED: {SCRIPT: 'v1', CI: 'ci0'}, HEAD: {SCRIPT: 'v1', CI: 'ci1'}},
+            None,
+        ),
+        (
+            [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+            {BRANCHED: {SCRIPT: 'v1', CI: 'ci0'}, HEAD: {SCRIPT: 'v1 and the base change', CI: 'ci1'}},
+            APP_PUSHED,
+        ),
+        (
+            [push(PUSHED, HEAD, WRITER), push(BRANCHED, PUSHED, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+            {BRANCHED: {SCRIPT: 'v1'}, PUSHED: {SCRIPT: 'v2'}, HEAD: {SCRIPT: 'v1'}},
+            None,
+        ),
+        ([push(PUSHED, HEAD, WRITER), push(NO_COMMIT, PUSHED, MAINTAINER)], {}, None),
+        ([push(NO_COMMIT, HEAD, APP)], {OLD_HEAD: {SCRIPT: 'v0'}, HEAD: {SCRIPT: 'v1'}}, APP_PUSHED),
+        (
+            [push(BRANCHED, HEAD, None), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+            {BRANCHED: {}, HEAD: {SCRIPT: 'v1'}},
+            'Only a maintainer may change `.github/`; @ghost pushed .github/scripts/pr_gates.py.',
+        ),
+        (
+            [push(BRANCHED, HEAD, MAINTAINER)],
+            {},
+            'The repository activity log does not trace this branch back to its base, so its pushers are unknown.',
+        ),
+        ([push(OLD_HEAD, HEAD, MAINTAINER)], {}, None),
+        (
+            [
+                push(HEAD, NEWER, APP),
+                push(NO_COMMIT, HEAD, MAINTAINER),
+                push(BRANCHED, PUSHED, APP),
+                push(NO_COMMIT, BRANCHED, MAINTAINER),
+            ],
+            {},
+            None,
+        ),
+    ],
+    ids=[
+        'app-push',
+        'allowlisted-app',
+        'app-merges-base-into-other-files',
+        'app-merges-base-into-a-changed-file',
+        'app-push-reverted',
+        'maintainers',
+        'app-creates-branch',
+        'deleted-account',
+        'untraced',
+        'from-base',
+        'other-heads',
+    ],
+)
+def test_every_account_that_pushed_a_github_dir_change_needs_write_access(
+    pushes: list[review_gates.Push], trees: dict[str, dict[str, str]], failure: str | None
+) -> None:
+    """The activity log names who moved the branch; a commit's author and committer name whoever wrote it."""
+    github = ReviewGitHub(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        writers={MAINTAINER.login, WRITER.login},
+        files=[ChangedFile(filename=SCRIPT)],
+        pushes=pushes,
+        trees=trees,
+    )
+    assert verdicts(github)['github-dir'].failures == ([failure] if failure else [])
+
+
+def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
+    """A fork keeps its own activity log; GitHub serves the fork's commit trees from this repository."""
+    tree = 'f' * 40
+    truncated = '5' * 40
+    calls: list[tuple[str, ...]] = []
+
+    class Metadata(review_gates.ReviewGhCli):
+        def _api(self, *args: str, input: str | None = None) -> str:
+            calls.append(args)
+            match args[-1]:
+                case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
+                    activity = {'id': 1, 'ref': 'refs/heads/fix/a&b', 'activity_type': 'push'}
+                    return json.dumps(
+                        [
+                            [activity | {'before': BRANCHED, 'after': HEAD, 'actor': APP.model_dump()}],
+                            [activity | {'before': NO_COMMIT, 'after': BRANCHED, 'actor': None}],
+                        ]
+                    )
+                case path if path == f'repos/o/r/git/trees/{HEAD}':
+                    entries = [
+                        {'path': 'docs', 'mode': '040000', 'type': 'tree', 'sha': '1' * 40},
+                        {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': tree},
+                    ]
+                    return json.dumps({'tree': entries, 'truncated': False})
+                case path if path == f'repos/o/r/git/trees/{tree}?recursive=1':
+                    entries = [
+                        {'path': 'scripts', 'mode': '040000', 'type': 'tree', 'sha': '2' * 40},
+                        {'path': 'scripts/pr_gates.py', 'mode': '100644', 'type': 'blob', 'sha': '3' * 40},
+                        {'path': 'scripts/pr_size.sh', 'mode': '100755', 'type': 'blob', 'sha': '4' * 40},
+                    ]
+                    return json.dumps({'tree': entries, 'truncated': False})
+                case path if path == f'repos/o/r/git/trees/{BRANCHED}':
+                    return json.dumps({'tree': [], 'truncated': False})
+                case path if path == f'repos/o/r/git/trees/{OLD_HEAD}':
+                    entries = [{'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': truncated}]
+                    return json.dumps({'tree': entries, 'truncated': False})
+                case path if path == f'repos/o/r/git/trees/{truncated}?recursive=1':
+                    return json.dumps({'tree': [], 'truncated': True})
+                case _:
+                    raise GateError(f'Unexpected {args[-1]} (HTTP 500)')
+
+    github = Metadata('o/r', 7)
+    assert github.head_pushes('fork/r', 'fix/a&b') == [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, None)]
+    assert calls[0][:2] == ('--paginate', '--slurp')
+    assert github.github_dir_files(HEAD) == {
+        SCRIPT: f'100644 {"3" * 40}',
+        '.github/scripts/pr_size.sh': f'100755 {"4" * 40}',
+    }
+    assert github.github_dir_files(BRANCHED) == {}
+    with pytest.raises(GateError, match='truncated'):
+        github.github_dir_files(OLD_HEAD)
 
 
 def test_publisher_binds_inline_comments_to_one_marked_review():

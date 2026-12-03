@@ -58,8 +58,8 @@ from typing_extensions import TypedDict
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
-from ..._output import DEFAULT_OUTPUT_TOOL_NAME
 from ..._run_context import RunContext
+from ..._special_tokens import break_special_tokens
 from ..._thinking_part import render_replayed_thinking
 from ..._utils import (
     guard_tool_call_id as _guard_tool_call_id,
@@ -124,7 +124,7 @@ from ...native_tools import (
     WebSearchTool,
 )
 from ...native_tools._tool_search import ToolSearchTool
-from ...output import OutputObjectDefinition
+from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.openai import OpenAIModelProfile, OpenAISystemPromptRole
 from ...providers import Provider, infer_provider
@@ -213,6 +213,7 @@ from ._native_tools import (
     map_web_search_call_for_replay,
     map_web_search_tool_call,
     map_web_search_tool_param,
+    web_search_results_for_replay,
 )
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
@@ -408,8 +409,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> bool | None:
-        await self._websocket.exit()
-        return await super().__aexit__(exc_type, exc_val, exc_tb)
+        try:
+            await self._websocket.exit()
+        finally:
+            # A cancellation can cut closing a socket on another loop, and the provider is released all the same.
+            suppress = await super().__aexit__(exc_type, exc_val, exc_tb)
+        return suppress
 
     def _run_scope(self) -> AbstractAsyncContextManager[None]:
         return self._websocket.lease()
@@ -752,7 +757,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _instance_profile_defaults(self, profile: ModelProfile) -> ModelProfile:
         """Turn off defaults that haven't been checked live on this provider.
 
-        Azure clients and the gateway lose the Batch API and Responses WebSockets. Azure clients and every provider
+        Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
+        compaction. Azure clients and every provider
         class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
         provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
@@ -766,6 +772,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if is_azure(self._provider.client, self._provider.name) or is_gateway_provider(self._provider):
             # Azure batches need a batch deployment; the gateway doesn't serve the Batch API yet.
             profile = merge_profile(profile, OpenAIModelProfile(openai_supports_batch_api=False))
+        if is_gateway_provider(self._provider):
+            # The gateway doesn't serve the `/responses/compact` endpoint (probed live).
+            profile = merge_profile(profile, OpenAIModelProfile(supports_compaction_on_demand=False))
         # An Azure-named custom provider may advertise socket support with an ordinary OpenAI client.
         is_azure_client = isinstance(self._provider.client, AsyncAzureOpenAI)
         if is_azure_client or is_gateway_provider(self._provider):
@@ -1273,7 +1282,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             parts=items
             if response.status in (None, 'completed')
             else block_computer_calls(items, model_request_parameters),
-            usage=map_usage(response, self._provider.name, self._provider.base_url, self.model_name),
+            usage=self._map_usage(response),
             model_name=response.model,
             provider_response_id=response.id,
             timestamp=timestamp,
@@ -1284,6 +1293,22 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             state=state,
             provider_details=provider_details or None,
         )
+
+    def _map_usage(self, response: responses.Response) -> usage.RequestUsage:
+        """Map a response's usage.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` to provide their own usage mapping.
+        """
+        return map_usage(response, self._provider.name, self._provider.base_url, self.model_name)
+
+    def _map_web_search_call(
+        self, item: responses.ResponseFunctionWebSearch
+    ) -> tuple[NativeToolCallPart, NativeToolReturnPart]:
+        """Map a `web_search_call` output item to its call and return parts.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` whose API extends the item.
+        """
+        return map_web_search_tool_call(item, self.system)
 
     def _map_output_items(  # noqa: C901
         self,
@@ -1314,7 +1339,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 case responses.ResponseCodeInterpreterToolCall():
                     items.extend(self._map_code_interpreter_call(item))
                 case responses.ResponseFunctionWebSearch():
-                    items.extend(map_web_search_tool_call(item, self.system))
+                    items.extend(self._map_web_search_call(item))
                 case responses.ResponseToolSearchCall():
                     items.extend(self._map_tool_search_call(item, tool_search_outputs))
                 case responses.ResponseToolSearchOutputItem():
@@ -1360,7 +1385,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # follows a generated image, or `text=null` from gateways like Bifrost) doesn't make a part.
             if not isinstance(content, responses.ResponseOutputText) or not content.text:
                 continue
-            citations = map_responses_citations(content.annotations, content.text)
+            citations = map_responses_citations(
+                content.annotations,
+                content.text,
+                content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
+            )
             part_provider_details: dict[str, Any] = {}
             if citations:
                 part_provider_details.update(responses_citations_provider_details(content.annotations))
@@ -1436,6 +1465,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if output_item := tool_search_outputs.get(call_part.tool_call_id):
                 yield build_tool_search_return_part(call_part.tool_call_id, output_item, self.system)
 
+    @property
+    def _streamed_response_cls(self) -> type[OpenAIResponsesStreamedResponse]:
+        """Returns the `StreamedResponse` type that will be used for streamed responses.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` to provide their own `StreamedResponse` type.
+        """
+        return OpenAIResponsesStreamedResponse
+
     async def _process_streamed_response(
         self,
         response: AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream,
@@ -1485,7 +1522,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
             # A retry can overflow to HTTP after this request copy reserved a socket lane.
             is_websocket = isinstance(response, ResponsesWebSocketStream)
-        streamed_response = OpenAIResponsesStreamedResponse(
+        streamed_response = self._streamed_response_cls(
             model_request_parameters=model_request_parameters,
             _model_name=model_name,
             _model_settings=model_settings,
@@ -1498,6 +1535,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             _is_websocket=is_websocket,
             _tool_call_ids_are_response_scoped=tool_call_ids_are_response_scoped,
             _process_provider_details=self._process_provider_details,
+            _citation_content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
         )
         streamed_response.canonical_system = self._canonical_system_stamp
         if tool_call_ids_are_response_scoped:
@@ -1706,7 +1744,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         Mutates `openai_messages`.
         """
         if chained_instructions and continues_chain:
-            # A continued chain's stored input already starts with the stable ones, as its history digest confirmed.
+            # A continued chain's stored input already starts with the stable ones, or with all of them on a model whose
+            # profile sets `honors_only_first_system_message`, as its history digest confirmed.
+            if profile.get('honors_only_first_system_message', False):
+                return OMIT
             _, rest = split_stable_instructions(self._get_instruction_parts(messages, model_request_parameters) or [])
             return InstructionPart.join(rest) or OMIT
         if chained_instructions or self._should_relocate_instructions(
@@ -1799,21 +1840,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> list[str]:
         """The instructions an `openai_previous_response_id='auto'` chain keeps at the start of its stored input.
 
-        On a model whose profile sends the instructions that keep the prefix stable as leading input messages, a request
-        that starts the chain or resends the history sends them there, and a request that continues it leaves them out.
+        On a model whose profile sends the instructions that keep the prefix stable as leading input messages, or all
+        of them in its one leading system message (`honors_only_first_system_message`), a request that starts the
+        chain or resends the history sends them there, and a request that continues it leaves them out.
         Each response's history digest records them, so a request only continues while it would send the same ones.
         Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a compacted history,
         whose compaction item keeps the window's leading system items.
         """
         profile = self.profile
-        if (
-            model_settings.get('openai_previous_response_id') != 'auto'
-            or not profile.get('openai_responses_stable_instructions_as_input', False)
-            or self._instructions_stay_top_level(profile.get('openai_system_prompt_role', None) or 'system', messages)
-            or any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+        system_prompt_role = profile.get('openai_system_prompt_role', None) or 'system'
+        if model_settings.get('openai_previous_response_id') != 'auto' or any(
+            isinstance(part, CompactionPart) for message in messages for part in message.parts
         ):
             return []
-        stable, _ = split_stable_instructions(self._get_instruction_parts(messages, model_request_parameters) or [])
+        instruction_parts = self._get_instruction_parts(messages, model_request_parameters) or []
+        if profile.get('honors_only_first_system_message', False):
+            # They move even next to a dynamic system prompt: see `_should_relocate_instructions`.
+            return [] if system_prompt_role == 'user' else [part.content for part in instruction_parts]
+        if not profile.get('openai_responses_stable_instructions_as_input', False) or self._instructions_stay_top_level(
+            system_prompt_role, messages
+        ):
+            return []
+        stable, _ = split_stable_instructions(instruction_parts)
         return [part.content for part in stable]
 
     @staticmethod
@@ -1855,8 +1903,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # The host follows only the first leading system message and may ignore the top-level field (Bedrock
             # Mantle's Responses endpoint does for gpt-oss), so they move even next to a dynamic system prompt, and on
             # the request that starts an `openai_previous_response_id` chain: its stored input then starts with them.
-            # A request continuing a response, or adding to a conversation, which may already hold items, doesn't
-            # resend them.
+            # A request continuing a given response, or adding to a conversation, which may already hold items,
+            # doesn't resend them. One continuing an `'auto'` chain leaves them out: see `_chained_instructions`.
             return not continues_chain and model_settings.get('openai_conversation_id') is None
         # Instructions relocated into a stored response's input would be replayed to any request
         # that continues it, next to that request's own instructions.
@@ -2295,6 +2343,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             include.append('code_interpreter_call.outputs')
         if model_settings.get('openai_include_web_search_sources'):
             include.append('web_search_call.action.sources')
+        if model_settings.get('openai_include_web_search_results'):
+            include.append('web_search_call.results')
         if model_settings.get('openai_include_file_search_results'):
             include.append('file_search_call.results')
         if model_settings.get('openai_logprobs'):
@@ -2384,6 +2434,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         set_reasoning_context(reasoning, reasoning_context, self.profile)
         if reasoning_summary:
             reasoning['summary'] = reasoning_summary
+        elif model_settings.get('thinking_summary') and self._request_thinks(model_settings, model_request_parameters):
+            # Every reasoning model accepts `auto`, unlike `concise`. Summaries aren't requested by default because
+            # they may require organization verification.
+            reasoning['summary'] = 'auto'
         return reasoning or OMIT
 
     def _request_thinks(
@@ -2396,6 +2450,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _settings_overriding_thinking(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
         # `_translate_thinking` sends an explicit effort instead of the one unified `thinking` maps to.
         return ('openai_reasoning_effort',) if model_settings.get('openai_reasoning_effort') is not None else ()
+
+    def _settings_overriding_thinking_summary(self, model_settings: Mapping[str, object]) -> tuple[str, ...]:
+        # `_translate_thinking` sends an explicit summary instead of the one `thinking_summary` asks for.
+        return ('openai_reasoning_summary',) if model_settings.get('openai_reasoning_summary') else ()
 
     def _overrides_unified_effort(self, model_settings: Mapping[str, object]) -> bool:
         return model_settings.get('openai_reasoning_effort') is not None
@@ -2896,15 +2954,23 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Whether the OpenAI conversation holds `response`.
 
         OpenAI adds a response's input and output items to its conversation only once the response completes.
-        A response whose stream dropped or was cancelled before it finished may have completed anyway, or not,
-        so its output items are looked up among the conversation's newest items. One with no item IDs to look
-        up is taken as missing.
+        A response whose stream dropped, was cancelled, or ended before its terminal event may have completed
+        anyway, or not, so its output items are looked up among the conversation's newest items. With no item IDs
+        to look up, a dropped or cancelled response is taken as missing, and one whose stream ended before its
+        terminal event as held.
 
         Only the newest page, of up to 100 items, is read. The caller stops at the first response the
         conversation holds, so a held response is on that page unless something else added 100 or more items to
-        the conversation since.
+        the conversation since. When the page is full and lacks the response's items, a dropped or cancelled
+        response is taken as missing and sent again, and one whose stream ended before its terminal event as held.
+        Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
+        again, and a tool result whose call the conversation lacks.
         """
-        if response.state != 'interrupted' or response.finish_reason is not None:
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        cut_off = response.state == 'interrupted' or ended_early
+        if not cut_off or response.finish_reason is not None:
             return True
         item_ids = {
             part.id
@@ -2912,13 +2978,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
         }
         if not item_ids:
-            return False
+            return ended_early
         extra_headers, timeout = self._build_request_options(model_settings)
         with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
             items = await with_max_retries(self.client, model_settings).conversations.items.list(
                 conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
             )
-        return not item_ids.isdisjoint(item.id for item in items.data)
+        return not item_ids.isdisjoint(item.id for item in items.data) or (ended_early and items.has_more is True)
 
     async def _map_messages(
         self,
@@ -3092,12 +3158,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_model_response(
         self, message_index: int, message: ModelResponse, context: _ResponsesMapMessagesContext
     ) -> None:
-        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
-        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
-        same_endpoint = message.provider_name != self.system or self.accepts_server_state(message)
         response_context = _ResponsesMapModelResponseContext(
             message=message,
-            same_endpoint=same_endpoint,
+            same_endpoint=self._same_endpoint(message),
             response_start=len(context.openai_messages),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
@@ -3118,15 +3181,61 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 responses.EasyInputMessageParam(role='user', content='\n\n'.join(response_context.carried_thinkings)),
             )
 
+    def _same_endpoint(self, message: ModelResponse) -> bool:
+        """Whether `message`'s server-side state may be sent back to this model's endpoint."""
+        # Server-side state is only sent back to the endpoint that created it. A part from this provider in a
+        # response from another (or none) has no endpoint of its own, so it's judged by name as before.
+        return message.provider_name != self.system or self.accepts_server_state(message)
+
+    def _from_same_provider(self, message: ModelResponse, part: ModelResponsePart, *, same_endpoint: bool) -> bool:
+        """Whether `part` of `message` came from this provider, at an endpoint that shares its state (`same_endpoint`)."""
+        return same_endpoint and (
+            part.provider_name == self.system or (part.provider_name is None and message.provider_name == self.system)
+        )
+
+    def _native_results_as_tool_output(self, response: ModelResponse) -> list[tuple[NativeToolCallPart, str]]:
+        same_endpoint = self._same_endpoint(response)
+        return [
+            (part, text)
+            for part in response.parts
+            if isinstance(part, NativeToolCallPart)
+            and (
+                text := self._web_search_results_sent_back(
+                    part,
+                    response,
+                    from_same_provider=self._from_same_provider(response, part, same_endpoint=same_endpoint),
+                )
+            )
+        ]
+
+    def _web_search_results_sent_back(
+        self, item: NativeToolCallPart, message: ModelResponse, *, from_same_provider: bool
+    ) -> str | None:
+        """The results text `item` is sent back with, as a function call and its output, or `None` if it isn't.
+
+        One condition for both the pair (`_map_response_native_tool_call_part`) and its lookalike note
+        (`_native_results_as_tool_output`). Chaining isn't part of it: a request that continues from a stored response
+        sends the note without the pair.
+        """
+        if self._map_native_tool_call_replay(item, message) is not None:
+            return None
+        if not (from_same_provider or self.accepts_stateless_artifacts(message, item)):
+            return None
+        text = web_search_results_for_replay(item, message)
+        if text is not None and self.profile.get('may_tokenize_special_tokens_in_content', False):
+            # `prepare_messages` broke the tokens in the results as stored, but taking a ref out can join a new one, as
+            # `<` and `|start|>` around a citation marker do.
+            return break_special_tokens(text)
+        return text
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
         response_context: _ResponsesMapModelResponseContext,
         context: _ResponsesMapMessagesContext,
     ) -> None:
-        message = response_context.message
-        from_same_provider = response_context.same_endpoint and (
-            item.provider_name == self.system or (item.provider_name is None and message.provider_name == self.system)
+        from_same_provider = self._from_same_provider(
+            response_context.message, item, same_endpoint=response_context.same_endpoint
         )
         # Two distinct gates. For native tool items whose state lives server-side
         # (web search, code interpreter, image generation, MCP), the item ID *is*
@@ -3331,6 +3440,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             param['namespace'] = synthesized_ns
         return param
 
+    def _map_native_tool_call_replay(
+        self, item: NativeToolCallPart, message: ModelResponse
+    ) -> list[responses.ResponseInputItemParam] | None:
+        """The input items that send `item` back in place of the default mapping, or `None` to map it as usual.
+
+        This method may be overridden by subclasses of `OpenAIResponsesModel` whose API extends a native tool's items.
+        An empty list sends nothing for the call.
+        """
+        return None
+
     def _map_response_native_tool_call_part(
         self,
         item: NativeToolCallPart,
@@ -3340,13 +3459,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         from_same_provider: bool,
         should_send_item_id: bool,
     ) -> None:
-        # Hosted tool-search items carry their state inline, so they replay to any provider
-        # that accepts this one's stateless data; their IDs stay with the same provider.
-        if (
-            (from_same_provider or self.accepts_stateless_artifacts(response_context.message, item))
-            and item.tool_name == ToolSearchTool.kind
-            and item.tool_call_id
-        ):
+        if (replay := self._map_native_tool_call_replay(item, response_context.message)) is not None:
+            context.openai_messages.extend(replay)
+            # Text after the call starts a new message item.
+            response_context.message_item = None
+            return
+        # Hosted tool-search items and web search results carry their state inline, so they replay to any
+        # provider that accepts this one's stateless data; their IDs stay with the same provider.
+        replays_inline_state = from_same_provider or self.accepts_stateless_artifacts(response_context.message, item)
+        if replays_inline_state and item.tool_name == ToolSearchTool.kind and item.tool_call_id:
             call_id, status, _ = tool_search_replay_details(item)
             tool_search_call = responses.response_input_item_param.ToolSearchCall(
                 call_id=call_id,
@@ -3358,8 +3479,33 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and item.id:
                 tool_search_call['id'] = item.id
             context.openai_messages.append(tool_search_call)
+        elif results := self._web_search_results_sent_back(
+            item, response_context.message, from_same_provider=from_same_provider
+        ):
+            self._map_web_search_with_results(item, results, response_context, context)
         elif should_send_item_id:  # pragma: no branch
             self._map_stateful_native_tool_call(item, response_context, context)
+
+    def _map_web_search_with_results(
+        self,
+        item: NativeToolCallPart,
+        results: str,
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay a web search call and its results as a function call and its output.
+
+        The API ignores results on a replayed `web_search_call` item, and doesn't restore them from its ID,
+        not even for a stored response.
+        """
+        call = ToolCallPart(tool_name=item.tool_name, args=item.args, tool_call_id=item.tool_call_id)
+        call_id = item.tool_call_id
+        context.openai_messages += [
+            self._map_function_call(call, call_id, None, context, should_send_item_id=False),
+            FunctionCallOutput(type='function_call_output', call_id=call_id, output=results),
+        ]
+        # The return part's status doesn't belong to an earlier call replayed by its ID.
+        response_context.web_search_item = None
 
     def _map_stateful_native_tool_call(
         self,

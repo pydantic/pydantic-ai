@@ -79,7 +79,9 @@ exa = ["pydantic-ai-slim[exa]=={{ version }}"]
 web-fetch = ["pydantic-ai-slim[web-fetch]=={{ version }}"]
 retries = ["pydantic-ai-slim[retries]=={{ version }}"]
 temporal = ["pydantic-ai-slim[temporal]=={{ version }}"]
+hatchet = ["pydantic-ai-slim[hatchet]=={{ version }}"]
 spec = ["pydantic-ai-slim[spec]=={{ version }}"]
+jsonschema = ["pydantic-ai-slim[jsonschema]=={{ version }}"]
 mcp-tasks = ["pydantic-ai-slim[mcp-tasks]=={{ version }}"]
 realtime = ["pydantic-ai-slim[realtime]=={{ version }}"]
 openai-realtime = ["pydantic-ai-slim[openai-realtime]=={{ version }}"]
@@ -127,7 +129,10 @@ default-groups = ["dev", "lint"]
 # - Python < 3.11.5: no patched `soupsieve` (>= 4.0.0, see the floor below) supports it.
 # - emscripten: wheel-only dependencies such as `psycopg-binary` ship no emscripten wheels, so a
 #   lock that forks on `sys_platform == 'emscripten'` has no solution.
-environments = ["python_full_version >= '3.11.5' and sys_platform != 'emscripten'"]
+# - Python implementations other than CPython: wheel-only dependencies such as `smolmachines` and
+#   `pywin32` ship only CPython wheels, so a lock that forks on `platform_python_implementation`
+#   (as `cryptography` 51's `cffi` requirement does) has no solution.
+environments = ["python_full_version >= '3.11.5' and sys_platform != 'emscripten' and platform_python_implementation == 'CPython'"]
 exclude-newer = "7 days"
 constraint-dependencies = [
     "ray>=2.55.0",
@@ -206,6 +211,10 @@ genai-prices = false
 pydantic-ai-harness = false
 logfire = false
 logfire-api = false
+# hatchet-sdk 2.0.0, the `hatchet` extra's floor, was released on 2026-12-01, inside the 7-day window above.
+# TODO(DouweM): Remove after 2026-12-08 UTC, then run `uv lock` and
+# `uv lock --script .github/scripts/pydantic-ai-runner`.
+hatchet-sdk = "2026-12-02T00:00:00Z"
 logfire-sdk = false
 # k8s-agent-sandbox 1.0.11 is the `kubernetes` extra's floor: the release the backend is verified against.
 # TODO(adtyavrdhn): Remove after 2026-11-19 19:37 UTC, then run `uv lock` and
@@ -215,6 +224,9 @@ k8s-agent-sandbox = "2026-11-12T19:37:00Z"
 # TODO(adtyavrdhn): Remove after 2026-11-30 10:00 UTC, then run `uv lock` and
 # `uv lock --script .github/scripts/pydantic-ai-runner`.
 boxd = "2026-11-23T10:00:00Z"
+# semver 3.1.3 fixes GHSA-3qgw-g8j9-rcg4. This cutoff admits it and leaves out 3.2.0.
+# TODO(dsfaccini): Remove after 2026-12-03 10:00 UTC, then run `uv lock`.
+semver = "2026-11-26T10:00:00Z"
 
 [dependency-groups]
 dev = [
@@ -252,7 +264,7 @@ dev = [
     # Tests use `FastMCP(...)` in-process servers via fastmcp's server module — the user-facing
     # `[mcp]` extra ships `fastmcp-slim[client]` which lacks server support, so devs need the full
     # `fastmcp` package alongside, tracking the same range as the `[mcp]` extra (#6661).
-    "fastmcp>=3.3.0,<5",
+    "fastmcp>=3.3.0,<4.2.6",
     # FastMCP 3 pulls in `beartype` 0.22 (via `py-key-value-aio`), which imports `typing.no_type_check_decorator`
     # (removed in 3.15).
     # Removable once beartype 0.23.0 final is released (tracked in #9455):
@@ -342,6 +354,7 @@ include = [
     "scripts/check_test_waits.py",
     "scripts/test_check_test_waits.py",
     "scripts/durable_exec_contract.py",
+    "scripts/update_openrouter_input_modalities.py",
     ".github/scripts/ci_duration.py",
     ".github/scripts/check_api_compatibility.py",
     ".github/scripts/test_ci_duration.py",
@@ -548,6 +561,7 @@ include = [
     "scripts/check_test_waits.py",
     "scripts/test_check_test_waits.py",
     "scripts/durable_exec_contract.py",
+    "scripts/update_openrouter_input_modalities.py",
 ]
 # Pyright always skips paths under a dot directory, even ones named here or on its command line, so
 # `.github/scripts` is its own project: `.github/scripts/pyrightconfig.json` extends this one, and
@@ -561,6 +575,8 @@ executionEnvironments = [
     # root contains a file, so they precede `tests`.
     { root = "tests/durable_exec/test_durable_exec_contract_manifest.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     { root = "tests/durable_exec/test_durable_exec_contract_touched.py", extraPaths = ["scripts", "examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
+    # Imports `scripts/update_openrouter_input_modalities.py` by name.
+    { root = "tests/models/openrouter/test_update_input_modalities.py", extraPaths = ["scripts"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     { root = "tests", extraPaths = ["examples"], reportUnusedFunction = false, reportPrivateImportUsage = false },
     # `scripts/typecheck_changed.py` reads `tomllib`, which is 3.11+. These two are
     # developer tooling rather than shipped code, and the script falls back to the full
@@ -608,12 +624,6 @@ markers = [
 ]
 filterwarnings = [
     "error",
-    # anyio 4.14+ intentionally leaves a task's coroutine unawaited when the task is cancelled natively
-    # (`asyncio.wait_for`, `Task.cancel()`, Temporal evicting a workflow) before its first step, and the
-    # garbage collector then warns in whatever test is running.
-    # TODO: Replace native cancellation in harness code (e.g. `asyncio.wait_for` in `SubAgents`) with
-    # anyio cancel scopes, which only cancel started tasks: https://github.com/pydantic/pydantic-ai/issues/8824
-    "ignore:coroutine '.*' was never awaited:RuntimeWarning",
     # Tests hand the Google providers mock-transport clients with httpx's default timeout, which never waits on a
     # model; `tests/providers/test_google.py` asserts the warning where it matters.
     "ignore:The `http_client` passed to the Google provider has httpx's default 5-second timeout:UserWarning",

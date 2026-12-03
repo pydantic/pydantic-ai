@@ -13,10 +13,10 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 import httpx2
 import pytest
+from pydantic import JsonValue
 
 from pydantic_ai import (
     Agent,
@@ -40,7 +40,6 @@ with try_import() as imports_successful:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.bedrock_mantle import BedrockMantleProvider
-    from pydantic_ai.providers.crusoe import CrusoeProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
@@ -69,7 +68,7 @@ def message_history() -> list[ModelMessage]:
     ]
 
 
-LIVE_WIRE: dict[str, list[dict[str, Any]]] = {
+LIVE_WIRE: dict[str, list[dict[str, str | None]]] = {
     'chat': snapshot(
         [
             {'role': 'system', 'content': INSTRUCTIONS},
@@ -145,10 +144,6 @@ ROUTES_WITH_A_NATIVE_SYSTEM_MESSAGE: dict[str, Callable[[httpx2.AsyncClient], Mo
             http_client=client,
         ),
     ),
-    'crusoe-gpt-oss': lambda client: OpenAIChatModel(
-        'openai/gpt-oss-120b',
-        provider=CrusoeProvider(api_key=os.getenv('CRUSOE_API_KEY', 'mock-api-key'), http_client=client),
-    ),
 }
 
 
@@ -202,6 +197,36 @@ async def test_gpt_oss_on_a_compatible_endpoint_gets_the_announcement_first(
     )
 
 
+@pytest.mark.vcr(ignore_hosts=['nim.example'])
+async def test_gpt_oss_announcement_joins_a_standing_system_prompt(allow_model_requests: None):
+    """With a standing system prompt, gpt-oss gets the announcement ahead of it in the same leading system message.
+
+    gpt-oss's reference chat template keeps only the first system message, so a second one would be dropped. A mock
+    transport stands in for a cassette because the claim is the leading system message the code builds, not how a
+    server answers; `ignore_hosts` keeps the module's `vcr` mark from answering `nim.example` before the mock sees it.
+    """
+    bodies: list[dict[str, JsonValue]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return chat_completion(request)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        model = OpenAIChatModel('openai/gpt-oss-120b', provider=compatible_provider(client))
+        await Agent(model, system_prompt='You are terse.', instructions=INSTRUCTIONS).run('Hi')
+
+    [body] = bodies
+    assert body['messages'] == snapshot(
+        [
+            {
+                'role': 'system',
+                'content': f'{ANNOUNCEMENT}\n\nYou are terse.\n\nYou are a test agent.',
+            },
+            {'role': 'user', 'content': 'Hi'},
+        ]
+    )
+
+
 def chat_completion(request: httpx2.Request) -> httpx2.Response:
     if request.url.path.endswith('/chat/completions'):
         return httpx2.Response(
@@ -248,7 +273,7 @@ def compatible_provider(client: httpx2.AsyncClient) -> OpenAICompatibleProvider:
 class Case:
     id: str
     build: Callable[[httpx2.AsyncClient], Model]
-    expected: dict[str, Any]
+    expected: dict[str, JsonValue]
 
 
 CASES = [
@@ -332,6 +357,70 @@ CASES = [
         ),
     ),
     Case(
+        id='azure-gpt-oss',
+        build=lambda client: OpenAIChatModel(
+            'gpt-oss-120b',
+            provider=AzureProvider(
+                azure_endpoint='https://azure.example/openai/v1', api_key='test', http_client=client
+            ),
+        ),
+        expected=snapshot(
+            {
+                'messages': [
+                    {
+                        'role': 'system',
+                        'content': f'{ANNOUNCEMENT}\n\nYou are a test agent.',
+                    },
+                    {'role': 'user', 'content': 'Call ping, then tell me what it returned.'},
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'call_1',
+                                'type': 'function',
+                                'function': {'name': 'ping', 'arguments': '{}'},
+                            }
+                        ],
+                    },
+                    {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'pong'},
+                    {'role': 'user', 'content': '<system>Reply with exactly the word BANANA.</system>'},
+                ]
+            }
+        ),
+    ),
+    Case(
+        id='openai-provider-gpt-oss',
+        build=lambda client: OpenAIChatModel(
+            'gpt-oss-120b',
+            provider=OpenAIProvider(base_url='https://proxy.example/v1', api_key='test', http_client=client),
+        ),
+        expected=snapshot(
+            {
+                'messages': [
+                    {
+                        'role': 'system',
+                        'content': f'{ANNOUNCEMENT}\n\nYou are a test agent.',
+                    },
+                    {'role': 'user', 'content': 'Call ping, then tell me what it returned.'},
+                    {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'call_1',
+                                'type': 'function',
+                                'function': {'name': 'ping', 'arguments': '{}'},
+                            }
+                        ],
+                    },
+                    {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'pong'},
+                    {'role': 'user', 'content': '<system>Reply with exactly the word BANANA.</system>'},
+                ]
+            }
+        ),
+    ),
+    Case(
         id='openai-provider-custom-base-url',
         build=lambda client: OpenAIChatModel(
             'gpt-4.1-mini',
@@ -363,7 +452,7 @@ CASES = [
 
 
 # Without `ignore_hosts`, the module's `vcr` mark answers these hosts from a cassette before the mock transport sees them.
-@pytest.mark.vcr(ignore_hosts=['nim.example', 'proxy.example'])
+@pytest.mark.vcr(ignore_hosts=['nim.example', 'proxy.example', 'azure.example'])
 @pytest.mark.parametrize('case', [pytest.param(case, id=case.id) for case in CASES])
 async def test_mid_conversation_system_prompt_rendering(allow_model_requests: None, case: Case):
     """Where a system prompt after a tool result goes, per provider and profile.
@@ -371,7 +460,7 @@ async def test_mid_conversation_system_prompt_rendering(allow_model_requests: No
     A mock transport stands in for a cassette because the claim is which rendering each provider picks, not how a
     particular server answers: the servers the default protects reject the request, and no key reaches them here.
     """
-    bodies: list[dict[str, Any]] = []
+    bodies: list[dict[str, JsonValue]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))

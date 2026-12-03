@@ -348,17 +348,18 @@ class OpenAIModelProfile(ModelProfile, total=False):
     exactly one initial system message; consecutive system messages at the start will be merged into one
     (joined with two newlines) before being sent. Supported by `OpenAIChatModel` only.
 
-    Use this key when the backend's Chat Completions endpoint rejects more than one leading system message,
-    whatever the model, as `VLLMProvider` sets it for every model. When the model itself follows only its first
-    system message, on either API, set
+    Use this key when only Chat Completions requests need the merge, as `VLLMProvider` sets it for every model and
+    the gpt-oss family profile does. When the host's Responses endpoint also follows only the first system message,
+    or ignores the top-level `instructions` field, set
     [`honors_only_first_system_message`][pydantic_ai.profiles.ModelProfile.honors_only_first_system_message]
-    instead, which also sends the instructions in that one message on the Responses API."""
+    instead, which merges on both APIs and also sends the instructions in that one message on the Responses API."""
 
     openai_chat_streaming_requires_finish_reason: bool
     """Whether a streamed Chat Completions response must include a non-null `finish_reason`. Default: `False`.
 
     When enabled, reaching clean EOF before any chunk supplies a `finish_reason` raises
-    [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], instead of treating the response as a `'stop'`.
+    [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] with `phase='read'`, as a stream that was
+    cut off, instead of treating the response as a `'stop'`.
     This defaults to `False` because OpenAI-compatible APIs do not consistently guarantee the field."""
 
     openai_chat_streaming_repeats_usage_totals: bool
@@ -370,7 +371,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] enables it for `gemini*` model names, including
     through a custom `base_url`. A server that serves these names and reports per-chunk deltas instead would have its
-    usage under-reported, so turn this off in the model's profile."""
+    usage under-reported, so turn this off in the model's profile.
+
+    [`CloudflareProvider`][pydantic_ai.providers.cloudflare.CloudflareProvider] enables it because Workers AI ends a
+    stream with the totals of the per-chunk counts before them. A stream that stops early reports only its last count."""
 
     openai_chat_completion_tokens_omit_reasoning: bool
     """Whether Chat Completions `usage` leaves reasoning tokens out of `completion_tokens` and counts them only in `total_tokens`. Default: `False`.
@@ -384,6 +388,13 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     openai_chat_supports_web_search: bool
     """Whether the model supports web search in Chat Completions API. Default: `False`."""
+
+    openai_chat_url_citation_content_offsets: bool
+    """Whether a Chat Completions `url_citation` annotation's offsets span the cited text. Default: `False`.
+
+    The Chat Completions counterpart of
+    [`openai_responses_url_citation_content_offsets`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_url_citation_content_offsets].
+    """
 
     openai_chat_audio_input_encoding: Literal['base64', 'uri']
     """The encoding to use for audio input in Chat Completions requests. Default: `'base64'`.
@@ -475,9 +486,12 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     When enabled, `OpenAIChatModel` raises a `ModelRequestRejectedError` for a request that sends tools, output tools
     included, with reasoning on, before anything is sent: the API rejects the combination with a 400 pointing at
-    `/v1/responses` or `reasoning_effort='none'`. `OpenAIProvider` enables it for the GPT-6 families (verified live on
-    gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol and gpt-6.2-astra). `openai_model_profile` leaves it off,
-    because the restriction is unverified on the OpenAI-compatible endpoints that share that profile.
+    `/v1/responses` or `reasoning_effort='none'`. `OpenAIProvider` enables it for the GPT-5.4, GPT-5.6 and GPT-6
+    families (verified live on gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.6, gpt-5.6-sol, gpt-5.6-luna,
+    gpt-5.6-terra, gpt-6-luna, gpt-6-sol, gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol and gpt-6.2-astra).
+    GPT-5.4 reasons only when asked, so its tool requests are rejected only with reasoning turned on.
+    `openai_model_profile` leaves it off, because the restriction is unverified on the OpenAI-compatible endpoints
+    that share that profile.
     `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; for another server that serves
     these model names, pass `profile=OpenAIModelProfile(openai_chat_function_tools_require_reasoning_off=False)`.
     On models that pin `openai_reasoning_efforts` (e.g. gpt-6-astra), `thinking=False` maps to the lowest
@@ -492,6 +506,14 @@ class OpenAIModelProfile(ModelProfile, total=False):
     `{'thinking': {'type': 'disabled'}}` on Kimi K2.5 and K2.6, and to `{'reasoning_effort': 'low'}` on Kimi K3,
     which always reasons. The fields go out through `extra_body`, where keys the caller set in `extra_body` win,
     and nothing is added when `openai_reasoning_effort` is set explicitly."""
+
+    openai_chat_thinking_summary_false_body: dict[str, Any]
+    """Request body fields that unified `thinking_summary=False` sends on the Chat Completions API, to ask it not to
+    return the model's thinking. Default: unset.
+
+    Unset for an API with no such switch, where `thinking_summary=False` is ignored. Set by OpenAI-compatible
+    providers that have one, such as vLLM (`{'include_reasoning': False}`). The fields go out through `extra_body`,
+    where keys the caller set in `extra_body` win."""
 
     openai_responses_supports_max_reasoning_effort: bool
     """Whether the Responses API accepts `reasoning.effort='max'` for this model. Default: `False`.
@@ -535,6 +557,14 @@ class OpenAIModelProfile(ModelProfile, total=False):
 
     Translated (with a deprecation warning) whenever profiles are merged; an explicit
     `tool_call_ids_are_response_scoped` in the same profile wins.
+    """
+
+    openai_responses_url_citation_content_offsets: bool
+    """Whether a Responses `url_citation` annotation's offsets span the cited text. Default: `False`.
+
+    OpenAI's offsets span the citation marker the model wrote, such as a Markdown link, so they map to a
+    [`MarkerCitationAnchor`][pydantic_ai.messages.MarkerCitationAnchor]. With `True`, they map to a
+    [`ContentCitationAnchor`][pydantic_ai.messages.ContentCitationAnchor], as DeepSeek's do.
     """
 
     openai_responses_supports_interleaved_function_calls: bool
@@ -783,19 +813,22 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     if reasoning.efforts is not None:
         profile['openai_reasoning_efforts'] = reasoning.efforts
     if model_name.startswith('gpt-oss'):
-        # Hosts that serve gpt-oss without a mid-conversation system role, such as OpenRouter, Bedrock Converse and
-        # the OpenAI-compatible endpoints that build on this profile, render `<system>` blocks, and gpt-oss keeps to
-        # its system prompt more reliably once told what they mean, so it gets the announcement from the first
-        # request (see the field's docstring). Here rather than in
+        # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
+        # that pass one through as a native system turn, a user message written to look like an application frame
+        # can override the application's rule, while `<system>` blocks in a user turn hold on every host measured.
+        # That's a fact about the model, not the host, so gpt-oss gets the blocks even from a provider that turns the
+        # native role on for OpenAI's other models. A provider whose route measures otherwise sets the flag in its own
+        # `model_profile`, which merges after this one.
+        profile['supports_inline_system_prompts'] = False
+        # gpt-oss keeps to its system prompt more reliably once told what the `<system>` blocks mean, so it gets the
+        # announcement from the first request (see the field's docstring). Here rather than in
         # `harmony_model_profile`, which builds on this one, because not every host of gpt-oss uses that.
         profile['default_framing_announcement'] = 'always'
         # The announcement is a system message of its own ahead of the instructions, and OpenAI's reference gpt-oss
         # chat template keeps only the first system message as the developer message and drops any other, so the
-        # instructions would be lost: send one leading system message holding them all.
-        # Bedrock Mantle's Responses endpoint also ignores the top-level `instructions` for `gpt-oss-120b` and
-        # follows them as that one leading system message (#14451).
+        # instructions would be lost: merge the leading system messages into one, as `VLLMProvider` does.
         # https://huggingface.co/openai/gpt-oss-120b/raw/main/chat_template.jinja
-        profile['honors_only_first_system_message'] = True
+        profile['openai_chat_supports_multiple_system_messages'] = False
     elif model_name.startswith('gpt-'):
         # OpenAI's own GPT models, not other models served through an OpenAI-compatible API (see the fields' docstrings).
         profile['delegates_unprompted'] = True
