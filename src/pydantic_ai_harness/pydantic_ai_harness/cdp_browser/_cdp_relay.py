@@ -1,6 +1,6 @@
 """A CDP WebSocket endpoint relaying to the Pydantic AI Browser Control extension: its native messaging host.
 
-`python -m pydantic_ai_harness.cdp_browser install-extension` copies this file out of the package and registers it
+`python -m pydantic_ai_harness.cdp_browser install-relay` copies this file out of the package and registers it
 with the browser, which then starts it, with a plain Python and no packages, when the extension calls
 `connectNative`. So it imports only the standard library, and nothing from this package. It runs until the browser
 closes the pipe.

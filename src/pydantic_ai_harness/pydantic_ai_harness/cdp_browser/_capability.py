@@ -147,7 +147,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     """Drive a tab of the browser the Pydantic AI Browser Control extension is loaded in, instead of launching one.
 
     The browser is the one you use every day, so the agent acts with every sign-in of its profile. Install the
-    extension and its relay first with `python -m pydantic_ai_harness.cdp_browser install-extension`.
+    extension in the browser first, and its relay with `python -m pydantic_ai_harness.cdp_browser install-relay`.
 
     The run opens its own tab in the browser's default context, closes it when the run ends, and disconnects. The
     tab, its frames and workers, and the tabs it opens are put under the egress guard; the browser's other tabs

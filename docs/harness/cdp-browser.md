@@ -246,14 +246,14 @@ Pydantic AI Browser Control extension serves that browser's tabs over CDP, so it
 no setting at `chrome://inspect`, and no approval for each connection. It works in Chrome, Chromium, Edge, Brave,
 Arc and Vivaldi (version 125 or later) on macOS, Linux and Windows.
 
-Install it once:
+Install the Pydantic AI Browser Control extension from the Chrome Web Store, then register its relay, the program
+the extension talks to, once:
 
 ```bash
-python -m pydantic_ai_harness.cdp_browser install-extension
+python -m pydantic_ai_harness.cdp_browser install-relay
 ```
 
-Then open `chrome://extensions`, turn on Developer mode, click "Load unpacked" and choose the directory the command
-printed. Click the extension's toolbar button to see whether it is connected, and how many agents are using it.
+Click the extension's toolbar button to see whether it is connected, and how many agents are using it.
 
 ```python {test="skip"}
 from pydantic_ai import Agent
@@ -286,13 +286,13 @@ The egress guard is weaker than on a launched browser:
 agent --CDP over WebSocket--> relay --native messaging (stdio)--> extension --chrome.debugger--> tab
 ```
 
-- An extension can only start a program that a manifest outside the browser names. `install-extension` copies
-  the relay and the extension to `~/.local/state/browser-agent/` (`%LOCALAPPDATA%\browser-agent` on Windows),
+- An extension can only start a program that a manifest outside the browser names. `install-relay` copies
+  the relay to `~/.local/state/browser-agent/` (`%LOCALAPPDATA%\browser-agent` on Windows),
   writes a wrapper that runs the relay with a Python outside any virtual environment, and writes the manifest
   into each browser's `NativeMessagingHosts` directory, or its registry key on Windows. No admin rights are
   needed. The manifest allows only this extension's id. `--browser-dir` registers with a browser the command does
   not know, or one started with `--user-data-dir`; `--python` chooses the Python that runs the relay. Run it again
-  after an upgrade to update both, and `uninstall-extension` to remove what it wrote.
+  after an upgrade to update the relay, and `uninstall-relay` to remove what it wrote.
 - The browser starts the relay when the extension connects, and it runs until the browser quits. It uses only the
   standard library. It listens on `127.0.0.1` on a random port, and writes the port and a random token to a file
   in the state directory that only you can read; `CDPBrowser(extension=True)` reads it. A connection with the wrong
@@ -308,9 +308,10 @@ Its limits:
   caps what the browser accepts. Results and events can be up to 64 MiB.
 - `chrome://` pages, other extensions' pages and the Chrome Web Store cannot be attached to.
 - Snap and Flatpak browsers on Linux cannot start the relay, as their sandbox does not allow it.
-- On macOS, run `install-extension` at the Mac, not over SSH: macOS can refuse writes into the browsers'
+- On macOS, run `install-relay` at the Mac, not over SSH: macOS can refuse writes into the browsers'
   directories in `~/Library/Application Support` from an SSH session. Afterwards, agents over SSH work.
-- The extension is not in the Chrome Web Store, so it is loaded unpacked.
+- The extension's source is in [`browser-extension/`](https://github.com/pydantic/pydantic-ai/tree/main/browser-extension)
+  in the repository, which can be loaded unpacked at `chrome://extensions` to work on it.
 
 The relay logs to `cdp-relay.log` in the state directory.
 

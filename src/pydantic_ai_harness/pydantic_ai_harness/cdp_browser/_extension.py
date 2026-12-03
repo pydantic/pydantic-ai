@@ -1,9 +1,9 @@
-"""The Pydantic AI Browser Control extension: installing it and its relay, and connecting to the relay.
+"""The Pydantic AI Browser Control extension: installing its relay, and connecting to the relay.
 
-The extension, in the `extension` directory next to this module, serves the tabs of the browser it is loaded in
-over CDP. It can only reach a program that a manifest outside the browser names, so `install` copies the relay
-(`_cdp_relay.py`, the extension's native messaging host) and the extension to the state directory, writes a wrapper
-that runs the relay with a Python outside any virtual environment, and points each browser's manifest at the
+The extension, in `browser-extension/` at the root of the repository and installed from the Chrome Web Store,
+serves the tabs of the browser it is loaded in over CDP. It can only reach a program that a manifest outside the
+browser names, so `install` copies the relay (`_cdp_relay.py`, the extension's native messaging host) to the state
+directory, writes a wrapper that runs the relay with a Python outside any virtual environment, and points each browser's manifest at the
 wrapper: a file in its `NativeMessagingHosts` directory on macOS and Linux, a registry key on Windows. No admin
 rights are needed.
 
@@ -11,7 +11,8 @@ External-service assumptions (Chrome's extension platform), which the test suite
 Re-check them against a real browser, as `scripts/cdp_browser_extension_smoke.py` does, before changing the
 extension or the relay.
 
-- An unpacked extension's id is derived from the `key` in its manifest, so it is the same on every machine.
+- An extension's id is derived from the `key` in its manifest, so it is the same loaded unpacked as installed
+  from the store. `EXTENSION_ID` is that id.
 - A native messaging host is started with a minimal `PATH` and the calling extension's origin as its argument.
   Source: <https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging>.
 - `chrome.debugger.sendCommand` takes the `sessionId` of a child target since Chrome 125, and
@@ -26,8 +27,6 @@ extension or the relay.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 import shlex
@@ -49,9 +48,11 @@ from pydantic_ai_harness.cdp_browser._client import CONNECT_TIMEOUT_SECONDS, MAX
 HOST = 'dev.pydantic.browser_cdp'
 """The native messaging host name, which the extension's `service-worker.js` connects to."""
 
-INSTALL_COMMAND = 'python -m pydantic_ai_harness.cdp_browser install-extension'
+EXTENSION_ID = 'jmdancchibndblndoaimmgfdgodpjood'
+"""The id browsers give the extension, derived from the public key in its manifest."""
 
-EXTENSION_SOURCE = Path(__file__).parent / 'extension'
+INSTALL_COMMAND = 'python -m pydantic_ai_harness.cdp_browser install-relay'
+
 RELAY_SOURCE = Path(__file__).parent / '_cdp_relay.py'
 
 MAC_BROWSERS = {
@@ -111,7 +112,7 @@ async def attach_extension() -> AsyncGenerator[CDPClient]:
         return
     raise ExtensionError(
         'The Pydantic AI Browser Control extension is not running. '
-        f'Run `{INSTALL_COMMAND}`, load the extension, and keep the browser open.'
+        f'Install it in the browser, run `{INSTALL_COMMAND}`, and keep the browser open.'
     )
 
 
@@ -134,14 +135,14 @@ def relay_urls() -> list[str]:
     return [url for _, url in sorted(relays, reverse=True)]
 
 
-def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tuple[Path, list[str]]:
-    """Install the relay and the extension, and register the relay with the browsers.
+def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> list[str]:
+    """Install the relay, and register it with the browsers.
 
     `browser_dirs` are browser user data directories to register with, instead of the browsers found: for a
     browser this does not know, or one started with `--user-data-dir`. `python` runs the relay, instead of the
     one `find_python` picks.
 
-    Returns the directory to load the extension from, and the browsers the relay was registered with.
+    Returns the browsers the relay was registered with.
     """
     if sys.platform == 'win32' and browser_dirs:  # pragma: no cover
         raise ExtensionError('--browser-dir is not available on Windows, where browsers read the registry.')
@@ -153,9 +154,6 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tup
     directory = state_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copy(RELAY_SOURCE, directory / 'cdp_relay.py')
-    extension = directory / 'extension'
-    shutil.rmtree(extension, ignore_errors=True)
-    shutil.copytree(EXTENSION_SOURCE, extension)
     wrapper = write_wrapper(directory, python)
     try:
         checked = subprocess.run([str(wrapper), '--check'], check=False).returncode
@@ -169,12 +167,12 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tup
         'description': 'Pydantic AI Browser Control CDP relay',
         'path': str(wrapper),
         'type': 'stdio',
-        'allowed_origins': [f'chrome-extension://{extension_id()}/'],
+        'allowed_origins': [f'chrome-extension://{EXTENSION_ID}/'],
     }
     manifest_path = directory / f'{HOST}.json'
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
     if sys.platform == 'win32':  # pragma: no cover
-        return extension, register_windows(manifest_path)
+        return register_windows(manifest_path)
     targets = {str(d): d for d in browser_dirs} if browser_dirs else found_browsers()
     for data_dir in targets.values():
         hosts = data_dir / 'NativeMessagingHosts'
@@ -182,11 +180,11 @@ def install(browser_dirs: Sequence[Path] = (), python: str | None = None) -> tup
         shutil.copy(manifest_path, hosts / manifest_path.name)
     if not targets:
         raise ExtensionError('No Chromium browser found. Pass its user data directory with --browser-dir.')
-    return extension, list(targets)
+    return list(targets)
 
 
 def uninstall(browser_dirs: Sequence[Path] = ()) -> None:
-    """Remove what `install` wrote. The extension itself is removed in the browser, at `chrome://extensions`."""
+    """Remove what `install` wrote."""
     if sys.platform == 'win32' and not browser_dirs:  # pragma: no cover
         unregister_windows()
     else:
@@ -195,14 +193,6 @@ def uninstall(browser_dirs: Sequence[Path] = ()) -> None:
     directory = state_dir()
     for name in ('cdp_relay.py', 'cdp-relay.sh', 'cdp-relay.bat', f'{HOST}.json'):
         (directory / name).unlink(missing_ok=True)
-    shutil.rmtree(directory / 'extension', ignore_errors=True)
-
-
-def extension_id() -> str:
-    """The id browsers give the extension, derived from the public key in its manifest."""
-    key = json.loads((EXTENSION_SOURCE / 'manifest.json').read_text())['key']
-    digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
-    return ''.join(chr(ord('a') + int(c, 16)) for c in digest)
 
 
 def found_browsers() -> dict[str, Path]:

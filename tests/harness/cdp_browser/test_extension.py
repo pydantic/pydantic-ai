@@ -7,6 +7,8 @@ browser does with them is checked by `scripts/cdp_browser_extension_smoke.py`.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import shlex
@@ -32,6 +34,7 @@ from pydantic_ai_harness.cdp_browser.__main__ import main as cli
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 EXTENSION_ORIGIN = 'chrome-extension://jmdancchibndblndoaimmgfdgodpjood/'
+REPOSITORY = Path(__file__).parents[3]
 
 
 @dataclass
@@ -60,12 +63,19 @@ def checks(monkeypatch: pytest.MonkeyPatch) -> Checks:
     return checks
 
 
-class TestInstallExtension:
+def test_the_manifest_key_gives_the_extension_id():
+    """The relay's manifest allows `EXTENSION_ORIGIN` only, so the extension's key has to produce that id."""
+    manifest = json.loads((REPOSITORY / 'browser-extension' / 'manifest.json').read_text(encoding='utf-8'))
+    digest = hashlib.sha256(base64.b64decode(manifest['key'])).hexdigest()[:32]
+    assert ''.join(chr(ord('a') + int(c, 16)) for c in digest) == EXTENSION_ORIGIN.split('/')[2]
+
+
+class TestInstallRelay:
     def test_install_then_uninstall(
         self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str]
     ):
         profile = tmp_path / 'profile'
-        assert cli(['install-extension', '--browser-dir', str(profile)]) == 0
+        assert cli(['install-relay', '--browser-dir', str(profile)]) == 0
         wrapper = state_dir / 'cdp-relay.sh'
         assert checks.commands == [
             ['/fake/uv', 'python', 'find', '--no-project', '>=3.11+gil'],
@@ -84,24 +94,20 @@ class TestInstallExtension:
             'type': 'stdio',
             'allowed_origins': [EXTENSION_ORIGIN],
         }
-        assert (state_dir / 'extension' / 'manifest.json').is_file()
         assert capsys.readouterr().out == snapshot(f"""\
 Relay registered with {profile}.
-Now open chrome://extensions, turn on Developer mode, click "Load unpacked" and choose:
-  {state_dir / 'extension'}
-Then click the extension's toolbar button to check that it is connected.
+Install the Pydantic AI Browser Control extension in the browser if it is not there yet,
+then click the extension's toolbar button to check that it is connected.
 """)
 
-        # Installing again replaces the copy of the extension, with the Python named.
-        (state_dir / 'extension' / 'stale.js').write_text('')
-        assert cli(['install-extension', '--browser-dir', str(profile), '--python', '/a $HOME/python']) == 0
-        assert not (state_dir / 'extension' / 'stale.js').exists()
+        # Installing again writes the wrapper again, with the Python named.
+        assert cli(['install-relay', '--browser-dir', str(profile), '--python', '/a $HOME/python']) == 0
         assert "exec '/a $HOME/python' -S" in wrapper.read_text()
         # The browser starts the wrapper from another directory, so a relative path is made absolute.
-        assert cli(['install-extension', '--browser-dir', str(profile), '--python', 'bin/python']) == 0
+        assert cli(['install-relay', '--browser-dir', str(profile), '--python', 'bin/python']) == 0
         assert f'exec {shlex.quote(str(Path("bin/python").absolute()))} -S' in wrapper.read_text()
 
-        assert cli(['uninstall-extension', '--browser-dir', str(profile)]) == 0
+        assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
         assert not (profile / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json').exists()
         assert sorted(path.name for path in state_dir.iterdir()) == []
         assert 'Relay uninstalled' in capsys.readouterr().out
@@ -122,15 +128,15 @@ Then click the extension's toolbar button to check that it is connected.
         monkeypatch.setattr(sys, 'platform', platform)
         monkeypatch.setattr(Path, 'home', lambda: tmp_path)
         monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'cfg'))
-        assert cli(['install-extension']) == 1
+        assert cli(['install-relay']) == 1
         assert capsys.readouterr().err == snapshot(
             'Not installed: No Chromium browser found. Pass its user data directory with --browser-dir.\n'
         )
         (tmp_path / browser).mkdir(parents=True)
-        assert cli(['install-extension']) == 0
+        assert cli(['install-relay']) == 0
         registered = tmp_path / browser / 'NativeMessagingHosts' / 'dev.pydantic.browser_cdp.json'
         assert registered.is_file()
-        assert cli(['uninstall-extension']) == 0
+        assert cli(['uninstall-relay']) == 0
         assert not registered.exists()
 
     @pytest.mark.parametrize('failure', ['check_status', 'wrapper_missing'])
@@ -138,7 +144,7 @@ Then click the extension's toolbar button to check that it is connected.
         self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str], failure: str
     ):
         setattr(checks, failure, 1)
-        assert cli(['install-extension', '--browser-dir', str(tmp_path / 'profile'), '--python', 'no-such-python']) == 1
+        assert cli(['install-relay', '--browser-dir', str(tmp_path / 'profile'), '--python', 'no-such-python']) == 1
         assert capsys.readouterr().err == snapshot(
             'Not installed: no-such-python could not run the relay. Choose a Python 3.11 or later with --python.\n'
         )
@@ -148,7 +154,7 @@ Then click the extension's toolbar button to check that it is connected.
         self, state_dir: Path, tmp_path: Path, checks: Checks, capsys: pytest.CaptureFixture[str]
     ):
         (tmp_path / 'file').write_text('')
-        assert cli(['install-extension', '--browser-dir', str(tmp_path / 'file' / 'profile')]) == 1
+        assert cli(['install-relay', '--browser-dir', str(tmp_path / 'file' / 'profile')]) == 1
         assert capsys.readouterr().err.startswith('Not installed: [Errno ')
 
     @pytest.mark.parametrize('uv', ['fails', 'missing'])
@@ -163,7 +169,7 @@ Then click the extension's toolbar button to check that it is connected.
                 return None
 
             monkeypatch.setattr(shutil, 'which', no_uv)
-        assert cli(['install-extension', '--browser-dir', str(tmp_path / 'profile')]) == 0
+        assert cli(['install-relay', '--browser-dir', str(tmp_path / 'profile')]) == 0
         assert f'exec {shlex.quote(getattr(sys, "_base_executable"))} -S' in (state_dir / 'cdp-relay.sh').read_text()
 
 

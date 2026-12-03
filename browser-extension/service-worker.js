@@ -2,7 +2,7 @@
 // native messaging host).
 //
 // Chrome starts the relay when this worker calls `connectNative`, if it has been registered, which
-// `python -m pydantic_ai_harness.cdp_browser install-extension` does.
+// `python -m pydantic_ai_harness.cdp_browser install-relay` does.
 // The relay accepts CDP WebSocket connections from clients (agents) and forwards each client's messages here as
 // `{type: 'cdp', client, message}`. Commands sent to a session go to its tab through `chrome.debugger`. Extensions
 // can't use most `Target.*` commands, so the ones clients send to the browser are emulated with `chrome.tabs`. A

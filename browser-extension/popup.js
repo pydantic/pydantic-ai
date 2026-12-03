@@ -16,7 +16,7 @@ function describe({state, clients, lastError}) {
   if (lastError?.includes('not found')) {
     // Chrome's message when no manifest registers the relay
     return 'The relay isn\'t registered with this browser. Register it with: ' +
-      'python -m pydantic_ai_harness.cdp_browser install-extension';
+      'python -m pydantic_ai_harness.cdp_browser install-relay';
   }
   return lastError ? `${lastError}. Retrying…` : '';
 }

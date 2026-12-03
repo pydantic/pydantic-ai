@@ -7,8 +7,8 @@ Not collected by pytest and not wired into CI: it launches a real browser. Brand
     CHROME_FOR_TESTING='/tmp/cft/chrome/.../Google Chrome for Testing' \
         uv run python src/pydantic_ai_harness/scripts/cdp_browser_extension_smoke.py
 
-It installs the relay and the extension into a temporary state directory and a throwaway profile, so nothing is
-registered with the browsers on the machine, and checks through scripted agent runs:
+It installs the relay into a temporary state directory and a throwaway profile, so nothing is registered with the
+browsers on the machine, loads the extension from `browser-extension/` in the checkout, and checks through scripted agent runs:
 
 - the installer's wrapper starts the relay, and the extension connects to it,
 - a navigation and a `Runtime.evaluate` on a real page, and a screenshot,
@@ -189,8 +189,8 @@ async def main() -> None:
     with tempfile.TemporaryDirectory(prefix='cdp-extension-smoke-') as tmp:
         state, profile = Path(tmp) / 'state', Path(tmp) / 'profile'
         os.environ['XDG_STATE_HOME'] = str(state)
-        assert cli(['install-extension', '--browser-dir', str(profile)]) == 0
-        extension = state / 'browser-agent' / 'extension'
+        assert cli(['install-relay', '--browser-dir', str(profile)]) == 0
+        extension = Path(__file__).parents[3] / 'browser-extension'
         args = [
             chrome,
             '--headless=new',
@@ -214,8 +214,8 @@ async def main() -> None:
         finally:
             browser.terminate()
             browser.wait()
-        assert cli(['uninstall-extension', '--browser-dir', str(profile)]) == 0
-        assert not extension.exists()
+        assert cli(['uninstall-relay', '--browser-dir', str(profile)]) == 0
+        assert not (state / 'browser-agent' / 'cdp_relay.py').exists()
     print('all extension smoke checks passed')
 
 
