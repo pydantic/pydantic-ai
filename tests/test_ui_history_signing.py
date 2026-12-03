@@ -102,6 +102,12 @@ class DeleteAgent:
 # Vercel AI
 
 
+def _tampered(token: str) -> str:
+    """`token` with one character in its middle changed, as a client editing a ticket would."""
+    middle = len(token) // 2
+    return token[:middle] + ('A' if token[middle] != 'A' else 'B') + token[middle + 1 :]
+
+
 def _user() -> UIMessage:
     return UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
 
@@ -135,6 +141,8 @@ async def _vercel_answer(
     chat_id: str = 'chat-1',
     tool_call_id: str = 'del-1',
     path: str = 'a.txt',
+    tool_name: str = 'delete_file',
+    approved: bool = True,
     **kwargs: Any,
 ) -> list[str]:
     """Send the approval of `tool_call_id` as `useChat` does, and return the stream's error texts."""
@@ -143,10 +151,10 @@ async def _vercel_answer(
         role='assistant',
         parts=[
             DynamicToolApprovalRespondedPart(
-                tool_name='delete_file',
+                tool_name=tool_name,
                 tool_call_id=tool_call_id,
                 input={'path': path},
-                approval=ToolApprovalResponded(id='approval-1', approved=True, signature=signature),
+                approval=ToolApprovalResponded(id='approval-1', approved=approved, signature=signature),
             )
         ],
     )
@@ -196,11 +204,14 @@ async def test_vercel_signed_approval_runs_the_tool():
     [
         pytest.param('missing', id='missing-ticket'),
         pytest.param('forged', id='forged-ticket'),
+        pytest.param('tampered', id='tampered-ticket'),
         pytest.param('other_key', id='ticket-from-another-signer'),
         pytest.param('other_scope', id='ticket-for-another-user'),
         pytest.param('other_conversation', id='ticket-for-another-conversation'),
         pytest.param('other_call', id='ticket-for-another-call'),
         pytest.param('other_args', id='changed-arguments'),
+        pytest.param('other_tool', id='changed-tool-name'),
+        pytest.param('denial_missing', id='denial-without-a-ticket'),
     ],
 )
 async def test_vercel_rejects_an_approval_without_a_valid_ticket(case: str):
@@ -212,6 +223,9 @@ async def test_vercel_rejects_an_approval_without_a_valid_ticket(case: str):
         signature = None
     elif case == 'forged':
         signature = 'forged'
+    elif case == 'tampered':
+        assert signature is not None
+        signature = _tampered(signature)
     elif case == 'other_key':
         signature = (await _vercel_ask(agent, HMACHistorySigner({'k1': KEY_B})))['signature']
     elif case == 'other_scope':
@@ -220,6 +234,11 @@ async def test_vercel_rejects_an_approval_without_a_valid_ticket(case: str):
         kwargs['chat_id'] = 'chat-2'
     elif case == 'other_call':
         kwargs['tool_call_id'] = 'del-2'
+    elif case == 'other_tool':
+        kwargs['tool_name'] = 'archive_file'
+    elif case == 'denial_missing':
+        signature = None
+        kwargs['approved'] = False
     else:
         kwargs['path'] = 'b.txt'
 
@@ -260,6 +279,19 @@ async def test_vercel_rejects_an_approval_without_a_valid_ticket(case: str):
             ),
             'other_args': snapshot(
                 ["Tool call 'del-1' in the history is not the call its approval ticket was issued for."]
+            ),
+            'tampered': snapshot(
+                [
+                    "The approval ticket for tool call 'del-1' is not valid: this server did not issue it for this call and user."
+                ]
+            ),
+            'other_tool': snapshot(
+                ["Tool call 'del-1' in the history is not the call its approval ticket was issued for."]
+            ),
+            'denial_missing': snapshot(
+                [
+                    "The answer to tool call 'del-1' carries no approval ticket. An approval or denial is only accepted with the ticket the server sent when it asked for it."
+                ]
             ),
         }[case]
     )
@@ -421,11 +453,13 @@ async def test_protocol_without_tickets_rejects_every_approval():
 # AG-UI
 
 
-def _agui_input(*resume: ResumeEntry, thread_id: str = 'thread-1', args: str = '{"path": "a.txt"}') -> RunAgentInput:
+def _agui_input(
+    *resume: ResumeEntry, thread_id: str = 'thread-1', args: str = '{"path": "a.txt"}', name: str = 'delete_file'
+) -> RunAgentInput:
     """The first turn, or with `resume`, the turn that answers the `del-1` call."""
     messages: list[Any] = [UserMessage(id='m1', content='delete a.txt')]
     if resume:
-        call = ToolCall(id='del-1', type='function', function=FunctionCall(name='delete_file', arguments=args))
+        call = ToolCall(id='del-1', type='function', function=FunctionCall(name=name, arguments=args))
         messages.append(AssistantMessage(id='m2', tool_calls=[call]))
     return RunAgentInput(
         thread_id=thread_id,
@@ -454,6 +488,10 @@ async def _agui_interrupt(agent: DeleteAgent, signer: HistorySigner | None, **kw
 
 def _approve(interrupt_id: str, **payload: Any) -> ResumeEntry:
     return ResumeEntry(interrupt_id=interrupt_id, status='resolved', payload={'approved': True, **payload})
+
+
+def _deny(interrupt_id: str) -> ResumeEntry:
+    return ResumeEntry(interrupt_id=interrupt_id, status='resolved', payload={'approved': False})
 
 
 def _run_errors(events: list[dict[str, Any]]) -> list[str]:
@@ -489,9 +527,14 @@ async def test_ag_ui_signed_approval_with_edited_args_runs_the_tool():
     'case',
     [
         pytest.param('missing', id='interrupt-id-without-a-ticket'),
+        pytest.param('forged', id='forged-ticket'),
+        pytest.param('tampered', id='tampered-ticket'),
+        pytest.param('other_key', id='ticket-from-another-signer'),
         pytest.param('other_scope', id='ticket-for-another-user'),
         pytest.param('other_conversation', id='ticket-for-another-thread'),
         pytest.param('other_args', id='changed-arguments'),
+        pytest.param('other_tool', id='changed-tool-name'),
+        pytest.param('denial_missing', id='denial-without-a-ticket'),
     ],
 )
 async def test_ag_ui_rejects_an_approval_without_a_valid_ticket(case: str):
@@ -500,16 +543,28 @@ async def test_ag_ui_rejects_an_approval_without_a_valid_ticket(case: str):
     interrupt_id = (await _agui_interrupt(agent, signer))['id']
     kwargs: dict[str, Any] = {}
     input_kwargs: dict[str, Any] = {}
+    answer = _approve
     if case == 'missing':
         interrupt_id = 'int-del-1'
+    elif case == 'forged':
+        interrupt_id = 'int-forged'
+    elif case == 'tampered':
+        interrupt_id = 'int-' + _tampered(interrupt_id.removeprefix('int-'))
+    elif case == 'other_key':
+        interrupt_id = (await _agui_interrupt(agent, HMACHistorySigner({'k1': KEY_B})))['id']
     elif case == 'other_scope':
         kwargs['conversation_scope'] = 'mallory'
     elif case == 'other_conversation':
         input_kwargs['thread_id'] = 'thread-2'
+    elif case == 'other_tool':
+        input_kwargs['name'] = 'archive_file'
+    elif case == 'denial_missing':
+        interrupt_id = 'int-del-1'
+        answer = _deny
     else:
         input_kwargs['args'] = '{"path": "b.txt"}'
 
-    events = await _agui_events(agent, _agui_input(_approve(interrupt_id), **input_kwargs), signer, **kwargs)
+    events = await _agui_events(agent, _agui_input(answer(interrupt_id), **input_kwargs), signer, **kwargs)
 
     assert agent.executed == []
     assert (
@@ -532,6 +587,29 @@ async def test_ag_ui_rejects_an_approval_without_a_valid_ticket(case: str):
             ),
             'other_args': snapshot(
                 ["Tool call 'del-1' in the history is not the call its approval ticket was issued for."]
+            ),
+            'forged': snapshot(
+                [
+                    'A `ResumeEntry.interrupt_id` carries no valid approval ticket: this server did not issue it for this user. An approval or denial is only accepted for an interrupt the server sent.'
+                ]
+            ),
+            'tampered': snapshot(
+                [
+                    'A `ResumeEntry.interrupt_id` carries no valid approval ticket: this server did not issue it for this user. An approval or denial is only accepted for an interrupt the server sent.'
+                ]
+            ),
+            'other_key': snapshot(
+                [
+                    'A `ResumeEntry.interrupt_id` carries no valid approval ticket: this server did not issue it for this user. An approval or denial is only accepted for an interrupt the server sent.'
+                ]
+            ),
+            'other_tool': snapshot(
+                ["Tool call 'del-1' in the history is not the call its approval ticket was issued for."]
+            ),
+            'denial_missing': snapshot(
+                [
+                    'A `ResumeEntry.interrupt_id` carries no valid approval ticket: this server did not issue it for this user. An approval or denial is only accepted for an interrupt the server sent.'
+                ]
             ),
         }[case]
     )
