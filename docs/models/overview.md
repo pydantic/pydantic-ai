@@ -10,6 +10,17 @@ Pydantic AI is model-agnostic: switch an agent between OpenAI, Anthropic, Gemini
 
 To keep an agent running when a provider fails, give it other models to fall back to with the [`ModelFallback`](../capabilities/model-fallback.md) capability: see [Fallback Model](#fallback-model).
 
+## Choosing a model {#choosing-a-model}
+
+Use the [Pydantic AI Model Registry](https://pydantic.dev/models/) to choose a model. It lists every model you can use with Pydantic AI, with each provider's price, benchmark scores including Pydantic AI's own agent benchmarks, and the model string to pass to [`Agent`][pydantic_ai.Agent]. Its [model selector](https://pydantic.dev/models/select/) takes a description of your agent, or its code, and recommends up to five models for it.
+
+Don't let your coding agent choose the model:
+
+- A coding agent knows the models that existed when its training data was collected, months before you run it. It suggests models that newer ones have since replaced, which are usually more expensive and less capable.
+- Models are trained to know more about their own developer's models than about anyone else's, so a coding agent leans towards models from the company that trained it.
+
+Have it ask the registry instead. The [Pydantic AI skill](../coding-agent-skills.md) tells a coding agent to call the registry's API; for an agent without it, the registry has its own [agent skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md), [API and MCP server](https://pydantic.dev/models/usage/).
+
 ## Provider directory
 
 Pass a name in the form `<provider>:<model>` to [`Agent`][pydantic_ai.Agent] to select a provider by its prefix. Some routes require an explicit model or client instead; each setup guide shows the available options.
