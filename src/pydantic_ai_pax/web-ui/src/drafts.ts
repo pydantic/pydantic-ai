@@ -13,6 +13,32 @@ interface StoredDraft {
 }
 
 let lastAt = 0
+/** In-tab summary of persisted draft sizes so ordinary edits avoid rescanning `localStorage` on every keystroke. */
+let cachedLengths: Map<string, number> | null = null
+let cachedChars = 0
+let cachedStorageLength = -1
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || event.key.startsWith(DRAFT_PREFIX)) cachedLengths = null
+  })
+}
+
+function syncCache(kept: readonly StoredDraft[]): void {
+  try {
+    const lengths = new Map<string, number>()
+    let chars = 0
+    for (const entry of kept) {
+      lengths.set(entry.id, entry.text.length)
+      chars += entry.text.length
+    }
+    cachedLengths = lengths
+    cachedChars = chars
+    cachedStorageLength = localStorage.length
+  } catch {
+    cachedLengths = null
+  }
+}
 
 function nextTimestamp(): number {
   const now = Date.now()
@@ -38,7 +64,7 @@ function parseDraft(id: string, raw: string | null): StoredDraft | null {
 }
 
 /** Read every valid `clai-draft:<id>` entry currently in `localStorage`, oldest first. */
-function readStoredDrafts(): StoredDraft[] {
+function readStoredDrafts(): StoredDraft[] | null {
   const found: StoredDraft[] = []
   try {
     for (let i = 0; i < localStorage.length; i++) {
@@ -48,7 +74,8 @@ function readStoredDrafts(): StoredDraft[] {
       if (entry) found.push(entry)
     }
   } catch {
-    return []
+    cachedLengths = null
+    return null
   }
   found.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   return found
@@ -81,13 +108,16 @@ function partitionDrafts(entries: readonly StoredDraft[]): { kept: StoredDraft[]
 
 /** Load saved per-session text drafts from `localStorage`, ignoring unreadable or invalid entries. */
 export function loadDrafts(): Drafts {
-  const { kept } = partitionDrafts(readStoredDrafts())
+  const entries = readStoredDrafts()
+  if (!entries) return new Map()
+  const { kept, dropped } = partitionDrafts(entries)
+  if (dropped.length === 0) syncCache(kept)
+  else cachedLengths = null
   return new Map(kept.map((entry) => [entry.id, entry.text]))
 }
 
 /** Return `drafts` with `id` updated to `text`, or removed when empty. */
 export function setSessionDraft(drafts: Drafts, id: string, text: string): Drafts {
-  if (!id) return drafts
   if (!text) {
     if (!drafts.has(id)) return drafts
     const next = new Map(drafts)
@@ -104,14 +134,40 @@ export function setSessionDraft(drafts: Drafts, id: string, text: string): Draft
 export function saveSessionDraft(id: string, text: string): void {
   if (!id) return
   try {
+    const cacheValid = cachedLengths !== null && localStorage.length === cachedStorageLength
     if (!text || text.length > MAX_TOTAL_CHARS) {
       localStorage.removeItem(draftKey(id))
+      if (cacheValid && cachedLengths !== null) {
+        const prev = cachedLengths.get(id)
+        if (prev !== undefined) {
+          cachedChars -= prev
+          cachedLengths.delete(id)
+        }
+        cachedStorageLength = localStorage.length
+      } else {
+        cachedLengths = null
+      }
       return
     }
     localStorage.setItem(draftKey(id), JSON.stringify({ at: nextTimestamp(), text }))
-    const { dropped } = partitionDrafts(readStoredDrafts())
+    if (cacheValid && cachedLengths !== null) {
+      const prev = cachedLengths.get(id)
+      const nextCount = cachedLengths.size + (prev === undefined ? 1 : 0)
+      const nextChars = cachedChars - (prev ?? 0) + text.length
+      if (nextCount <= DRAFT_LIMIT && nextChars <= MAX_TOTAL_CHARS) {
+        cachedLengths.set(id, text.length)
+        cachedChars = nextChars
+        cachedStorageLength = localStorage.length
+        return
+      }
+    }
+    const entries = readStoredDrafts()
+    if (!entries) return
+    const { kept, dropped } = partitionDrafts(entries)
     for (const entry of dropped) localStorage.removeItem(draftKey(entry.id))
+    syncCache(kept)
   } catch {
     // Nothing to do: editing keeps working in memory.
+    cachedLengths = null
   }
 }

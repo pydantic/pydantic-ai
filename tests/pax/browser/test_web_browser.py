@@ -1,6 +1,7 @@
 """Exercise the shipped UI and its real HTTP/WebSocket boundary without provider requests."""
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from anyio.from_thread import start_blocking_portal
-from playwright.async_api import Dialog, Page, Route, expect
+from playwright.async_api import Dialog, Error as PlaywrightError, Page, Route, expect
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
@@ -1969,10 +1970,8 @@ async def test_sent_draft_clears_only_after_ack_and_preserves_newer_edits(page: 
 
     async def stall(route: Route) -> None:
         await hold_abort.wait()
-        try:
+        with contextlib.suppress(PlaywrightError):
             await route.abort()
-        except Exception:
-            pass
 
     await page.route(f'**/api/sessions/{web_ui.beta}/input', stall)
     try:
@@ -2055,13 +2054,40 @@ async def test_text_drafts_evict_oldest_beyond_limit(page: Page, web_ui: WebUI) 
     assert saved[web_ui.beta] == 'beta newest'
 
 
-@pytest.mark.parametrize('stored_value', ['{not json', '{"wrong": 1}', '{"at": "bad", "text": 42}'])
-async def test_invalid_or_blocked_draft_storage_keeps_editing_available(
-    page: Page, web_ui: WebUI, stored_value: str
-) -> None:
-    """Corrupt saved drafts and write failures fall back to in-memory editing without breaking the page."""
+async def test_corrupt_draft_storage_is_ignored_while_healthy_drafts_persist(page: Page, web_ui: WebUI) -> None:
+    """Corrupt saved drafts are ignored without losing healthy drafts or blocking subsequent saves."""
+    await page.goto(f'{web_ui.url}/?token={TOKEN}')
+    await _open_draft_session(page, 'Browser Beta')
+    await page.evaluate(
+        """([betaId, gammaId]) => {
+            localStorage.setItem(`clai-draft:${betaId}`, '{not json');
+            localStorage.setItem('clai-draft:wrong', '{"wrong": 1}');
+            localStorage.setItem('clai-draft:bad-types', '{"at": "bad", "text": 42}');
+            localStorage.setItem(`clai-draft:${gammaId}`, JSON.stringify({ at: 1, text: 'Gamma intact' }));
+        }""",
+        [web_ui.beta, web_ui.gamma],
+    )
+    await page.reload()
+
+    await _open_draft_session(page, 'Browser Beta')
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await expect(composer).to_have_value('')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('Gamma intact')
+
+    await _open_draft_session(page, 'Browser Beta')
+    await composer.fill('Beta recovered')
+    await page.reload()
+    await _open_draft_session(page, 'Browser Beta')
+    await expect(composer).to_have_value('Beta recovered')
+    await _open_draft_session(page, 'Browser Gamma')
+    await expect(composer).to_have_value('Gamma intact')
+    assert await _saved_drafts(page) == {web_ui.beta: 'Beta recovered', web_ui.gamma: 'Gamma intact'}
+
+
+async def test_blocked_draft_storage_keeps_in_memory_editing_available(page: Page, web_ui: WebUI) -> None:
+    """Blocked `localStorage` writes fall back silently to in-memory editing across session switches."""
     await page.add_init_script(
-        f"localStorage.setItem('clai-draft:broken', {json.dumps(stored_value)});"
         """
         const setItem = Storage.prototype.setItem;
         Storage.prototype.setItem = function(key, value) {
@@ -2075,6 +2101,7 @@ async def test_invalid_or_blocked_draft_storage_keeps_editing_available(
     composer = page.get_by_role('combobox', name='Message Pax')
     await expect(composer).to_have_value('')
     await composer.fill('in-memory only')
+    assert await _saved_drafts(page) == {}
     await _open_draft_session(page, 'Browser Gamma')
     await expect(composer).to_have_value('')
     await _open_draft_session(page, 'Browser Beta')

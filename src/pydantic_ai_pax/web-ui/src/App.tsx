@@ -174,40 +174,37 @@ export function App() {
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
   // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
   const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
-  const draftRevisions = useRef<Record<string, number>>({})
-  const draft = shown === null ? '' : (drafts.get(shown) ?? '')
+  const draftRevisions = useRef(new Map<string, number>())
+  const draftKey = shown ?? ''
+  const draft = drafts.get(draftKey) ?? ''
   const setDraft = useCallback(
     (text: string) => {
-      if (shown === null) return
-      draftRevisions.current[shown] = (draftRevisions.current[shown] ?? 0) + 1
-      setDrafts((all) => setSessionDraft(all, shown, text))
-      saveSessionDraft(shown, text)
+      draftRevisions.current.set(draftKey, (draftRevisions.current.get(draftKey) ?? 0) + 1)
+      setDrafts((all) => setSessionDraft(all, draftKey, text))
+      if (shown !== null) saveSessionDraft(shown, text)
     },
-    [shown],
+    [draftKey, shown],
   )
   const sendDraft = useCallback(
     async (submitted: string, enter: () => Promise<void>) => {
-      if (shown === null) {
-        await enter()
-        return
-      }
       const id = shown
-      const revision = (draftRevisions.current[id] ?? 0) + 1
-      draftRevisions.current[id] = revision
+      const key = draftKey
+      const revision = (draftRevisions.current.get(key) ?? 0) + 1
+      draftRevisions.current.set(key, revision)
       // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
-      setDrafts((all) => setSessionDraft(all, id, ''))
+      setDrafts((all) => setSessionDraft(all, key, ''))
       try {
         await enter()
-        if ((draftRevisions.current[id] ?? 0) === revision) saveSessionDraft(id, '')
+        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
       } catch (error) {
-        if ((draftRevisions.current[id] ?? 0) === revision) {
-          setDrafts((all) => setSessionDraft(all, id, submitted))
-          saveSessionDraft(id, submitted)
+        if (draftRevisions.current.get(key) === revision) {
+          setDrafts((all) => setSessionDraft(all, key, submitted))
+          if (id !== null) saveSessionDraft(id, submitted)
         }
         throw error
       }
     },
-    [shown],
+    [draftKey, shown],
   )
   // Each session's pasted images, kept as its draft is.
   const [attached, setAttached] = useState<Record<string, readonly Attachment[]>>({})
