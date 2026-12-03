@@ -6,11 +6,10 @@ Browser sign-ins go through `pydantic_ai_pax.plugins.sign_in`.
 
 import asyncio
 import concurrent.futures
-import re
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TypeVar
+from typing import ClassVar, TypeVar
 
 from anyio import to_thread
 from pydantic import BaseModel, ValidationError
@@ -24,6 +23,7 @@ from pydantic_ai_pax.config.api_keys import (
     resolve_key,
     save_key,
     save_key_connection,
+    validate_plugin_slot_name,
 )
 from pydantic_ai_pax.config.credential_store import PLUGIN_KEY_PREFIX, load_codex_credentials
 from pydantic_ai_pax.pkce import PKCESignIn, finish_write
@@ -36,10 +36,6 @@ ResultT = TypeVar('ResultT')
 
 _ENTER = 'enter'
 """The picker's "type a new one" choice; saved key names are upper case, so none can be this."""
-
-
-_SLOT_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]*$')
-"""Filename-safe slot names, distinct from `PROVIDER@PROFILE` accounts."""
 
 
 class _SavedKeyRef(BaseModel):
@@ -62,17 +58,15 @@ class KeySlot:
     default_name: str = field(kw_only=True)
     service: str = field(kw_only=True)
     setup: str = field(kw_only=True)
+    _builtin: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
-        if _SLOT_NAME.fullmatch(self.account) is None:
-            raise ValueError(
-                f'Invalid KeySlot account {self.account!r}: use letters, digits, hyphens, and underscores.'
-            )
+        validate_plugin_slot_name(self.account)
 
     @property
     def storage_account(self) -> str:
         """The credential-store account holding this slot's reference."""
-        return f'{PLUGIN_KEY_PREFIX}{self.account}'
+        return self.account if self._builtin else f'{PLUGIN_KEY_PREFIX}{self.account}'
 
     def load(self) -> KeyReference | None:
         """The saved `/keys` reference, or `None` when none has been chosen. Blocking."""
@@ -96,10 +90,9 @@ class KeySlot:
 
     def save(self, ref: KeyReference) -> None:
         """Remember `ref` in the credential store under the `/keys` lock so it cannot race a rename. Blocking."""
-        storage = self.storage_account
-        setup = self.setup if storage.startswith(PLUGIN_KEY_PREFIX) else None
+        setup = None if self._builtin else self.setup
         payload = _SavedKeyRef(token=ref, setup=setup).model_dump_json(exclude_none=True)
-        save_key_connection(account=storage, token=ref, value=payload, setup=setup)
+        save_key_connection(account=self.storage_account, token=ref, value=payload, setup=setup)
 
     def clear(self) -> None:
         """Forget the saved key reference; the key itself stays in `/keys`. Blocking."""

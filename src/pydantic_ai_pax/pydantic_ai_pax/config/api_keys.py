@@ -184,9 +184,31 @@ def _setup(account: str) -> str:
     return _KEY_CONSUMERS.get(account, f'/login {account}')
 
 
+PLUGIN_SLOT_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]*$')
+"""Filename-safe third-party `KeySlot` account names, distinct from `PROVIDER@PROFILE` accounts."""
+
+
+def validate_plugin_slot_name(account: str) -> str:
+    """Validate a `KeySlot` account name, rejecting path separators and profile syntax."""
+    if PLUGIN_SLOT_NAME.fullmatch(account) is None:
+        raise ValueError(f'Invalid KeySlot account {account!r}: use letters, digits, hyphens, and underscores.')
+    return account
+
+
+def forget_plugin_slot(*, account: str) -> str:
+    """Forget a third-party `plugin-key-*` slot reference (orphaned or corrupt); the key stays in `/keys`."""
+    validate_plugin_slot_name(account)
+    storage = f'{PLUGIN_KEY_PREFIX}{account}'
+    busy = f'Another Pax process is updating the {storage} login. Try again.'
+    with key_transaction(), credential_lock(account=storage, busy=busy):
+        if storage not in plugin_key_accounts():
+            raise ValueError(f'No saved plugin key slot named {account!r}.')
+        delete_credentials(account=storage)
+    return f'Forgot plugin key slot {account}.'
+
+
 class _Credential(BaseModel):
     token: SecretStr | KeyReference = Field(default_factory=lambda: SecretStr(''))
-    setup: str | None = None
 
 
 class _PluginSlotCredential(BaseModel):
@@ -194,32 +216,45 @@ class _PluginSlotCredential(BaseModel):
     setup: str | None = None
 
 
-def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> tuple[str, str | None] | None:
-    """Inspect one credential account for a reference to `name`, failing closed if invalid."""
+@dataclass(frozen=True)
+class _KeyUser:
+    label: str
+    setup: str | None = None
+    plugin_slot: str | None = None
+
+
+def _key_user_entry(*, account: str, is_plugin_slot: bool, name: str) -> _KeyUser | None:
+    """Inspect one credential account for a reference to `name`; corrupt third-party slots are skipped."""
     raw = load_codex_credentials(account=account)
     if raw is None:
         return None
-    model = _PluginSlotCredential if is_plugin_slot else _Credential
-    try:
-        credential = model.model_validate_json(raw)
-    except ValidationError:
-        if is_plugin_slot:
+    if is_plugin_slot:
+        try:
+            slot_cred = _PluginSlotCredential.model_validate_json(raw)
+        except ValidationError:
+            # One corrupt or stale third-party slot must not wedge `/keys` for every key;
+            # `KeySlot.load()` and `resolve()` still fail closed for that plugin.
+            return None
+        if slot_cred.token.name == name:
             slot = account.removeprefix(PLUGIN_KEY_PREFIX)
-            raise UserError(f'Reconfigure the invalid {slot} plugin key slot first.') from None
+            return _KeyUser(label=f'plugin {slot}', setup=slot_cred.setup, plugin_slot=slot)
+        return None
+    try:
+        credential = _Credential.model_validate_json(raw)
+    except ValidationError:
         raise UserError(f'Reconfigure the invalid {account} connection through {_setup(account)} first.') from None
     if isinstance(credential.token, KeyReference) and credential.token.name == name:
-        label = f'plugin {account.removeprefix(PLUGIN_KEY_PREFIX)}' if is_plugin_slot else account
-        return (label, credential.setup)
+        return _KeyUser(label=account)
     return None
 
 
-def _key_users_with_setup(*, name: str) -> list[tuple[str, str | None]]:
+def _key_users_with_setup(*, name: str) -> list[_KeyUser]:
     """Find saved provider and plugin references without exposing inline credentials, with any stored setup hint."""
     candidates = [
         *((account, False) for account in (*_KEY_CONSUMERS, *profile_accounts())),
         *((account, True) for account in plugin_key_accounts()),
     ]
-    users: list[tuple[str, str | None]] = []
+    users: list[_KeyUser] = []
     for account, is_plugin_slot in candidates:
         if (entry := _key_user_entry(account=account, is_plugin_slot=is_plugin_slot, name=name)) is not None:
             users.append(entry)
@@ -228,7 +263,18 @@ def _key_users_with_setup(*, name: str) -> list[tuple[str, str | None]]:
 
 def key_users(*, name: str) -> list[str]:
     """Find saved provider and plugin references without exposing their inline credentials."""
-    return [user for user, _ in _key_users_with_setup(name=name)]
+    return [user.label for user in _key_users_with_setup(name=name)]
+
+
+def _rename_refusal(users: list[_KeyUser]) -> str:
+    names = ', '.join(user.label for user in users)
+    parts = [f'Key is used by {names}. Reconfigure those connections before renaming.']
+    parts.extend(dict.fromkeys(user.setup for user in users if user.setup))
+    slots = list(dict.fromkeys(user.plugin_slot for user in users if user.plugin_slot))
+    if slots:
+        commands = ', '.join(f'/keys forget {slot}' for slot in slots)
+        parts.append(f'If a plugin was removed, run {commands}.')
+    return ' '.join(parts)
 
 
 def rename_key(*, name: str, new_name: str) -> str:
@@ -244,10 +290,7 @@ def rename_key(*, name: str, new_name: str) -> str:
             raise ValueError('That key name already exists.')
         users = _key_users_with_setup(name=name)
         if users:
-            names = ', '.join(user for user, _ in users)
-            setups = ' '.join(dict.fromkeys(setup for _, setup in users if setup))
-            suffix = f' {setups}' if setups else ''
-            raise ValueError(f'Key is used by {names}. Reconfigure those connections before renaming.{suffix}')
+            raise ValueError(_rename_refusal(users))
         keys[new_name] = keys.pop(name)
         _save_keys(keys=keys)
     telemetry.record('key renamed', key_name=name, new_key_name=new_name)

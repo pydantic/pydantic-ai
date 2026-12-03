@@ -3058,7 +3058,8 @@ names to zero-argument sync or async callables. Pass `default='status'` to run
 that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
 `self.configure`), or `None` to show the usage line. Other `Command` options such
 as `during_turn`, `args_during_turn`, `available`, `live`, `overridable`, and
-`menu` pass through as keyword arguments.
+`menu` pass through as keyword arguments. Call `await command.run(args)` to invoke
+any `Command`'s handler uniformly whether it returns `str` or `Awaitable[str]`.
 
 A command whose bare form opens a menu can declare `menu=`, a zero-argument callable
 returning a `SettingsMenu` (see
@@ -3694,17 +3695,21 @@ the menu's worker thread.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
 plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(account, *, default_name, service, setup)`
-stores it under its own `plugin-key-<account>` credential-store slot (isolated from
-provider logins and built-in slots; `account` accepts letters, digits, hyphens, and
-underscores) so `/keys` discovers it, refuses to rename a key in use, and surfaces
-`setup` in save and rename errors: `.load()` reads the saved `KeyReference | None`,
+stores it under `plugin-key-<account>` (isolated from provider logins and built-in
+slots; `account` accepts letters, digits, hyphens, and underscores). Because that
+namespace is keyed by `account` alone, pick a name unique to your plugin (such as
+its own plugin name) so two plugins do not share or clear one reference. `/keys`
+discovers the slot, refuses to rename a key in use, and surfaces `setup` in save
+and rename errors (users can clear an orphaned slot from a removed plugin with
+`/keys forget <account>`): `.load()` reads the saved `KeyReference | None`,
 `.resolve()` resolves its current value (failing closed with `UserError` if deleted
 from `/keys`), `.save(ref)` saves a reference under the `/keys` lock, `.clear()`
-forgets the reference without touching `/keys`, `await .choose(dialogs)` runs
-`choose_key` and saves the picked reference, and `.note(unset=...)` returns a short
-status string for a settings menu `FieldRow` (`unset`, defaulting to `''`, when none
-is chosen, empty when present in `/keys`, or noting a missing, invalid, or unreadable
-key).
+forgets the reference without touching `/keys`,
+`await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
+optional `label` and `check` validator) and saves the picked reference, and
+`.note(unset=...)` returns a short status string for a settings menu `FieldRow`
+(`unset`, defaulting to `''`, when none is chosen, empty when present in `/keys`,
+or noting a missing, invalid, or unreadable key).
 
 ### Sign in only when the user asks: `plugins.sign_in`
 

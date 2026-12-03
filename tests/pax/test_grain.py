@@ -372,8 +372,14 @@ async def test_completes_subcommands() -> None:
     [command] = plugin.commands
     assert list(command.complete([])) == ['key', 'login', 'logout', 'status']
     assert list(command.complete(['logout', ''])) == []
+
+
+async def test_grain_status_reports_signed_out() -> None:
+    plugin = load_grain(host())
     assert isinstance(plugin.plugin, GrainPlugin)
-    assert 'Grain' in await grain_command(['status'], plugin=plugin.plugin)
+    assert (
+        await grain_command(['status'], plugin=plugin.plugin) == 'Not signed in to Grain. Run /grain login to sign in.'
+    )
 
 
 def run_context() -> RunContext[None]:

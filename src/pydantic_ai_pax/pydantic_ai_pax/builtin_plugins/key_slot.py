@@ -9,9 +9,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot
 class _BuiltinKeySlot(KeySlot):
     """A built-in plugin's legacy credential-store slot registered in `api_keys._KEY_CONSUMERS`."""
 
-    @property
-    def storage_account(self) -> str:
-        return self.account
+    _builtin = True
 
 
 def builtin_key_slot(account: str, *, default_name: str, service: str, setup: str) -> KeySlot:

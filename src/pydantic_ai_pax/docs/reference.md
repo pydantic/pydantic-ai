@@ -1336,7 +1336,8 @@ the secret on the command line.
 Consumers store a key's name, not its value, and look it up each time they
 connect, so replacing a value in `/keys` updates every consumer and a deleted key
 makes them fail with an error. Renaming a key that vLLM, OpenRouter, or a
-plugin uses is refused until they are pointed at another key. Several
+plugin uses is refused until they are pointed at another key; if a third-party
+plugin was removed, run `/keys forget SLOT` to clear its orphaned key slot. Several
 consumers can share one entry: name keys with the conventional variable name for
 the service, such as `LINEAR_API_KEY` or `GITHUB_TOKEN`, and every plugin for that
 service can pick the same entry. The names are labels only; Pax does not export

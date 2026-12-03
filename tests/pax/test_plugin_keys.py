@@ -16,6 +16,7 @@ from pydantic_ai_pax.plugins.keys import KeySlot, choose_key, on_loop
 from pydantic_ai_pax.plugins.menus import Option
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import Runners
+from pydantic_ai_pax.ui.menus.key_menu import keys_command
 from tests.pax.dialog_script import Answer, Asked, Back, Confirm, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import pick, typed
 
@@ -210,10 +211,10 @@ async def test_key_slot_lifecycle_and_notes() -> None:
     assert await to_thread.run_sync(slot.resolve) == 'secret-value'
     assert await to_thread.run_sync(slot.note) == ''
 
-    # `/keys` discovers third-party slots, refuses to rename a key in use, and surfaces `setup`.
+    # `/keys` discovers third-party slots, refuses to rename a key in use, and surfaces `setup` and `/keys forget`.
     assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == ['plugin demo-slot']
     assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_TOKEN')) == []
-    with pytest.raises(ValueError, match=r'used by plugin demo-slot.*Run /demo setup\.'):
+    with pytest.raises(ValueError, match=r'used by plugin demo-slot.*Run /demo setup\..*/keys forget demo-slot'):
         await to_thread.run_sync(lambda: api_keys.rename_key(name='DEMO_TOKEN', new_name='RENAMED'))
 
     # Deleting the key from `/keys` makes resolve fail closed and note report missing.
@@ -235,16 +236,46 @@ async def test_key_slot_lifecycle_and_notes() -> None:
     assert await to_thread.run_sync(slot.load) is None
     assert await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN')) == []
 
-    # Corrupt slot payload raises `UserError` on `load()`, reports invalid in `note()`, and blocks `/keys` rename.
+    # Corrupt third-party slot fails closed on `load()`/`note()`, but does not wedge `/keys` for unrelated keys.
+    await to_thread.run_sync(lambda: api_keys.save_key(name='OTHER_KEY', value='other-secret'))
     await to_thread.run_sync(
         lambda: save_codex_credentials(account=slot.storage_account, value='{"token": "inline-secret"}')
     )
     assert await to_thread.run_sync(slot.note) == 'invalid; choose again'
     with pytest.raises(UserError, match=r'The saved Demo key choice is invalid\. Run /demo setup\.'):
         await to_thread.run_sync(slot.load)
-    with pytest.raises(UserError, match=r'Reconfigure the invalid demo-slot plugin key slot first\.'):
-        await to_thread.run_sync(lambda: api_keys.key_users(name='DEMO_TOKEN'))
-    await to_thread.run_sync(slot.clear)
+    assert await to_thread.run_sync(lambda: api_keys.key_users(name='OTHER_KEY')) == []
+    assert (
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='OTHER_KEY', new_name='MOVED_KEY'))
+        == 'Renamed OTHER_KEY to MOVED_KEY.'
+    )
+    assert await keys_command(['forget', 'demo-slot']) == 'Forgot plugin key slot demo-slot.'
+    assert await to_thread.run_sync(slot.load) is None
+
+
+async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_command() -> None:
+    await to_thread.run_sync(lambda: api_keys.save_key(name='ORPHAN_KEY', value='secret'))
+    slot = KeySlot('removed-plugin', default_name='ORPHAN_KEY', service='Removed', setup='Run /removed key.')
+    await to_thread.run_sync(slot.save, KeyReference(name='ORPHAN_KEY'))
+
+    # While the orphaned slot remains on disk, `/keys` refuses to rename and explains how to forget it.
+    with pytest.raises(ValueError, match=r'/keys forget removed-plugin'):
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
+
+    # `/keys forget` removes only the orphaned slot reference, leaving the key intact and renameable.
+    assert await keys_command(['forget', 'removed-plugin']) == 'Forgot plugin key slot removed-plugin.'
+    assert await to_thread.run_sync(slot.load) is None
+    assert (
+        await to_thread.run_sync(lambda: api_keys.rename_key(name='ORPHAN_KEY', new_name='RENAMED_KEY'))
+        == 'Renamed ORPHAN_KEY to RENAMED_KEY.'
+    )
+    assert await to_thread.run_sync(lambda: api_keys.resolve_key(token=KeyReference(name='RENAMED_KEY'))) == 'secret'
+
+    # Forgetting a nonexistent slot fails cleanly without touching provider logins of the same name.
+    await to_thread.run_sync(lambda: save_codex_credentials(account='openai', value='{"token": "provider-login"}'))
+    with pytest.raises(ValueError, match="No saved plugin key slot named 'openai'"):
+        await keys_command(['forget', 'openai'])
+    assert await to_thread.run_sync(lambda: load_codex_credentials(account='openai')) == '{"token": "provider-login"}'
 
 
 async def test_key_slot_isolates_namespace_and_validates_account() -> None:
