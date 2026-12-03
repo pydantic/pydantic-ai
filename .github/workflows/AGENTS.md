@@ -393,8 +393,8 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
   under `.github/` always get a review, a generated `*.lock.yml` included: Actions runs the lock,
   and nothing checks that it matches its `.md` source.
 - Each review job runs OpenCode with `opencode-go/deepseek-v4.1-flash`, its [Coding Plan fallback](#opencode-falls-back-from-opencode-go-to-the-glm-coding-plan), or the chain [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain) names, and only read, grep and glob,
-  in the douwebot layout: the head is confined to `pr-head/` and its agent instruction files are
-  deleted. The prompt lists and diffs only its check's files; the read tools reach both checkouts
+  or a Mistral link of that chain on Mistral's Vibe CLI with only `read_file`, in the douwebot layout: the head is
+  confined to `pr-head/` and its agent instruction files are deleted. The prompt lists and diffs only its check's files; the read tools reach both checkouts
   and the gathered PR context, so the model can trace callers. The job validates the model's answer
   against its schema. As in douwebot, the job unwraps a Markdown code fence that ends the answer, then
   validates the JSON object that ends the answer, so prose before the object passes; text after the
@@ -527,12 +527,12 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
 - A link other than the last served an answer the review rejects. The job log names the reason and the link that
   restarts the review. The last link's rejected answer fails the review.
   - Before a link hands such a review on, an answer that fails the schema (`AnswerInvalid`) gets one correction turn.
-    `run_with_fallback` continues the run's OpenCode session with `opencode run --session`, in the same environment
-    and stream. The turn's message names only the rejection reason, and asks for the same review as only the JSON
+    `run_with_fallback` continues the run's session with `opencode run --session`, or a Vibe run's with `vibe --resume`,
+    in the same environment and stream. The turn's message names only the rejection reason, and asks for the same review as only the JSON
     object.
-  - The turn runs with what is left of the run's step budget: its config's `steps` is the budget minus the steps the
-    run took, because OpenCode 2.2.5 counts each new message's steps from 1. It also gets only the rest of the time
-    budget.
+  - The turn runs with what is left of the run's step budget: its config's `steps`, or Vibe's `--max-turns`, is the
+    budget minus the steps the run took, because OpenCode 2.2.5 and Vibe 3.2.0 count each new message's steps from 1.
+    It also gets only the rest of the time budget.
   - The answer the turn returns is validated again. A valid one serves the review on that link. A rejected one hands
     the review on. So does a turn whose OpenCode process exits non-zero: the job log and the run's span name its
     error as for any failed run. A turn that reaches the time or step budget ends the review `INCOMPLETE`, as a first
@@ -561,8 +561,9 @@ the `title`,
 model and the plan that served the run. When a run's process fails, the job log names that run's model, its plan, and the
 `type` and `status` of its stream's last `error` event. It also names the provider's `error.code` from that event's
 response body, such as Z.AI's `1302` request-rate limit or `1305` overload, both of which OpenCode types
-`provider.rate-limit`. A body without an `error` object gives its top-level `code` instead, such as Mistral's `1300`
-rate limit. For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
+`provider.rate-limit`. A body without an `error` object gives its top-level `code` instead. A Vibe run's failure is named
+from Vibe's own records instead; see [`PR_REVIEW_MODEL_CHAIN`](#pr_review_model_chain-replaces-the-pr-review-checks-chain).
+For a `provider.go-limit`, it also names the OpenCode Go usage window that refused the run,
 from the response body's `metadata.limitName`, such as `5 hour`, `weekly` or `monthly`, and the event's `retryAfterMs`,
 which OpenCode sets from the response's `Retry-After`; see `goLimit` and `providerError` in
 [`to-session-error.ts`](https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts).
@@ -635,7 +636,7 @@ outside this table makes the whole value invalid:
 | `opencode-go`, OpenCode Go | `OPENCODE_API_KEY` | `OpenCode Go` |
 | `zai-coding-plan`, the GLM Coding Plan | `ZAI_API_KEY` | `the Coding Plan` |
 | `opencode`, OpenCode Zen | `null` | `the OpenCode Zen free tier` |
-| `mistral`, Mistral's API | `MISTRAL_API_KEY` | `Mistral Vibe` |
+| `mistral`, Mistral's API through Mistral's Vibe CLI | `MISTRAL_API_KEY` | `Mistral Vibe` |
 
 The review step passes each secret by a fixed `secrets.<NAME>` expression, never by `secrets[...]`. The runner hands
 an entry's key only to the provider the table pairs it with. So the variable cannot send a key to another provider,
@@ -660,19 +661,42 @@ the `PR Review Checks` cases included:
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
   [Zen's model list](https://opencode.ai/v2/docs/console/models/).
-- A Mistral link runs on `api.mistral.ai` with the key the `MISTRAL_API_KEY` secret holds, the Mistral Vibe
-  subscription's. OpenCode 2.2.5's bundled catalog lists `mistral/deepseek-v4-1-flash-1017`, which reasons only when
-  a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the model's
-  `MODEL_DECLARATIONS` entry sends `reasoning_effort: "high"`. OpenCode 2.2.5 types every
-  Mistral 402, such as a spent Vibe budget (`2304`), `provider.quota`. It retries every Mistral 429, a `1300` rate limit
-  or a `3505` lack of capacity, and types one that outlasts its retries `provider.rate-limit`; see Mistral's
-  [error codes](https://docs.mistral.ai/resources/error-glossary). A Mistral link hands a run on after
-  `provider.quota` or `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit`
-  once it took steps, as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that
-  restart a Go link. Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral
-  the same content a Go run sends Go. Before a chain names a Mistral link, turn model training off in the key's
-  Mistral org, in both its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel →
-  Privacy), which are [separate](https://help.mistral.ai/en/articles/455207).
+- A Mistral link runs Mistral's Vibe CLI instead of OpenCode, with the key the `MISTRAL_API_KEY` secret holds, the
+  Mistral Pro subscription's. Its entry's `model` is `mistral/` and the Mistral model id, which the run's Vibe config
+  declares. Mistral bills usage through Vibe to the subscription's Vibe allowance, and the same key's usage through any
+  other client, a raw API call or OpenCode included, to its API allowance; see
+  [Mistral's billing](https://docs.mistral.ai/admin/billing-usage/subscriptions). A spent API allowance answers 402
+  `2303`, a spent Vibe allowance 402 `2304`; see Mistral's
+  [error codes](https://docs.mistral.ai/resources/error-glossary). When the variable names a `mistral/` model,
+  `setup-douwebot-tools` installs the Vibe that its `vibe-requirements.txt` pins. DeepSeek V4.1 Flash on Mistral reasons
+  only when a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the run's
+  Vibe config gives `deepseek-v4-1-flash-1017` `thinking = "high"`, which Vibe sends as `reasoning_effort: "high"`.
+  - Vibe runs headless with only `read_file`, which reads a file or lists a directory. Vibe 3.2.0 has no grep or glob
+    tool: it searches through `bash`, which the run never gets. The review prompt names each CLI's own tools (`TOOLS`
+    in `.github/scripts/run_pr_review_check.py`). Vibe still lists its other builtins to the model, but
+    headless Vibe denies every call to them, and every read outside the working directory, because nobody can approve
+    one. Never run it with `--auto-approve`, `--trust` or `--add-dir`.
+  - `CONFIG` in `.github/scripts/mistral_vibe.py` turns off telemetry, update checks, the remote model catalog,
+    connectors, MCP servers, subagents and background processes, and keeps git and `AGENTS.md` out of the prompt.
+    Without `--trust`, Vibe loads no config, hooks or skills from the checkout. Vibe still fetches the managed
+    config of the key's Mistral organization, which outranks both the local config and `--enabled-tools`. Never set
+    tools, tool approvals, MCP servers or connectors in that managed config: every Mistral review would get them.
+  - One Vibe turn is one model call, so `--max-turns` is the step budget. A run at that limit exits 3 without an
+    answer, and the review ends `INCOMPLETE`. At the time budget the runner stops Vibe with SIGTERM, after which Vibe
+    still exports its usage. A correction turn continues the session with `--resume`.
+  - The job log and the `OpenCode run` span give a failed Vibe run the error type OpenCode 2.2.5 gives the same HTTP
+    status: `provider.quota` for a 402, `provider.rate-limit` for a 429, `provider.internal` for a 5xx, and
+    `provider.transport` for a failure without a response. They read the status and Mistral's code from the failed call
+    Vibe's session journal records. Vibe retries a 408, 409, 425, 429, 500, 502, 503, 504, 520 or 529, or a transport
+    failure, for up to 5 minutes before it gives up, and never retries a 402. The job log leaves out Vibe's own stderr,
+    which repeats the provider's response body. A Mistral link hands a run on after `provider.quota` or
+    `provider.rate-limit` before the run's first step, and restarts it after a `provider.rate-limit` once it took steps,
+    as the Coding Plan does. It also restarts a run after the `PR Review Checks` failures that restart a Go link. Vibe
+    exports no telemetry of its own; the runner's spans record its runs.
+  - Mistral's per-minute token limit does not count cached prompt tokens. A Mistral run sends Mistral the same content
+    a Go run sends Go. Before a chain names a Mistral link, turn model training off in the key's Mistral org, in both
+    its Vibe toggle (Admin panel → Manage → Vibe → Privacy) and its API toggle (Admin panel → Privacy), which are
+    [separate](https://help.mistral.ai/en/articles/455207).
 
 This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4 Flash on Zen's free tier:
 

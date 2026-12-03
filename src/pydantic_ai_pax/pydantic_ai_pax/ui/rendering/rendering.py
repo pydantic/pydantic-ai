@@ -70,7 +70,8 @@ PROMPT_MARKER = '> '
 def prompt_line(text: str) -> Text:
     """Text the user typed, as the transcript shows it.
 
-    An accent marker and bold text set it apart from answers, on a tinted background under a palette.
+    An accent marker and bold text set it apart from answers, on a tinted background under a palette or
+    under `default` when the terminal reported its background.
     """
     background = theme.prompt_background()
     on = '' if background is None else f' on {background}'
