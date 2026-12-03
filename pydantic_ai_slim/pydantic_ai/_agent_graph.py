@@ -39,6 +39,7 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
+from pydantic_ai._ephemeral import strip_ephemeral_provider_native_tools
 from pydantic_ai._fallback import AttemptLog
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
@@ -1600,6 +1601,8 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
     """Whether this run is an ephemeral side turn (propagated to `RunContext.ephemeral`)."""
     ephemeral_grounding_conversation_id: str | None = dataclasses.field(default=None, repr=False)
     """Durable conversation ID this ephemeral side turn is grounded on, if any."""
+    ephemeral_restricts_tools: bool = dataclasses.field(default=False, repr=False)
+    """Whether this ephemeral side turn restricts tools (stripping provider-native tool settings)."""
     added_compaction_request: _messages.ModelRequest | None = dataclasses.field(default=None, repr=False)
     """The request a `compact_history` run added after the history's last response to compact it with, which the run
     removes when it ends, with whatever it holds, like the statement of an appending dynamic system prompt that
@@ -4875,6 +4878,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         model = request_context.model
         messages = request_context.messages
         model_settings = request_context.model_settings
+        if ctx.deps.ephemeral_restricts_tools:
+            model_settings = strip_ephemeral_provider_native_tools(model_settings, model=model)
+            request_context.model_settings = model_settings
         self._inferred_output_params = _inferred_output_params(request_context.model_request_parameters)
         # Per attempt, since the default output mode a request keeps is that of the model serving it.
         model_request_parameters = models._with_framing_announcement(  # pyright: ignore[reportPrivateUsage]

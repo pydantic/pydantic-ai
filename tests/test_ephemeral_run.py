@@ -633,6 +633,23 @@ async def test_ephemeral_tools_all_and_selectors():
     await agent.run_ephemeral('By async predicate', tools=async_select)
     assert seen == [(['tool_b'], [])]
 
+    # Provider-native tool settings (e.g. `google_interactions_native_tools`) are stripped under restricted tools
+    # and preserved under `tools='all'`.
+    seen_settings: list[dict[str, Any]] = []
+
+    def inspect_settings(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_settings.append(dict(info.model_settings or {}))
+        return ModelResponse(parts=[TextPart('ok')])
+
+    provider_native_settings: Any = {'google_interactions_native_tools': [{'type': 'google_search'}]}
+    gi_agent = Agent(FunctionModel(inspect_settings), model_settings=provider_native_settings)
+    await gi_agent.run_ephemeral('Restricted', tools=[])
+    await gi_agent.run_ephemeral('All', tools='all')
+    assert seen_settings == [
+        {'google_interactions_native_tools': []},
+        {'google_interactions_native_tools': [{'type': 'google_search'}]},
+    ]
+
 
 async def test_ephemeral_validation_and_error_cases():
     """Refuses conflicting args, pending deferred tools, invalid tool mode, empty summary, and non-Agent wrappers."""

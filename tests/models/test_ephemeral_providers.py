@@ -4,15 +4,22 @@ Offline unit tests rather than VCR recordings:
 - `test_openai_conversation_id_rejected_during_run_ephemeral` pins a pre-request guard that rejects before I/O.
 - `test_openai_codex_session_affinity_preserved_during_run_ephemeral` pins the exact rendered headers and
   `prompt_cache_key` sent to Codex, which cassette matching does not verify.
+- `test_openai_native_tools_stripped_during_restricted_run_ephemeral` pins the rendered Responses API `tools`
+  and `tool_choice` payload across model defaults, static/callable settings, capabilities, and wrapper/fallback models.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent, UserError
+from pydantic_ai import Agent, ModelRequestContext, RunContext, UserError
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
 
 from ..conftest import try_import
 
@@ -145,3 +152,69 @@ async def test_openai_codex_session_affinity_preserved_during_run_ephemeral(allo
     assert standalone_kwargs['extra_headers']['session-id'] == standalone.side_conversation_id
     assert standalone_kwargs['prompt_cache_key'] == standalone.side_conversation_id
     assert standalone_kwargs['prompt_cache_key'] != 'conv-1'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+async def test_openai_native_tools_stripped_during_restricted_run_ephemeral(allow_model_requests: None) -> None:
+    """Restricted ephemeral runs strip `openai_native_tools` across every settings layer while `tools='all'` keeps them."""
+    file_search: resp.FileSearchToolParam = {'type': 'file_search', 'vector_store_ids': ['vs_secret']}
+    native_settings = OpenAIResponsesModelSettings(openai_native_tools=[file_search])
+
+    def make_responses_model(count: int, *, with_default: bool = False) -> tuple[OpenAIResponsesModel, Any]:
+        payloads = [resp.Response.model_validate(_MINIMAL_CODEX_RESPONSE) for _ in range(count)]
+        mock_client = MockOpenAIResponses.create_mock(payloads)
+        model = OpenAIResponsesModel(
+            'gpt-6.1-sol',
+            provider=OpenAIProvider(openai_client=mock_client),
+            settings=native_settings if with_default else None,
+        )
+        return model, mock_client
+
+    # 1. Model default `settings`: stripped for `tools=[]` and `tools='none'`, preserved for `tools='all'`.
+    default_model, default_client = make_responses_model(3, with_default=True)
+    default_agent = Agent(default_model)
+    await default_agent.run_ephemeral('Empty selector', tools=[])
+    await default_agent.run_ephemeral('Default none')
+    await default_agent.run_ephemeral('All tools', tools='all')
+
+    empty_kwargs, none_kwargs, all_kwargs = get_mock_responses_kwargs(default_client)
+    assert 'tools' not in empty_kwargs
+    assert 'tool_choice' not in empty_kwargs
+    assert 'tools' not in none_kwargs
+    assert all_kwargs['tools'] == [file_search]
+
+    # 2. Static agent settings, callable run settings, capability `get_model_settings`, and `before_model_request`.
+    @dataclass
+    class InjectNativeToolsCap(AbstractCapability[Any]):
+        def get_model_settings(self) -> ModelSettings:
+            return native_settings
+
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            request_context.model_settings = native_settings
+            return request_context
+
+    layered_model, layered_client = make_responses_model(2)
+    layered_agent = Agent(layered_model, model_settings=native_settings, capabilities=[InjectNativeToolsCap()])
+    await layered_agent.run_ephemeral('Layered empty', tools=[], model_settings=lambda _ctx: native_settings)
+    await layered_agent.run_ephemeral('Layered none')
+
+    for sent in get_mock_responses_kwargs(layered_client):
+        assert 'tools' not in sent
+        assert 'tool_choice' not in sent
+
+    # 3. `WrapperModel` and `FallbackModel` child defaults are also stripped under restricted ephemeral runs.
+    wrapped_inner, wrapped_client = make_responses_model(1, with_default=True)
+    wrapped_agent = Agent(WrapperModel(wrapped_inner))
+    await wrapped_agent.run_ephemeral('Wrapped empty', tools=[])
+    wrapped_sent = get_mock_responses_kwargs(wrapped_client)[0]
+    assert 'tools' not in wrapped_sent
+    assert 'tool_choice' not in wrapped_sent
+
+    fallback_child, fallback_client = make_responses_model(1, with_default=True)
+    fallback_agent = Agent(FallbackModel(fallback_child))
+    await fallback_agent.run_ephemeral('Fallback empty', tools=[])
+    fallback_sent = get_mock_responses_kwargs(fallback_client)[0]
+    assert 'tools' not in fallback_sent
+    assert 'tool_choice' not in fallback_sent

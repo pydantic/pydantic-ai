@@ -9,17 +9,19 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast
 
 from pydantic_core import to_json
 
 from . import messages as _messages
 from ._run_context import get_current_run_context
 from .exceptions import UserError
+from .settings import ModelSettings
 from .tools import AgentDepsT, ToolSelector
 
 if TYPE_CHECKING:
     from .conversation import Conversation
+    from .models import AbstractModel
     from .toolsets import AbstractToolset
 
 _T = TypeVar('_T')
@@ -37,7 +39,13 @@ __all__ = (
     'prepare_ephemeral_inputs',
     'resolve_durable_conversation_id',
     'restricts_ephemeral_tools',
+    'strip_ephemeral_provider_native_tools',
     'validate_ephemeral_tools',
+)
+
+_PROVIDER_NATIVE_TOOL_SETTING_KEYS: tuple[str, ...] = (
+    'openai_native_tools',
+    'google_interactions_native_tools',
 )
 
 EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
@@ -62,6 +70,45 @@ def restricts_ephemeral_tools(tools: EphemeralTools[Any] | None) -> bool:
 def filter_ephemeral_native_tools(native_tools: list[_T], ephemeral_tools: EphemeralTools[Any] | None) -> list[_T]:
     """Drop native tools whenever an ephemeral run restricts its tool policy."""
     return [] if restricts_ephemeral_tools(ephemeral_tools) else native_tools
+
+
+def _iter_model_settings(model: AbstractModel) -> Generator[ModelSettings]:
+    """Yield non-empty default `ModelSettings` from `model` and any wrapped or fallback children."""
+    from .models import Model
+    from .models.fallback import FallbackModel
+    from .models.wrapper import WrapperModel
+
+    if isinstance(model, Model) and model.settings:
+        yield model.settings
+    if isinstance(model, WrapperModel):
+        yield from _iter_model_settings(model.wrapped)
+    elif isinstance(model, FallbackModel):
+        for child in model.models:
+            yield from _iter_model_settings(child)
+
+
+def strip_ephemeral_provider_native_tools(
+    model_settings: ModelSettings | None,
+    *,
+    model: AbstractModel,
+) -> ModelSettings | None:
+    """Clear provider-native tool settings for restricted ephemeral runs.
+
+    Overrides any configured `openai_native_tools` or `google_interactions_native_tools` key (from
+    model defaults, static/callable settings layers, or capability hooks) with an empty list so later
+    `merge_model_settings(model.settings, model_settings)` calls cannot re-introduce them, while
+    leaving settings untouched when no provider-native tool setting is configured.
+    """
+    sources: list[ModelSettings] = list(_iter_model_settings(model))
+    if model_settings:
+        sources.append(model_settings)
+    keys_to_clear = [key for key in _PROVIDER_NATIVE_TOOL_SETTING_KEYS if any(key in source for source in sources)]
+    if not keys_to_clear:
+        return model_settings
+    cleared: dict[str, Any] = dict(model_settings) if model_settings else {}
+    for key in keys_to_clear:
+        cleared[key] = []
+    return cast(ModelSettings, cleared)
 
 
 def validate_ephemeral_tools(tools: EphemeralTools[Any]) -> None:
