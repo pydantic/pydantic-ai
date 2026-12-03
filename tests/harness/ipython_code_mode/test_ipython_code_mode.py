@@ -698,7 +698,7 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(
             _scripted('1'),
             name='bare_durable',
-            toolsets=[IPythonCodeModeToolset(FunctionToolset[None](id='inner'))],
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'))],
             capabilities=[RecordingDurability()],
         )
         with pytest.raises(UserError) as exc_info:
@@ -711,7 +711,7 @@ class TestIPythonCodeModeConfiguration:
         agent = Agent(
             _scripted('1 + 1'),
             name='bare_outside',
-            toolsets=[IPythonCodeModeToolset(FunctionToolset[None](id='inner'), kernel=kernel)],
+            toolsets=[IPythonCodeModeToolset(FunctionToolset[object](id='inner'), kernel=kernel)],
             capabilities=[_OutsideRecordingDurability()],
         )
         result = await agent.run('Hi')
