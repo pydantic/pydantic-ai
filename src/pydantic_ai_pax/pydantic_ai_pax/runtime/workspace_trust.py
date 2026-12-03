@@ -35,11 +35,11 @@ _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
 _APPROVED_SEPARATELY = (
-    (PROJECT_FILE, '/project approve, /plugins enable'),
-    (Path('.clai') / 'mcp_servers.json', '/mcp trust'),
-    (Path('.mcp.json'), '/mcp trust'),
+    (PROJECT_FILE, '/project approve, /plugins enable', PROJECT_FILE.as_posix()),
+    (Path('.clai') / 'mcp_servers.json', '/mcp trust', 'MCP servers'),
+    (Path('.mcp.json'), '/mcp trust', 'MCP servers'),
 )
-"""Repository files that wait for their own approval, trusted or not."""
+"""Repository files that wait for their own approval, trusted or not: `(path, command, prompt label)`."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -240,7 +240,7 @@ def repository_files(directory: Path) -> RepositoryFiles:
         trusted += [*_folders(folder, _SKILL_FOLDERS, start), *found]
         agents += found
         approved += [
-            (_label(folder / sub, start), how) for sub, how in _APPROVED_SEPARATELY if os.path.isfile(folder / sub)
+            (_label(folder / sub, start), how) for sub, how, _ in _APPROVED_SEPARATELY if os.path.isfile(folder / sub)
         ]
     return RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents))
 
@@ -271,20 +271,31 @@ def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
     """One dim detail line for the trust prompt, naming what answering No leaves untrusted."""
     start = directory.resolve()
     files = repository_files(start)
-    found = list(dict.fromkeys(Path(os.path.normpath(start / item)).name for item in files.trusted))
-    separately = list(
+    agent_names = {folder.name for folder in _AGENT_FOLDERS}
+    found = list(
         dict.fromkeys(
-            'MCP servers' if how == '/mcp trust' else '.clai/settings.json' for _, how in files.approved_separately
+            name for item in files.trusted if (name := Path(os.path.normpath(start / item)).name) not in agent_names
         )
     )
-    session_only = '' if trust.scope.remembered else ' (this session only)'
-    lead = f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted'
+    separately = list(
+        dict.fromkeys(
+            next(
+                label
+                for sub, _, label in _APPROVED_SEPARATELY
+                if Path(os.path.normpath(start / item)).parts[-len(sub.parts) :] == sub.parts
+            )
+            for item, _ in files.approved_separately
+        )
+    )
+    parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
     if separately:
-        verb = 'needs' if separately == ['.clai/settings.json'] else 'need'
-        return f'{lead}{session_only}; {_join_list(separately)} still {verb} approval.'
-    if session_only:
-        return f'{lead}{session_only}.'
-    return f'{lead}; /trust changes it.'
+        verb = 'needs' if separately == [PROJECT_FILE.as_posix()] else 'need'
+        parts.append(f'{_join_list(separately)} still {verb} approval')
+    if not trust.scope.remembered:
+        parts.append('asked again next session')
+    elif not separately:
+        parts.append('/trust changes it')
+    return '; '.join(parts) + '.'
 
 
 def describe(trust: WorkspaceTrust, directory: Path) -> str:

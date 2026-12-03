@@ -188,7 +188,7 @@ async def test_no_keeps_the_folder_untrusted_and_is_remembered(tmp_path: Path, t
     finally:
         await shell.close('exit')
     assert store.workspace_trust(tmp_path.resolve()) is False
-    assert console.file.getvalue().strip() == 'Untrusted. /trust changes it.'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+    assert Text.from_ansi(console.file.getvalue()).plain.strip() == 'Untrusted. /trust changes it.'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
     assert WorkspaceTrust.saved(store, tmp_path).decided
 
     # A second launch in a previously declined folder prints no trust banner either.
@@ -688,36 +688,39 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     trust = WorkspaceTrust.saved(store, repository)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
+    # Agent folders still reach the model either way for now, so the prompt must not claim No keeps them untrusted.
+    (repository / '.agents' / 'agents').mkdir(parents=True)
+    assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
+
     (repository / 'AGENTS.md').write_text('Rules')
     assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md untrusted; /trust changes it.'
 
     (repository / '.claude' / 'skills').mkdir(parents=True)
-    (repository / '.agents' / 'agents').mkdir(parents=True)
-    assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md, skills and agents untrusted; /trust changes it.'
+    assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md and skills untrusted; /trust changes it.'
 
     (repository / '.clai').mkdir()
     (repository / '.clai' / 'settings.json').write_text('{}')
     assert (
         prompt_detail(trust, repository)
-        == 'No keeps its AGENTS.md, skills and agents untrusted; .clai/settings.json still needs approval.'
+        == 'No keeps its AGENTS.md and skills untrusted; .clai/settings.json still needs approval.'
     )
 
     (repository / '.mcp.json').write_text('{}')
     assert (
         prompt_detail(trust, repository)
-        == 'No keeps its AGENTS.md, skills and agents untrusted; .clai/settings.json and MCP servers still need approval.'
+        == 'No keeps its AGENTS.md and skills untrusted; .clai/settings.json and MCP servers still need approval.'
     )
 
     (repository / '.clai' / 'settings.json').unlink()
     assert (
         prompt_detail(trust, repository)
-        == 'No keeps its AGENTS.md, skills and agents untrusted; MCP servers still need approval.'
+        == 'No keeps its AGENTS.md and skills untrusted; MCP servers still need approval.'
     )
 
     home = Path.home().resolve()
     home.mkdir(parents=True, exist_ok=True)
     home_trust = WorkspaceTrust.saved(store, home)
-    assert prompt_detail(home_trust, home) == 'No keeps this folder untrusted (this session only).'
+    assert prompt_detail(home_trust, home) == 'No keeps this folder untrusted; asked again next session.'
 
 
 async def test_no_in_home_folder_says_session_only(tmp_path: Path, terminal: Console) -> None:
@@ -727,7 +730,7 @@ async def test_no_in_home_folder_says_session_only(tmp_path: Path, terminal: Con
 
     async def decline(target: str, detail: str) -> bool:
         assert target == '~'
-        assert '(this session only)' in detail
+        assert 'asked again next session' in detail
         return False
 
     shell = shell_in(home, store)
@@ -735,7 +738,7 @@ async def test_no_in_home_folder_says_session_only(tmp_path: Path, terminal: Con
         await _decide_trust(shell, console=terminal, ask=decline)
     finally:
         await shell.close('exit')
-    assert terminal.file.getvalue().strip() == 'Untrusted for this session. /trust changes it.'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+    assert Text.from_ansi(terminal.file.getvalue()).plain.strip() == 'Untrusted for this session. /trust changes it.'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
 
 
 def test_trust_prompt_frame_and_keys() -> None:

@@ -255,9 +255,8 @@ Pax treats every folder as untrusted until you say otherwise, as Claude Code doe
 first time the interactive shell starts in a folder, before any plugin loads or turn runs,
 it asks **Trust `<folder>`? Yes / No** with one dim detail line summarizing what it found
 there: instruction files (`AGENTS.md`, `CLAUDE.md`), skill folders (`.agents/skills`,
-`.claude/skills`), agent folders (`.agents/agents`, `.claude/agents`, `.codex/agents`), and
-files waiting for their own approval (`.clai/settings.json`, MCP servers), from the folder up
-to the repository root. Only names are checked, never contents.
+`.claude/skills`), and files waiting for their own approval (`.clai/settings.json`, MCP
+servers), from the folder up to the repository root. Only names are checked, never contents.
 
 - **Yes**: the folder's files are yours. Their text reaches the model as your own
   instructions, and the prompt clears with no follow-up banner.
