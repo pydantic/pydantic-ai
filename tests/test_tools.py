@@ -63,6 +63,7 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
+    ModelRequestPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -6889,7 +6890,7 @@ async def test_a_resumed_run_records_who_answered_each_call() -> None:
         {'approval': ('success', 'alice'), 'external': ('success', 'bob')}
     )
 
-    streamed: list[Any] = []
+    streamed: list[ModelRequestPart] = []
 
     async def record(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
         streamed.extend([event.part async for event in stream if isinstance(event, FunctionToolResultEvent)])
