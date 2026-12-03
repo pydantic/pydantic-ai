@@ -733,11 +733,13 @@ async def test_model_request_after_a_failed_dispatch_does_not_start(count: int) 
     A failed dispatch is a local handler failure, which no cassette can produce, so the test raises it directly.
     """
     handler_error = RuntimeError('handler failed')
+    dispatch_started = asyncio.Event()
     waiting = asyncio.Event()
     waiters: list[asyncio.Task[None]] = []
 
     class FailingJournalDurability(BatchingJournalDurability):
         async def _dispatch_event_stream_events(self, ctx: RunContext[Any], events: list[AgentStreamEvent]) -> None:
+            dispatch_started.set()
             await waiting.wait()
             raise handler_error
 
@@ -753,8 +755,11 @@ async def test_model_request_after_a_failed_dispatch_does_not_start(count: int) 
         await _await_pending_event_dispatch(ctx.run_id)
 
     async def stream() -> AsyncIterator[AgentStreamEvent]:
-        for event in events:
-            yield event
+        yield events[0]
+        if count == 2:
+            # Only once the first unit is in flight, so the second call is a later unit rather than part of it.
+            await dispatch_started.wait()
+            yield events[1]
         # A task started here shares the pulling task's context, as a model request run inside a tool would.
         waiters.append(asyncio.create_task(wait_like_a_model_request()))
         await asyncio.Event().wait()

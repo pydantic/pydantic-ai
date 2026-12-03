@@ -1080,6 +1080,10 @@ async def _migration_tool() -> str:
     return 'tool result'
 
 
+async def _second_migration_tool() -> str:
+    return 'second tool result'
+
+
 _migration_agent_name = 'temporal_agent_migration'
 
 # A tool call makes the recorded history include graph-level `__event_stream_handler`
@@ -1208,11 +1212,13 @@ class _UnpatchedEventDispatchDurability(TemporalDurability[None]):
 
 
 _event_dispatch_agent_name = 'event_dispatch_patch_replay'
+# Two tools, so the model response that `TestModel` returns holds two calls: an unpatched
+# history then has one event-handler activity per call, which the patched burst loop must replay.
 _unpatched_event_dispatch_agent = Agent(
     TestModel(custom_output_text='replayed'),
     name=_event_dispatch_agent_name,
     deps_type=type(None),
-    tools=[_migration_tool],
+    tools=[_migration_tool, _second_migration_tool],
     capabilities=[
         _UnpatchedEventDispatchDurability(
             activity_config=BASE_ACTIVITY_CONFIG,
@@ -1224,7 +1230,7 @@ _patched_event_dispatch_agent = Agent(
     TestModel(custom_output_text='replayed'),
     name=_event_dispatch_agent_name,
     deps_type=type(None),
-    tools=[_migration_tool],
+    tools=[_migration_tool, _second_migration_tool],
     capabilities=[
         TemporalDurability(
             activity_config=BASE_ACTIVITY_CONFIG,

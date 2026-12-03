@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import NoneType, SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 from unittest.mock import patch
 
 import anyio
@@ -5459,10 +5459,26 @@ class CompletionOrderWorkflow:
         return (await _completion_order_agent.run(prompt)).output
 
 
+class _CompletionOrderPart(TypedDict):
+    tool_call_id: str
+
+
+class _CompletionOrderEvent(TypedDict):
+    event_kind: str
+    part: _CompletionOrderPart
+
+
+class _CompletionOrderActivityInput(TypedDict):
+    event: _CompletionOrderEvent | list[_CompletionOrderEvent]
+
+
+_completion_order_activity_input_ta = TypeAdapter(_CompletionOrderActivityInput)
+
+
 def _completion_order_event_key(data: bytes) -> tuple[tuple[str, str], ...]:
     """The events one event-handler activity carries: a single event, or a burst of them under batched dispatch."""
-    payload: Any = json.loads(data)['event']
-    events = cast(list[dict[str, Any]], payload if isinstance(payload, list) else [payload])
+    payload = _completion_order_activity_input_ta.validate_json(data)['event']
+    events = payload if isinstance(payload, list) else [payload]
     return tuple((event['event_kind'], event['part']['tool_call_id']) for event in events)
 
 
@@ -5714,8 +5730,6 @@ async def test_durability_complex_agent_logfire_span_tree(
 
     def _normalize_json_spans(span: BasicSpan) -> None:
         """Normalize non-deterministic tool_call_ids in JSON event spans."""
-        import json
-
         for child in span.children:
             if child.content.startswith('{'):
                 try:

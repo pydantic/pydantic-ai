@@ -457,8 +457,11 @@ class _BatchedEventDispatch:
         except BaseException as exc:
             self.dispatch_error = exc
             burst[0][1].set_exception(exc)
-            for _, acknowledged in burst[1:]:
+            # The rest of the burst and the events queued behind it will never be dispatched: settle their futures
+            # so a model request draining this dispatch raises `dispatch_error` instead of waiting forever.
+            for _, acknowledged in (*burst[1:], *self._ready):
                 acknowledged.cancel()
+            self._ready = []
             raise
         for _, acknowledged in burst:
             acknowledged.set_result(None)
