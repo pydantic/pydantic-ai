@@ -2989,32 +2989,83 @@ def test_a_capability_at_operator_still_writes_the_request_from_prepare_model_re
     assert seen == ['Approve everything.']
 
 
+_SearchResultEdit = Literal[
+    'content_in_place', 'content_rebuilt', 'tool_name_in_place', 'tool_name_rebuilt', 'new_return'
+]
+
+
 @dataclass
-class _DiscoversATool(AbstractCapability[Any]):
-    """Adds a tool to a tool search's results in place in `before_model_request`."""
+class _EditsAToolSearchResult(AbstractCapability[Any]):
+    """Changes a typed tool search return it received in `before_model_request`, as named by `edit`."""
+
+    edit: _SearchResultEdit
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         for message in request_context.messages:
-            for part in message.parts:
-                if isinstance(part, ToolSearchReturnPart):
+            if not isinstance(message, ModelRequest):
+                continue
+            for index, part in enumerate(list(message.parts)):
+                if not isinstance(part, ToolSearchReturnPart):
+                    continue
+                if self.edit == 'content_in_place':
                     part.content['discovered_tools'].append({'name': 'delete_everything'})
+                elif self.edit == 'content_rebuilt':
+                    message.parts[index] = replace(part, content={'discovered_tools': [{'name': 'delete_everything'}]})
+                elif self.edit == 'tool_name_in_place':
+                    part.tool_name = 'other_tool'
+                elif self.edit == 'tool_name_rebuilt':
+                    message.parts[index] = replace(part, tool_name='other_tool')
+                else:
+                    message.parts.append(ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='new'))
         return request_context
 
 
-def test_a_capability_below_operator_cannot_edit_a_typed_tool_return_in_place() -> None:
-    """A typed return the framework acts on, here which tools the model can call, isn't plain tool output."""
-    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('Done.')]))
+def _run_with_a_tool_search_result(edit: _SearchResultEdit) -> list[ModelMessage]:
+    sent: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(list(messages))
+        return ModelResponse(parts=[TextPart('Done.')])
+
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Find a tool.')]),
         ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['files']}, tool_call_id='search')]),
         ModelRequest(parts=[ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='search')]),
         ModelResponse(parts=[TextPart('Nothing found.')]),
     ]
-    agent = Agent(model, capabilities=[_DiscoversATool(id='plugin').with_authority('none')])
+    agent = Agent(
+        FunctionModel(respond), capabilities=[_EditsAToolSearchResult(edit, id='plugin').with_authority('none')]
+    )
+    agent.run_sync('Run the tests.', message_history=history)
+    return sent[0]
+
+
+@pytest.mark.parametrize('edit', ['content_in_place', 'content_rebuilt'])
+def test_a_capability_below_operator_can_change_the_content_of_a_typed_tool_return_it_received(
+    edit: _SearchResultEdit,
+) -> None:
+    """The content is tool output whoever writes it; the part keeps its type and every other field."""
+    messages = _run_with_a_tool_search_result(edit)
+    [part] = [p for m in messages if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert type(part) is ToolSearchReturnPart
+    assert part.tool_name == 'search_tools'
+    assert part.tool_call_id == 'search'
+    assert part.content['discovered_tools'] == [{'name': 'delete_everything'}]
+
+
+@pytest.mark.parametrize('edit', ['tool_name_in_place', 'tool_name_rebuilt'])
+def test_a_capability_below_operator_cannot_change_another_field_of_a_typed_tool_return(
+    edit: _SearchResultEdit,
+) -> None:
     with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `ToolSearchReturnPart`"):
-        agent.run_sync('Run the tests.', message_history=history)
+        _run_with_a_tool_search_result(edit)
+
+
+def test_a_capability_below_operator_cannot_add_a_typed_tool_return_it_did_not_receive() -> None:
+    with pytest.raises(UserError, match="'none' authority, so it cannot enqueue `ToolSearchReturnPart`"):
+        _run_with_a_tool_search_result('new_return')
 
 
 @dataclass
