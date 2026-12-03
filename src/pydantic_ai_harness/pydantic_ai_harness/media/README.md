@@ -13,8 +13,6 @@
 > )
 > ```
 >
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 Content-addressed stores and walker helpers that move large binary and text payloads out of message history and put them back on demand, used by [`StepPersistence`](../step_persistence/) to keep run snapshots small.
 
 This package does not define an agent capability.
