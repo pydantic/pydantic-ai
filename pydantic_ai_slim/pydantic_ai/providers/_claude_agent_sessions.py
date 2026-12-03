@@ -437,8 +437,9 @@ def _mcp_content(content: JsonValue) -> list[JsonValue] | None:
             result.append({'type': 'text', 'text': item.get('text')})
         elif item.get('type') == 'image' and isinstance(source, dict) and source.get('type') == 'base64':
             result.append({'type': 'image', 'data': source.get('data'), 'mimeType': source.get('media_type')})
-        else:
-            # Such as an image by URL, which MCP has no form for.
+        else:  # pragma: no cover
+            # Such as an image by URL, which MCP has no form for. `ClaudeAgentModel` downloads a tool's image or sends a
+            # note in its place, and only it keeps a session to continue, so this guards against a new kind of block.
             return None
     return result
 
@@ -642,7 +643,7 @@ class _Session:
                 return False
             mcp_results: dict[str, dict[str, JsonValue]] = {}
             for tool_use_id, block in results.items():
-                if (content := _mcp_content(block.get('content', ''))) is None:
+                if (content := _mcp_content(block.get('content', ''))) is None:  # pragma: no cover
                     return False
                 mcp_results[tool_use_id] = {'content': content, 'is_error': bool(block.get('is_error'))}
             for tool_use_id, mcp_result in mcp_results.items():

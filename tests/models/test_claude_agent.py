@@ -1268,7 +1268,10 @@ async def test_an_image_url_tool_result_is_not_fetched(monkeypatch: pytest.Monke
 
 
 async def test_an_image_url_tool_result_from_anthropic_model_starts_a_new_session():
-    """An `AnthropicModel` on the provider sends an image by URL, which MCP can't carry, so a new session replays it."""
+    """An `AnthropicModel` on the provider keeps no session between requests, so each one replays the history.
+
+    That includes an image a tool gave by URL, which only a replay can send: MCP carries a tool's image only as data.
+    """
     model, fake = claude_agent(
         FakeResponse([tool_use('toolu_1', 'snapshot', {})], stop_reason='tool_use'),
         FakeResponse([text('A kiwi.')]),

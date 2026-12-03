@@ -299,8 +299,7 @@ def _with_tool_image_urls_noted(message: ModelMessage) -> ModelMessage:
 
 def _tool_return_noted(part: ToolReturnPart) -> ToolReturnPart:
     if isinstance(part.content, list):
-        items: list[object] = part.content
-        return replace(part, content=[_noted(item) for item in items])
+        return replace(part, content=[_noted(item) for item in cast(list[object], part.content)])
     return replace(part, content=_noted(part.content))
 
 
