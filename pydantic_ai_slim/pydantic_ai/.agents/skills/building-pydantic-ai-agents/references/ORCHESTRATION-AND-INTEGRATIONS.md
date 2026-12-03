@@ -29,6 +29,47 @@ Good split:
 - delegation via tools when the parent keeps control
 - output functions or programmatic hand-off when control should move elsewhere
 
+In a programmatic hand-off, the first agent returns a typed result, application code makes the decision, and the next agent gets the decision as data, not the first agent's raw text:
+
+```python
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+
+
+class Triage(BaseModel):
+    category: Literal['refund', 'bug', 'question']
+    order_id: str | None = Field(default=None, min_length=1)
+    amount: float | None = Field(default=None, gt=0)
+
+
+triage_agent = Agent('openai:gpt-5.2', name='triage_agent', output_type=Triage)
+reply_agent = Agent(
+    'openai:gpt-5.2',
+    name='reply_agent',
+    instructions='Write the reply to the customer. Follow the decision you are given; never promise more.',
+)
+
+
+async def handle(message: str) -> str:
+    triage = (await triage_agent.run(message)).output
+    # the decision is code, not a model call; a missing amount or order goes to a person
+    approved = (
+        triage.category == 'refund'
+        and triage.order_id is not None
+        and triage.amount is not None
+        and triage.amount <= 50
+    )
+    decision = 'approved' if approved else 'sent to a person for review'
+    order = f' for order {triage.order_id}' if triage.order_id else ''
+    prompt = f'Decision: the {triage.category} request{order} was {decision}.\n\nCustomer message:\n{message}'
+    return (await reply_agent.run(prompt)).output
+```
+
+The per-request data goes in the prompt, so the instructions stay the same on every run (see [Configure Prompt Caching Across Providers](./CAPABILITIES-AND-HOOKS.md#configure-prompt-caching-across-providers)). Pass `message_history=` to the next agent only when it should see the first agent's exchange too.
+
 ## Build Multi-Step Workflows with Graphs
 
 Use `pydantic_graph` when the workflow is a state machine rather than a single agent loop. Compose graphs with `GraphBuilder` and typed step functions:
