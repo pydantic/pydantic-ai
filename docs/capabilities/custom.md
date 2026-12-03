@@ -543,7 +543,7 @@ print(result.output)
 ```
 
 1. `authority` is required: it says whose words the value is, which the framework can't tell. Anything the user wrote or controls, such as their name (even one typed at sign-up) or a UI's state, is `'user'`, and a value a server or tool reported is `'none'`; `'operator'`, which sends the value in the application's voice with system authority, is for state your own code decides.
-2. The key is the function's name, `current_user`, the way a tool's name is; pass `key=` to choose another. Like an instructions function, it can be sync or async and can leave out the [`RunContext`][pydantic_ai.tools.RunContext]. Registering two functions for the same key raises a `UserError`.
+2. The key is the function's name, `current_user`, the way a tool's name is; pass `key=` to choose another. Like an instructions function, it can be sync or async and can leave out the [`RunContext`][pydantic_ai.tools.RunContext]. Registering two functions for the same key raises a `UserError`. Under [durable execution](../durable_execution/overview.md), it must be deterministic: see the note below.
 
 _(This example is complete, it can be run "as is")_
 
@@ -662,6 +662,7 @@ A few things to keep in mind:
 - A UI that sends the whole history back with each request gets the full value each time, because [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops capability parts a client sends back. Changes need history kept on the server, for example with [conversation storage](../persistence.md).
 - A capability that [defers loading](on-demand.md) states its state once it's loaded, and the keys of one that isn't loaded stay live until it states or withdraws them. A realtime session is sent each statement in full.
 - A key is shown to the model as an attribute of the frame: letters, digits and `_.:-`, by convention namespaced by its producer, such as `ui_state` or `mcp.server.tool`. When two capabilities state the same key, the later one's value is recorded.
+- Under [durable execution](../durable_execution/overview.md), `get_state()`, a `ContextState`'s `value` and an `@agent.state` or `@capability.state` function run in workflow code, and again on every replay, so they must be deterministic: a value that differs on replay records different statements, which diverges the workflow history or forks the engine's cache keys. Read values from `deps`, or fetch them through a [durable operation](#durable-capability-operations), and don't read a clock, use randomness or do I/O directly.
 
 ## Framing data in prompt text
 

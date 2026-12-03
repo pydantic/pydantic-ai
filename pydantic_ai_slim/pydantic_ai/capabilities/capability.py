@@ -517,7 +517,11 @@ class Capability(AbstractCapability[AgentDepsT]):
         [`RunContext`][pydantic_ai.tools.RunContext] (or no arguments) and may be sync or async, and the key defaults to
         its name. The state is stated as this capability's, at no more than its
         [`authority`][pydantic_ai.capabilities.AbstractCapability.authority], once it's loaded if it
-        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading].
+        [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading]. Under
+        [durable execution](../durable_execution/overview.md) the function runs in workflow code, and again on every
+        replay, so it must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly.
 
         Example:
         ```python

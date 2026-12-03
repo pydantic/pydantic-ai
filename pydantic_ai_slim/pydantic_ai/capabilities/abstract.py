@@ -805,8 +805,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         [`ContextState`][pydantic_ai.capabilities.ContextState] to state state from a function of the run context without
         writing a capability.
 
-        Keep it quick and free of side effects: it runs on the agent's event loop before every request and reads the
-        run's `deps`, which is safe under durable execution. A capability that
+        Keep it quick and free of side effects: it runs on the agent's event loop before every request. Under
+        [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so it
+        must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly. A capability that
         [defers loading][pydantic_ai.capabilities.AbstractCapability.defer_loading] states its state once it's loaded.
         When two capabilities state the same key, the later one's value is the one recorded.
         """

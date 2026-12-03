@@ -19,7 +19,7 @@ from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._state import RESTATE_AFTER, json_patch, json_patch_within
-from pydantic_ai._state_parts import _DIFF_MAX_LINES  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._state_parts import _DIFF_MAX_LINES, statement_content  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -1503,3 +1503,24 @@ async def test_operator_state_is_its_own_part_after_the_users_text_and_renders_t
     assert announced <= 1
     if case.id in ('anthropic', 'openai-chat', 'openai-responses'):
         assert announced == 1
+
+
+class _CollidingStr(str):
+    """A string whose hashes all collide, so a set of them iterates in insertion order, the way a hash seed reorders one."""
+
+    def __hash__(self) -> int:
+        return 0
+
+
+def test_a_set_value_is_stated_in_sorted_order():
+    """A set's iteration order depends on `PYTHONHASHSEED`, so it's sorted: a durable replay on another worker records
+    the same content."""
+    tags = [_CollidingStr(tag) for tag in ('b', 'a', 'c')]
+    forwards, backwards = set(tags), set(reversed(tags))
+    assert list(forwards) != list(backwards)
+
+    first = statement_content({'tags': forwards, 'nested': [({3, 1, 2}, frozenset(backwards))]})
+    second = statement_content({'tags': backwards, 'nested': [({2, 1, 3}, frozenset(forwards))]})
+    assert isinstance(first, StructuredContent) and isinstance(second, StructuredContent)
+    assert first.content == second.content == snapshot('{"tags":["a","b","c"],"nested":[[[1,2,3],["a","b","c"]]]}')
+    assert first.value == second.value

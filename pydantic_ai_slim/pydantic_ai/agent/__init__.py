@@ -3138,7 +3138,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         Optionally takes [`RunContext`][pydantic_ai.tools.RunContext] as its only argument, and can be sync or async.
         It returns text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent], or any value Pydantic can
-        serialize to JSON; `None` or an empty value withdraws the key.
+        serialize to JSON; `None` or an empty value withdraws the key. Under
+        [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so
+        it must be deterministic: read values from the run's `deps`, or fetch them through a
+        [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do
+        I/O directly.
 
         Example:
         ```python

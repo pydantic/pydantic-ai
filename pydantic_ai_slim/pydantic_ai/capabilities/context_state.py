@@ -64,6 +64,11 @@ class ContextState(AbstractCapability[AgentDepsT]):
     """Returns the current value from the run context: text, a [`StructuredContent`][pydantic_ai.messages.StructuredContent],
     or any value Pydantic can serialize to JSON, which is sent as compact JSON. It may be async.
 
+    Under [durable execution](../durable_execution/overview.md) it runs in workflow code, and again on every replay, so
+    it must be deterministic: read values from the run's `deps`, or fetch them through a
+    [durable operation][pydantic_ai.capabilities.durable_operation], and don't read a clock, use randomness or do I/O
+    directly.
+
     `None` and an empty string, mapping or sequence mean there's no state: nothing is sent, and a key that was stated is
     withdrawn.
     """

@@ -21,7 +21,7 @@ from __future__ import annotations
 import difflib
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pydantic_core
 
@@ -88,8 +88,24 @@ def statement_content(value: Any) -> str | StructuredContent | None:
     if value is None or isinstance(value, str | StructuredContent):
         return value
     # The JSON form of the value, copied: the statement is stored, and the capability may change its value in place.
-    value = pydantic_core.to_jsonable_python(value)
+    value = pydantic_core.to_jsonable_python(_sorted_sets(value))
     return StructuredContent(value=value, content=_state.json_text(value))
+
+
+def _sorted_sets(value: Any) -> Any:
+    """`value` with each set in it, at any depth of dicts, lists and tuples, as a list sorted by its elements' JSON.
+
+    A set iterates in an order that depends on `PYTHONHASHSEED`, so without this the same value would give different
+    content, and a different change, in another process, such as a durable execution worker replaying the run.
+    """
+    if isinstance(value, set | frozenset):
+        elements = [pydantic_core.to_jsonable_python(_sorted_sets(e)) for e in cast('Collection[Any]', value)]
+        return sorted(elements, key=_state.json_text)
+    if isinstance(value, dict):
+        return {key: _sorted_sets(item) for key, item in cast('dict[Any, Any]', value).items()}
+    if isinstance(value, list | tuple):
+        return [_sorted_sets(item) for item in cast('Sequence[Any]', value)]
+    return value
 
 
 def capability_statements(
