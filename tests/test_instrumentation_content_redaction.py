@@ -1595,6 +1595,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'tool_timeout'): NotContent('Seconds.'),
     ('run', 'max_concurrency'): NotContent('A concurrency limit.'),
+    ('run', 'max_tool_concurrency'): NotContent('A tool-call concurrency limit.'),
     ('run', 'capabilities'): Swept(
         channels=('capability_instruction', 'capability_data', 'capability_description'),
         reason='In `test_no_content_reaches_telemetry_from_capability_parts` and '

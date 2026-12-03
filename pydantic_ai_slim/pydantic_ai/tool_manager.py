@@ -432,8 +432,6 @@ class ToolManager(Generic[AgentDepsT]):
     """
     default_max_retries: int = 1
     """Default number of times to retry a tool"""
-    _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
-    """Optional limiter shared by tool calls made by this agent."""
     resolved_capability_ids: frozenset[str] | None = None
     """Snapshot of the capability-activity set the cached `tools` were resolved against.
 
@@ -453,6 +451,8 @@ class ToolManager(Generic[AgentDepsT]):
 
     `None` before the manager has been prepared for a run step.
     """
+    _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
+    """Optional limiter shared by tool calls made by this agent."""
 
     @classmethod
     @contextmanager
