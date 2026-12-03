@@ -211,7 +211,7 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
         from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
 
         only: frozenset[str] = MINIMAL_PLUGINS | {'web'} if args.web else MINIMAL_PLUGINS
-    elif args.agent is not None and (args.plugin or handed_over is not None):
+    elif args.agent is not None and args.plugin:
         only = frozenset({'web'}) if args.web else frozenset()
     else:
         return None

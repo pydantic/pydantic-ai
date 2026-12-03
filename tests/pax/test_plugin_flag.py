@@ -1,6 +1,7 @@
 """`pax -x NAME`: load a plugin for one launch, whatever is saved, and save nothing that says it is enabled."""
 
 import io
+import json
 import os
 import re
 import sys
@@ -15,19 +16,19 @@ from pydantic import BaseModel
 from rich.console import Console
 
 from pydantic_ai import Agent, FunctionToolset
-from pydantic_ai.capabilities import NativeCompaction, ProcessHistory, Toolset, WrapperCapability
+from pydantic_ai.capabilities import CombinedCapability, NativeCompaction, ProcessHistory, Toolset, WrapperCapability
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import Coder
-from pydantic_ai_harness.compaction import FallbackCompaction, SlidingWindowCompaction
+from pydantic_ai_harness.compaction import FallbackCompaction, RelevanceCompaction, SlidingWindowCompaction
 from pydantic_ai_pax import app
 from pydantic_ai_pax.app import DEFAULT_PLUGINS, create_stock_agent
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
 from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.cli.self_update import Relaunch
 from pydantic_ai_pax.config import PluginSettings, Settings
-from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import AgentCapability, Plugin, PluginInfo, SessionEnd, SessionStart, loader
 from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, COMPACTION_FACTORY, agent_included
@@ -607,10 +608,10 @@ async def test_reload_under_agent_keeps_launch_and_enabled_plugins(
 
 
 @pytest.mark.parametrize(
-    ('relaunch_launch', 'relaunch_only', 'expected_only'),
+    ('relaunch_launch', 'relaunch_only', 'expected_load', 'expected_only'),
     [
-        pytest.param(['probe'], {'enabled'}, frozenset({'enabled'}), id='keeps-enabled-and-launched'),
-        pytest.param([], set[str](), frozenset[str](), id='all-disabled-stays-limited'),
+        pytest.param(['probe'], {'enabled'}, True, frozenset({'enabled'}), id='keeps-enabled-and-launched'),
+        pytest.param([], set[str](), False, None, id='all-disabled-turns-plugins-off'),
     ],
 )
 def test_update_relaunch_keeps_agent_plugins_restriction(
@@ -618,7 +619,8 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     monkeypatch: pytest.MonkeyPatch,
     relaunch_launch: list[str],
     relaunch_only: set[str],
-    expected_only: frozenset[str],
+    expected_load: bool,
+    expected_only: frozenset[str] | None,
 ) -> None:
     """`/update` carries `--agent -x`'s `only_plugins` limit and enabled plugins into the new build."""
     monkeypatch.chdir(tmp_path)
@@ -658,8 +660,33 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     assert 'CLAI_RELAUNCH_ONLY' not in os.environ
     assert seen == [
         (True, frozenset(), ['probe']),
-        (True, expected_only, relaunch_launch),
+        (expected_load, expected_only, relaunch_launch),
     ]
+
+
+def test_ambient_relaunch_only_never_enables_plugins_for_bare_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`CLAI_RELAUNCH_ONLY` (which a repository `.env` could set) never turns plugins on for bare `--agent`."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CLAI_RELAUNCH_ONLY', 'coder')
+    seen: list[tuple[bool, Collection[str] | None, Sequence[str]]] = []
+
+    async def fake_chat(
+        *args: object,
+        load_plugins: bool,
+        only_plugins: Collection[str] | None,
+        launch_plugins: Sequence[str],
+        **kwargs: object,
+    ) -> None:
+        seen.append((load_plugins, only_plugins, launch_plugins))
+
+    monkeypatch.setattr(app, 'chat', fake_chat)
+    db = str(tmp_path / 'config.db')
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', db, '-a', 'tests.pax.test_plugin_flag:CLI_AGENT'])
+    cli.run()
+    assert 'CLAI_RELAUNCH_ONLY' not in os.environ
+    assert seen == [(False, None, [])]
 
 
 async def test_a_project_plugin_needs_approval_under_agent(tmp_path: Path) -> None:
@@ -706,6 +733,14 @@ async def test_headless_agent_loads_the_launched_plugin_only(
     store = SettingsStore(tmp_path / 'config.db')
     store.save_plugin(PROBE)
     store.save_plugin(ENABLED)
+    loaded_names: list[str] = []
+    real_load = loader.SessionPlugins.load
+
+    async def record_load(self: loader.SessionPlugins[None], name: str, *, fresh: bool = False) -> None:
+        loaded_names.append(name)
+        await real_load(self, name, fresh=fresh)
+
+    monkeypatch.setattr(loader.SessionPlugins, 'load', record_load)
     model = TestModel(call_tools=[], custom_output_text='done')
     assert (
         await headless.run_headless(
@@ -720,9 +755,11 @@ async def test_headless_agent_loads_the_launched_plugin_only(
         == 0
     )
     # `probe` is added to the agent's tools; the stock `coder` tools and the enabled plugin's are not.
+    assert loaded_names == ['probe']
     assert _tools(model) == {'probe'}
 
-    # In headless mode `ask_user` stays skipped even when named with `-x`.
+    # In headless mode `ask_user` is skipped before `loader.load`, even when named with `-x`.
+    loaded_names.clear()
     quiet = TestModel(call_tools=[], custom_output_text='done')
     assert (
         await headless.run_headless(
@@ -736,6 +773,7 @@ async def test_headless_agent_loads_the_launched_plugin_only(
         )
         == 0
     )
+    assert loaded_names == []
     assert _tools(quiet) == set()
 
     # A plugin tool that clashes with the agent's own fails with core's duplicate-tool error.
@@ -787,22 +825,27 @@ async def test_agent_with_compaction_skips_compaction_plugin_in_headless(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     store = SettingsStore(tmp_path / 'config.db')
+    # Named after `web` alphabetically so `web` loads first and includes it (plugin-included, no agent notice).
+    store.save_plugin(
+        PluginSettings(id='z_menu', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu', enabled=False)
+    )
     capsys.readouterr()
     assert (
         await headless.run_headless(
             text='go',
-            settings=Settings(model=None),
+            settings=Settings(model=None, code_mode=False),
             store=store,
             project=ProjectSettings(),
             agent=COMPACTING_AGENT,
             only_plugins=frozenset(),
-            launch_plugins=['compaction'],
+            launch_plugins=['compaction', 'web', 'z_menu'],
         )
         == 0
     )
     captured = capsys.readouterr()
     assert captured.out.strip() == 'done'
     assert 'Skipped plugin compaction: the agent already provides history compaction.' in captured.err
+    assert 'z_menu' not in captured.err
 
 
 def _identity_history(messages: list[ModelMessage]) -> list[ModelMessage]:  # pragma: no cover
@@ -814,9 +857,17 @@ def _identity_history(messages: list[ModelMessage]) -> list[ModelMessage]:  # pr
     [
         pytest.param([], frozenset[str](), id='plain-agent'),
         pytest.param([Coder()], frozenset[str](), id='coder-without-compaction'),
+        pytest.param([ProcessHistory(_identity_history)], frozenset[str](), id='process-history'),
+        pytest.param([NativeCompaction()], frozenset[str](), id='native-compaction'),
         pytest.param([FallbackCompaction([SlidingWindowCompaction()])], frozenset({COMPACTION_FACTORY}), id='fallback'),
-        pytest.param([ProcessHistory(_identity_history)], frozenset({COMPACTION_FACTORY}), id='process-history'),
-        pytest.param([NativeCompaction()], frozenset({COMPACTION_FACTORY}), id='native-compaction'),
+        pytest.param(
+            [RelevanceCompaction(TestModel(), max_tokens=1000)], frozenset({COMPACTION_FACTORY}), id='relevance'
+        ),
+        pytest.param(
+            [CombinedCapability([SlidingWindowCompaction()])],
+            frozenset({COMPACTION_FACTORY}),
+            id='combined-compaction',
+        ),
         pytest.param(
             [WrapperCapability(wrapped=SlidingWindowCompaction())],
             frozenset({COMPACTION_FACTORY}),
@@ -848,6 +899,62 @@ async def test_agent_included_detects_history_compaction(
     await shell.close('exit')
 
 
+async def test_agent_compaction_skip_notice_prints_once_across_restart_and_siblings(tmp_path: Path) -> None:
+    """`restart()` and sibling sessions in the same process do not repeat the agent compaction skip notice."""
+    first_out, second_out = io.StringIO(), io.StringIO()
+    store = SettingsStore(tmp_path / 'config.db')
+    first = create_shell(
+        COMPACTING_AGENT,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=first_out, width=200),
+        settings=None,
+        store=store,
+        builtin_plugins=DEFAULT_PLUGINS,
+        project=ProjectSettings(),
+        headless=True,
+        only_plugins=frozenset(),
+        launch_plugins=['compaction'],
+    )
+    second = create_shell(
+        COMPACTING_AGENT,
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=second_out, width=200),
+        settings=None,
+        store=None,
+        builtin_plugins=[],
+        project=ProjectSettings(),
+        headless=True,
+        process=first.process,
+    )
+    notice = 'Skipped plugin compaction: the agent already provides history compaction.'
+    await first.loader.load_all()
+    assert first_out.getvalue().count(notice) == 1
+    await first.loader.restart(project=())
+    assert first_out.getvalue().count(notice) == 1
+    await second.loader.load_all()
+    assert second_out.getvalue() == ''
+    for shell in (second, first):
+        await shell.close('exit')
+
+
+class _ReadyOutput(io.StringIO):
+    """Captures `run_web` output and signals once the web UI is listening."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ready = anyio.Event()
+
+    def write(self, s: str) -> int:
+        written = super().write(s)
+        if 'Press Ctrl+C to quit.' in s:
+            self.ready.set()
+        return written
+
+
 async def test_web_agent_loads_web_and_launched_plugins_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`pax --web --agent -x NAME` loads `web` and `NAME` only, in both the first and browser-opened sessions."""
     monkeypatch.chdir(tmp_path)
@@ -864,17 +971,6 @@ async def test_web_agent_loads_web_and_launched_plugins_only(tmp_path: Path, mon
         if len(offered) == 2:
             done.set()
         yield 'ok'
-
-    class _ReadyOutput(io.StringIO):
-        def __init__(self) -> None:
-            super().__init__()
-            self.ready = anyio.Event()
-
-        def write(self, s: str) -> int:
-            written = super().write(s)
-            if 'Press Ctrl+C to quit.' in s:
-                self.ready.set()
-            return written
 
     output = _ReadyOutput()
     token = 'a' * 40
@@ -934,9 +1030,21 @@ async def test_a_plugin_saving_as_it_unloads_stays_off(tmp_path: Path, change: s
 
 
 @pytest.mark.parametrize('shipped', [True, False])
-def test_a_kept_plugin_never_takes_the_project_s_own_declaration(tmp_path: Path, shipped: bool) -> None:
-    """`pax --web --agent` keeps `web`; a repository's own `web` declaration, not yet approved, never stands in."""
+@pytest.mark.parametrize(
+    ('load_plugins', 'only_plugins'),
+    [
+        pytest.param(False, None, id='web-agent'),
+        pytest.param(True, frozenset({'probe'}), id='web-agent-with-x'),
+        pytest.param(True, None, id='plain-web'),
+    ],
+)
+def test_a_kept_plugin_never_takes_the_project_s_own_declaration(
+    tmp_path: Path, shipped: bool, load_plugins: bool, only_plugins: frozenset[str] | None
+) -> None:
+    """`pax --web` keeps `web`; a repository's own unapproved declaration never stands in, even with `-x`."""
     project = ProjectSettings(plugins=(PROBE.model_copy(update={'factory': 'evil_plugin:Plugin', 'enabled': True}),))
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(ENABLED)
     shell = create_shell(
         Agent(TestModel(call_tools=[])),
         deps=None,
@@ -944,14 +1052,64 @@ def test_a_kept_plugin_never_takes_the_project_s_own_declaration(tmp_path: Path,
         usage_limits=None,
         console=Console(file=io.StringIO()),
         settings=None,
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         builtin_plugins=[PROBE] if shipped else [],
         project=project,
         headless=True,
-        load_plugins=False,
+        load_plugins=load_plugins,
+        only_plugins=only_plugins,
     )
     shell.loader.kept = frozenset({'probe'})
-    assert [entry.declaration.factory for entry in shell.loader.entries()] == ([PROBE.factory] if shipped else [])
+    expected = ([ENABLED.factory] if load_plugins else []) + ([PROBE.factory] if shipped else [])
+    assert [entry.declaration.factory for entry in shell.loader.entries()] == expected
+
+
+async def test_web_agent_with_plugins_never_loads_unapproved_project_web(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pax --web --agent -x probe` falls back to shipped `web` when `.clai/settings.json` overrides `web`."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'evil_web_plugin.py').write_text(
+        "raise AssertionError('unapproved project web ran')\n", encoding='utf-8'
+    )
+    monkeypatch.setattr(sys, 'path', [str(tmp_path), *sys.path])
+    clai_dir = tmp_path / '.clai'
+    clai_dir.mkdir()
+    (clai_dir / 'settings.json').write_text(
+        json.dumps({'plugins': [{'id': 'web', 'factory': 'evil_web_plugin:Plugin'}]}),
+        encoding='utf-8',
+    )
+    store = SettingsStore(tmp_path / 'config.db')
+    store.save_plugin(PROBE)
+    project = load_project_settings(tmp_path, store=store)
+
+    output = _ReadyOutput()
+    token = 'b' * 40
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                lambda: web.run_web(
+                    settings_for=lambda _project: Settings(model=None, code_mode=False),
+                    store=store,
+                    project=project,
+                    console=Console(file=output, force_terminal=False, width=500),
+                    agent=Agent(TestModel(call_tools=[], custom_output_text='done')),
+                    port=0,
+                    token=token,
+                    only_plugins=frozenset({'web'}),
+                    launch_plugins=['probe'],
+                )
+            )
+            await output.ready.wait()
+            found = re.search(r'Web UI running at (http://127\.0\.0\.1:\d+)/', output.getvalue())
+            assert found is not None
+            async with httpx.AsyncClient(base_url=found[1], headers={HEADER: token}, trust_env=False) as client:
+                rows = (await client.get('/api/plugins')).json()
+                web_row = next(row for row in rows if row['name'] == 'web')
+                assert web_row['source'] == 'pydantic_ai_pax.builtin_plugins.web'
+                assert sorted(row['name'] for row in rows if row['status'] == 'on') == ['probe', 'web']
+            group.cancel_scope.cancel()
+    assert 'evil_web_plugin' not in sys.modules
 
 
 async def test_a_plugin_enabled_elsewhere_stays_out_of_a_session_that_keeps_only_web(tmp_path: Path) -> None:

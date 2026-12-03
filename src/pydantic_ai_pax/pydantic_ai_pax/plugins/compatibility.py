@@ -2,13 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    CombinedCapability,
-    ProcessHistory,
-    WrapperCapability,
-)
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapperCapability
 from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
@@ -33,18 +27,17 @@ HISTORY_COMPACTION: tuple[type[object], ...] = (
     SummarizingCompaction,
     SlidingWindowCompaction,
     TieredCompaction,
-    RelevanceCompaction,
-    ResetCompaction,
 )
 """Harness strategies that rewrite history the way the `compaction` plugin's chain does.
 
 `ClearToolResults`, which `Coder` binds, is not one: it only empties old tool results and works
 before the chain, so `coder` and `compaction` run together.
 """
+_AGENT_HISTORY_COMPACTION: tuple[type[object], ...] = (*HISTORY_COMPACTION, RelevanceCompaction, ResetCompaction)
 
 INCLUDED: Mapping[str, Mapping[str, Binds]] = {
     'pydantic_ai_pax.builtin_plugins.coder': {
-        COMPACTION_FACTORY: HISTORY_COMPACTION,
+        'pydantic_ai_pax.builtin_plugins.compaction': HISTORY_COMPACTION,
         'pydantic_ai_harness.sub_agents:SubAgents': SubAgents,
     },
     # `web` answers questions in the browser and the terminal at once while its `ask_user` setting is on.
@@ -66,25 +59,22 @@ def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | N
     return next((name for name, included in includes.items() if factory in included), None)
 
 
-def _has_history_compaction(capability: AbstractCapability[DepsT]) -> bool:
-    """Whether `capability` binds history compaction, `ProcessHistory`, or a custom `compact_history` hook."""
-    if isinstance(capability, (*HISTORY_COMPACTION, ProcessHistory)):
+def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
+    """Whether any part of `capability` is a `kind`."""
+    if isinstance(capability, kind):
         return True
-    if isinstance(capability, WrapperCapability):
-        return _has_history_compaction(capability.wrapped)
-    if isinstance(capability, CombinedCapability):
-        return any(_has_history_compaction(part) for part in capability.capabilities)
-    if type(capability).compact_history is not AbstractCapability.compact_history:
+    # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
+    if isinstance(capability, WrapperCapability) and binds(capability.wrapped, kind):
         return True
     parts: list[AbstractCapability[DepsT]] = []
     capability.apply(parts.append)
-    return any(part is not capability and _has_history_compaction(part) for part in parts)
+    return any(part is not capability and binds(part, kind) for part in parts)
 
 
 def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:
     """Plugin factories the supplied agent's own `capabilities` already provide, so loading them would double up."""
     bound: list[AbstractCapability[DepsT]] = [cap for cap in capabilities if isinstance(cap, AbstractCapability)]
-    if any(_has_history_compaction(cap) for cap in bound):
+    if any(binds(cap, _AGENT_HISTORY_COMPACTION) for cap in bound):
         return frozenset({COMPACTION_FACTORY})
     return frozenset()
 

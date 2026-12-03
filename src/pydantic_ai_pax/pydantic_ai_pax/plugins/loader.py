@@ -18,7 +18,7 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
@@ -64,7 +64,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, Binds, agent_skip_notice, included_by
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -256,7 +256,7 @@ class SessionPlugins(Generic[DepsT]):
         self.enabled = enabled
         self._agent_includes = agent_includes
         self.kept: frozenset[str] = frozenset()
-        """With `enabled=False`, the plugins still listed, as their declarations say; ignored otherwise."""
+        """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
             name='',
             console=console,
@@ -301,14 +301,16 @@ class SessionPlugins(Generic[DepsT]):
         return self._process.plugins_dir
 
     def _kept_entries(self, declared: Sequence[DeclaredPlugin]) -> list[DeclaredPlugin]:
-        """The `kept` plugins of `declared`, never a declaration only the project makes, which needs approving first.
+        """Apply `kept` to `declared`: drop unkept names when disabled, and never take an unapproved project declaration.
 
-        A repository can declare a kept name with its own factory; the shipped plugin stands in for it, and a
-        name only the project declares is left out.
+        A repository can declare a kept name with its own factory; the shipped plugin stands in for it until
+        `/plugins enable` approves the project's declaration, and a name only the project declares is left out.
         """
         kept: list[DeclaredPlugin] = []
         for item in declared:
             if item.name not in self.kept:
+                if self.enabled:
+                    kept.append(item)
                 continue
             if item.declaration is self._project.get(item.name):
                 if (shipped := self._process.builtin.get(item.name)) is None:
@@ -322,7 +324,7 @@ class SessionPlugins(Generic[DepsT]):
         if not (self.enabled or self.kept):
             return []
         declared = self._process.declared_entries(self._project, console=self._console)
-        if not self.enabled:
+        if not self.enabled or self.kept:
             declared = self._kept_entries(declared)
         refreshed: dict[str, PluginEntry[DepsT]] = {}
         for item in declared:
@@ -396,7 +398,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
-        if built is None or capability is not built or _binds(built, Hooks):
+        if built is None or capability is not built or binds(built, Hooks):
             return capability
         if name not in self._guards:
             self._guards[name] = PluginGuard[DepsT](built, plugin=name)
@@ -462,19 +464,7 @@ class SessionPlugins(Generic[DepsT]):
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
         for entry in self._registration_order():
-            if not self._loads_at_start(entry):
-                continue
-            try:
-                await self.load(entry.name, fresh=fresh)
-            except PluginError as exc:
-                if not _module_absent(entry, exc.error):
-                    failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
-                    self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
-            # Settings another build saved are expected in a shared database, not a problem to
-            # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
-            ignored = self._entries[entry.name].ignored
-            if ignored is not None:
-                _LOGGER.debug('%s', ignored)
+            await self._start_entry(entry, fresh=fresh, failures=failures)
         # A process-scoped plugin loaded for this launch alone, as `--web` loads `web`, joins every session.
         for name, loaded in self._process.shared_plugins():
             # After it has started: one that fails to start is not joined.
@@ -495,15 +485,26 @@ class SessionPlugins(Generic[DepsT]):
             entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
         )
 
-    def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
-        """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
+    async def _start_entry(self, entry: PluginEntry[DepsT], *, fresh: bool, failures: list[PluginLoadFailed]) -> None:
+        """Load one wanted, unloaded startup entry, or notice once when the agent already provides it."""
         if not self.wanted(entry) or entry.loaded is not None:
-            return False
-        # From what is loaded now: a plugin loaded earlier in this loop may include this one.
-        owner = included_by(entry.declaration.factory, self._loaded_includes())
-        if owner == AGENT_OWNER:
-            self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
-        return owner is None
+            return
+        # From what is loaded now: a plugin loaded earlier in `load_all` may include this one.
+        if (owner := included_by(entry.declaration.factory, self._loaded_includes())) is not None:
+            if owner == AGENT_OWNER and self._process.note_agent_skip(entry.name):
+                self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
+            return
+        try:
+            await self.load(entry.name, fresh=fresh)
+        except PluginError as exc:
+            if not _module_absent(entry, exc.error):
+                failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
+                self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+        # Settings another build saved are expected in a shared database, not a problem to
+        # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
+        ignored = self._entries[entry.name].ignored
+        if ignored is not None:
+            _LOGGER.debug('%s', ignored)
 
     async def load(self, name: str, *, fresh: bool = False) -> None:
         """Import, build the plugin, collect its contributions, and fire `session_start`.
@@ -1208,18 +1209,6 @@ class _HerePlugins(Generic[DepsT]):
         return await self._here().edit_settings(name, edit)
 
 
-def _binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
-    """Whether any part of `capability` is a `kind`."""
-    if isinstance(capability, kind):
-        return True
-    # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
-    if isinstance(capability, WrapperCapability) and _binds(capability.wrapped, kind):
-        return True
-    parts: list[AbstractCapability[DepsT]] = []
-    capability.apply(parts.append)
-    return any(part is not capability and _binds(part, kind) for part in parts)
-
-
 def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
     """The factories a loaded plugin includes, given the capabilities it actually binds."""
     bound: list[AbstractCapability[DepsT]] = [
@@ -1228,7 +1217,7 @@ def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
     return frozenset(
         included
         for included, kind in INCLUDED.get(factory, {}).items()
-        if any(_binds(capability, kind) for capability in bound)
+        if any(binds(capability, kind) for capability in bound)
     )
 
 
