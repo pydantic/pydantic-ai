@@ -35,6 +35,7 @@ from pydantic_ai_pax.runtime.imported_sessions import (
     ImportCatalog,
     ImportSource,
     find_import,
+    held_with,
     import_source,
     merge,
     save_import,
@@ -214,11 +215,7 @@ class Sessions(Generic[DepsT, OutputT]):
         settings = self.context.settings
         if 'session_namer' in settings.model_fields_set or settings.session_namer_model is not None:
             return True
-        if summary.model != self.session.model:
-            return False
-        # No recorded model means Pax's default, unless the session came from another agent: an import, or a
-        # fork of one, which leads its tags with the source and whose model is unknown.
-        return summary.model is not None or not (summary.tags and import_source(summary.tags[0]))
+        return held_with(summary, self.session.model)
 
     async def usage_recorded(self, conversation_id: str) -> None:
         """Refresh the current conversation's auxiliary usage after background naming records a request."""

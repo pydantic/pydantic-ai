@@ -19,7 +19,7 @@ from pydantic_ai_harness.conversation_search._source import without_summary_arti
 from pydantic_ai_harness.step_persistence import RunRecord
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.plugins import DepsT, PluginHost, SessionCatalog
-from pydantic_ai_pax.runtime.imported_sessions import import_source
+from pydantic_ai_pax.runtime.imported_sessions import held_with
 from pydantic_ai_pax.runtime.workspace_trust import RepositoryGitDirs, TrustScope, repository_git_dirs, trust_scope
 
 _SCAN_LIMIT = 5000
@@ -111,18 +111,6 @@ def _repo_summaries(entries: Sequence[ConversationSummary], workspace: Path) -> 
     git_dirs = repository_git_dirs(current)
     cache: dict[str, tuple[TrustScope, Path | None] | None] = {}
     return [entry for entry in entries if _in_scope(entry, current=current, git_dirs=git_dirs, cache=cache)]
-
-
-def _same_model_allowed(entry: ConversationSummary, active_model: str | None) -> bool:
-    """Whether `active_model` may recall `entry` without explicit cross-model opt-in.
-
-    Mirrors `Sessions.naming_may_see`: when recall is on only by default, a model sees only earlier
-    sessions held with the same model, never sessions from another model or imported sessions (and
-    forks of imports) whose originating model is unknown.
-    """
-    if entry.model != active_model:
-        return False
-    return entry.model is not None or not (entry.tags and import_source(entry.tags[0]))
 
 
 def _utc(timestamp: datetime) -> datetime:
@@ -309,7 +297,7 @@ class RepoHistorySource:
         current_id = self._conversation_id()
         if not self._cross_model:
             active_model = self._active_model()
-            matched = [entry for entry in matched if entry.id == current_id or _same_model_allowed(entry, active_model)]
+            matched = [entry for entry in matched if entry.id == current_id or held_with(entry, active_model)]
         selected = matched[:_MAX_REPO_SESSIONS]
         selected_ids = {entry.id for entry in selected}
         if (
