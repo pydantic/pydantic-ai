@@ -88,6 +88,14 @@ OpenTelemetry traces of every run, model request and tool call, in Logfire or an
 this up by default, before shipping rather than after the first incident; `SKILL.md` has the setup
 and the credential handling.
 
+Under DBOS, don't call `logfire.instrument_sqlalchemy()` with no arguments: it instruments every SQLAlchemy
+engine in the process, including the engine DBOS creates for its system database, and that database's queue
+polling and transaction setup then produce most of your spans. Pass the app's own engine instead
+(`logfire.instrument_sqlalchemy(engine=app_engine)`), so the system database engine, which DBOS creates unless
+you give it one with `system_database_engine`, stays uninstrumented.
+
+To use Logfire for local development without a deployment exporting to it, see the **Local development** bullet in `SKILL.md`.
+
 ## Test and evaluate changes
 
 Unit tests with `TestModel` first, then evals on datasets and on live traffic. The second half is
