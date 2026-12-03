@@ -904,10 +904,10 @@ async def test_run_web_loads_launched_plugins_in_every_session(tmp_path: Path, m
     monkeypatch.setattr('pydantic_ai_pax.builtin_plugins.web.open_browser', opened.append)
     monkeypatch.setattr(web_module, 'STOCK_PLUGINS', [*web_module.STOCK_PLUGINS, PROBE])
     monkeypatch.chdir(tmp_path)
-    shells: list[SessionRuntime[None, str]] = []
+    shells: list[SessionRuntime[None, object]] = []
     build = web_module._web_session  # pyright: ignore[reportPrivateUsage]
 
-    def recorded(**kwargs: object) -> SessionRuntime[None, str]:
+    def recorded(**kwargs: object) -> SessionRuntime[None, object]:
         shell = build(**kwargs)  # pyright: ignore[reportArgumentType]
         shells.append(shell)
         return shell

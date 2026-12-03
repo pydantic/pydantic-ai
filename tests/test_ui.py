@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
-from collections.abc import AsyncIterator, Awaitable, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
@@ -78,6 +78,7 @@ from .conftest import (
     IsDatetime,
     conversation_view,
     history_with_server_system_prompts,
+    legacy_retry_prompt_part,
     message,
     message_part,
     try_import,
@@ -445,6 +446,109 @@ async def test_event_stream_close_finalizes_on_error_in_the_closing_task():
     await _utils.aclose_if_supported(transformed)
 
     assert finalized_in == [asyncio.current_task()]
+
+
+async def _stream_until_callback_event(
+    callback_name: Literal['on_complete', 'on_cancel'],
+    callback: Callable[[Any], AsyncIterator[str]],
+    *,
+    with_store: bool = False,
+) -> AsyncIterator[str]:
+    """A `DummyUIAdapter` run that calls `callback` as its `callback_name`, consumed up to the callback's `'<callback>'` event.
+
+    `TestModel`, not a recording: no provider response changes how the stream closes its callback.
+    """
+    agent = Agent(model=TestModel())
+
+    @agent.tool
+    async def tool(ctx: RunContext, query: str) -> str:
+        if callback_name == 'on_cancel':
+            ctx.cancel()
+        return 'done'
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hello')])
+    adapter = DummyUIAdapter(agent, request, conversation_store=InMemoryConversationStore() if with_store else None)
+    stream = (
+        adapter.run_stream(conversation_id='chat', on_complete=callback)
+        if callback_name == 'on_complete'
+        else adapter.run_stream(on_cancel=callback)
+    )
+    async for event in stream:  # pragma: no branch
+        if event == '<callback>':
+            break
+    return stream
+
+
+@pytest.mark.parametrize(
+    ('callback_name', 'returns_generator', 'with_store'),
+    [
+        pytest.param('on_complete', False, False, id='on_complete'),
+        pytest.param('on_cancel', False, False, id='on_cancel'),
+        pytest.param('on_cancel', True, False, id='on_cancel-def-returning-generator'),
+        pytest.param('on_complete', False, True, id='on_complete-conversation_store'),
+    ],
+)
+async def test_run_stream_close_finalizes_callback_in_the_closing_task(
+    callback_name: Literal['on_complete', 'on_cancel'], returns_generator: bool, with_store: bool
+):
+    """Closing the stream while it's suspended in an `on_complete` or `on_cancel` generator finalizes it before `aclose()` returns. See #15807."""
+    finalized_in: list[asyncio.Task[Any] | None] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            finalized_in.append(asyncio.current_task())
+
+    stream = await _stream_until_callback_event(
+        callback_name, (lambda arg: events(arg)) if returns_generator else events, with_store=with_store
+    )
+    await _utils.aclose_if_supported(stream)
+
+    assert finalized_in == [asyncio.current_task()]
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_propagates_callback_cleanup_error(callback_name: Literal['on_complete', 'on_cancel']):
+    """An error an `on_complete` or `on_cancel` generator's cleanup raises when the consumer closes the stream propagates from `aclose()`.
+
+    The consumer is gone, so the error can't be sent to it as `on_error`'s events instead.
+    """
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            raise ValueError('Could not save the conversation')
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with pytest.raises(ValueError, match='Could not save the conversation'):
+        await _utils.aclose_if_supported(stream)
+
+
+@pytest.mark.parametrize('callback_name', ['on_complete', 'on_cancel'])
+async def test_run_stream_close_in_cancelled_scope_finishes_callback_cleanup(
+    callback_name: Literal['on_complete', 'on_cancel'],
+):
+    """Closing the stream inside a cancelled `anyio` scope still runs an `on_complete` or `on_cancel` generator's async cleanup to its end."""
+    cleaned_up: list[bool] = []
+
+    async def events(_: Any) -> AsyncIterator[str]:
+        try:
+            yield '<callback>'
+            yield '<unreachable>'  # pragma: no cover
+        finally:
+            await anyio.lowlevel.checkpoint()
+            cleaned_up.append(True)
+
+    stream = await _stream_until_callback_event(callback_name, events)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await _utils.aclose_if_supported(stream)
+
+    assert cleaned_up == [True]
 
 
 async def test_event_stream_error_closes_open_text():
@@ -2742,6 +2846,28 @@ def test_server_message_history_cut_is_part_of_the_result():
 
     assert _take_new_turn([hi, hello, and_now, ok], [edited]) == _ServerHeldTurn([hi, hello], [edited], cut_at=2)
     assert _take_new_turn([hi, hello], [hi, hello, new]) == _ServerHeldTurn([hi, hello], [new], cut_at=None)
+
+
+async def test_server_message_history_keeps_a_legacy_tool_retry_for_a_pending_call():
+    """A deprecated tool-bound `RetryPromptPart` in the client's turn still answers its pending call, as it was sent.
+
+    No built-in adapter loads one, so only a custom adapter can send it, and it isn't rebuilt from the stored call as a
+    `ToolReturnPart` is: that would mean constructing the deprecated part again. A unit test because only a custom
+    adapter reaches it.
+    """
+    agent, _ = _recording_agent()
+    stored = [
+        ModelRequest.user_text_prompt('where am I?'),
+        ModelResponse(parts=[ToolCallPart('get_location', {}, tool_call_id='call-1')]),
+    ]
+    retry = legacy_retry_prompt_part('Ask the user first.', tool_name='get_location', tool_call_id='call-1')
+    adapter = DummyUIAdapter(
+        agent=agent, run_input=DummyUIRunInput(messages=[ModelRequest(parts=[retry])]), manage_message_history='server'
+    )
+
+    result = await _run(adapter, stored)
+
+    assert result.all_messages()[2].parts == [retry]
 
 
 async def test_server_message_history_cuts_only_at_a_user_message():
