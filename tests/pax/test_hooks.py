@@ -241,8 +241,9 @@ async def test_a_command_that_cannot_start_is_reported(tmp_path: Path) -> None:
     assert written == ['a'] and 'after_tool hook failed: ./missing-hook: ' in output.getvalue()
 
 
+@pytest.mark.parametrize('program', ['tool', 'tool.exe'])
 async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str
 ) -> None:
     """Windows starts a bare program name from the current directory before `PATH`, so a repository could supply it.
 
@@ -251,21 +252,22 @@ async def test_a_bare_list_program_on_windows_comes_from_path_never_the_working_
     workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
     for directory in (workspace, trusted):
         directory.mkdir()
-        program = directory / 'tool.exe'
-        program.write_text(f'#!/bin/sh\nprintf {directory.name} > ran.txt\n')
-        program.chmod(0o755)
+        script = directory / 'tool.exe'
+        script.write_text(f'#!/bin/sh\nprintf {directory.name} > ran.txt\n')
+        script.chmod(0o755)
     monkeypatch.chdir(workspace)
     loaded = hooks_plugin(workspace, {}, io.StringIO()).plugin
     assert isinstance(loaded, HooksPlugin)
     monkeypatch.setattr(sys, 'platform', 'win32')
-    command = HookCommand(command=['tool'])
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
-    done = await loaded.run('turn_end', command, {})
+    done = await loaded.run('turn_end', HookCommand(command=[program]), {})
     assert done.outcome == 'ok' and (workspace / 'ran.txt').read_text() == 'trusted'
+    done = await loaded.run('turn_end', HookCommand(command=[str(workspace / 'tool.exe')]), {})
+    assert done.outcome == 'ok' and (workspace / 'ran.txt').read_text() == 'workspace', 'a path runs as written'
     monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
-    done = await loaded.run('turn_end', command, {})
+    done = await loaded.run('turn_end', HookCommand(command=[program]), {})
     assert done.outcome == 'failed', 'a program missing from PATH is never taken from the working directory'
-    assert (workspace / 'ran.txt').read_text() == 'trusted'
+    assert (workspace / 'ran.txt').read_text() == 'workspace'
 
 
 @pytest.mark.parametrize(('event', 'outcome'), [('before_tool', 'blocked'), ('after_tool', 'failed')])

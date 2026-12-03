@@ -564,7 +564,12 @@ Each entry takes:
   arguments come from the model, so keep them out of shell code: write
   `["sh", "-c", "ruff format -- \"$1\"", "sh", "{path}"]`, not `{path}`
   inside the script, and put `--` before a placeholder where the program takes
-  it, so a value starting with `-` is not read as an option.
+  it, so a value starting with `-` is not read as an option. On Windows, a
+  list's program without a folder, such as `ruff`, is looked for only in
+  absolute `PATH` directories other than Pax's working directory, as
+  `ruff.exe` unless it names an extension. A string command runs through
+  `cmd.exe` there, which looks for its program in the session's folder before
+  `PATH`.
 - `tools` (tool events only): run only for these tool names; every tool when
   left out.
 - `timeout`: seconds, `60` by default, before the command is stopped.

@@ -3965,6 +3965,8 @@ with `load_capability` when a task needs them; see
 status dashboard. `/mcp install` opens a form where you name the server, pick
 `stdio`, `http`, or `sse`, type its URL or command, edit the rest of its JSON
 configuration in your editor, and switch on OAuth sign-in for remote servers.
+On Windows, the editor's program comes from absolute `PATH` directories other
+than Pax's working directory, as for [hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings).
 `/mcp edit NAME` reopens the same form. `/mcp start NAME`, `stop NAME`,
 `restart NAME`, `status NAME`, `logs NAME [LINES]`, `auth NAME [logout]`,
 `remove NAME`, and `trust [status|accept|revoke]` manage servers, and `/mcp help`

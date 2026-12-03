@@ -297,13 +297,26 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None, 'an unparsable editor falls back to the one-line input'
 
 
-def test_no_editor_starts_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """As in other text fields, since Windows starts a bare `$EDITOR` from the current directory before `PATH`."""
-    started = tmp_path / 'started'
-    monkeypatch.setenv('VISUAL', f'touch {started}')
+def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: executable `edit.exe` scripts stand in for Windows programs, and `sys.platform` reads `win32`.
+    """
+    workspace, trusted = tmp_path / 'workspace', tmp_path / 'trusted'
+    for directory in (workspace, trusted):
+        directory.mkdir()
+        program = directory / 'edit.exe'
+        program.write_text(f'#!/bin/sh\n[ "$1" = --wait ] && printf \'{{"from": "{directory.name}"}}\' > "$2"\n')
+        program.chmod(0o755)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('VISUAL', 'edit --wait')
     monkeypatch.setattr(sys, 'platform', 'win32')
-    assert edit_in_editor('{}') is None
-    assert not started.exists()
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(trusted))))
+    assert edit_in_editor('{}') == '{"from": "trusted"}', 'the arguments after the program are kept'
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert edit_in_editor('{}') is None, 'an editor missing from PATH is never taken from the working directory'
 
 
 async def test_project_file_trust(tmp_path: Path) -> None:

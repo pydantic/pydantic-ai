@@ -16,11 +16,13 @@ def taskkill_path() -> str:
 
 
 def windows_program(name: str) -> str | None:
-    """`NAME.exe` from the first absolute `PATH` directory other than the working directory that has it.
+    """The first `NAME.exe`, or `name` with an extension, in an absolute `PATH` directory but the working directory.
 
     Windows looks for a bare program name in the working directory before `PATH`, and so does `shutil.which`, so a
-    repository could supply its own. Like Windows, it looks only for `.exe`.
+    repository could supply its own. Like Windows, it appends only `.exe`, so a batch file is found only by its full
+    name, such as `fmt.cmd`.
     """
+    file = name if ntpath.splitext(name)[1] else f'{name}.exe'
     current = Path.cwd().resolve()
     for directory in os.get_exec_path():
         path = Path(directory)
@@ -29,10 +31,22 @@ def windows_program(name: str) -> str | None:
         path = path.resolve()
         if path == current:
             continue
-        executable = path / f'{name}.exe'
+        executable = path / file
         if executable.is_file():
             return str(executable)
     return None
+
+
+def program_executable(program: str) -> str:
+    """How to start `program`: a bare name from `windows_program` on Windows; a path, or any program elsewhere, as written.
+
+    Raises `FileNotFoundError`, as starting a missing program does, when Windows has none.
+    """
+    if sys.platform != 'win32' or ntpath.dirname(program):
+        return program
+    if (executable := windows_program(program)) is None:
+        raise FileNotFoundError(f'{program} was not found in an absolute PATH directory outside the working directory.')
+    return executable
 
 
 def git_executable(*, windows: bool = os.name == 'nt') -> str:
