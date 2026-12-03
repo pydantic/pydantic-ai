@@ -945,8 +945,8 @@ async def test_consumer_leaving_after_a_rejection_still_ends_the_step_with_the_n
 async def test_response_the_provider_cut_off_gets_another_attempt_once_read_to_the_end(source: str):
     """A streamed response the provider cut off is judged once the consumer read it to the end, like any other.
 
-    Its `state` is `'incomplete'`, as is that of a response the consumer stopped reading partway, but only the latter
-    can't be followed by another attempt.
+    Its `state` is `'incomplete'`, but only a response the consumer stopped reading before it ended gets no other
+    attempt.
     """
     cut_off = ModelResponse(parts=[TextPart(ANNOUNCEMENT)], state='incomplete', model_name='announcing')
     agent = Agent(CompletedStreamModel(cut_off), capabilities=reattempting(source))
