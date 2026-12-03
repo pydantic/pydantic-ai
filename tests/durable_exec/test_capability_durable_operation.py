@@ -3725,6 +3725,17 @@ async def test_wrapper_toolset_leaves_that_keep_running_in_the_container(
     assert not any(name.endswith((':wrapper_tool', ':other_tool')) for name in _units(agent, engine))
 
 
+async def test_recorded_and_unrecorded_wrapper_toolset_leaves_in_one_run() -> None:
+    """Only the registered leaves are swapped; one without an `id` beside them keeps running in the container."""
+    agent = _wrapper_tool_agent(
+        AddsWrapperTool(), AddsWrapperTool(toolset_id=None, tool_name='other_tool'), WrapperLeafRecordingDurability()
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == snapshot('agent_tool=unit other_tool=container wrapper_tool=unit')
+
+
 async def test_wrapper_toolset_leaf_outside_the_durable_context_runs_directly() -> None:
     agent = _wrapper_tool_agent(AddsWrapperTool(), TransparentWrapperLeafRecordingDurability())
 
