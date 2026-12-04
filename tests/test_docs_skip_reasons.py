@@ -168,15 +168,23 @@ def test_skips_say_why(page: Path) -> None:
 def test_allowlist_has_no_slack(rel: str) -> None:
     """The allowance has to equal the real count, in both directions.
 
-    Above it is room for a new unexplained skip. Below it means the page has more than it is allowed,
-    which `test_skips_say_why` also catches, and failing here too says which number to change.
+    An allowance above the real count is room for a new unexplained skip to slip in, so it has to come
+    down. An allowance below it means the page gained one, which `test_skips_say_why` also catches;
+    this check fails too, and says to add a reason rather than to raise the number.
     """
     page = DOCS / rel
     assert page.exists(), f'{rel} is in UNEXPLAINED but does not exist; remove the entry.'
     found = len(_unexplained_skips(page))
-    assert found == UNEXPLAINED[rel], (
-        f'{rel} now has {found} unexplained `test="skip"` fences but UNEXPLAINED says '
-        f'{UNEXPLAINED[rel]}. Set it to {found}'
-        + (', or remove the entry.' if found == 0 else '.')
-        + '\nThe list may only shrink.'
+    allowed = UNEXPLAINED[rel]
+    if found > allowed:
+        # Never tell anyone to raise the allowance: that is the edit this check exists to prevent.
+        raise AssertionError(
+            f'{rel} has gained an unexplained `test="skip"`: {found} now, {allowed} allowed. '
+            'Give the new one a reason comment, or drop its `test="skip"`. '
+            'Do not raise the number in UNEXPLAINED, which is what this check is here to stop.'
+        )
+    assert found == allowed, (
+        f'{rel} is down to {found} unexplained `test="skip"` fences but UNEXPLAINED still says {allowed}. '
+        + ('Remove its entry.' if found == 0 else f'Lower it to {found}.')
+        + ' Leaving the higher number is room for a new skip to slip in.'
     )
