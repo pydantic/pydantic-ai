@@ -55,6 +55,7 @@ MAIN_FILENAME = 'MEMORY.md'
 """The main notebook file injected as bounded user-role context."""
 
 _FILENAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
+_FILENAME_SPACES_RE = re.compile(r' +')
 _CRLF_OR_LF_RE = re.compile(r'\r?\n')
 _MAX_CAS_ATTEMPTS = 16
 _MAX_SEARCH_QUERY_CHARS = 1_000
@@ -181,8 +182,8 @@ class MemorySearchResponse(TypedDict):
 
 
 def normalize_filename(file: str) -> str:
-    """Validate a model-supplied memory filename and normalize it to `<name>.md`."""
-    name = file.strip()
+    """Validate a model-supplied memory filename, normalizing spaces to dashes and ensuring a `.md` suffix."""
+    name = _FILENAME_SPACES_RE.sub('-', file.strip())
     if name and not name.endswith('.md'):
         name = f'{name}.md'
     if not _FILENAME_RE.fullmatch(name) or '..' in name:
@@ -381,7 +382,7 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
         Args:
             ctx: Framework-provided run context.
             content: Text to append, or replacement text for `old_text`.
-            file: Memory filename; defaults to `MEMORY.md`.
+            file: Filename like `my-notes.md` (letters, digits, dots, dashes; no slashes); defaults to `MEMORY.md`.
             old_text: Exact passage to replace, which must occur once.
         """
         if not _IN_OPERATION.get():

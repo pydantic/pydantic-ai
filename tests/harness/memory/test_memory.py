@@ -739,6 +739,38 @@ class TestWriteMemory:
         with pytest.raises(ModelRetry, match='not a valid memory filename'):
             await toolset.write_memory(_ctx('invalid'), 'body', file='../secret')
 
+    async def test_filename_with_spaces_normalizes_to_dashes(self) -> None:
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+
+        created = await toolset.write_memory(_ctx('create'), '- arrived early', file='SITE VISIT.md')
+        assert created['file'] == 'SITE-VISIT.md'
+        assert created['status'] == 'created'
+
+        appended = await toolset.write_memory(_ctx('append'), '- checked roof', file='  SITE   VISIT  ')
+        assert appended['file'] == 'SITE-VISIT.md'
+        assert appended['status'] == 'appended'
+
+        assert await toolset.read_memory(_ctx('read-spaced'), 'SITE VISIT.md') == '- arrived early\n- checked roof\n'
+        assert await toolset.read_memory(_ctx('read-dashed'), 'SITE-VISIT.md') == '- arrived early\n- checked roof\n'
+
+        deleted = await toolset.delete_memory(_ctx('delete'), 'SITE VISIT')
+        assert deleted['file'] == 'SITE-VISIT.md'
+        assert deleted['status'] == 'deleted'
+
+        for bad_name in (
+            '../secret',
+            '.. /secret',
+            'SITE .. VISIT.md',
+            'dir/SITE VISIT.md',
+            '   ',
+            ' .md',
+            'SITE\nVISIT.md',
+            'SITE\tVISIT.md',
+        ):
+            with pytest.raises(ModelRetry, match='not a valid memory filename'):
+                await toolset.write_memory(_ctx(f'bad-{bad_name!r}'), 'body', file=bad_name)
+
     async def test_edit_errors_do_not_mutate(self) -> None:
         capability = Memory[None]()
         toolset = MemoryToolset(capability)
