@@ -328,11 +328,8 @@ async def test_a_browser_in_the_working_directory(
     async def redirect_handler(self: OAuth, authorization_url: str) -> None:
         handled.append(authorization_url)
 
-    def get() -> webbrowser.BaseBrowser:
-        return controller
-
     monkeypatch.setattr(OAuth, 'redirect_handler', redirect_handler)
-    monkeypatch.setattr(webbrowser, 'get', get)
+    monkeypatch.setattr(webbrowser, 'get', lambda: controller)
     monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform=platform))
     monkeypatch.chdir(tmp_path)
     (tmp_path / filename).write_text('')
@@ -353,17 +350,14 @@ async def test_a_browser_in_the_working_directory(
         assert handled == shown == []
 
 
-# The in-process MCP server leaves a session stream for the collector, as in the sign-in test above.
+# The in-process MCP server, not Pax's client, leaves a session stream for the collector (`mcp.server.streamable_http`).
 @pytest.mark.filterwarnings(
     r'ignore:Exception ignored .*MemoryObjectReceiveStream\.__del__:pytest.PytestUnraisableExceptionWarning'
 )
 async def test_a_refused_browser_reaches_the_sign_in_error(
     oauth_server: str, browser: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    def get() -> webbrowser.BaseBrowser:
-        return webbrowser.BackgroundBrowser('firefox')
-
-    monkeypatch.setattr(webbrowser, 'get', get)
+    monkeypatch.setattr(webbrowser, 'get', lambda: webbrowser.BackgroundBrowser('firefox'))
     monkeypatch.setattr('pydantic_ai_pax.mcp.client.sys', SimpleNamespace(platform='win32'))
     monkeypatch.chdir(tmp_path)
     (tmp_path / 'firefox.exe').write_text('')

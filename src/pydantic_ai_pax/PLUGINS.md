@@ -96,8 +96,11 @@ separately.
   `"auth": "oauth"`, allows 330 seconds for the handshake, and drops any
   `Authorization` header. After saving, `/mcp auth NAME` signs in: FastMCP runs
   discovery, dynamic client registration, PKCE, and a browser sign-in through a
-  loopback callback, behind a waiting screen that Esc cancels. Connecting never
-  opens the browser. A server that is not signed in shows as `error` with
+  loopback callback, behind a waiting screen that Esc cancels. On Windows, the
+  sign-in stops when the first browser is a program named without a folder, as
+  `BROWSER` can name one, and its file is in the folder Pax runs in: move it out,
+  or start Pax from another folder.
+  Connecting never opens the browser. A server that is not signed in shows as `error` with
   `Not signed in to NAME. Run /mcp auth NAME to sign in.`, and the prompt goes on
   without it. The access and refresh tokens and the registered client are saved
   encrypted in `credentials-mcp-NAME.enc`, whose key Pax keeps in your OS keyring
