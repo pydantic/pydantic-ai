@@ -116,25 +116,28 @@ async def chat(request: Request) -> Response:
 
 When the client disconnects, by closing the tab, losing its connection, or aborting the request as `useChat`'s `stop()` does, the server cancels the request and the run inside it. That's an external cancellation (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so neither `on_complete` nor `on_cancel` runs, and the partial turn the user saw is lost.
 
-To have `on_cancel` receive that partial run, as a server that stores each turn needs, detach the run from the request: run the adapter's event stream on a task of its own, relay its events to the response through a queue, and fire a [`CancellationToken`][pydantic_ai.CancellationToken] when the response's generator is closed or finalized. The disconnect then no longer reaches the run, and the token ends it as a first-party cancellation (handling the `ValidationError` of a malformed body, as in the example above, is elided here):
+To have `on_cancel` receive that partial run, as a server that stores each turn needs, detach the run from the request: run the adapter's event stream on a task of its own, relay its events to the response through a queue, and fire a [`CancellationToken`][pydantic_ai.CancellationToken] when the response finishes or disconnects. The disconnect then no longer reaches the run, and the token ends it as a first-party cancellation (handling the `ValidationError` of a malformed body, as in the example above, is elided here):
 
 ```py {title="detached_run.py"}
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
+from typing import TypeVar
 
 from fastapi import FastAPI
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from pydantic_ai import Agent, CancellationToken, RunCancelled
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
-from pydantic_ai.ui.vercel_ai.response_types import BaseChunk
+
+EventT = TypeVar('EventT')
 
 agent = Agent('{{ openai:medium }}')
 
 app = FastAPI()
 
-runs: set[asyncio.Task[None]] = set()
+runs: dict[asyncio.Task[None], CancellationToken] = {}
 
 
 async def on_cancel(cancelled: RunCancelled) -> None:
@@ -142,9 +145,28 @@ async def on_cancel(cancelled: RunCancelled) -> None:
     print(f'cancelled after {len(messages)} messages')
 
 
+class DetachedResponse(StreamingResponse):
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        on_close: Callable[[], None],
+        *,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        super().__init__(content, headers=headers, media_type=media_type)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_close()  # (3)!
+
+
 async def run(
-    events: AsyncIterator[BaseChunk],
-    queue: asyncio.Queue[BaseChunk | Exception | None],
+    events: AsyncIterator[EventT],
+    queue: asyncio.Queue[EventT | Exception | None],
     closed: asyncio.Event,
 ) -> None:
     sentinel: Exception | None = None
@@ -158,24 +180,32 @@ async def run(
         await queue.put(sentinel)
 
 
-async def relay(
-    events: AsyncIterator[BaseChunk], cancellation_token: CancellationToken
-) -> AsyncIterator[BaseChunk]:
-    queue: asyncio.Queue[BaseChunk | Exception | None] = asyncio.Queue(maxsize=64)
+def detach(
+    events: AsyncIterator[EventT],
+    cancellation_token: CancellationToken,
+) -> tuple[AsyncIterator[EventT], Callable[[], None]]:
+    queue: asyncio.Queue[EventT | Exception | None] = asyncio.Queue(maxsize=64)
     closed = asyncio.Event()
     task = asyncio.create_task(run(events, queue, closed))
-    runs.add(task)  # (2)!
-    task.add_done_callback(runs.discard)
-    try:
-        while (item := await queue.get()) is not None:
-            if isinstance(item, Exception):
-                raise item
-            yield item
-    finally:
+    runs[task] = cancellation_token  # (2)!
+    task.add_done_callback(lambda done: runs.pop(done, None))
+
+    def close() -> None:
         closed.set()
-        cancellation_token.cancel()  # (3)!
+        cancellation_token.cancel()
         while not queue.empty():
             queue.get_nowait()
+
+    async def stream() -> AsyncIterator[EventT]:
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            close()
+
+    return stream(), close
 
 
 @app.post('/chat')
@@ -183,14 +213,21 @@ async def chat(request: Request) -> Response:
     adapter = await VercelAIAdapter.from_request(request, agent=agent)
     cancellation_token = CancellationToken()
     events = adapter.run_stream(cancellation_token=cancellation_token, on_cancel=on_cancel)
-    return adapter.streaming_response(relay(events, cancellation_token))
+    event_stream = adapter.build_event_stream()
+    stream, close = detach(events, cancellation_token)
+    return DetachedResponse(
+        event_stream.encode_stream(stream),
+        close,
+        headers=event_stream.response_headers,
+        media_type=event_stream.content_type,
+    )
 ```
 
-1. The queue is bounded (`maxsize=64`), so a slow client applies backpressure while connected, and `closed` stops `run` from blocking on it after `relay` exits. Draining the queue in `relay`'s `finally` wakes a blocked `put()` so `run` can finish draining `events` and run `on_cancel`; any events still emitted after `closed` is set, including any that `on_cancel` yields, are discarded.
-2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again. Because these tasks outlive the request, cancel active tokens and await `runs` in your app's lifespan shutdown if you also want `on_cancel` to persist in-flight turns when the server stops.
-3. This runs when `relay` is closed or finalized (cancelling the token does nothing after a completed run). On a disconnect while `relay` is waiting on `queue.get()`, cancellation interrupts it immediately; if the disconnect hits while Starlette is sending a chunk, neither Starlette's `StreamingResponse` nor [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] ([#7115](https://github.com/pydantic/pydantic-ai/issues/7115)) forwards `aclose()`, so `finally` runs only once the generators are garbage-collected and finalized. While waiting for finalization, `maxsize` caps how many undelivered events the queue buffers.
+1. The queue is bounded (`maxsize=64`), so a slow client applies backpressure while connected, and `closed` stops `run` from blocking on it after `close()` runs. Draining the queue wakes any blocked `put()` so `run` can finish draining `events` and run `on_cancel`; any events still emitted afterwards, including any that `on_cancel` yields, are discarded.
+2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again. Keeping each run's token in `runs` lets your app's lifespan shutdown cancel active tokens and await `runs` so `on_cancel` also persists in-flight turns when the server stops.
+3. Wrapping the response's ASGI `__call__` runs `on_close()` deterministically whenever the response finishes or the request disconnects — even if the disconnect lands mid-`send()`, where neither Starlette's `StreamingResponse` nor [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] forwards `aclose()` to `stream` ([#7115](https://github.com/pydantic/pydantic-ai/issues/7115)). Cancelling the token does nothing after a completed run.
 
-`on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it.
+`on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it, and `run` and `detach` work unchanged with [`AGUIAdapter`][pydantic_ai.ui.ag_ui.AGUIAdapter].
 
 ### Running the agent elsewhere
 
