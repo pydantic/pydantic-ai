@@ -202,6 +202,7 @@ def _request_body(
     model_settings: DecisionModelSettings,
     *,
     api_name: str = 'the System One API',
+    include_temperature: bool = True,
 ) -> tuple[dict[str, object], dict[str, DecisionQuestion]]:
     """The JSON body to send, and the questions it asks, which an `extra_body` can override."""
     body: dict[str, object] = {
@@ -209,7 +210,7 @@ def _request_body(
         'model': model_name,
         'questions': {name: _wire(question) for name, question in request.questions.items()},
     }
-    if (temperature := model_settings.get('temperature')) is not None:
+    if include_temperature and (temperature := model_settings.get('temperature')) is not None:
         body['temperature'] = temperature
     if (extra_body := model_settings.get('extra_body')) is not None:
         if not isinstance(extra_body, Mapping):

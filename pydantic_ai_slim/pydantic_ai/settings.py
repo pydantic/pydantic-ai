@@ -225,7 +225,6 @@ class ModelSettings(TypedDict, total=False):
     * Bedrock Mantle
     * Cloudflare
     * System One
-    * OpenRouter Decisions
     """
 
     top_p: float

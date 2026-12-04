@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Annotated, ClassVar, Literal
 
@@ -8,7 +9,7 @@ import httpx2
 from pydantic import Field, TypeAdapter, ValidationError
 
 from .._http import to_httpx2_timeout
-from ..exceptions import UnexpectedModelBehavior, UserError
+from ..exceptions import ContentFilterError, UnexpectedModelBehavior, UserError
 from ..profiles import ModelProfile, ModelProfileSpec
 from ..profiles.decision import decision_model_profile
 from ..providers import Provider
@@ -16,7 +17,14 @@ from ..settings import ModelSettings
 from ..usage import RequestUsage
 from . import _with_default_user_agent  # pyright: ignore[reportPrivateUsage]
 from ._sdk_retries import with_max_retries
-from .decision import DecisionAnswer, DecisionModel, DecisionModelSettings, DecisionRequest, DecisionResponse
+from .decision import (
+    DecisionAnswer,
+    DecisionModel,
+    DecisionModelSettings,
+    DecisionQuestion,
+    DecisionRequest,
+    DecisionResponse,
+)
 from .system_one import (
     _check_answers,  # pyright: ignore[reportPrivateUsage]
     _request_body,  # pyright: ignore[reportPrivateUsage]
@@ -85,9 +93,6 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
     # The API's schema requires `instructions` on every question, as System One's does.
     requires_instructions: ClassVar[bool] = True
 
-    # The API takes a `temperature`; the retry count goes to the `openai` client.
-    unsupported_settings = DecisionModel.unsupported_settings - {'temperature'}
-
     _model_name: OpenRouterDecisionsModelName = field(repr=False)
     _provider: Provider[AsyncOpenAI] = field(repr=False)
 
@@ -117,10 +122,12 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
 
     @property
     def client(self) -> AsyncOpenAI:
+        """The underlying HTTP client."""
         return self._provider.client
 
     @property
     def base_url(self) -> str:
+        """The OpenRouter API base URL."""
         return self._provider.base_url
 
     @property
@@ -145,16 +152,19 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
     async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
         """Send one request to OpenRouter's `/systemone` endpoint."""
         if request.images:
-            raise UserError('OpenRouter Decisions does not support image input.')
-        body, questions = _request_body(self._model_name, request, model_settings, api_name='OpenRouter')
+            raise UserError('OpenRouterDecisionsModel does not yet support image input.')
+        body, questions = _request_body(
+            self._model_name, request, model_settings, api_name='OpenRouter', include_temperature=False
+        )
         options: RequestOptions = {'headers': _with_default_user_agent(model_settings.get('extra_headers', {}))}
         if (timeout := model_settings.get('timeout')) is not None:
             options['timeout'] = to_httpx2_timeout(timeout)
-        try:
-            json.dumps(body)
-        except TypeError as e:
-            # An `extra_body` that will not encode as JSON is the caller's to fix, not the model's.
-            raise UserError(f'Could not send this request to OpenRouter: {e}') from e
+        if (extra_body := model_settings.get('extra_body')) is not None:
+            try:
+                json.dumps(extra_body)
+            except (TypeError, ValueError) as e:
+                # An `extra_body` that will not encode as JSON is the caller's to fix, not the model's.
+                raise UserError(f'Could not send this request to OpenRouter: {e}') from e
         with map_api_errors(self._model_name, self._provider.model_id_namespace):
             response = await with_max_retries(self.client, model_settings).post(
                 '/systemone', cast_to=httpx2.Response, body=body, options=options
@@ -163,14 +173,15 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
             parsed = _response_adapter.validate_json(response.content)
         except ValidationError as e:
             raise UnexpectedModelBehavior(f'Invalid response from OpenRouter: {e}', response.text) from e
-        _check_answers(parsed.answers, questions, response.text, api_name='OpenRouter')
+        answers = _checked_answers(parsed, questions, response.text)
         usage = parsed.usage
         return DecisionResponse(
-            answers=parsed.answers,
+            answers=answers,
             model_name=parsed.model,
             usage=RequestUsage(
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,
+                cache_read_tokens=(usage.input_tokens_details.cached_tokens or 0 if usage.input_tokens_details else 0),
                 cost=_reported_cost(
                     usage.cost,
                     usage.is_byok,
@@ -181,9 +192,36 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
         )
 
 
+def _checked_answers(
+    parsed: _OpenRouterResponse, questions: Mapping[str, DecisionQuestion], response_text: str
+) -> dict[str, DecisionAnswer]:
+    """Validate OpenRouter's answers against `questions`, raising `ContentFilterError` on refusals."""
+    answers: dict[str, DecisionAnswer] = {
+        name: answer for name, answer in parsed.answers.items() if not isinstance(answer, _RefusalAnswer)
+    }
+    refused = [name for name in questions if isinstance(parsed.answers.get(name), _RefusalAnswer)]
+    expected_questions = (
+        {name: q for name, q in questions.items() if name not in refused}
+        if refused and parsed.answers.keys() == questions.keys()
+        else questions
+    )
+    _check_answers(answers, expected_questions, response_text, api_name='OpenRouter')
+    if refused:
+        raise ContentFilterError(
+            f'Content filter triggered. OpenRouter declined to answer: {", ".join(map(repr, refused))}',
+            response_text,
+        )
+    return answers
+
+
 @dataclass(kw_only=True)
 class _CostDetails:
     upstream_inference_cost: float | None = None
+
+
+@dataclass(kw_only=True)
+class _InputTokensDetails:
+    cached_tokens: Annotated[int, Field(ge=0)] | None = None
 
 
 @dataclass(kw_only=True)
@@ -191,6 +229,12 @@ class _OpenRouterUsage(_Usage):
     cost: float | None = None
     is_byok: bool | None = None
     cost_details: _CostDetails | None = None
+    input_tokens_details: _InputTokensDetails | None = None
+
+
+@dataclass(kw_only=True)
+class _RefusalAnswer:
+    type: Literal['refusal']
 
 
 @dataclass(kw_only=True)
@@ -198,7 +242,7 @@ class _OpenRouterResponse:
     """The body OpenRouter answers `/systemone` with: System One's, with OpenRouter's cost and generation ID."""
 
     model: str
-    answers: dict[str, Annotated[DecisionAnswer, Field(discriminator='type')]]
+    answers: dict[str, Annotated[DecisionAnswer | _RefusalAnswer, Field(discriminator='type')]]
     usage: _OpenRouterUsage
     id: str | None = None
 

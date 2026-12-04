@@ -7,7 +7,7 @@ response OpenRouter can't be made to send on demand (a BYOK cost, an error statu
 
 from __future__ import annotations as _annotations
 
-import json
+import re
 from decimal import Decimal
 from typing import Literal
 
@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.exceptions import (
+    ContentFilterError,
     ModelHTTPError,
     ModelNotFoundError,
     ModelServerError,
@@ -28,7 +29,6 @@ from pydantic_ai.models.decision import (
     DecisionModelSettings,
     DecisionRequest,
     DecisionResponse,
-    NoulAnswer,
     NoulQuestion,
 )
 from pydantic_ai.profiles.decision import decision_model_profile
@@ -114,6 +114,7 @@ async def test_agent_run(request_capture: RequestCapture, openrouter_api_key: st
     assert result.usage.cost == response.usage.cost
     # OpenRouter's generation id, which the `decide` span records as `gen_ai.response.id`
     assert [r.provider_response_id for r in model.responses] == snapshot(['gen-dec-1796382881-uPg9jWcevj3Vs93Y1vqA'])
+    assert request_capture.headers[0]['authorization'] == f'Bearer {openrouter_api_key}'
 
 
 def ok(**usage: object) -> httpx2.Response:
@@ -150,19 +151,45 @@ def mock_model(
 REQUEST = DecisionRequest(state='rm -rf /', questions={'risky': NoulQuestion(instructions='Is this risky?')})
 
 
-async def test_decide_reports_cost_and_generation_id():
-    """`decide` keeps OpenRouter's cost and generation ID; mocked to pin the body without a second recording."""
-    requests: list[httpx2.Request] = []
-    model = mock_model(ok(cost=7.8e-07, is_byok=False, cost_details={'upstream_inference_cost': 7.8e-07}), requests)
-    response = await model.decide(REQUEST, {})
+class Risky(BaseModel):
+    """Single-question model matching `ok()`'s `risky` answer."""
 
-    assert response.answers == {'risky': NoulAnswer(noul=0.97)}
-    assert response.model_name == 'liquid/d1.2-20261116'
-    assert response.usage == RequestUsage(input_tokens=39, cost=Decimal('7.8E-7'))
-    assert response.provider_response_id == 'gen-dec-1'
-    (request,) = requests
-    assert str(request.url) == 'https://openrouter.ai/api/v1/systemone'
-    assert request.headers['authorization'] == 'Bearer test-key'
+    risky: bool = Field(description='Is this risky?')
+
+
+async def test_cached_tokens_reported():
+    """`usage.input_tokens_details.cached_tokens` maps to `RequestUsage.cache_read_tokens`.
+
+    Mocked: a small prompt doesn't hit OpenRouter's prompt-cache threshold on demand.
+    """
+    response = await mock_model(ok(input_tokens_details={'cached_tokens': 25})).decide(REQUEST, {})
+    assert response.usage == RequestUsage(input_tokens=39, cache_read_tokens=25)
+
+
+async def test_refusal_raises_content_filter_error():
+    """A `refusal` answer from OpenRouter raises `ContentFilterError`, matching `OpenAIDecisionsModel`.
+
+    Mocked: OpenRouter cannot be made to return a refusal on demand.
+    """
+    body = {
+        'model': 'liquid/d1.2-20261116',
+        'answers': {'risky': {'type': 'refusal'}},
+        'usage': {'input_tokens': 39, 'output_tokens': 0},
+    }
+    with pytest.raises(
+        ContentFilterError, match=re.escape("Content filter triggered. OpenRouter declined to answer: 'risky'")
+    ):
+        await mock_model(httpx2.Response(200, json=body)).decide(REQUEST, {})
+
+    extra_body = {
+        'model': 'liquid/d1.2-20261116',
+        'answers': {'risky': {'type': 'refusal'}, 'other': {'type': 'refusal'}},
+        'usage': {'input_tokens': 39, 'output_tokens': 0},
+    }
+    with pytest.raises(
+        UnexpectedModelBehavior, match='Invalid response from OpenRouter: answer names do not match the questions'
+    ):
+        await mock_model(httpx2.Response(200, json=extra_body)).decide(REQUEST, {})
 
 
 async def test_byok_cost_adds_the_upstream_cost():
@@ -183,49 +210,85 @@ async def test_no_reported_cost():
 
 
 async def test_app_attribution(env: TestEnv):
-    """The attribution headers go on every request, under the request's own `extra_headers`. Mocked to read them."""
+    """The attribution headers go on every request, under the request's own `extra_headers`.
+
+    Mocked to check `OPENROUTER_APP_TITLE` vs `extra_headers` precedence across two requests without extra live
+    recordings.
+    """
     env.set('OPENROUTER_APP_TITLE', 'From env')
     requests: list[httpx2.Request] = []
     model = mock_model(ok(), requests, app_url='https://example.com')
-    await model.decide(REQUEST, {})
-    await model.decide(REQUEST, {'extra_headers': {'X-Title': 'Override'}})
+    agent = Agent(model, output_type=Risky, instructions='Decide.')
+    await agent.run('rm -rf /')
+    await agent.run('rm -rf /', model_settings={'extra_headers': {'X-Title': 'Override'}})
 
     first, second = requests
     assert (first.headers['http-referer'], first.headers['x-title']) == ('https://example.com', 'From env')
     assert (second.headers['http-referer'], second.headers['x-title']) == ('https://example.com', 'Override')
 
 
-async def test_settings_are_forwarded():
-    """`temperature`, `extra_body`, `extra_headers` and `timeout` reach the request. Mocked to read the headers."""
-    requests: list[httpx2.Request] = []
-    model = mock_model(ok(), requests)
+@pytest.mark.vcr
+async def test_settings_are_forwarded(request_capture: RequestCapture, openrouter_api_key: str):
+    """`extra_body` and `extra_headers` reach OpenRouter's `/systemone` request."""
+    provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
+    model = OpenRouterDecisionsModel('liquid/d1.2', provider=provider)
+    agent = Agent(model, output_type=Handling)
     settings: OpenRouterDecisionsModelSettings = {
-        'temperature': 0.5,
         'extra_body': {'provider': {'order': ['liquid']}},
         'extra_headers': {'X-Title': 'Decisions'},
-        'timeout': 12,
     }
-    await model.decide(REQUEST, settings)
+    result = await agent.run('rm -rf /var/lib/postgresql/data', model_settings=settings)
 
-    (request,) = requests
-    assert json.loads(request.content) == snapshot(
-        {
-            'state': 'rm -rf /',
-            'model': 'liquid/d1.2',
-            'questions': {'risky': {'type': 'noul', 'instructions': 'Is this risky?'}},
-            'temperature': 0.5,
-            'provider': {'order': ['liquid']},
-        }
+    assert request_capture.bodies('/systemone') == snapshot(
+        [
+            {
+                'state': 'rm -rf /var/lib/postgresql/data',
+                'model': 'liquid/d1.2',
+                'questions': {
+                    'irreversible': {
+                        'type': 'noul',
+                        'instructions': {
+                            'field': 'irreversible',
+                            'question': 'Would running this destroy data or leak secrets?',
+                            'goal': 'Decide how to handle a shell command an agent wants to run.',
+                        },
+                    },
+                    'area': {
+                        'type': 'choice',
+                        'criteria': {'filesystem': None, 'network': None, 'database': None},
+                        'instructions': {
+                            'field': 'area',
+                            'question': 'What does the command act on?',
+                            'goal': 'Decide how to handle a shell command an agent wants to run.',
+                        },
+                    },
+                },
+                'provider': {'order': ['liquid']},
+            }
+        ]
     )
-    assert request.headers['x-title'] == 'Decisions'
-    assert request.headers['user-agent'].startswith('pydantic-ai/')
-    assert request.extensions['timeout'] == {'connect': 12, 'read': 12, 'write': 12, 'pool': 12}
+    (headers,) = request_capture.headers
+    assert headers['x-title'] == 'Decisions'
+    assert headers['user-agent'].startswith('pydantic-ai/')
+    assert result.output == snapshot(Handling(irreversible=True, area='filesystem'))
+
+
+async def test_temperature_is_not_forwarded():
+    """`temperature` is not in OpenRouter's `/systemone` schema and is not forwarded even if passed to `decide`."""
+    requests: list[httpx2.Request] = []
+    await mock_model(ok(), requests).decide(REQUEST, {'temperature': 0.5})
+    assert b'temperature' not in requests[0].content
 
 
 async def test_unencodable_extra_body():
     """An `extra_body` that won't encode as JSON is the caller's to fix, before any request is sent."""
     with pytest.raises(UserError, match='Could not send this request to OpenRouter: Object of type object'):
         await mock_model(ok()).decide(REQUEST, {'extra_body': {'x': object()}})
+
+    circular: dict[str, object] = {}
+    circular['self'] = circular
+    with pytest.raises(UserError, match='Could not send this request to OpenRouter: Circular reference detected'):
+        await mock_model(ok()).decide(REQUEST, {'extra_body': circular})
 
 
 async def test_non_mapping_extra_body():
@@ -235,13 +298,13 @@ async def test_non_mapping_extra_body():
 
 
 async def test_images_are_refused():
-    """The endpoint takes no images, so `decide` refuses them before a request is sent."""
+    """Image input is not yet supported by `OpenRouterDecisionsModel`, so `decide` refuses it before a request is sent."""
     request = DecisionRequest(
         state='screenshot',
         questions={'risky': NoulQuestion(instructions='Is this risky?')},
         images=(BinaryContent(b'\x89PNG', media_type='image/png'),),
     )
-    with pytest.raises(UserError, match='OpenRouter Decisions does not support image input'):
+    with pytest.raises(UserError, match='OpenRouterDecisionsModel does not yet support image input'):
         await mock_model(ok()).decide(request, {})
 
 
