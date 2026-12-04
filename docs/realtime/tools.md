@@ -141,9 +141,9 @@ async def search_flights(origin: str, destination: str) -> str:
 | Provider | What `long_running=True` does |
 | --- | --- |
 | OpenAI, Azure OpenAI (including Voice Live), xAI, Eleven Realtime | A line after the instructions names the long-running tools, and asks the model to say one short sentence before calling one of them and to call the others without announcing them. It's a hint the model may not follow: see the [OpenAI](openai.md#gpt-realtime-provider-specific-quirks) and [xAI](xai.md#provider-specific-quirks) quirks |
-| Gemini native-audio models, `gemini-3.8-live` | The tool is declared `NON_BLOCKING`, so the model keeps talking while it runs and its result cuts in when it's ready, while the other tools still wait for their results. An explicit `async_tool_calls=False` keeps every tool blocking. See [Asynchronous tool calls](gemini.md#asynchronous-tool-calls) |
+| Gemini Live models where [asynchronous tool calls](gemini.md#asynchronous-tool-calls) are optional | The tool is declared `NON_BLOCKING`, so the model keeps talking while it runs and its result cuts in when it's ready, while the other tools still wait for their results. An explicit `async_tool_calls=False` keeps every tool blocking. See [Asynchronous tool calls](gemini.md#asynchronous-tool-calls) |
 | ElevenLabs Agents | With [tool sync](elevenlabs.md#settings) on, the synced tool's pre-tool speech is set to `force`, unless it was set to anything but the default on the ElevenLabs side |
-| OpenAI GPT-Live, other Gemini Live models | Nothing: GPT-Live's voice model keeps talking while its backend runs tools, `gemini-3.8-live-extended-thinking` runs every call asynchronously already, and the other Gemini Live models always wait for a tool's result |
+| OpenAI GPT-Live, other Gemini Live models | Nothing: GPT-Live's voice model keeps talking while its backend runs tools, and the other Gemini Live models either run every call [asynchronously](gemini.md#asynchronous-tool-calls) already or always wait for a tool's result |
 
 A tool that leaves `long_running` unset, or sets it to `False`, runs exactly as it would without it. On ElevenLabs Agents, a `force` that an earlier sync set stays until it's reset on the ElevenLabs side (see [tool sync](elevenlabs.md#settings)).
 The instruction line names the tools the session opens with, so a long-running tool
