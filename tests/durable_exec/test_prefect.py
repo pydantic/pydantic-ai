@@ -86,6 +86,7 @@ from pydantic_ai.capabilities import (
     ResolveModelId,
     SelectModel,
     Toolset,
+    WrapModelRequestHandler,
     WrapperCapability,
     durable_operation,
 )
@@ -1430,7 +1431,7 @@ async def test_prefect_flow_retry_past_a_cut_short_stream_replays_the_rejection_
 
     class CutShort(AbstractCapability[object]):
         async def wrap_model_request(
-            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: Any
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
             first_part_seen, stream_cut = attempts[-1]
             handler_task = asyncio.ensure_future(handler(request_context))

@@ -48,6 +48,7 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     RetryOnModelErrors,
     Toolset,
+    WrapModelRequestHandler,
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
@@ -2041,7 +2042,7 @@ def _build_cut_short(hatchet: Hatchet) -> Scenario:
 
     class CutShort(AbstractCapability[Any]):
         async def wrap_model_request(
-            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: Any
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
             state = states[-1]
             if not state.cut:
