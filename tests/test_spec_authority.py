@@ -42,7 +42,7 @@ from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as imports_successful:
-    import pydantic_handlebars  # noqa: F401
+    import pydantic_handlebars  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 INLINE = ModelProfile(supports_inline_system_prompts=True)
 
@@ -249,7 +249,7 @@ class RootGuard(AbstractCapability[None]):
 async def test_an_instructions_only_override_spec_keeps_the_agents_own_capabilities():
     model, received = model_and_received()
     guard = RootGuard()
-    agent = Agent(model, instructions='Application instructions.', capabilities=[guard])
+    agent = Agent(model, deps_type=type(None), instructions='Application instructions.', capabilities=[guard])
 
     with agent.override(spec={'instructions': 'Spec instructions.'}, spec_authority='none'):
         result = await agent.run('Hi')
@@ -260,9 +260,9 @@ async def test_an_instructions_only_override_spec_keeps_the_agents_own_capabilit
 
 
 async def test_an_instructions_only_run_spec_keeps_the_agents_own_capabilities():
-    model, received = model_and_received()
+    model, _ = model_and_received()
     guard = RootGuard()
-    agent = Agent(model, instructions='Application instructions.', capabilities=[guard])
+    agent = Agent(model, deps_type=type(None), instructions='Application instructions.', capabilities=[guard])
 
     result = await agent.run('Hi', spec={'instructions': 'Spec instructions.'}, spec_authority='none')
 
@@ -284,7 +284,7 @@ async def test_a_run_spec_below_operator_keeps_the_instructions_of_an_agent_load
 
 
 async def test_an_override_spec_below_operator_keeps_the_instructions_of_an_agent_loaded_below_operator():
-    model, received = model_and_received()
+    model, _ = model_and_received()
     agent = Agent.from_spec({'instructions': 'Agent spec text.'}, model=model, authority='none')
 
     with agent.override(spec={'instructions': 'Override spec text.'}, spec_authority='user'):

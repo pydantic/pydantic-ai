@@ -2943,7 +2943,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             return None, frozenset()
         bound = carrier._keep_authority(carrier.for_agent(self))  # pyright: ignore[reportPrivateUsage]
         previous = self._override_root_capability.get()
-        injected = previous.value[1] if previous is not None else frozenset()
+        injected = previous.value[1] if previous is not None else frozenset[int]()
         return CombinedCapability([*self._effective_root_capability().capabilities, bound]), injected
 
     def _override_root_capability_for(
