@@ -140,6 +140,7 @@ agent = Agent(model)
 
 ```python
 import os
+
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
