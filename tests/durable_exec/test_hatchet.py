@@ -1514,10 +1514,11 @@ async def test_json_tool_argument_crosses_into_its_task(app: App):
 
 async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.MonkeyPatch):
     """A scenario's task runs once even when the client can't read the reply to its trigger and sends it again."""
-    deserialize: Callable[[bytes, Any], object] = grpc._common.deserialize  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+    # gRPC has no public hook that damages a reply after the server has handled the request, so patch where it parses one.
+    deserialize: Callable[[bytes, object], object] = grpc._common.deserialize  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
     lost: list[bytes] = []
 
-    def lose_first_trigger_reply(serialized: bytes, deserializer: Any) -> Any:
+    def lose_first_trigger_reply(serialized: bytes, deserializer: object) -> object:
         if not lost and getattr(deserializer, '__self__', None) is workflows_pb2.TriggerWorkflowResponse:
             lost.append(serialized)
             serialized = b'\xff'
