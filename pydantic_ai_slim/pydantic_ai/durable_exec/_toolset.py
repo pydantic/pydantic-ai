@@ -503,8 +503,18 @@ _ContentItem = Annotated[
 
 
 @dataclass
+class _RawContent:
+    """A whole `ToolReturn.content` value kept as returned when it isn't a valid content sequence."""
+
+    value: Any
+    _: KW_ONLY
+    bytes_content: bool = False
+    kind: Literal['raw_content'] = 'raw_content'
+
+
+@dataclass
 class _ToolReturnWithRawContentResult(_RecordsContentFiles):
-    """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+    """The fields of a `ToolReturn` whose `content` needs raw representation across a journal round trip."""
 
     # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
     # `content` or `metadata`.
@@ -512,19 +522,17 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
 
     return_value: ToolReturnContent
     _: KW_ONLY
-    content: list[_ContentItem]
+    content: list[_ContentItem] | _RawContent
     metadata: Any = None
     tools: list[str] | None = None
 
 
 @dataclass
 class _ToolReturnWithRawContent(_RecordsContentFiles):
-    # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
-    # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
-    # part into that part; this keeps such items as the tool returned them, so the run sees the same
-    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
-    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
-    # keeps its existing shape.
+    # Emitted for a `ToolReturn` whose `content` can't be decoded as returned by the tool. Loading
+    # `ToolReturn.content` validates each sequence item as `UserContent`, which would turn a dict shaped like a file
+    # part into that part; this keeps invalid items and non-list values in the shape the plain run sees. Workers
+    # predating this variant can't decode it, so they can't replay or resume a run that recorded it.
     _content_field: ClassVar[str] = 'result'
 
     result: _ToolReturnWithRawContentResult
@@ -536,14 +544,31 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
     content = result.content
     if (
         isinstance(content, str)
-        or not isinstance(content, Sequence)
-        or all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+        or content is None
+        or (
+            isinstance(content, Sequence)
+            and not isinstance(content, bytes)
+            and all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+        )
     ):
         return _ToolReturn(result=result)
+
+    if isinstance(content, bytes):
+        # JSON codecs represent bytes as text by default, so record their integer sequence and restore the bytes below.
+        recorded_content: list[_ContentItem] | _RawContent = _RawContent(value=list(content), bytes_content=True)
+    elif isinstance(content, Mapping):
+        recorded_content = _RawContent(value=content)
+    elif not isinstance(content, Sequence):
+        return _ToolReturn(result=result)
+    else:
+        recorded_content = [
+            item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content
+        ]
+
     return _ToolReturnWithRawContent(
         result=_ToolReturnWithRawContentResult(
             return_value=result.return_value,
-            content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
+            content=recorded_content,
             metadata=result.metadata,
             tools=result.tools,
         )
@@ -551,9 +576,13 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
 
 
 def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
+    if isinstance(result.content, _RawContent):
+        content = bytes(result.content.value) if result.content.bytes_content else result.content.value
+    else:
+        content = [item.value if isinstance(item, _RawContentItem) else item for item in result.content]
     return ToolReturn(
         result.return_value,
-        content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
+        content=content,
         metadata=result.metadata,
         tools=result.tools,
     )
