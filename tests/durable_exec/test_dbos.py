@@ -216,6 +216,7 @@ from ..rejected_response_utils import (
     announce_then_answer,
     reject_announcements,
 )
+from .child_usage_scenarios import PARALLEL_OUTCOME, ROLL_UP_CASES, run_lead, usage_agents
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
 from .preamble_text import (
     RunAndStreamResult,
@@ -8022,46 +8023,25 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
     }
 
 
-def _usage_delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('delegated')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+def _fail_attempt(failing_attempts: int) -> None:
+    if failing_attempts:
+        raise RuntimeError('The child failed after delegating.')
 
 
-def _usage_lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    called = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
-    part = TextPart('done') if called else ToolCallPart('delegate_usage', {})
-    return ModelResponse(parts=[part], usage=RequestUsage(input_tokens=5, output_tokens=1))
-
-
-usage_delegate_agent = Agent(
-    FunctionModel(_usage_delegate_model), name='child_usage_delegate', capabilities=[DBOSDurability()]
-)
-
-
-async def delegate_usage(ctx: RunContext[object]) -> str:
-    return (await usage_delegate_agent.run('delegate this', usage=ctx.usage)).output
-
-
-usage_lead_agent = Agent(
-    FunctionModel(_usage_lead_model),
-    name='child_usage_lead',
-    tools=[Tool(delegate_usage, metadata={'dbos': {'child_workflow': {}}})],
-    capabilities=[DBOSDurability()],
+usage_delegate_agent, usage_lead_agent = usage_agents(
+    delegate_name='child_usage_delegate',
+    lead_name='child_usage_lead',
+    durability=DBOSDurability[None],
+    child_workflow={'dbos': {'child_workflow': {}}},
+    fail_attempt=_fail_attempt,
 )
 
 _child_usage_crash_armed = threading.Event()
 
 
 @DBOS.workflow()
-async def child_usage_workflow(total_tokens_limit: int | None) -> str:
-    try:
-        result = await usage_lead_agent.run(
-            'delegate this', usage_limits=UsageLimits(total_tokens_limit=total_tokens_limit)
-        )
-    except UsageLimitExceeded as e:
-        outcome = str(e)
-    else:
-        usage = result.usage
-        outcome = f'{usage.requests=} {usage.input_tokens=} {usage.output_tokens=} {usage.tool_calls=}'
+async def child_usage_workflow(prompt: str, total_tokens_limit: int | None) -> str:
+    outcome = await run_lead(usage_lead_agent, prompt, total_tokens_limit)
     if _child_usage_crash_armed.is_set():
         _child_usage_crash_armed.clear()
         raise _ProcessCrash
@@ -8069,27 +8049,27 @@ async def child_usage_workflow(total_tokens_limit: int | None) -> str:
 
 
 @pytest.mark.parametrize(
-    ('total_tokens_limit', 'expected'),
+    ('prompt', 'total_tokens_limit', 'expected'),
     [
-        (None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
-        # Raised as soon as the child's usage is added, before the parent's next request.
+        *[('delegate once', limit, outcome) for limit, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, PARALLEL_OUTCOME),
         (
-            50,
-            'Exceeded the total_tokens_limit of 50 (total_tokens=116). Consider raising the limit, or see the docs on '
-            'usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+            'fail 1',
+            None,
+            'RuntimeError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
         ),
     ],
 )
 async def test_dbos_child_workflow_usage_rolls_up_into_the_parent(
-    dbos: DBOS, total_tokens_limit: int | None, expected: str
+    dbos: DBOS, prompt: str, total_tokens_limit: int | None, expected: str
 ) -> None:
-    """The recovered parent adds the same usage from the child's recorded result, without running the child again."""
+    """The recovered parent adds the same usage from each child's recorded result, without running a child again."""
     workflow_id = str(uuid.uuid4())
     _child_usage_crash_armed.set()
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
-        await child_usage_workflow(total_tokens_limit)
+        await child_usage_workflow(prompt, total_tokens_limit)
     children = [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')]
-    assert len(children) == 1
+    assert len(children) == (2 if prompt == 'delegate twice' else 1)
     steps = await dbos.list_workflow_steps_async(workflow_id)
 
     handle = await DBOS.resume_workflow_async(workflow_id)
@@ -8121,7 +8101,7 @@ async def test_dbos_child_workflow_usage_is_not_rolled_up_without_the_patch(
     with monkeypatch.context() as before:
         before.setattr(DBOS, 'patch_async', unpatched)
         with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
-            await child_usage_workflow(None)
+            await child_usage_workflow('delegate once', None)
     steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
 
     handle = await DBOS.resume_workflow_async(workflow_id)
