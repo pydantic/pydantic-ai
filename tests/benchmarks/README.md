@@ -47,7 +47,7 @@ Pull requests run CodSpeed when they change a benchmark dependency. Pushes to `m
 
 The workflow's [`affects_benchmarks` function](../../.github/workflows/benchmark.yml) is the dependency map; its case branches contain the group rationale and exact paths. Imports during collection, fixtures, warmup, measured execution, and teardown all count, even outside the measured operation.
 
-Other test suites and their data, provider implementations, and harness/CLI source skip because the isolated benchmark run never loads them. Installation and test configuration still trigger benchmarks even in skipped packages. New/copied/renamed Python source in core, graph, or evals runs until its dependencies can be audited. Unknown paths and statuses remain conservative triggers.
+Other test suites and their data, provider implementations, and harness/CLI source skip because the isolated benchmark run never loads them. The exceptions are test modules that the root fixtures import, which `affects_benchmarks` lists by path. Installation and test configuration still trigger benchmarks even in skipped packages. New/copied/renamed Python source in core, graph, or evals runs until its dependencies can be audited. Unknown paths and statuses remain conservative triggers.
 
 ### Checking dependency drift
 
