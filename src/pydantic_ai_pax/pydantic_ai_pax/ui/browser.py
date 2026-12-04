@@ -1,5 +1,6 @@
 """Open links in the user's browser without letting the opener print over the terminal UI."""
 
+import copy
 import subprocess
 import sys
 import webbrowser
@@ -14,7 +15,8 @@ def open_browser(url: str) -> bool:
     lands on top of the display: VS Code's remote `$BROWSER` helper, for one, is a Node script that prints
     deprecation warnings. Those commands run here with their streams sent to `os.devnull`; every other
     browser (macOS, Windows, and the GUI browsers `webbrowser` drives itself) opens through
-    `webbrowser.open` as before.
+    `webbrowser.open` as before. On Windows, a browser that `webbrowser` would start by bare name, such as
+    `$BROWSER=microsoft-edge`, gets its program from `PATH` instead.
 
     Returns whether the browser opened, as `webbrowser.open` does.
     """
@@ -22,6 +24,16 @@ def open_browser(url: str) -> bool:
         browser = webbrowser.get()
     except webbrowser.Error:
         return False
+    if isinstance(browser, webbrowser.UnixBrowser):
+        try:
+            program = program_executable(browser.name)
+            if program != browser.name:
+                resolved = copy.copy(browser)
+                resolved.name = program
+                # Not `webbrowser.open`, which goes on to other browsers by their bare names.
+                return resolved.open(url)
+        except OSError:
+            return False
     if not isinstance(browser, webbrowser.GenericBrowser):
         return webbrowser.open(url)
 
