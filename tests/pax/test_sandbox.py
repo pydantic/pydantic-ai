@@ -37,6 +37,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.computer_use import Click, Point, Region
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    Authority,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -50,6 +51,7 @@ from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
     SupportsFilesystem,
+    Workspace,
     WorkspaceCommand,
     WorkspaceRef,
     WorkspaceUnavailableError,
@@ -63,9 +65,14 @@ from pydantic_ai_harness.computer_use import (
     SupportsZoom,
     UnsupportedActionError,
 )
+from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
+from pydantic_ai_pax.builtin_plugins.sandbox import (
+    SANDBOX_AUTHORITY,
+    SandboxPlugin,
+    history_sandbox,
+)
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
@@ -102,9 +109,12 @@ from pydantic_ai_pax.plugins import (
     collect,
     load_plugin,
 )
+from pydantic_ai_pax.runtime import session_runtime
 from pydantic_ai_pax.runtime.imported_history import imported_kind
 from pydantic_ai_pax.runtime.rewind import rewind_points
+from pydantic_ai_pax.runtime.session import ShellLineWorkspace
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 
 if TYPE_CHECKING:
@@ -1587,6 +1597,39 @@ def test_the_credential_helper(tmp_path: Path, gh_token: str | None) -> None:
     assert result.stdout == f'username=x-access-token\npassword={gh_token or "gho_saved"}\n'
 
 
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_the_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path, provider: FakeProvider, trusted: bool, authority: Authority
+) -> None:
+    """The sandbox holds a copy of the folder, so its files reach the model framed as the folder's trust says."""
+    seen: list[Authority] = []
+    requests: list[list[ModelMessage]] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        requests.append(messages)
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    repo = RepoContext[None](walk_up='repo_root')
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe(), repo], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    (provider.folder(WorkspaceRef(provider='fake', id='sbx-1')) / 'AGENTS.md').write_text('Use tabs.', encoding='utf-8')
+    await session.prompt('go')
+
+    assert seen == [authority]
+    sent = ' '.join(m.instructions or '' for m in requests[0] if isinstance(m, ModelRequest))
+    # Untrusted, the file is named but not loaded; trusted, its text is in the instructions.
+    assert ('Use tabs.' in sent) is trusted
+    assert ("because it isn't from the operator: `AGENTS.md`" in sent) is not trusted
+
+
 async def test_a_provider_that_puts_the_token_in_the_sandbox_says_so(checkout: Path, provider: FakeProvider) -> None:
     provider.token_in_sandbox = True
     loaded = load(checkout)
@@ -3047,3 +3090,90 @@ async def test_provider_reopen_desktop_wiring(
     # Only these can't add a desktop to a running sandbox, so `/computer-use on` asks for a new one.
     assert prov.desktop_at_create is (prov.name in {'e2b', 'modal', 'local boxlite'}), prov.name
     await prov.close(backend)
+
+
+@pytest.mark.parametrize(('trusted', 'authority'), [(False, 'none'), (True, 'operator')])
+async def test_a_shell_line_s_sandbox_takes_the_launch_folder_s_trust(
+    checkout: Path,
+    provider: FakeProvider,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trusted: bool,
+    authority: Authority,
+) -> None:
+    """A `!` line runs in the same sandbox workspace as the agent's commands, with the same trust."""
+    loaded = load(checkout)
+    shell, _ = sandboxed_shell(loaded, checkout, tmp_path)
+    shell.session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=trusted)
+    await plugin_of(loaded).command(['fake'])
+    seen: list[Authority] = []
+
+    async def run(command: str, *, place: ShellLineWorkspace, **kwargs: object) -> None:
+        seen.append(await Workspace(place.workspace).authority_of('AGENTS.md'))
+
+    monkeypatch.setattr(session_runtime, 'run_workspace_command', run)
+    for line in ('!pwd', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
+
+    assert seen == [authority]
+
+
+@pytest.mark.parametrize(
+    ('started', 'resumed', 'authority'),
+    [(False, True, 'none'), (True, False, 'none'), (True, True, 'operator'), (False, False, 'none')],
+)
+async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
+    checkout: Path, provider: FakeProvider, started: bool, resumed: bool, authority: Authority
+) -> None:
+    """A sandbox conversation run from an untrusted clone stays untrusted when resumed from a trusted repo."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=started)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=resumed)
+    await session.prompt('again')
+
+    assert seen == [('operator' if started else 'none'), authority]
+
+
+@pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
+@pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
+async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
+    checkout: Path, provider: FakeProvider, recorded: object
+) -> None:
+    """A hand-edited saved session can't crash the run or raise the trust with an unhashable or unknown value."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    edited = ModelResponse(parts=[TextPart('ok')], workspace_ref=ref, metadata={SANDBOX_AUTHORITY: recorded})
+    session.replace_messages([*session.messages, edited])
+    await session.prompt('again')
+
+    assert seen == ['operator', 'operator']

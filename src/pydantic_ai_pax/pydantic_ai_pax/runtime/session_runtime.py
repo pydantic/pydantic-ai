@@ -1795,7 +1795,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # The capabilities a run's workspace is chosen from: the agent's own, then the next run's.
         configured = [*(agent_capabilities(self.session.agent) or ()), *self.run_plugins()]
         try:
-            place = shell_line_workspace(configured, self.session.messages)
+            with self.session.shell_line_scope():
+                place = shell_line_workspace(configured, self.session.messages)
         except Exception as exc:  # noqa: BLE001 -- a sandbox that cannot be opened, as when deleted, must not end the shell.
             self.console.print(error_message(exc), style=theme.color(theme.ERROR), markup=False)
             return None
