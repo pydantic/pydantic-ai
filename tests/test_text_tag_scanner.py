@@ -374,14 +374,19 @@ def test_skips_code_fences():
     assert [s for s in scan([STAGE], text, skip_code=True) if isinstance(s, TagStart)] == [TagStart(STAGE, '<stage>')]
 
 
-def test_inline_code_ends_at_a_blank_line_and_unclosed_backticks_do_not_hide_later_tags():
+def test_a_blank_line_ends_inline_code_that_was_never_closed():
     assert scan([STAGE], 'a ` b\n\n<stage>{}</stage>', skip_code=True)[1:] == [
         TagStart(STAGE, '<stage>'),
         TagBody(STAGE, '{}'),
         TagEnd(STAGE, '</stage>', closed=True),
     ]
+
+
+def test_a_mismatched_backtick_run_keeps_inline_code_open_until_a_blank_line():
     text = md('a ~~ b ~ <stage>{}</stage>')
     assert scan([STAGE], text, skip_code=True) == [Text(text)]
+    text = md('a ~~ b ~ <stage>{}</stage>\n\n<stage>{}</stage>')
+    assert [s for s in scan([STAGE], text, skip_code=True) if isinstance(s, TagStart)] == [TagStart(STAGE, '<stage>')]
 
 
 def test_backticks_in_the_middle_of_a_line_do_not_open_a_fence():
