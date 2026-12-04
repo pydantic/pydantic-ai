@@ -2,37 +2,63 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.metadata
+import importlib.util
+import inspect
+import os
 import pkgutil
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Union, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Union, cast, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PydanticUserError,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+    create_model,
+    model_serializer,
+    with_config,
+)
 from pydantic_core import from_json, to_json
 from pydantic_core.core_schema import SerializationInfo, SerializerFunctionWrapHandler
+from typing_extensions import TypedDict
 
 from pydantic_ai._agent_graph import EndStrategy
 from pydantic_ai._spec import (
     CapabilitySpec,
+    ProviderSpec,
     build_registry,
     build_schema_types,
     has_generated_dataclass_init,
 )
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
+from pydantic_ai.agent._spec_provider_types import SpecProvider
+from pydantic_ai.agent._spec_providers import SPEC_PROVIDER_DEFS, SPEC_PROVIDERS
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.template import TemplateStr
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
+    from pydantic_ai.models import Model
 
-__all__ = ['CapabilityNamespace', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
+__all__ = [
+    'CapabilityNamespace',
+    'CapabilitySpec',
+    'ProviderSpec',
+]  # `CapabilitySpec` and `ProviderSpec` are re-exported from _spec
 
 DEFAULT_SCHEMA_PATH_TEMPLATE = './{stem}_schema.json'
 """Default template for schema file paths, where {stem} is replaced with the spec filename stem."""
@@ -40,12 +66,30 @@ DEFAULT_SCHEMA_PATH_TEMPLATE = './{stem}_schema.json'
 _YAML_SCHEMA_LINE_PREFIX = '# yaml-language-server: $schema='
 
 
+class ModelSpec(BaseModel, extra='forbid'):
+    """A model with a configured provider, for the `model` field of an [`AgentSpec`][pydantic_ai.agent.AgentSpec].
+
+    See [Models with a configured provider](../agent-spec.md#models-with-a-configured-provider).
+    """
+
+    name: str
+    """The model name, in the `'<provider>:<model>'` form [`Agent`][pydantic_ai.agent.Agent] takes.
+
+    Its prefix picks the model class, like `openai-chat` for
+    [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel], as it does for a plain model name.
+    """
+
+    provider: ProviderSpec
+    """The provider the model uses, by the class-style name of its class, like `OpenAICompatible`, or a provider name
+    from a model name, like `azure` or `gateway/openai`, with its arguments."""
+
+
 class AgentSpec(BaseModel):
     """Specification for constructing an Agent from a dict/YAML/JSON."""
 
     # $schema is included to avoid validation fails from the `$schema` key, see `_add_json_schema` below for context
     json_schema_path: str | None = Field(default=None, alias='$schema')
-    model: str | None = None
+    model: str | ModelSpec | None = None
     name: str | None = None
     description: TemplateStr[Any] | str | None = None
     instructions: TemplateStr[Any] | str | list[TemplateStr[Any] | str] | None = None
@@ -128,6 +172,7 @@ class AgentSpec(BaseModel):
         schema_path: Path | str | None = DEFAULT_SCHEMA_PATH_TEMPLATE,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
     ) -> None:
         """Save the agent spec to a YAML or JSON file.
 
@@ -139,6 +184,7 @@ class AgentSpec(BaseModel):
             custom_capability_types: Custom capability classes to include in the schema.
             capability_namespace: A namespace whose capabilities to include in the schema, which
                 imports every class it names.
+            custom_provider_types: Custom provider classes to include in the schema.
         """
         path = Path(path)
         fmt = _infer_fmt(path, fmt)
@@ -155,7 +201,7 @@ class AgentSpec(BaseModel):
                 schema_ref = str(schema_path.relative_to(path.parent))
             else:
                 schema_ref = str(schema_path)
-            self._save_schema(schema_path, custom_capability_types, capability_namespace)
+            self._save_schema(schema_path, custom_capability_types, capability_namespace, custom_provider_types)
 
         context: dict[str, Any] = {'use_short_form': True}
         if fmt == 'yaml':
@@ -189,8 +235,9 @@ class AgentSpec(BaseModel):
         cls,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
     ) -> dict[str, Any]:
-        """Generate a JSON schema for this agent spec type, including capability details.
+        """Generate a JSON schema for this agent spec type, including capability and provider details.
 
         This is useful for generating a schema that can be used to validate YAML-format agent spec files.
 
@@ -198,6 +245,7 @@ class AgentSpec(BaseModel):
             custom_capability_types: Custom capability classes to include in the schema.
             capability_namespace: A namespace whose capabilities to include in the schema, which
                 imports every class it names.
+            custom_provider_types: Custom provider classes to include in the schema.
 
         Returns:
             A dictionary representing the JSON schema.
@@ -205,16 +253,26 @@ class AgentSpec(BaseModel):
         capability_schema_types = _build_capability_schema_types(
             _capability_registry(custom_capability_types, capability_namespace).loadable()
         )
+        provider_schema_types = _build_provider_schema_types(custom_provider_types)
+
+        # Named `ModelSpec` in the schema, like the class it describes.
+        model_spec_schema = create_model(
+            'ModelSpec',
+            __config__=ConfigDict(extra='forbid'),
+            name=str,
+            provider=Union[tuple(provider_schema_types)],  # pyright: ignore[reportArgumentType]  # noqa: UP007
+        )
 
         # Build a schema-only model with the resolved capability union.
         # NOTE: This duplicates the field list from AgentSpec above. We can't inherit from
         # AgentSpec because the types intentionally differ for schema generation:
         # - TemplateStr is replaced with plain str (templates are just strings in YAML/JSON)
         # - capabilities uses a resolved Union of typed schema models instead of CapabilitySpec
+        # - a model spec's provider uses a resolved Union of typed provider schemas instead of ProviderSpec
         # - extra='forbid' enables strict validation in the generated schema
         # When adding or removing fields on AgentSpec, update this class to match.
         class _AgentSpecSchema(BaseModel, extra='forbid', arbitrary_types_allowed=True):
-            model: str | None = None
+            model: str | model_spec_schema | None = None  # pyright: ignore[reportInvalidTypeForm]
             name: str | None = None
             description: str | None = None
             instructions: str | list[str] | None = None
@@ -238,6 +296,18 @@ class AgentSpec(BaseModel):
         model_settings_def: dict[str, Any] = json_schema.get('$defs', {}).get('ModelSettings', {})
         model_settings_def.pop('additionalProperties', None)
 
+        # Inline the single-key object for each provider name, so a provider's names share its arguments' $def
+        # without adding one of their own.
+        defs: dict[str, Any] = json_schema['$defs']
+        provider_items: list[dict[str, Any]] = defs['ModelSpec']['properties']['provider']['anyOf']
+        for i, item in enumerate(provider_items):
+            if (ref := item.get('$ref', '')).startswith('#/$defs/provider_spec_'):
+                provider_items[i] = defs.pop(ref.removeprefix('#/$defs/'))
+                provider_items[i].pop('title')
+        # The built-in providers come first, from the provider table, so generating the schema imports none of them.
+        provider_items[:0] = _builtin_provider_schemas(_get_custom_provider_registry(custom_provider_types), defs)
+        json_schema['$defs'] = defs = dict(sorted(defs.items()))
+
         # Replace CapabilitySpec $refs with the capability items Union,
         # so nested capability fields (e.g. PrefixTools.capability) show
         # the same rich schema as the top-level capabilities array.
@@ -252,6 +322,7 @@ class AgentSpec(BaseModel):
         path: Path | str,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
     ) -> None:
         """Save the JSON schema for this agent spec type to a file.
 
@@ -259,9 +330,12 @@ class AgentSpec(BaseModel):
             path: Path to save the schema to.
             custom_capability_types: Custom capability classes to include in the schema.
             capability_namespace: A namespace whose capabilities to include in the schema.
+            custom_provider_types: Custom provider classes to include in the schema.
         """
         path = Path(path)
-        json_schema = cls.model_json_schema_with_capabilities(custom_capability_types, capability_namespace)
+        json_schema = cls.model_json_schema_with_capabilities(
+            custom_capability_types, capability_namespace, custom_provider_types
+        )
         schema_content = to_json(json_schema, indent=2).decode() + '\n'
         if not path.exists() or path.read_text(encoding='utf-8') != schema_content:
             path.write_text(schema_content, encoding='utf-8')
@@ -654,3 +728,378 @@ def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict
     # Clean up the CapabilitySpec $def entry
     defs: dict[str, Any] = schema.get('$defs', {})
     defs.pop('CapabilitySpec', None)
+
+
+_SPEC_PROVIDERS_BY_NAME: dict[str, SpecProvider] = {
+    name: provider for provider in SPEC_PROVIDERS for name in provider.names
+}
+"""The built-in providers a spec takes, by each provider name that resolves to them.
+
+The table in `_spec_providers` is generated from the providers' signatures by `scripts/generate_spec_providers.py`,
+which lists the names a spec takes and those it leaves out.
+"""
+
+_SPEC_PROVIDERS_BY_CLASS_KEY: dict[str, SpecProvider] = {provider.class_key: provider for provider in SPEC_PROVIDERS}
+"""The built-in providers a spec takes, by the class-style name of their class."""
+
+
+@with_config(ConfigDict(extra='forbid'))
+class EnvVar(TypedDict):
+    """A reference to an environment variable, which is read when the model is built."""
+
+    env: str
+    """The name of the environment variable."""
+
+
+def model_from_spec(model: str | ModelSpec, custom_provider_types: Sequence[type[Provider[Any]]] = ()) -> Model | str:
+    """Turn a spec's model into what `Agent` takes: a model name stays a name, and a model spec is built.
+
+    Building a model spec creates its provider, reading the environment variables its arguments reference.
+
+    Raises:
+        UserError: If the model spec is invalid, an environment variable it references is not set,
+            or its provider can't be used with its model class.
+    """
+    if isinstance(model, str):
+        return model
+
+    from pydantic_ai.models import infer_model, parse_model_id
+    from pydantic_ai.providers import infer_provider_class
+
+    provider_name, _ = parse_model_id(model.name)
+    if provider_name is None:
+        raise UserError(f'A model spec `name` must have the form `<provider>:<model>`, got {model.name!r}.')
+    try:
+        default_provider_class = infer_provider_class(provider_name)
+    except ValueError:
+        raise UserError(f'Unknown model: {model.name}') from None
+
+    provider = _load_provider(model.provider, custom_provider_types)
+    client_types = _provider_client_types(type(provider))
+    default_client_types = _provider_client_types(default_provider_class)
+    if (
+        client_types is not None
+        and default_client_types is not None
+        and not all(issubclass(client_type, default_client_types) for client_type in client_types)
+    ):
+        raise UserError(
+            f'Provider {model.provider.name!r} ({type(provider).__name__}) cannot be used with model {model.name!r},'
+            f' which needs a provider like `{default_provider_class.__name__}`.'
+        )
+    return infer_model(model.name, provider_factory=lambda _: provider)
+
+
+def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Provider[Any]]]) -> Provider[Any]:
+    """Create the provider a provider spec describes, reading the environment variables its secret arguments reference."""
+    name = spec.name
+    if spec.args:
+        raise UserError(f'The arguments of provider {name!r} in a spec must be given by name, as an object.')
+
+    custom_registry = _get_custom_provider_registry(custom_provider_types)
+    target: Callable[..., Provider[Any]]
+    if name in custom_registry:
+        target = _provider_spec_factory(custom_registry[name])
+        params = _provider_spec_params(_provider_spec_target(custom_registry[name]))
+    elif name.startswith('gateway/'):
+        target = functools.partial(_gateway_provider_from_spec, name.removeprefix('gateway/'))
+        params = _provider_spec_params(_gateway_provider_from_spec)
+    else:
+        spec_provider = _SPEC_PROVIDERS_BY_NAME.get(name) or _SPEC_PROVIDERS_BY_CLASS_KEY.get(name)
+        if spec_provider is None:
+            valid_names = [*custom_registry, *_SPEC_PROVIDERS_BY_CLASS_KEY, *_SPEC_PROVIDERS_BY_NAME]
+            raise UserError(
+                f'Provider {name!r} is not a built-in provider or in the provided `custom_provider_types`.'
+                f' Valid choices: {valid_names}, or `gateway/<upstream provider>`.'
+            )
+        provider_class = _builtin_provider_class(spec_provider)
+        target = _provider_spec_factory(provider_class)
+        params = _provider_spec_params(_provider_spec_target(provider_class))
+
+    # An argument the provider doesn't take is left for the validation below to report as unknown.
+    kwargs = {
+        param: _resolve_env_var(name, param, value, secret=_is_secret_type(params[param][0]))
+        if param in params
+        else value
+        for param, value in spec.kwargs.items()
+    }
+    params_typed_dict, _ = _provider_params_typed_dict(params, 'ProviderArguments', for_schema=False)
+    try:
+        kwargs = TypeAdapter(params_typed_dict).validate_python(kwargs)
+    except ValidationError as e:
+        raise UserError(f'Invalid arguments for provider {name!r}: {e}') from e
+    return target(**kwargs)
+
+
+def _gateway_provider_from_spec(
+    upstream_provider: str,
+    /,
+    *,
+    route: str | None = None,
+    api_key: SecretStr | None = None,
+    base_url: str | None = None,
+) -> Provider[Any]:
+    """Create a Gateway provider from the arguments in a spec, which can't set a client."""
+    from pydantic_ai.providers.gateway import gateway_provider
+
+    return gateway_provider(upstream_provider, route=route, api_key=api_key, base_url=base_url)
+
+
+def _resolve_env_var(provider: str, param: str, value: Any, *, secret: bool) -> Any:
+    """The value for a provider argument, reading the environment variable a secret argument references."""
+    is_env_var = is_str_dict(value) and value.keys() == {'env'} and isinstance(value['env'], str)
+    if not secret:
+        if is_env_var:
+            raise UserError(
+                f'Argument {param!r} of provider {provider!r} is not a secret, so it cannot be read from an environment variable.'
+            )
+        return value
+    if value is None:
+        return None
+    if not is_env_var:
+        raise UserError(
+            f'Argument {param!r} of provider {provider!r} is a secret, so a spec can only reference an environment'
+            ' variable for it, as `{env: VAR_NAME}`.'
+        )
+    env_var = cast(str, value['env'])
+    if not (secret_value := os.environ.get(env_var)):
+        raise UserError(
+            f'The environment variable {env_var!r} referenced by argument {param!r} of provider {provider!r} is not set or empty.'
+        )
+    return SecretStr(secret_value)
+
+
+def _builtin_provider_class(spec_provider: SpecProvider) -> type[Provider[Any]]:
+    """Import the built-in provider class a spec provider names, and only that one."""
+    provider_class = getattr(importlib.import_module(spec_provider.module), spec_provider.attribute)
+    assert isinstance(provider_class, type) and issubclass(provider_class, Provider)
+    return cast(type[Provider[Any]], provider_class)
+
+
+def _package_installed(package: str) -> bool:
+    """Whether a package is installed, found without importing it."""
+    try:
+        return importlib.util.find_spec(package) is not None
+    except ModuleNotFoundError:  # A parent package of a dotted name isn't installed.
+        return False
+
+
+def _get_custom_provider_registry(
+    custom_types: Sequence[type[Provider[Any]]],
+) -> Mapping[str, type[Provider[Any]]]:
+    """Create a registry of custom provider types by their class-style names."""
+
+    def _validate_provider(cls: type[Provider[Any]]) -> None:
+        if not issubclass(cls, Provider):
+            raise ValueError(f'All custom provider classes must be subclasses of Provider, but {cls} is not')
+        name = cls.get_serialization_name()
+        if name is not None and (name in _SPEC_PROVIDERS_BY_NAME or name.startswith('gateway/')):
+            raise ValueError(
+                f'Custom provider class {cls.__name__} has the name {name!r}, which is a provider name.'
+                ' Custom providers need class-style names, like the default derived from the class name.'
+            )
+
+    return build_registry(
+        custom_types=custom_types,
+        defaults=(),
+        get_name=lambda cls: cls.get_serialization_name(),
+        label='provider',
+        validate=_validate_provider,
+    )
+
+
+def _provider_client_types(provider_class: type[Provider[Any]]) -> tuple[type[Any], ...] | None:
+    """The client classes in the `Provider[...]` base of a provider class, or `None` if it doesn't declare classes.
+
+    A union of client types, like `AnthropicProvider`'s, gives each of its members. A type variable, a forward reference
+    or a parametrized type isn't a class to compare, so it makes the client types unknown.
+    """
+    client_type: Any = next(
+        (
+            get_args(base)[0]
+            for cls in provider_class.__mro__
+            for base in cls.__dict__.get('__orig_bases__', ())
+            if get_origin(base) is Provider
+        ),
+        Any,
+    )
+    if client_type is Any:
+        return None
+    client_types = get_args(client_type) or (client_type,)
+    return client_types if all(isinstance(member, type) for member in client_types) else None
+
+
+def _provider_spec_target(provider_class: type[Provider[Any]]) -> Callable[..., Any]:
+    """The function whose parameters are a provider's spec arguments: `from_spec` or `__init__`.
+
+    It's whichever of the two the class, or else its nearest superclass, defines, so a subclass that only redefines
+    `__init__` doesn't take the spec arguments of a `from_spec` it inherits, like `OpenAICompatibleProvider`'s.
+    """
+    defining = next(
+        cls for cls in provider_class.__mro__ if cls is Provider or {'from_spec', '__init__'} & cls.__dict__.keys()
+    )
+    if defining is not Provider and 'from_spec' in defining.__dict__:
+        return provider_class.from_spec
+    return provider_class.__init__
+
+
+def _provider_spec_factory(provider_class: type[Provider[Any]]) -> Callable[..., Provider[Any]]:
+    """What creates a provider from its spec arguments: its `from_spec`, or else the class itself.
+
+    The class itself is used when `from_spec` is an override it inherits while its own `__init__` takes the spec
+    arguments.
+    """
+    if (
+        _provider_spec_target(provider_class) is provider_class.__init__
+        and provider_class.from_spec.__func__ is not Provider.from_spec.__func__
+    ):
+        return provider_class
+    return provider_class.from_spec
+
+
+def _is_secret_type(tp: Any) -> bool:
+    return tp is SecretStr or SecretStr in get_args(tp)
+
+
+def _has_json_schema(tp: Any) -> bool:
+    try:
+        TypeAdapter(tp).json_schema()
+    except PydanticUserError:
+        return False
+    return True
+
+
+def _provider_spec_params(target: Callable[..., Any]) -> dict[str, tuple[Any, bool]]:
+    """The parameters of a provider's spec target that a spec can set, with their types and whether they're required.
+
+    These are its secret parameters and those whose types have a JSON schema, which leaves out client objects.
+    Positional-only parameters, like the Gateway's upstream provider, are left out too.
+    """
+    hints = get_function_type_hints(target)
+    params: dict[str, tuple[Any, bool]] = {}
+    for p in inspect.signature(target).parameters.values():
+        if p.name == 'self' or p.kind in (p.POSITIONAL_ONLY, p.VAR_POSITIONAL, p.VAR_KEYWORD) or p.name not in hints:
+            continue
+        tp = hints[p.name]
+        if _is_secret_type(tp) or _has_json_schema(tp):
+            params[p.name] = (tp, p.default is p.empty)
+    return params
+
+
+def _provider_params_typed_dict(
+    params: dict[str, tuple[Any, bool]], title: str, *, for_schema: bool
+) -> tuple[Any, bool]:
+    """A TypedDict of a provider's spec arguments, and whether any argument is required.
+
+    For the JSON schema, secret arguments are typed as an `EnvVar` reference; otherwise they keep their type, to
+    validate the `SecretStr` read from the environment variable.
+    """
+    fields: dict[str, Any] = {}
+    for param, (tp, required) in params.items():
+        if for_schema and _is_secret_type(tp):
+            tp = EnvVar | None if type(None) in get_args(tp) else EnvVar
+        fields[param] = tp if required else NotRequired[tp]
+    td = TypedDict(title, fields)  # pyright: ignore[reportArgumentType]
+    has_required = any(required for _, required in params.values())
+    return with_config(ConfigDict(extra='forbid'))(td), has_required
+
+
+def _build_provider_schema_types(custom_provider_types: Sequence[type[Provider[Any]]]) -> list[Any]:
+    """Build the schema types for the custom and Gateway providers of a model spec, one per provider name.
+
+    The built-in providers come from `_builtin_provider_schemas`, which reads the provider table instead of the classes.
+    """
+    from pydantic_ai.providers.gateway import UpstreamProvider
+
+    schema_types: list[Any] = []
+    for class_key, provider_class in _get_custom_provider_registry(custom_provider_types).items():
+        schema_types.extend(
+            _provider_schema_entries(
+                [class_key], _provider_spec_target(provider_class), f'{provider_class.__name__}Spec'
+            )
+        )
+
+    upstream_providers = [arg for literal in get_args(UpstreamProvider) for arg in get_args(literal)]
+    gateway_names = [f'gateway/{upstream}' for upstream in upstream_providers]
+    schema_types.extend(_provider_schema_entries(gateway_names, _gateway_provider_from_spec, 'GatewayProviderSpec'))
+    return schema_types
+
+
+def _builtin_provider_schemas(custom_class_keys: Collection[str], defs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The schemas of the built-in provider names, from the provider table, adding the definitions they use to `defs`.
+
+    Only the providers whose packages are installed are listed, which is checked without importing them.
+    """
+    items: list[dict[str, Any]] = []
+    for spec_provider in SPEC_PROVIDERS:
+        if not all(_package_installed(package) for package in spec_provider.packages):
+            continue
+        ref = _add_spec_provider_arguments_def(spec_provider, defs)
+        # A provider name always resolves to the built-in class, also when a custom class took over its class-style name.
+        names = list(spec_provider.names)
+        if spec_provider.class_key not in custom_class_keys:
+            names.insert(0, spec_provider.class_key)
+        for name in names:
+            if not any(argument.required for argument in spec_provider.arguments):
+                items.append({'const': name, 'type': 'string'})
+            if ref is not None:
+                items.append(
+                    {
+                        'additionalProperties': False,
+                        'properties': {name: {'$ref': ref}},
+                        'required': [name],
+                        'type': 'object',
+                    }
+                )
+    return items
+
+
+def _add_spec_provider_arguments_def(spec_provider: SpecProvider, defs: dict[str, Any]) -> str | None:
+    """Add the definition of a built-in provider's arguments to `defs`, and return its `$ref`, if it takes any.
+
+    The definition has the form Pydantic gives the `TypedDict` of a custom provider's arguments.
+    """
+    if not spec_provider.arguments:
+        return None
+    title = f'{spec_provider.attribute}Spec'
+    arguments_def: dict[str, Any] = {
+        'additionalProperties': False,
+        # Copied, so changing the schema doesn't change the table.
+        'properties': {argument.name: deepcopy(argument.json_schema) for argument in spec_provider.arguments},
+    }
+    if required := [argument.name for argument in spec_provider.arguments if argument.required]:
+        arguments_def['required'] = required
+    arguments_def |= {'title': title, 'type': 'object'}
+    # A custom provider class with the same class name has its definition under the title already.
+    def_name = title if title not in defs else f'{spec_provider.module.replace(".", "__")}__{title}'
+    defs[def_name] = arguments_def
+    _add_spec_provider_defs(arguments_def, defs)
+    return f'#/$defs/{def_name}'
+
+
+def _add_spec_provider_defs(schema: Any, defs: dict[str, Any]) -> None:
+    """Add the definitions from the provider table that a schema references, directly or through other ones, to `defs`."""
+    if isinstance(schema, dict):
+        schema = cast(dict[str, Any], schema)
+        ref = schema.get('$ref')
+        if isinstance(ref, str) and (name := ref.removeprefix('#/$defs/')) not in defs and name in SPEC_PROVIDER_DEFS:
+            defs[name] = deepcopy(SPEC_PROVIDER_DEFS[name])
+            _add_spec_provider_defs(defs[name], defs)
+        for value in schema.values():
+            _add_spec_provider_defs(value, defs)
+    elif isinstance(schema, list):
+        for item in cast(list[Any], schema):
+            _add_spec_provider_defs(item, defs)
+
+
+def _provider_schema_entries(names: Sequence[str], target: Callable[..., Any], title: str) -> list[Any]:
+    """The schema types for provider names that resolve to the same class or function, sharing its arguments TypedDict."""
+    params_td, has_required = _provider_params_typed_dict(_provider_spec_params(target), title, for_schema=True)
+    entries: list[Any] = []
+    for name in names:
+        if not has_required:
+            entries.append(Literal[name])
+        if params_td.__annotations__:
+            fields = {name: params_td}
+            td = TypedDict(f'provider_spec_{name}', fields)  # pyright: ignore[reportArgumentType]
+            entries.append(with_config(ConfigDict(extra='forbid'))(td))
+    return entries

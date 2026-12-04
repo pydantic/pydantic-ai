@@ -77,6 +77,9 @@ class AbsurdDurability(BaseDurabilityCapability[AgentDepsT]):
         toolset_lifecycles={'function': 'enter-never', 'mcp': 'enter-never'},
         unsupported_runtime_toolset_kinds=frozenset({'function', 'mcp', 'dynamic'}),
         control_flow_error_types=(SuspendTask,),
+        # Steps are numbered as they start, and a durable sleep, like a model error's `retry_after` wait,
+        # suspends the task by ending the run.
+        _steps_identified_by_start_order=True,
     )
     # Absurd has no non-retryable error type, so a serialization failure retries under the task's `RetryStrategy`.
 

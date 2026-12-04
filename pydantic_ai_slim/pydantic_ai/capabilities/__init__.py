@@ -43,6 +43,7 @@ from .capability import Capability
 from .citations import Citations
 from .combined import CombinedCapability
 from .compaction import CompactionModelRequest, CompactionRequest, CompactionResult
+from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
@@ -91,6 +92,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         BatchModelRequests,
         Caching,
         Citations,
+        CompactionThreshold,
         RaiseContentFilterError,
         FileUnderstanding,
         ImageGeneration,
@@ -193,6 +195,7 @@ __all__ = [
     'CompactionModelRequest',
     'CompactionRequest',
     'CompactionResult',
+    'CompactionThreshold',
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',

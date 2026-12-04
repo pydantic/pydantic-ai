@@ -33,6 +33,7 @@ from pydantic_ai.capabilities import (
     Caching,
     Citations,
     CombinedCapability,
+    CompactionThreshold,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -436,6 +437,12 @@ def _check_native_compaction(merged: NativeCompaction) -> None:
     assert merged.focus_as_system_prompt is True, 'a scalar takes the later value'
 
 
+def _check_compaction_threshold(merged: CompactionThreshold) -> None:
+    assert (merged.fraction, merged.tokens, merged.context_window) == (None, 1000, None), (
+        'the later threshold replaces the earlier one whole'
+    )
+
+
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
     assert merged.executor is _SECOND_EXECUTOR, 'the executor that would have shadowed the other'
 
@@ -565,6 +572,16 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (NativeCompaction(), NativeCompaction(focus_as_system_prompt=True)),
             _check_native_compaction,
         )
+    ),
+    'CompactionThreshold': CapabilityCase(
+        Combines(
+            'an agent compacts past one threshold, and a `fraction` and `tokens` from two would conflict',
+            # A window of its own, so it runs on a model whose window isn't known without warning.
+            lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
+            _check_compaction_threshold,
+        ),
+        # A window of its own: the suites that build every case run it on models whose window isn't known.
+        build=lambda _: CompactionThreshold(tokens=1000),
     ),
     'UseThreadExecutor': CapabilityCase(
         Combines(
@@ -896,7 +913,15 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None)
+DURABLE_DBOS = Contract(
+    'durable_dbos',
+    applies=lambda _, case: case.calls is not None,
+    exempt={
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
+        ),
+    },
+)
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
 
@@ -911,11 +936,11 @@ DURABLE_TEMPORAL = Contract(
         'BrowserUse': Exempt(
             'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
         ),
-        'PydanticAIDocs': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
-        ),
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
+        ),
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
     },
 )

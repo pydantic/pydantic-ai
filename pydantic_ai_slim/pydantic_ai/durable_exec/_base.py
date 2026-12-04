@@ -89,7 +89,8 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
-from .._model_request_attempts import AttemptStart, mark_attempt_timing
+from .._context_size import mark_context_window
+from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -170,6 +171,7 @@ from ._utils import (
     DurableModel,
     ResolvedOutputModeResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
     agent_instrumentation_settings,
     consume_event_stream,
     managed_model_scope,
@@ -578,6 +580,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     An engine opts in once a durable unit inserted where an earlier release ran the tool in the container is safe for
     the containers that release left in flight, as `_record_wrapper_toolset_leaves_in_run` decides per run. On an
     engine that doesn't, those tools keep running in the container, as they did on every engine before.
+    """
+
+    _times_streamed_responses: ClassVar[bool] = False
+    """Whether a model stream's unit returns its timing with the response, as a `TimedStreamResult`.
+
+    An engine opts in when a replay would otherwise hand a durable unit different input: the run times an attempt a
+    hook cut short by the stream its units ran (see `_ContinuationStreamedResponse.durable_timing`), and hands the
+    `ModelResponseRejectedEvent` carrying it to the event stream handler's unit. A result recorded without the timing
+    leaves the attempt timed in workflow code, as it was on every engine before.
     """
 
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
@@ -2317,6 +2328,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
@@ -2329,7 +2341,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_stream_operation(
         self, params: ModelRequestParams
-    ) -> ModelResponse | ResolvedOutputModeResult:
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
         model: Model | None = None
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
@@ -2371,6 +2383,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     response = streamed.get()
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit.
@@ -2387,6 +2400,26 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     return interrupted
             raise
         self._stamp_response(response, params.messages)
+        return self._completed_stream_result(params, model, streamed, response, start)
+
+    def _completed_stream_result(
+        self,
+        params: ModelRequestParams,
+        model: Model,
+        streamed: StreamedResponse,
+        response: ModelResponse,
+        start: AttemptStart,
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
+        """What a completed streamed model request's unit that started at `start` hands the run.
+
+        Its timing too on an engine that opts in with `_times_streamed_responses`.
+        """
+        if self._times_streamed_responses:
+            return TimedStreamResult(
+                response=response,
+                timing=AttemptTiming.since(start),
+                output_mode=_resolved_output_mode(params, model, streamed),
+            )
         return _with_resolved_output_mode(params, model, streamed, response)
 
     def _settle_streamed_failure(
