@@ -6898,6 +6898,17 @@ class _JsonStringGroup(BaseModel):
     name: str
 
 
+@dataclass
+class _JsonStringRecord:
+    name: str
+
+
+class _JsonStringAttrs(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    name: str
+
+
 # How deep `json.loads` can nest before `RecursionError` depends on the Python version and stack size,
 # so the test makes this string raise it instead of relying on real depth.
 _JSON_TOO_DEEP = '[[[1]]]'
@@ -6917,6 +6928,18 @@ _JSON_TOO_DEEP = '[[[1]]]'
             '{"a": 1}',
             '`mapping` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
             id='dict',
+        ),
+        pytest.param(
+            'record',
+            '{"name": "x"}',
+            '`record` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='dataclass',
+        ),
+        pytest.param(
+            'attrs',
+            '{"name": "x"}',
+            '`attrs` must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+            id='model-from-attributes',
         ),
         pytest.param(
             'items',
@@ -6944,7 +6967,14 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
         return real_loads(s, **kwargs)
 
     monkeypatch.setattr(json, 'loads', loads)
-    valid: dict[str, Any] = {'group': {'name': 'x'}, 'mapping': {'a': 1}, 'items': [1, 2], 'count': 3}
+    valid: dict[str, Any] = {
+        'group': {'name': 'x'},
+        'mapping': {'a': 1},
+        'record': {'name': 'x'},
+        'attrs': {'name': 'x'},
+        'items': [1, 2],
+        'count': 3,
+    }
     state = {'calls': 0}
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -6959,7 +6989,14 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
     agent = Agent(FunctionModel(model))
 
     @agent.tool_plain
-    def save(group: _JsonStringGroup, mapping: dict[str, int], items: list[int], count: int) -> str:
+    def save(
+        group: _JsonStringGroup,
+        mapping: dict[str, int],
+        record: _JsonStringRecord,
+        attrs: _JsonStringAttrs,
+        items: list[int],
+        count: int,
+    ) -> str:
         return 'ok'
 
     result = await agent.run('go')
