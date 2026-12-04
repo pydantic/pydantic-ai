@@ -1324,6 +1324,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1351,6 +1352,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1432,7 +1434,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
-        output_type: OutputSpec[Any] = str,
+        output_type: OutputSpec[Any] | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1467,7 +1469,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
                 See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
             model: Override the model from the spec.
-            output_type: The type of the output data, defaults to `str`.
+            output_type: The type of the output data, overrides spec `output_schema` if provided.
+                Without either, the output is `str`.
             instructions: Instructions for the agent.
             system_prompt: Static system prompts.
             name: The agent name, overrides spec `name` if provided.
@@ -1493,7 +1496,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         validated_spec, template_context = _validate_spec(spec, deps_type)
 
         effective_output_type: OutputSpec[Any]
-        if output_type is not str:
+        if output_type is not None:
             effective_output_type = output_type
         elif validated_spec.output_schema is not None:
             effective_output_type = StructuredDict(validated_spec.output_schema)
@@ -1547,6 +1550,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1575,6 +1579,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
+        output_type: None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1659,7 +1664,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
         model: models.Model | models.KnownModelName | str | None = None,
-        output_type: OutputSpec[Any] = str,
+        output_type: OutputSpec[Any] | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
         name: str | None = None,
@@ -1689,11 +1694,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec = AgentSpec.from_file(path, fmt=fmt)
         agent = cls.from_spec(
             spec,
+            output_type=output_type,
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
             capability_namespace=capability_namespace,
             model=model,
-            output_type=output_type,
             instructions=instructions,
             system_prompt=system_prompt,
             name=name,
