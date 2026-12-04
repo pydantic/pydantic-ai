@@ -22,7 +22,6 @@ import anyio
 import anyio.lowlevel
 import pytest
 from PIL import Image
-from typing_extensions import get_protocol_members
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
@@ -45,8 +44,6 @@ from pydantic_ai.workspaces import (
     FileEntry,
     LocalWorkspaceBackend,
     ReadOnlyWorkspace,
-    SupportsFilesystem,
-    SupportsRealpath,
     UnavailableWorkspace,
     Workspace,
     WorkspaceBackend,
@@ -104,25 +101,46 @@ class CountingWorkspace(LocalWorkspaceBackend):
 
 
 class SlottedWorkspace:
-    """A structural backend that cannot be weakly referenced, delegating every protocol member to `inner`."""
+    """A structural backend that cannot be weakly referenced, delegating every protocol member to `inner`.
+
+    It doesn't subclass the protocols, since a class without `__slots__` among its bases would give it `__weakref__`.
+    """
 
     __slots__ = ('_inner',)
 
     def __init__(self, inner: LocalWorkspaceBackend) -> None:
         self._inner = inner
 
+    @property
+    def ref(self) -> WorkspaceRef | None:
+        return self._inner.ref
 
-def _delegate(name: str) -> property:
-    return property(lambda self: getattr(self._inner, name))
+    async def working_dir(self) -> str:
+        return await self._inner.working_dir()
 
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._inner.read_bytes(path)
 
-# Protocol checks look members up on the class, so `__getattr__` alone would not pass them.
-for _name in (
-    get_protocol_members(WorkspaceBackend)
-    | get_protocol_members(SupportsFilesystem)
-    | get_protocol_members(SupportsRealpath)
-):
-    setattr(SlottedWorkspace, _name, _delegate(_name))
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await self._inner.write_bytes(path, data)
+
+    async def stat(self, path: str) -> FileEntry:
+        return await self._inner.stat(path)
+
+    async def list_dir(self, path: str) -> Sequence[FileEntry]:
+        return await self._inner.list_dir(path)
+
+    async def make_dir(self, path: str) -> None:
+        await self._inner.make_dir(path)
+
+    async def remove(self, path: str) -> None:
+        await self._inner.remove(path)
+
+    async def exists(self, path: str) -> bool:
+        return await self._inner.exists(path)
+
+    async def realpath(self, path: str) -> str:
+        return await self._inner.realpath(path)
 
 
 class SymlinkedWorkingDir(LocalWorkspaceBackend):
