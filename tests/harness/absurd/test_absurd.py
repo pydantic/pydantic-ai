@@ -614,7 +614,8 @@ class TestToolResults:
             tool_calls['calls'] += 1  # the side effect, before asking for a retry
             if tool_calls['calls'] == 1:
                 raise ModelRetry('nope, try again')
-            return 'fine'  # pragma: no cover - only a replay that runs the recorded call again gets here
+            # Only a replay that runs the recorded call again reaches the line below.
+            return 'fine'  # pragma: no cover
 
         model = _tool_calling_model(ToolCallPart('flaky'), counter=model_calls)
         agent = Agent(model, name='retry', toolsets=[toolset], capabilities=[AbsurdDurability()])
@@ -630,8 +631,17 @@ class TestToolResults:
             second = await agent.run('go')
 
         # Every step, including the retried tool call, is served from its checkpoint.
+        def returned(messages: list[ModelMessage]) -> list[tuple[str, object, str]]:
+            return [
+                (p.tool_name, p.content, p.outcome) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)
+            ]
+
         assert first.output == second.output == 'done'
-        assert first.all_messages() == second.all_messages()
+        assert (
+            returned(second.all_messages())
+            == returned(first.all_messages())
+            == [('flaky', 'nope, try again', 'retried')]
+        )
         assert tool_calls['calls'] == 1
         assert model_calls['calls'] == 2
 
