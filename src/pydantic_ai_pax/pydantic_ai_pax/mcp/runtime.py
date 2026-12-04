@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from anyio import to_thread
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.capabilities import MCP, AbstractCapability, CombinedCapability
 from pydantic_ai.messages import Authority
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai_pax.mcp.settings import (
@@ -315,8 +315,10 @@ class MCPServers:
         for entry in self._usable():
             authority = await self.authority(entry)
             if entry.server.defer_loading:
-                capability = Toolset(
-                    _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
+                capability = MCP(
+                    local=_OnDemandToolset(
+                        capability_id=capability_id(entry.name), attach=partial(self._attach, entry)
+                    ),
                     id=capability_id(entry.name),
                     # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
                     description=self.description(entry)
@@ -325,7 +327,7 @@ class MCPServers:
                     defer_loading=True,
                 )
             elif authority != 'operator' and (toolset := await self._attach(entry)) is not None:
-                capability = Toolset(toolset, id=capability_id(entry.name))
+                capability = MCP(local=toolset, id=capability_id(entry.name))
             else:
                 continue
             capabilities.append(capability if authority == 'operator' else capability.with_authority(authority))

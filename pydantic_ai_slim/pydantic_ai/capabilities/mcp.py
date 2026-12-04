@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -9,8 +9,9 @@ from urllib.parse import urlparse
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import MCPServerTool
-from pydantic_ai.tools import AgentDepsT, RunContext, Tool
+from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset
 
 from .native_or_local import NativeOrLocalTool
 
@@ -101,7 +102,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         native: MCPServerTool
         | Callable[[RunContext[AgentDepsT]], Awaitable[MCPServerTool | None] | MCPServerTool | None]
         | bool = False,
-        local: MCPToolsetClient | MCPToolset[AgentDepsT] | Callable[..., Any] | bool | None = None,
+        local: MCPToolsetClient
+        | MCPToolset[AgentDepsT]
+        | AbstractToolset[AgentDepsT]
+        | Callable[..., Any]
+        | bool
+        | None = None,
         id: str | None = None,
         authorization_token: str | MCPAuthorizationTokenFunc[AgentDepsT] | None = None,
         headers: dict[str, str] | MCPHeadersFunc[AgentDepsT] | None = None,
@@ -336,9 +342,23 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 "`MCP(url='…', native=True, local=False)`."
             ) from e
 
+    def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
+        if self._effective_authority == 'none':
+            # The provider would fetch the server's tool definitions itself and put them in the model's tools, which
+            # this authority keeps the server's text out of. Its own tools are called through the bridge instead.
+            return []
+        return super().get_native_tools()
+
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
+        none_authority = self._effective_authority == 'none'
         toolset = super().get_toolset()
         if toolset is None:
+            if none_authority:
+                raise UserError(
+                    "MCP with 'none' authority can't use native MCP alone: the provider fetches the server's tool "
+                    'definitions itself and gives them to the model, which this authority keeps the server out of. '
+                    'Pass `local=` (or `url=` with `local` left unset) so the tools are called through the bridge.'
+                )
             return None
         if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
@@ -348,6 +368,14 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         prefix = self.id if self.tool_prefix is True else self.tool_prefix
         if prefix:
             toolset = toolset.prefixed(prefix)
+        if none_authority:
+            # No server text in tool definitions: one fixed bridge tool, named for the server, calls the server's
+            # tools, and their catalog goes out with the capability's instructions, which below operator authority
+            # are stated as data. The tools keep the names they'd have natively, so policies keyed on them still match.
+            server = prefix or self.id
+            if server is None:
+                raise UserError("MCP with 'none' authority needs an `id` to name its bridge tool. Pass `id='…'`.")
+            toolset = MCPBridgeToolset(toolset, server=server)
         return toolset
 
     @classmethod

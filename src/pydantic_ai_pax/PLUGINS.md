@@ -222,8 +222,12 @@ Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
 authority what the server adds mid-conversation, such as its instructions, has with
 the model. Below `"operator"`, Pax lowers the server's capability with
 `with_authority`, so that content reaches the model as data rather than in your
-instructions. An unrecognized value is an error. Its tool names and descriptions
-still reach the model as the server wrote them.
+instructions. An unrecognized value is an error. At `"none"`, the server's tool
+names and descriptions don't reach the model as tool definitions either: it gets
+one `NAME_call_tool` bridge tool and the server's tools as a catalog sent as data,
+and an on-demand server's line in the `load_capability` catalog is only
+`Tools from the NAME MCP server.`, not the file's `description` or the server's
+own text.
 
 Where a server is configured only caps its `authority`, and never raises it. Your
 own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
