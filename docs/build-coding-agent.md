@@ -19,7 +19,7 @@ pip/uv-add "pydantic-ai-harness[coder,anthropic,cli]"
 
 Then write `coding_agent.py`, and set `ANTHROPIC_API_KEY`:
 
-```python {title="coding_agent.py" lint="skip"}
+```python {title="coding_agent.py" dunder_name="not_main" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness.coder import Coder
@@ -52,7 +52,7 @@ It also loads the repository's `AGENTS.md` and `CLAUDE.md` into the instructions
 
 `Coder` is not a black box. It is a regular combined [capability](capabilities/overview.md): a list of other capabilities, each of which you can use on its own. This agent is built from the same pieces:
 
-```python {title="coding_agent.py" lint="skip"}
+```python {title="coding_agent.py" dunder_name="not_main" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Caching, LocalWorkspace
 from pydantic_ai_harness import ClearToolResults, FileSystem, RepoContext, Shell, SubAgents, ToolOutputLimits
@@ -245,7 +245,7 @@ For a full coding-agent terminal, with sessions, worktrees, sandboxes and plugin
 Editors like [Zed](https://zed.dev/docs/ai/external-agents) run external coding agents over the [Agent Client Protocol](harness/acp.md) (ACP). Serve the agent over stdio, working in the directory the editor opened:
 
 <!-- test="skip": run_acp_stdio_sync blocks waiting for an ACP client on stdin -->
-```python {title="coding_agent_acp.py" test="skip" lint="skip"}
+```python {title="coding_agent_acp.py" test="skip" dunder_name="not_main" lint="skip"}
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.coder import Coder
