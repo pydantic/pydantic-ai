@@ -2665,7 +2665,11 @@ def test_cache_policy_keeps_user_dataclass_fields():
 
 def test_cache_policy_keys_answered_by_only_when_set():
     """`answered_by` stays out of a tool return's key while unset, so keys of runs that don't use it are unchanged, and
-    is part of the key when set, so a result cached for one answerer isn't replayed for another."""
+    is part of the key when set, so a result cached for one answerer isn't replayed for another.
+
+    A unit test, because the claim is what the cache key is made of: no model request carries the field, so a
+    recorded run can't show the key forking on it.
+    """
 
     def projected_part(answered_by: str | None) -> dict[str, Any]:
         part = ToolReturnPart('approve', 'approved', tool_call_id='call-1', answered_by=answered_by)
