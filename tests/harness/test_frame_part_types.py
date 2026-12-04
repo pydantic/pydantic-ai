@@ -15,7 +15,6 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness import (
-    BackgroundTools,
     Memory,
     Peers,
     Planning,
@@ -33,7 +32,6 @@ from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
 CASES: dict[str, tuple[Callable[[], list[AbstractCapability[None]]], list[str]]] = {
-    'BackgroundTools': (lambda: [BackgroundTools()], ['tool_result']),
     'Memory': (lambda: [Memory(store=InMemoryMemoryStore())], ['memory']),
     'Peers': (lambda: [Peers(network=InMemoryPeerNetwork().join(handle='a'))], ['peer_message']),
     'Planning': (lambda: [Planning[None]()], ['plan_reminder']),

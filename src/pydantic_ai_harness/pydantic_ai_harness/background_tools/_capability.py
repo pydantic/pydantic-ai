@@ -35,7 +35,7 @@ from pydantic_ai.exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.messages import CapabilityPart, ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
+from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturn, ToolReturnPart, UserContent
 from pydantic_ai.output import PendingModelResponse
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -246,10 +246,6 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     """
 
     id: str | None = 'background_tools'
-
-    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
-        # While `BackgroundTools` is active, a copy of the tag its parts are framed in gets a lookalike note.
-        return (BackgroundToolResultPart,)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
