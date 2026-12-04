@@ -1080,6 +1080,13 @@ class ModelEmptyResponseError(_ModelResponseError):
 
     Some adapters still raise a plain `ModelAPIError` for the same kind of response, so to handle all of them, catch
     `ModelAPIError`.
+
+    Named in the `fallback_on` of [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], or the `retry_on` of
+    [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors], it also stands for a response the provider
+    ended with `finish_reason='error'` and nothing the agent can act on, which isn't raised as an error; see
+    [empty error responses](../capabilities/model-fallback.md#empty-error-responses). `ModelFallback` and
+    `RetryOnModelErrors` name it by default.
     """
 
 
@@ -1380,12 +1387,30 @@ class _HTTPModelFeatureUnsupportedError(ModelFeatureUnsupportedError, _Categoriz
         body: object | None = None,
         *,
         feature: ModelFeature | str = 'tool_choice',
-        **kwargs: Any,
+        headers: Mapping[str, str] | None = None,
+        suggested_model_id: str | None = None,
+        hint: str | None = None,
+        provider_error_code: str | None = None,
+        provider_error_type: str | None = None,
+        retry_after: float | None = None,
+        in_stream: bool = False,
     ):
         # `ModelFeatureUnsupportedError` comes first so the MRO reads as the category, but its `__init__` takes no
         # status, so `ModelHTTPError`'s runs directly.
         self.feature = feature
-        ModelHTTPError.__init__(self, status_code, model_name, body, **kwargs)
+        ModelHTTPError.__init__(
+            self,
+            status_code,
+            model_name,
+            body,
+            headers=headers,
+            suggested_model_id=suggested_model_id,
+            hint=hint,
+            provider_error_code=provider_error_code,
+            provider_error_type=provider_error_type,
+            retry_after=retry_after,
+            in_stream=in_stream,
+        )
 
     def __reduce__(self) -> tuple[Any, ...]:
         # Pickle finds a class by its name, which is the category's, so rebuild the error with its feature.
