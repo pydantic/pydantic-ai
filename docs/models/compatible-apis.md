@@ -545,6 +545,27 @@ agent = Agent(model)
 
 WaveSpeed names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://llm.wavespeed.ai/v1/models` [lists the current model IDs](https://wavespeed.ai/docs/supported-llm-models) without an API key.
 
+### WorldRouter {#worldrouter}
+
+[WorldRouter](https://www.worldrouter.ai) serves GPT, Claude, Gemini, DeepSeek, GLM and other models through an [OpenAI-compatible Chat Completions API](https://www.worldrouter.ai/docs) at `https://inference-api.worldrouter.ai/v1`. Create a key on the [API keys page](https://www.worldrouter.ai/dashboard/api-keys) and pass it as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'worldrouter',
+    base_url='https://inference-api.worldrouter.ai/v1',
+    api_key='your-worldrouter-api-key',
+)
+model = OpenAIChatModel('deepseek-v4-flash', provider=provider)
+agent = Agent(model)
+...
+```
+
+WorldRouter model IDs carry no vendor prefix (for example `deepseek-v4-flash` or `claude-sonnet-5-5`), so they get the profile OpenAI-compatible APIs share, as [Other endpoints](#other-endpoints) explains. The [model list](https://www.worldrouter.ai/models) shows the current IDs; `GET https://inference-api.worldrouter.ai/v1/models` lists them with an API key.
+
 ## Non-standard finish reasons
 
 When an OpenAI-compatible API returns a `finish_reason` outside the five that OpenAI defines, `OpenAIChatModel` keeps the response, gives it a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `None`, and keeps the raw value in [`provider_details['finish_reason']`][pydantic_ai.messages.ModelResponse.provider_details].
