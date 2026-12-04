@@ -47,7 +47,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -73,6 +73,7 @@ from pydantic_ai.tools import (
     DeferredToolRequests,
     DeferredToolResults,
     GenerateToolJsonSchema,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -224,6 +225,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -270,6 +272,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -324,6 +327,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -426,6 +430,7 @@ def test_google_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -478,6 +483,7 @@ def test_sphinx_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -536,6 +542,7 @@ def test_numpy_style_with_returns():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -581,6 +588,7 @@ def test_only_returns_type():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -618,6 +626,7 @@ def test_docstring_unknown():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -673,6 +682,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -752,6 +762,7 @@ def test_takes_just_model():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -809,6 +820,7 @@ def test_takes_model_and_int():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -1211,6 +1223,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -1383,6 +1396,7 @@ def test_json_schema_required_parameters():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1410,6 +1424,7 @@ def test_json_schema_required_parameters():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1508,6 +1523,7 @@ def test_schema_generator():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1534,6 +1550,7 @@ def test_schema_generator():
                 'kind': 'function',
                 'sequential': False,
                 'metadata': None,
+                'annotations': None,
                 'timeout': None,
                 'durable': None,
                 'ui_visibility': None,
@@ -1583,6 +1600,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'kind': 'function',
             'sequential': False,
             'metadata': None,
+            'annotations': None,
             'timeout': None,
             'durable': None,
             'ui_visibility': None,
@@ -5784,6 +5802,139 @@ def test_include_return_schema_on_toolset_tool():
     tools = list(toolset.tools.values())
     assert len(tools) == 1
     assert tools[0].include_return_schema is True
+
+
+def test_tool_annotations_default_is_none():
+    """A tool with no declared annotations leaves the field `None` (unknown), not an empty `ToolAnnotations`.
+
+    Not a VCR test: no request is made; this pins the dataclass default.
+    """
+    assert ToolDefinition(name='t').annotations is None
+
+    def plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    assert Tool(plain).tool_def.annotations is None
+
+
+async def test_tool_annotations_reach_the_model_from_every_decorator():
+    """`annotations` on each way to register a tool reaches the tool definitions the model is given.
+
+    Covers `@agent.tool`/`tool_plain`, `Tool(...)`, `FunctionToolset.tool`/`tool_plain` and
+    `Capability.tool`/`tool_plain`, which forward through separate layers. Not a VCR test: what's under test is what
+    the agent hands its model, which `FunctionModel` shows directly; no provider sees annotations
+    (`test_tool_annotations_do_not_leak_to_wire`).
+    """
+    seen: dict[str, ToolAnnotations | None] = {}
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.update({tool.name: tool.annotations for tool in info.function_tools})
+        return ModelResponse(parts=[TextPart('done')])
+
+    toolset = FunctionToolset[int]()
+
+    @toolset.tool(annotations=ToolAnnotations(read_only=True, open_world=True))
+    def toolset_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @toolset.tool_plain(annotations=ToolAnnotations(destructive=True, long_running=False))
+    def toolset_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    capability = Capability[int]()
+
+    @capability.tool(annotations=ToolAnnotations(idempotent=True))
+    def capability_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @capability.tool_plain(annotations=ToolAnnotations(long_running=True))
+    def capability_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    def explicit(x: int) -> int:
+        return x  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(capture),
+        deps_type=int,
+        toolsets=[toolset],
+        capabilities=[capability],
+        tools=[Tool(explicit, annotations=ToolAnnotations(read_only=False))],
+    )
+
+    @agent.tool(annotations=ToolAnnotations(read_only=True))
+    def agent_ctx(ctx: RunContext[int], x: int) -> int:
+        return x  # pragma: no cover
+
+    @agent.tool_plain(
+        annotations=ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True)
+    )
+    def agent_plain(x: int) -> int:
+        return x  # pragma: no cover
+
+    @agent.tool_plain
+    def unannotated(x: int) -> int:
+        return x  # pragma: no cover
+
+    await agent.run('hi', deps=1)
+
+    assert seen == snapshot(
+        {
+            'agent_ctx': ToolAnnotations(read_only=True),
+            'agent_plain': ToolAnnotations(destructive=True, idempotent=False, open_world=True, long_running=True),
+            'unannotated': None,
+            'explicit': ToolAnnotations(read_only=False),
+            'toolset_ctx': ToolAnnotations(read_only=True, open_world=True),
+            'toolset_plain': ToolAnnotations(destructive=True, long_running=False),
+            'capability_ctx': ToolAnnotations(idempotent=True),
+            'capability_plain': ToolAnnotations(long_running=True),
+        }
+    )
+
+
+def test_tool_annotations_serialization_round_trip():
+    """`ToolDefinition` round-trips through JSON both with and without annotations (additive, back-compat).
+
+    Not a VCR test: no request is made; this pins the serialized shape that durable engines and stored runs rely on.
+    """
+    ta = TypeAdapter(ToolDefinition)
+
+    annotated = ToolDefinition(
+        name='t', annotations=ToolAnnotations(read_only=True, open_world=False, long_running=True)
+    )
+    dumped = ta.dump_python(annotated)
+    assert dumped['annotations'] == snapshot(
+        {'read_only': True, 'destructive': None, 'idempotent': None, 'open_world': False, 'long_running': True}
+    )
+    assert ta.validate_python(dumped) == annotated
+
+    unannotated = ToolDefinition(name='t')
+    dumped_unannotated = ta.dump_python(unannotated)
+    assert dumped_unannotated['annotations'] is None
+    assert ta.validate_python(dumped_unannotated) == unannotated
+
+
+def test_tool_annotations_do_not_leak_to_wire():
+    """Annotations are framework-only metadata and must not change the provider-bound tool payload.
+
+    This is a unit test rather than a VCR test because our cassette matchers aren't sensitive to the
+    request body, so a leaked field could still match an existing recording and pass green. Asserting
+    the mapped payload directly is what pins the wire contract (cache-prefix stability).
+    """
+    pytest.importorskip('openai')
+    from pydantic_ai.models import openai
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    base = ToolDefinition(name='t', description='d', parameters_json_schema={'type': 'object', 'properties': {}})
+    annotated = replace(base, annotations=ToolAnnotations(read_only=True, destructive=True, long_running=True))
+
+    chat = openai.OpenAIChatModel('gpt-4o', provider=OpenAIProvider(api_key='x'))
+    assert chat._map_tool_definition(annotated, {}) == chat._map_tool_definition(base, {})
+
+    responses = openai.OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='x'))
+    assert responses._map_tool_definition(annotated, visibility='visible') == responses._map_tool_definition(
+        base, visibility='visible'
+    )
 
 
 # endregion

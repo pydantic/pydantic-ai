@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Literal
@@ -36,7 +36,12 @@ from pydantic_ai.workspaces import (
     Workspace,
     lowest_authority_under,
 )
-from pydantic_ai_harness._warn import SET_WORKING_DIR_ON_THE_WORKSPACE, HarnessDeprecationWarning, warn_argument_ignored
+from pydantic_ai_harness._warn import (
+    SET_WORKING_DIR_ON_THE_WORKSPACE,
+    HarnessDeprecationWarning,
+    positional_args_deprecated,
+    warn_argument_ignored,
+)
 from pydantic_ai_harness._workspace import in_working_dir, innermost_backend, require_workspace, workspace_path
 from pydantic_ai_harness.file_system import DirectoryListedEvent, FileEditedEvent, FileReadEvent, FileWrittenEvent
 from pydantic_ai_harness.file_system._tool_kinds import step_aside_for_read_file
@@ -139,6 +144,22 @@ _TRAVERSAL_DEPRECATION = (
 )
 
 
+@positional_args_deprecated(
+    'workspace_dir',
+    'home_dir',
+    'filenames',
+    'autoload_instructions',
+    'expose_inventory_tool',
+    'inventory_tool_name',
+    'nested_traversal',
+    'nested_inject',
+    'traversal_tool_names',
+    'traversal_path_arg',
+    'asset_roots',
+    'walk_up',
+    'root_markers',
+    'nested_max_chars',
+)
 @dataclass
 class RepoContext(AbstractCapability[AgentDepsT]):
     """Discover and load a repo's accumulated coding-assistant context engineering.
@@ -193,6 +214,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    _: KW_ONLY
     workspace_dir: Path | None = None
     """Deprecated and ignored: the walk-up and asset scan are anchored at the workspace's working directory.
 
