@@ -18,8 +18,10 @@ from .role_sites import (
     SYSTEM_FRAME,
     SYSTEM_PART,
     Site,
+    scan_role_site_lines,
     scan_role_sites,
     scan_source,
+    scan_source_lines,
 )
 
 CORE = 'pydantic_ai_slim/pydantic_ai/'
@@ -305,14 +307,19 @@ it with `KNOWN: <issue>` for a site where text below `'operator'` is known to re
 
 
 def test_every_role_site_is_listed():
-    unlisted = sorted(scan_role_sites() - ROLE_SITES.keys())
+    lines = scan_role_site_lines()
+    unlisted = sorted(lines.keys() - ROLE_SITES.keys())
     assert not unlisted, (
         'These places build a system or developer message and are not in `ROLE_SITES` (tests/test_role_sites.py). '
         "First confirm that only the operator's own text, or text the framework wrote, can reach each one; "
         'anything lower must arrive as framed data or on the tool channel, never in this voice. Then add the site '
         'with a one-line reason a reviewer can check. A function that builds the message from a `SystemPromptPart` '
-        'a capability rendered earlier belongs in the list with that reason.\n'
-        + '\n'.join(f'  {path} :: {function} [{kind}]' for path, function, kind in unlisted)
+        'a capability rendered earlier belongs in the list with that reason. Repeat sites in one function are '
+        'numbered `#2`, `#3` in source order, so when one gains a `#N` entry, the ordinals shifted: recheck every '
+        'reason listed for that function against the code at the lines below.\n'
+        + '\n'.join(
+            f'  {path}:{lines[(path, function, kind)]} :: {function} [{kind}]' for path, function, kind in unlisted
+        )
     )
 
 
@@ -366,3 +373,8 @@ def test_every_role_site_has_a_reason():
 )
 def test_the_scan_detects(source: str, expected: set[Site]):
     assert scan_source('m.py', source) == expected
+
+
+def test_the_scan_gives_each_site_its_line():
+    source = 'def f():\n    a = SystemPromptPart("x")\n    return [a, SystemPromptPart("y")]'
+    assert scan_source_lines('m.py', source) == {('m.py', 'f', SYSTEM_PART): 2, ('m.py', 'f#2', SYSTEM_PART): 3}

@@ -22,7 +22,9 @@ Site = tuple[str, str, str]
 """`(module path relative to the repo, enclosing qualified function name, kind)`.
 
 A function with several sites of one kind names its second `function#2`, its third `function#3`, and so on, in source
-order, so that adding one more such site to a listed function is a new site rather than a silent repeat.
+order, so that adding one more such site to a listed function is a new site rather than a silent repeat. The ordinal
+is a position, not the code: a site added before the others shifts them, so `scan_role_site_lines` also gives each
+site's line for a reviewer to read the code the reason is about.
 """
 
 SYSTEM_PART = 'system-part'
@@ -71,14 +73,14 @@ class _Visitor(ast.NodeVisitor):
     def __init__(self, path: str) -> None:
         self.path = path
         self.scope: list[str] = []
-        self.sites: set[Site] = set()
+        self.sites: dict[Site, int] = {}
         self._seen: Counter[Site] = Counter()
 
-    def _add(self, kind: str) -> None:
+    def _add(self, kind: str, node: ast.AST) -> None:
         function = '.'.join(self.scope) or '<module>'
         self._seen[(self.path, function, kind)] += 1
         count = self._seen[(self.path, function, kind)]
-        self.sites.add((self.path, function if count == 1 else f'{function}#{count}', kind))
+        self.sites[(self.path, function if count == 1 else f'{function}#{count}', kind)] = getattr(node, 'lineno', 0)
 
     def _scoped(self, node: ast.AST, name: str) -> None:
         self.scope.append(name)
@@ -118,28 +120,28 @@ class _Visitor(ast.NodeVisitor):
             if keyword.arg in _SYSTEM_CHANNEL_NAMES and ast.unparse(keyword.value) not in _NOT_A_PROMPT:
                 kinds.add(SYSTEM_CHANNEL)
         for kind in sorted(kinds):
-            self._add(kind)
+            self._add(kind, node)
         self.generic_visit(node)
 
     def visit_Dict(self, node: ast.Dict) -> None:
         for key, value in zip(node.keys, node.values):
             if _is_const(key, frozenset({'role'})) and _may_be_voice(value):
-                self._add(ROLE_LITERAL)
+                self._add(ROLE_LITERAL, value)
             if _is_const(key, _SYSTEM_CHANNEL_NAMES):
-                self._add(SYSTEM_CHANNEL)
+                self._add(SYSTEM_CHANNEL, node)
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             if isinstance(target, ast.Subscript) and _is_const(target.slice, _SYSTEM_CHANNEL_NAMES):
-                self._add(SYSTEM_CHANNEL)
+                self._add(SYSTEM_CHANNEL, target)
             if isinstance(target, ast.Attribute) and target.attr in _SYSTEM_CHANNEL_NAMES:
-                self._add(SYSTEM_CHANNEL)
+                self._add(SYSTEM_CHANNEL, target)
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
         if node.id == 'SEALED_SYSTEM_OPEN' and isinstance(node.ctx, ast.Load):
-            self._add(SYSTEM_FRAME)
+            self._add(SYSTEM_FRAME, node)
 
 
 def _python_files() -> Iterator[Path]:
@@ -147,16 +149,26 @@ def _python_files() -> Iterator[Path]:
         yield from sorted(root.rglob('*.py'))
 
 
-def scan_source(path: str, source: str) -> set[Site]:
-    """The sites in one module's `source`, reported under `path`."""
+def scan_source_lines(path: str, source: str) -> dict[Site, int]:
+    """The sites in one module's `source`, reported under `path`, each with the line it is on."""
     visitor = _Visitor(path)
     visitor.visit(ast.parse(source, filename=path))
     return visitor.sites
 
 
+def scan_source(path: str, source: str) -> set[Site]:
+    """The sites in one module's `source`, reported under `path`."""
+    return set(scan_source_lines(path, source))
+
+
+def scan_role_site_lines() -> dict[Site, int]:
+    """Every site under the library roots, found by parsing their source, each with the line it is on."""
+    sites: dict[Site, int] = {}
+    for file in _python_files():
+        sites |= scan_source_lines(file.relative_to(REPO).as_posix(), file.read_text())
+    return sites
+
+
 def scan_role_sites() -> set[Site]:
     """Every site under the library roots, found by parsing their source."""
-    sites: set[Site] = set()
-    for file in _python_files():
-        sites |= scan_source(file.relative_to(REPO).as_posix(), file.read_text())
-    return sites
+    return set(scan_role_site_lines())
