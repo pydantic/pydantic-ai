@@ -95,7 +95,7 @@ Cite line numbers only from a read of the file at the reviewed commit (`grep -n`
 Lead with one line: installed versions, latest versions, and the number of findings in each section. When a finding is a failure happening in production today, such as a retired model that now errors or is answered by another model, name it in that line and give it first, before section 1, whatever section it belongs to. Then name each dependency bound that blocks the upgrade, and what has to move to lift it. Then these sections, in order:
 
 1. **Risks from the sweeps:** the [risk sweeps'](#2-risk-sweeps) findings that aren't a failure today (prompt injection, personal data reaching telemetry, repeated writes, models nearing retirement), ranked by harm.
-2. **Available now:** adoption findings whose replacement the repository can already import.
+2. **Available now:** adoption findings whose replacement the repository can already import. On a repository that doesn't use Pydantic AI Harness, list the Harness built-ins that would replace its code at the end of this section, marked as needing `pydantic-ai-harness` installed.
 3. **After upgrading to X:** findings that need a newer release, grouped by the release that brings them, from both passes.
 4. **Upgrade notes that affect this code:** each compatibility note with the code it touches and what to change.
 5. **Other bugs in this code:** bugs in the repository's own logic that you found while reading it, which no Pydantic AI feature fixes (a validator that trusts a value the model fills in, a setting that is never used). Report them only when you confirmed them in the code; don't go looking for them beyond the code the passes read.

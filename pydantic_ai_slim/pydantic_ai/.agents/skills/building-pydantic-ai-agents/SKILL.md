@@ -471,6 +471,7 @@ Load only the most relevant reference first. Read additional references only if 
 | Use advanced tool features such as approval, retries, failed tool results, `ToolReturn`, validators, timeouts, tool search, or tools added mid-run | [Tools Advanced](./references/TOOLS-ADVANCED.md) |
 | Work with multimodal or structured input (including files the model can't read natively, via `FileUnderstanding`), message history, `run_id` / `conversation_id`, or context trimming | [Input and History](./references/INPUT-AND-HISTORY.md) |
 | Test or debug agent behavior, or recover a failed run's messages | [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md) |
+| Audit an existing Pydantic AI application for built-ins it should adopt, or plan an upgrade of Pydantic AI | The `advising-pydantic-ai-repos` skill, which ships next to this one |
 | Set up observability with Logfire, or reach every model with one Gateway key | [Set Up Observability and Model Access](#set-up-observability-and-model-access), then [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md#debug-and-validate-agent-behavior) |
 | Coordinate multiple agents or build graph workflows | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md#coordinate-multiple-agents) |
 | Call the model directly, expose A2A, use durable execution, embeddings, image generation, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
