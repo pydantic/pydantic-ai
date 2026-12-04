@@ -204,7 +204,7 @@
       ]
     },
     "analyst__function_toolset__findings.call_tool:report_finding": {
-      "__pydantic_ai_harness_absurd_tool_result__": {
+      "__pydantic_ai_harness_absurd_control_flow__": {
         "message": "severity must be low or high",
         "kind": "model_retry"
       }

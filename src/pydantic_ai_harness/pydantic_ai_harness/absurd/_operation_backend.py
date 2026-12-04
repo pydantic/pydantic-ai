@@ -27,8 +27,10 @@ from ._context import current_async_task_context
 # A tool-call checkpoint holds the raw return value; a `ToolReturn` has no raw form, so it goes under this key.
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
-# Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under the envelope key, so a replay serves
-# the recorded outcome instead of running the call, and its I/O, again.
+# Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
+# the recorded outcome instead of running the call, and its I/O, again. No checkpoint written before control flow was
+# checkpointed can hold this key, so an earlier raw value never reads back as control flow.
+_CONTROL_FLOW_KEY = '__pydantic_ai_harness_absurd_control_flow__'
 _CONTROL_FLOW_KINDS = frozenset(
     {'approval_required', 'call_deferred', 'model_retry', 'validation_error', 'tool_failed', 'run_cancelled'}
 )
@@ -48,20 +50,26 @@ def _is_envelope(stored: object) -> TypeGuard[dict[str, object]]:
     if not (is_str_dict(stored) and stored.keys() == {_ENVELOPE_KEY}):
         return False
     payload = stored[_ENVELOPE_KEY]
-    if not is_str_dict(payload):
+    return is_str_dict(payload) and payload.get('kind') in _RAW_RESULT_KINDS and 'result' in payload
+
+
+def _is_control_flow(stored: object) -> TypeGuard[dict[str, object]]:
+    if not (is_str_dict(stored) and stored.keys() == {_CONTROL_FLOW_KEY}):
         return False
-    kind = payload.get('kind')
-    return kind in _CONTROL_FLOW_KINDS or (kind in _RAW_RESULT_KINDS and 'result' in payload)
+    payload = stored[_CONTROL_FLOW_KEY]
+    return is_str_dict(payload) and payload.get('kind') in _CONTROL_FLOW_KINDS
 
 
 def _to_checkpoint(payload: dict[str, object]) -> object:
     """Reduce an encoded `CallToolResult` to the stored checkpoint: the raw return value, or control flow whole."""
     if payload['kind'] in _CONTROL_FLOW_KINDS:
-        return {_ENVELOPE_KEY: payload}
+        return {_CONTROL_FLOW_KEY: payload}
     result = payload['result']
-    # A raw value shaped like the envelope or a recorded failure is enveloped too, so it reads back as itself.
+    # A raw value shaped like an envelope, recorded control flow or a recorded failure is enveloped too, so it reads
+    # back as itself.
     if (
         _is_envelope(result)
+        or _is_control_flow(result)
         or is_recorded_failure(result)
         or (payload['kind'] == 'tool_return' and _is_tool_return_object(result))
     ):
@@ -72,6 +80,8 @@ def _to_checkpoint(payload: dict[str, object]) -> object:
 def _from_checkpoint(stored: object) -> object:
     """Rebuild the encoded `CallToolResult` for a stored checkpoint, raw or enveloped, or raise its recorded failure."""
     raise_recorded_failure(stored)
+    if _is_control_flow(stored):
+        return stored[_CONTROL_FLOW_KEY]
     if _is_envelope(stored):
         return stored[_ENVELOPE_KEY]
     if _is_tool_return_object(stored):
