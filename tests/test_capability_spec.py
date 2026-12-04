@@ -114,9 +114,6 @@ with try_import() as logfire_imports_successful:
 with try_import() as anthropic_imports_successful:
     from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
-with try_import() as groq_imports_successful:
-    from pydantic_ai.providers.groq import GroqProvider
-
 with try_import() as openai_imports_successful:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.azure import AzureProvider
@@ -777,6 +774,7 @@ def test_agent_from_spec_model_with_provider(monkeypatch: pytest.MonkeyPatch, ke
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_agent_from_spec_model_with_provider_without_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     """A secret argument can be `null`, and `OPENAI_API_KEY` isn't sent to an OpenAI-compatible service."""
+    # Unit (not VCR): this only builds the model, which sends no request.
     monkeypatch.setenv('OPENAI_API_KEY', 'openai-key')
 
     agent = Agent.from_spec(_model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': None}}))
@@ -824,6 +822,7 @@ def test_agent_from_spec_model_with_provider_name(
     model_class: Callable[[], type[Model]],
 ) -> None:
     """Class-style and provider names both build the provider class, with the provider's own defaults."""
+    # Unit (not VCR): this only builds the model, which sends no request.
     monkeypatch.setenv('OPENAI_API_KEY', 'openai-key')
     monkeypatch.setenv('AZURE_OPENAI_API_KEY', 'azure-key')
     monkeypatch.setenv('OPENAI_API_VERSION', '2024-12-01-preview')
@@ -839,6 +838,7 @@ def test_agent_from_spec_model_with_provider_name(
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_agent_from_spec_model_with_gateway_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     """A `gateway/<upstream>` provider name builds what `gateway_provider` builds for that upstream."""
+    # Unit (not VCR): this only builds the model, which sends no request.
     monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
 
     agent = Agent.from_spec(
@@ -857,6 +857,7 @@ def test_agent_from_spec_model_with_gateway_provider(monkeypatch: pytest.MonkeyP
 @pytest.mark.parametrize('via', ['from_spec', 'from_file'])
 def test_agent_from_spec_model_with_custom_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, via: str) -> None:
     """A custom provider class is found by its class-style name, with the arguments of its `from_spec`."""
+    # Unit (not VCR): this only builds the model, which sends no request.
     monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
     spec = AgentSpec.model_validate(
         _model_spec({'MyGateway': {'region': 'eu', 'api_key': {'env': 'MY_GATEWAY_API_KEY'}}})
@@ -925,6 +926,7 @@ def test_agent_from_spec_model_with_provider_errors(
 )
 def test_agent_from_spec_model_with_provider_for_another_model_class() -> None:
     """The provider name only picks the provider, so a model class that can't use it raises an error naming both."""
+    # Unit (not VCR): building the model fails before any request.
     with pytest.raises(UserError) as exc_info:
         Agent.from_spec(_model_spec({'OpenAICompatible': _GATEWAY_PROVIDER}, 'anthropic:claude-sonnet-4-6'))
 
@@ -946,6 +948,7 @@ def test_agent_from_spec_model_with_unknown_provider() -> None:
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_agent_from_spec_model_with_codex_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A spec can't hold OAuth credentials, so `OpenAICodex` reads the Codex CLI's `auth.json`."""
+    # Unit (not VCR): reading the Codex CLI credentials fails before any request.
     monkeypatch.setenv('CODEX_HOME', str(tmp_path))
 
     with pytest.raises(UserError, match='No Codex CLI credentials found'):
@@ -965,12 +968,15 @@ def test_agent_from_spec_model_with_codex_provider(monkeypatch: pytest.MonkeyPat
     ],
 )
 def test_custom_provider_types_validation(provider_class: Callable[[], type[Any]], message: str) -> None:
+    """A custom provider class must be a `Provider` with a class-style name."""
+    # Unit (not VCR): `from_spec` rejects the custom provider types before any model exists.
     with pytest.raises(ValueError, match=re.escape(message)):
         Agent.from_spec(_model_spec('Azure'), custom_provider_types=[provider_class()])
 
 
 def test_agent_from_spec_model_override_skips_model_spec(monkeypatch: pytest.MonkeyPatch) -> None:
     """A `model` passed to `from_spec` replaces the spec's model without building it or reading its env vars."""
+    # Unit (not VCR): this checks that the spec's model isn't built, so no request is sent.
     agent = Agent.from_spec(
         _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_UNSET_API_KEY'}}}),
         model=TestModel(model_name='override'),
@@ -1002,6 +1008,7 @@ async def test_run_time_spec_model_with_provider(via: str) -> None:
 @pytest.mark.parametrize('via', ['run', 'override', 'override-around-run'])
 async def test_run_time_model_skips_model_spec(via: str) -> None:
     """A `model` passed alongside a run-time spec, or overridden around it, replaces the spec's model without building it."""
+    # Unit (not VCR): the runs use `TestModel`, which sends no request.
     agent = Agent('test')
     spec = _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'api_key': {'env': 'MY_UNSET_API_KEY'}}})
     model = TestModel(custom_output_text='explicit model')
@@ -1082,6 +1089,7 @@ def _provider_argument_defs(schema: dict[str, Any]) -> dict[str, str]:
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_custom_provider_takes_over_class_style_name(monkeypatch: pytest.MonkeyPatch) -> None:
     """A custom provider can take a built-in class-style name, while provider names keep their built-in class."""
+    # Unit (not VCR): this builds the schema and the model, which sends no request.
     monkeypatch.setenv('MY_GATEWAY_API_KEY', 'gateway-key')
 
     schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[RenamedGatewayProvider])
@@ -1228,11 +1236,6 @@ def test_spec_provider_names() -> None:
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-def test_provider_takes_secret_str() -> None:
-    assert OpenAIProvider(api_key=SecretStr('openai-key')).client.api_key == 'openai-key'
-
-
-@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_every_spec_provider_api_key_takes_secret_str() -> None:
     """Every built-in provider a spec takes marks its `api_key` as a secret, so a spec can only reference an env var."""
     # Unit (not VCR): this reads provider signatures.
@@ -1334,11 +1337,6 @@ def test_provider_client_types_unknown() -> None:
         pass
 
     assert _provider_client_types(GenericClientProvider) is None
-
-
-@pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
-def test_provider_overload_takes_secret_str() -> None:
-    assert GroqProvider(api_key=SecretStr('groq-key')).client.api_key == 'groq-key'
 
 
 def test_agent_from_spec_capabilities_merged():

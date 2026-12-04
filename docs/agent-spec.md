@@ -51,7 +51,7 @@ The prefix of `name` picks the model class, as it does for a model name: `openai
 
 The arguments are the provider's constructor arguments that YAML and JSON can hold, and are validated against their types: client objects such as `openai_client` and `http_client` can't be set. The [schema](#saving-specs) that `to_file` generates lists the arguments of each provider whose optional dependencies are installed, without importing any provider. The provider name only picks the provider, never the model class, and a model class that can't use the provider raises a [`UserError`][pydantic_ai.exceptions.UserError]: `name: anthropic:...` with an `OpenAICompatible` provider fails, for example.
 
-Secret arguments, like `api_key`, can only reference an environment variable, as `{env: VAR_NAME}`, so a spec never contains a secret, and a value written in the spec raises a `UserError`. These are the arguments a provider types as [`SecretStr`][pydantic.SecretStr]. The environment variables are read when the model is built, and a missing one raises a `UserError`. `Agent.from_spec` and `Agent.from_file` build the model when the agent is constructed, even with `defer_model_check=True`. A spec passed to a run method or to [`override`][pydantic_ai.agent.Agent.override] builds it when the run starts or the override is entered. An explicit `model` argument replaces the spec's model without building it, and so does an active `override(model=...)` around a run that passes the spec.
+Secret arguments, like `api_key`, can only reference an environment variable, as `{env: VAR_NAME}`, so a spec never contains a secret, and a value written in the spec raises a `UserError`. The spec chooses the variable, so it can send the value of any environment variable of the process to the provider's endpoint. These are the arguments a provider types as [`SecretStr`][pydantic.SecretStr]. The environment variables are read when the model is built, and a missing one raises a `UserError`. `Agent.from_spec` and `Agent.from_file` build the model when the agent is constructed, even with `defer_model_check=True`. A spec passed to a run method or to [`override`][pydantic_ai.agent.Agent.override] builds it when the run starts or the override is entered. An explicit `model` argument replaces the spec's model without building it, and so does an active `override(model=...)` around a run that passes the spec.
 
 A provider without a secret argument in the spec still uses its usual environment variable: an `OpenAI` provider with a `base_url` sends `OPENAI_API_KEY` to that URL. Like everything else in a spec, the provider is trusted configuration; see [Where specs come from](#where-specs-come-from).
 
@@ -106,7 +106,7 @@ For more control over spec loading, use [`AgentSpec.from_file`][pydantic_ai.agen
 
 A spec has the same authority as the code that builds the agent. It chooses the model and provider, the instructions, and every capability with its arguments, including the endpoints the agent connects to. For example, an [`MCP`](capabilities/mcp.md) capability connects to the server URL the spec names, `localhost` and private addresses included, with the network access of the machine the agent runs on.
 
-Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`), and the `provider` of a [model spec](#models-with-a-configured-provider) (such as its `base_url`), against what that user may use before passing it to `Agent.from_spec`.
+Load specs only from sources you trust. If your application accepts specs from its users, load each one with [`AgentSpec.from_file`][pydantic_ai.agent.AgentSpec.from_file] or `AgentSpec.model_validate`, and check every entry in `spec.capabilities` (its `name`, and its `kwargs` such as an `MCP` `url`), and the `provider` of a [model spec](#models-with-a-configured-provider) (such as its `base_url`, and the environment variables its `{env: ...}` arguments name), against what that user may use before passing it to `Agent.from_spec`.
 
 ## Template strings
 
@@ -186,7 +186,7 @@ See [Publishing capabilities](capabilities/custom.md#publishing-capabilities) fo
 
 A custom [provider](models/overview.md#models-and-providers) class can be used in a [model spec](#models-with-a-configured-provider) by passing it to `custom_provider_types` on [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or [`Agent.from_file`][pydantic_ai.agent.Agent.from_file], and to [`AgentSpec.to_file`][pydantic_ai.agent.AgentSpec.to_file] to include it in the schema. Its name in a spec comes from [`get_serialization_name`][pydantic_ai.providers.Provider.get_serialization_name], the class name without its `Provider` suffix by default. Its spec arguments are those of `__init__`, or of [`from_spec`][pydantic_ai.providers.Provider.from_spec] if you override it to choose what a spec can set:
 
-```python {title="custom_provider_spec.py" test="skip"}
+```python {title="custom_provider_spec.py"}
 from typing import Self
 
 from pydantic import SecretStr
