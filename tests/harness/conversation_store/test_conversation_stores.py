@@ -531,3 +531,88 @@ async def test_postgres_on_a_caller_connection_looks_for_its_tables_on_every_cal
     await second.read_record('unknown')
     assert sum('to_regclass' in statement for statement in pool.statements) == 2
     pool.close()
+
+
+class _BranchReadBarrierSqliteStore(SqliteConversationStore):
+    """Pauses one abandoned-tip read to make a SQLite delete race deterministic."""
+
+    def __init__(self, *, database: Path) -> None:
+        super().__init__(database=database)
+        self.pause_history_id: str | None = None
+        self.pause_after_read = False
+        self.history_read = anyio.Event()
+        self.resume_history = anyio.Event()
+
+    async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+        if head_id != self.pause_history_id:
+            return await super().read_history(head_id, limit=limit)
+        if self.pause_after_read:
+            history = await super().read_history(head_id, limit=limit)
+            self.history_read.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await self.resume_history.wait()
+            return history
+        self.history_read.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await self.resume_history.wait()
+        return await super().read_history(head_id, limit=limit)
+
+
+async def _sqlite_branch_from_entry_with_interleaved_delete(
+    tmp_path: Path, *, delete: bool, after_read: bool
+) -> tuple[Conversation | None, Exception | None]:
+    store = _BranchReadBarrierSqliteStore(database=tmp_path / 'branch-race.db')
+    original = Conversation(
+        messages=[ModelRequest(parts=[UserPromptPart('first')]), ModelRequest(parts=[UserPromptPart('old branch')])]
+    )
+    entries = await store.save(original)
+    old_tip = entries[-1]
+    current = await store.branch(original.conversation_id, at=1, expected_revision=original.revision)
+    current.messages.append(ModelRequest(parts=[UserPromptPart('current branch')]))
+    await store.save(current)
+
+    store.pause_history_id = old_tip.id
+    store.pause_after_read = after_read
+    branched: Conversation | None = None
+    error: Exception | None = None
+
+    async def branch_back() -> None:
+        nonlocal branched, error
+        try:
+            branched = await store.branch(
+                original.conversation_id, from_entry=old_tip.id, expected_revision=current.revision
+            )
+        except Exception as exc:
+            error = exc
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(branch_back)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await store.history_read.wait()
+        if delete:
+            await store.delete(original.conversation_id)
+        store.resume_history.set()
+
+    return branched, error
+
+
+@pytest.mark.parametrize(('delete', 'after_read'), [(True, False), (True, True)])
+async def test_sqlite_branch_from_entry_conflicts_when_abandoned_tip_is_deleted(
+    tmp_path: Path, delete: bool, after_read: bool
+) -> None:
+    """SQLite deletion on either side of the read is synchronized without sleeps or provider calls."""
+    _, error = await _sqlite_branch_from_entry_with_interleaved_delete(tmp_path, delete=delete, after_read=after_read)
+    assert isinstance(error, ConversationConflict)
+
+
+async def test_sqlite_branch_from_entry_restores_an_abandoned_branch_when_nothing_is_deleted(tmp_path: Path) -> None:
+    """The same SQLite barrier leaves the successful branch switch unchanged."""
+    branched, error = await _sqlite_branch_from_entry_with_interleaved_delete(tmp_path, delete=False, after_read=False)
+    assert error is None
+    assert branched is not None
+    assert [
+        part.content for message in branched.messages for part in message.parts if isinstance(part, UserPromptPart)
+    ] == [
+        'first',
+        'old branch',
+    ]

@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 from unittest.mock import Mock
 
+import anyio
 import pytest
 from pydantic import TypeAdapter
 
@@ -50,6 +51,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.toolsets import ExternalToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_graph import End
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import conversation_view
@@ -1526,6 +1528,94 @@ async def test_branching_a_conversation_continues_from_an_earlier_message_and_ke
     assert _entry_count(store) == 6
     with pytest.raises(ConversationConflict):
         await store.branch(stored.conversation_id, at=1, expected_revision=loaded.revision)
+
+
+class _BranchReadBarrierStore(InMemoryConversationStore):
+    """Pauses one abandoned-tip read to make a delete race deterministic without a provider request."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pause_history_id: str | None = None
+        self.pause_after_read = False
+        self.history_read = anyio.Event()
+        self.resume_history = anyio.Event()
+
+    async def read_history(self, head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+        if head_id != self.pause_history_id:
+            return await super().read_history(head_id, limit=limit)
+        if self.pause_after_read:
+            history = await super().read_history(head_id, limit=limit)
+            self.history_read.set()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await self.resume_history.wait()
+            return history
+        self.history_read.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await self.resume_history.wait()
+        return await super().read_history(head_id, limit=limit)
+
+
+async def _branch_from_entry_with_interleaved_delete(
+    *, delete: bool, after_read: bool
+) -> tuple[Conversation | None, Exception | None]:
+    store = _BranchReadBarrierStore()
+    original = Conversation(
+        messages=[ModelRequest(parts=[UserPromptPart('first')]), ModelRequest(parts=[UserPromptPart('old branch')])]
+    )
+    entries = await store.save(original)
+    old_tip = entries[-1]
+    current = await store.branch(original.conversation_id, at=1, expected_revision=original.revision)
+    current.messages.append(ModelRequest(parts=[UserPromptPart('current branch')]))
+    await store.save(current)
+
+    store.pause_history_id = old_tip.id
+    store.pause_after_read = after_read
+    branched: Conversation | None = None
+    error: Exception | None = None
+
+    async def branch_back() -> None:
+        nonlocal branched, error
+        try:
+            branched = await store.branch(
+                original.conversation_id, from_entry=old_tip.id, expected_revision=current.revision
+            )
+        except Exception as exc:
+            error = exc
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(branch_back)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await store.history_read.wait()
+        if delete:
+            await store.delete(original.conversation_id)
+        store.resume_history.set()
+
+    return branched, error
+
+
+async def test_branch_from_entry_raises_conversation_conflict_when_deleted_before_the_abandoned_tip_is_read() -> None:
+    """A delete before the abandoned-tip read is a conflict, not an in-memory KeyError."""
+    _, error = await _branch_from_entry_with_interleaved_delete(delete=True, after_read=False)
+    assert isinstance(error, ConversationConflict)
+
+
+async def test_branch_from_entry_raises_conversation_conflict_when_deleted_after_the_abandoned_tip_is_read() -> None:
+    """A delete after the tip read still conflicts at the revision-checked write."""
+    _, error = await _branch_from_entry_with_interleaved_delete(delete=True, after_read=True)
+    assert isinstance(error, ConversationConflict)
+
+
+async def test_branch_from_entry_restores_an_abandoned_branch_when_nothing_is_deleted() -> None:
+    """The barrier alone does not change a successful public `branch(from_entry=...)` call."""
+    branched, error = await _branch_from_entry_with_interleaved_delete(delete=False, after_read=False)
+    assert error is None
+    assert branched is not None
+    assert [
+        part.content for message in branched.messages for part in message.parts if isinstance(part, UserPromptPart)
+    ] == [
+        'first',
+        'old branch',
+    ]
 
 
 async def test_branching_keeps_what_a_paused_conversation_waits_on_only_when_nothing_is_dropped() -> None:
