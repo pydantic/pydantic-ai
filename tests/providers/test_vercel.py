@@ -1,10 +1,15 @@
+import json
 import re
 
 import httpx2
 import pytest
 
+from pydantic_ai import Agent
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.direct import model_request
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
+from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.amazon import amazon_model_profile
 from pydantic_ai.profiles.anthropic import anthropic_model_profile
@@ -21,12 +26,14 @@ from pydantic_ai.profiles.moonshotai import moonshotai_model_profile
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer, openai_model_profile
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.profiles.zai import _glm_5_3_schema_profile  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.tools import ToolDefinition
 
 from ..conftest import TestEnv, try_import
 
 with try_import() as imports_successful:
     import openai
 
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.vercel import VercelProvider
 
 
@@ -209,3 +216,72 @@ def test_vercel_provider_unknown_provider():
     profile = provider.model_profile('unknown/gpt-4')
     assert profile is not None
     assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
+
+
+_GPT_OSS_COMPLETION = {
+    'id': 'chatcmpl-1',
+    'object': 'chat.completion',
+    'created': 1700000000,
+    'model': 'openai/gpt-oss-120b',
+    'choices': [
+        {
+            'index': 0,
+            'finish_reason': 'tool_calls',
+            'message': {
+                'role': 'assistant',
+                'tool_calls': [
+                    {
+                        'id': 'call_1',
+                        'type': 'function',
+                        'function': {'name': 'final_result', 'arguments': '{"response": 1}'},
+                    }
+                ],
+            },
+        }
+    ],
+}
+
+
+@pytest.mark.vcr(ignore_hosts=['ai-gateway.vercel.sh'])
+async def test_vercel_gpt_oss_output_tool_forcing_falls_back_to_auto(allow_model_requests: None):
+    """The Harmony family profile stops Vercel forcing `openai/gpt-oss-*`, so output-tool forcing goes out as `'auto'`.
+
+    No Vercel key is available to record a cassette, so a mock transport answers and the request body is captured.
+    """
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=_GPT_OSS_COMPLETION)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = VercelProvider(api_key='test', http_client=http_client)
+        agent = Agent(OpenAIChatModel('openai/gpt-oss-120b', provider=provider), output_type=int)
+        result = await agent.run('hi')
+
+    assert result.output == 1
+    assert json.loads(requests[0].content)['tool_choice'] == 'auto'
+
+
+@pytest.mark.vcr(ignore_hosts=['ai-gateway.vercel.sh'])
+async def test_vercel_gpt_oss_explicit_tool_choice_required_is_unsupported(allow_model_requests: None):
+    """An explicit forcing `tool_choice` raises instead of being silently downgraded, and sends no request."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:  # pragma: no cover
+        requests.append(request)
+        return httpx2.Response(200, json=_GPT_OSS_COMPLETION)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = VercelProvider(api_key='test', http_client=http_client)
+        model = OpenAIChatModel('openai/gpt-oss-120b', provider=provider)
+        tool_def = ToolDefinition(name='get_weather', parameters_json_schema={'type': 'object', 'properties': {}})
+        with pytest.raises(ModelFeatureUnsupportedError, match=re.escape("tool_choice='required' is not supported")):
+            await model_request(
+                model,
+                [ModelRequest(parts=[UserPromptPart(content='hi')])],
+                model_settings={'tool_choice': 'required'},
+                model_request_parameters=ModelRequestParameters(function_tools=[tool_def], allow_text_output=True),
+            )
+
+    assert requests == []
