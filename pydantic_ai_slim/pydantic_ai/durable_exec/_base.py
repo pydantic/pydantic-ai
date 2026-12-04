@@ -2175,11 +2175,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             backend, model_id=model_id, model_name=model_name
         )
 
+        # A request's unit is given the history without what its model drops before a compaction part anyway, so the
+        # recorded input doesn't keep growing with it (see `Model._durable_unit_messages`).
         async def request_segment(request: ModelRequestContext) -> ModelResponse:
             return await operations.request(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,
@@ -2191,7 +2193,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return await operations.request_stream(
                 ModelRequestParams(
                     model_id,
-                    messages=request.messages,
+                    messages=request.model._durable_unit_messages(request.messages, request.model_settings),  # pyright: ignore[reportPrivateUsage]
                     model_settings=request.model_settings,
                     model_request_parameters=request.model_request_parameters,
                     run_context=ctx,

@@ -2687,6 +2687,20 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return None
         return response_id if response_id and response_id.startswith('resp_') else None
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        settings = cast(OpenAIResponsesModelSettings, merge_model_settings(self.settings, model_settings) or {})
+        # Continuing a stored response or a conversation is resolved from, and recorded with a digest of, the whole
+        # history; a WebSocket request records it too.
+        if (
+            settings.get('openai_previous_response_id') is not None
+            or settings.get('openai_conversation_id') is not None
+            or settings.get('openai_transport') == 'websocket'
+        ):
+            return messages
+        return self._trim_plain_history_before_compaction(messages)
+
     def _is_compaction_boundary(self, response: ModelResponse) -> bool:
         """Keep accepted inline server state chainable; otherwise use the portable compaction boundary."""
         if self.accepts_server_state(response):

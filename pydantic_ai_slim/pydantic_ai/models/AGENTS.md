@@ -66,6 +66,13 @@ adapter, not the profile: eight providers route a profile of their own through `
 most certain. Where in a request build the trim belongs stays adapter mechanics (OpenAI Responses
 resolves server-side state from the *untrimmed* history, so it keeps a separate trimmed view).
 
+Such an adapter may also override `_durable_unit_messages` to return `self._trim_plain_history_before_compaction()`,
+which drops the history before a compaction boundary from a durable model unit's input. Only do so once the request
+it builds from the trimmed history is the one it builds from the whole history: return `messages` unchanged for every
+setting under which it reads the history before the boundary (server-side state, history digests), and add the case
+to `tests/models/test_durable_unit_messages.py`, which compares the two requests. Anything else it reads from the
+whole history belongs in `_is_plain_history_before`, which keeps the history whenever that is present.
+
 An adapter whose message mapping refuses a kind of file (image, document, audio, video) declares it
 in `_unsupported_file_inputs`, and one that sends only some media types of a kind declares those in
 `_supported_media_types` (OpenAI Chat Completions' WAV and MP3 audio, say). `Model.profile` narrows the file-input flags to them after every
