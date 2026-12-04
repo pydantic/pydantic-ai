@@ -495,9 +495,9 @@ Load only the most relevant reference first. Read additional references only if 
 | Call the model directly, expose A2A, use durable execution, embeddings, image generation, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
 | Compare abstractions, output modes, decorators, or model-string patterns | [Architecture and Decision Guide](./references/ARCHITECTURE.md) |
 | Serve an agent to a chat frontend (Vercel AI SDK, AG-UI), including `sdk_version`, tool approval, server-side history and the client trust model | [Going to Production](./references/PRODUCTION.md#serve-it-to-a-frontend) |
-| Ship an agent: decide what a crash costs, bound cost and loops, keep conversation state, survive a provider outage, place API keys, or answer a platform team | [Going to Production](./references/PRODUCTION.md) |
+| Ship an agent: decide what a crash costs, bound cost and loops, keep conversation state, use the application database as memory, share one conversation across an account's consumers, survive a provider outage, place API keys, or answer a platform team | [Going to Production](./references/PRODUCTION.md) |
 | See how open source projects structure a large Pydantic AI system, or find a library that builds on Pydantic AI | [Built with Pydantic AI](https://pydantic.dev/docs/ai/overview/built-with/): each entry says what the project runs on Pydantic AI, grouped by kind of system |
-| Use Pydantic AI Harness capabilities (compaction strategies, spend limits, step persistence, sandboxes, sub-agents, memory, skills) | The `pydantic-ai-harness` skill, which ships with the `pydantic-ai-harness` package |
+| Use Pydantic AI Harness capabilities (compaction strategies, spend limits, step persistence, sandboxes, sub-agents, model-written memory notes, skills) | The `pydantic-ai-harness` skill, which ships with the `pydantic-ai-harness` package |
 | Follow an older link into `COMMON-TASKS.md` | [Task Reference Map](./references/COMMON-TASKS.md) |
 
 ## Architecture and Decisions
@@ -557,6 +557,6 @@ Load exactly one of these unless the task clearly spans multiple families:
 | Multimodal or structured input (`StructuredContent`, `FileUnderstanding`), message history, `run_id` / `conversation_id`, history processors | [Input and History](./references/INPUT-AND-HISTORY.md) |
 | Testing, request inspection, failed-run recovery, and Logfire debugging | [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md) |
 | Multi-agent patterns, graphs, direct API, A2A, durable execution, embeddings, image generation, evals, third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
-| Taking an agent to production: crash semantics, cost and loop limits, conversation state, provider outages, key placement, deployment shape, enterprise questions | [Going to Production](./references/PRODUCTION.md) |
+| Taking an agent to production: crash semantics, cost and loop limits, conversation state, the application database as memory, provider outages, key placement, deployment shape, enterprise questions | [Going to Production](./references/PRODUCTION.md) |
 
 Use [Task Reference Map](./references/COMMON-TASKS.md) only for compatibility with older links or when you need a pointer from an old section name to the new file.
