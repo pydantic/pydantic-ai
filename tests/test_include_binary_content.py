@@ -38,7 +38,7 @@ from pydantic_ai import (
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ToolResultAttachment
+from pydantic_ai.messages import ModelMessagesTypeAdapter, TextContent, ToolResultAttachment
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
@@ -124,8 +124,15 @@ def tool_return_agent(settings: InstrumentationSettings) -> Agent[None, str]:
     @agent.tool_plain
     def gen_image() -> ToolReturn:
         nested = ToolResultAttachment(content=IMAGE, tool_call_id='nested', tool_name='render')
+        # A text attachment's `metadata` is typed `Any`, so it can hold binary content too.
+        captioned = ToolResultAttachment(
+            content=TextContent('a caption', metadata={'image': IMAGE}), tool_call_id='captioned', tool_name='caption'
+        )
         return ToolReturn(
-            return_value=thumbnailed, content=['here it is', IMAGE], attachments=[nested], metadata={'img': IMAGE}
+            return_value=thumbnailed,
+            content=['here it is', IMAGE],
+            attachments=[nested, captioned],
+            metadata={'img': IMAGE},
         )
 
     return agent
@@ -338,7 +345,17 @@ CASES = [
                         'tool_call_id': 'nested',
                         'tool_name': 'render',
                         'capability_id': None,
-                    }
+                    },
+                    {
+                        'content': {
+                            'content': 'a caption',
+                            'metadata': {'image': {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'}},
+                            'kind': 'text-content',
+                        },
+                        'tool_call_id': 'captioned',
+                        'tool_name': 'caption',
+                        'capability_id': None,
+                    },
                 ],
                 'metadata': {'img': REDACTED_IMAGE_PART},
                 'tools': None,
