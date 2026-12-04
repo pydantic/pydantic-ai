@@ -12,6 +12,8 @@ from pydantic_ai.durable_exec.prefect import (
     PrefectModel,
     PrefectOperationNamer,
     TaskConfig,
+    fail_external_event,
+    resolve_external_event,
 )
 
 __all__ = [
@@ -20,4 +22,6 @@ __all__ = [
     'PrefectModel',
     'PrefectOperationNamer',
     'TaskConfig',
+    'fail_external_event',
+    'resolve_external_event',
 ]
