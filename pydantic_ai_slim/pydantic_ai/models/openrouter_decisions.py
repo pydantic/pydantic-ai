@@ -196,16 +196,19 @@ def _checked_answers(
     parsed: _OpenRouterResponse, questions: Mapping[str, DecisionQuestion], response_text: str
 ) -> dict[str, DecisionAnswer]:
     """Validate OpenRouter's answers against `questions`, raising `ContentFilterError` on refusals."""
-    answers: dict[str, DecisionAnswer] = {
-        name: answer for name, answer in parsed.answers.items() if not isinstance(answer, _RefusalAnswer)
-    }
-    refused = [name for name in questions if isinstance(parsed.answers.get(name), _RefusalAnswer)]
-    expected_questions = (
-        {name: q for name, q in questions.items() if name not in refused}
-        if refused and parsed.answers.keys() == questions.keys()
-        else questions
-    )
-    _check_answers(answers, expected_questions, response_text, api_name='OpenRouter')
+    if parsed.answers.keys() != questions.keys():
+        raise UnexpectedModelBehavior(
+            'Invalid response from OpenRouter: answer names do not match the questions', response_text
+        )
+    answers: dict[str, DecisionAnswer] = {}
+    refused: list[str] = []
+    for name in questions:
+        answer = parsed.answers[name]
+        if isinstance(answer, _RefusalAnswer):
+            refused.append(name)
+        else:
+            answers[name] = answer
+    _check_answers(answers, {name: questions[name] for name in answers}, response_text, api_name='OpenRouter')
     if refused:
         raise ContentFilterError(
             f'Content filter triggered. OpenRouter declined to answer: {", ".join(map(repr, refused))}',

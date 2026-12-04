@@ -183,7 +183,7 @@ async def test_refusal_raises_content_filter_error():
 
     extra_body = {
         'model': 'liquid/d1.2-20261116',
-        'answers': {'risky': {'type': 'refusal'}, 'other': {'type': 'refusal'}},
+        'answers': {'risky': {'type': 'noul', 'noul': 0.97}, 'other': {'type': 'refusal'}},
         'usage': {'input_tokens': 39, 'output_tokens': 0},
     }
     with pytest.raises(
