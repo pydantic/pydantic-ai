@@ -1504,6 +1504,7 @@ and read it after completion via [`AgentRun.metadata`][pydantic_ai.agent.AgentRu
 [`StreamedRunResult.metadata`][pydantic_ai.result.StreamedRunResult].
 The resolved metadata is attached to the [`RunContext`][pydantic_ai.tools.RunContext] during the run and,
 when instrumentation is enabled, added to the run span attributes for observability tools.
+To also record chosen keys on every model request and tool execution span of the run, see [run metadata on every span](logfire.md#run-metadata-on-every-span).
 
 Configure metadata on an [`Agent`][pydantic_ai.agent.Agent] or pass it to a run.
 Both accept either a static dictionary or a callable that receives the [`RunContext`][pydantic_ai.tools.RunContext].
