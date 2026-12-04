@@ -251,6 +251,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
             excluded_fields |= {'ui_visibility'}
         if isinstance(obj, ToolReturnPart) and not obj.attachments:
             excluded_fields |= {'attachments'}
+    if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
+        # Left out while unset, for the same reason: keys stay what they were before the field was added.
+        excluded_fields |= {'pricing_provider'}
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}
