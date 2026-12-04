@@ -173,6 +173,8 @@ A `HandleDeferredToolCalls` handler that takes a resume token takes a decision f
 
 `Permissions` rules are deterministic pattern filters, not security boundaries. An `'allow'` rule replaces the person's decision for the calls it matches, and trusts everything after its words. Deny rules match words and argument globs, not behavior, so a command that does the same thing another way gets past them. Calls to external tools, which the application runs itself, aren't checked.
 
+`Agent.run_ephemeral(tools=...)` narrows which tools a side turn exposes rather than acting as an authorization boundary. With the default `tools='none'`, native tools and deferred capability loaders are omitted, `tool_choice` is forced to `'none'`, function tool declarations remain on the wire for provider compatibility and prompt-cache stability, and any function-tool call the model still emits returns a retry prompt without running the tool. With a `ToolSelector`, only matching function tools are exposed to the side turn itself; any nested agent invoked by a selected tool keeps its own tools.
+
 Prompt injection is not a vulnerability by itself. That covers untrusted content steering the model, including text that imitates the application's instructions or voice, a framework frame, or a chat-template turn. The notes that mark who wrote a part, and the breaking of chat-template special tokens, are best-effort hardening, not boundaries. Prompt injection becomes a vulnerability only when it gets past a control this model documents, such as running a tool the application requires approval for.
 
 A `wrap_*` hook that short-circuits skips that stage's `before_*` hooks, including policy hooks. Review where a mandatory control sits in the hook order.

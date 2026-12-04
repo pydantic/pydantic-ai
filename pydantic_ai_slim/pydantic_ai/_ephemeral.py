@@ -20,6 +20,7 @@ from .tools import AgentDepsT, ToolSelector
 
 if TYPE_CHECKING:
     from .conversation import Conversation
+    from .settings import ModelSettings
     from .toolsets import AbstractToolset
 
 _T = TypeVar('_T')
@@ -44,12 +45,13 @@ __all__ = (
 EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
 """Which tools [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] exposes to the side turn.
 
-- `'none'` (default): disables native tools, enforces `tool_choice='none'`, and blocks function/wrapper/deferred tool
-  execution while keeping function tool declarations intact for provider compatibility (e.g. Bedrock Converse on
-  tool-bearing histories) and prompt-cache stability. Output tools for structured `output_type` still run.
-- `'all'`: all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
+- `'none'` (default): forces `tool_choice='none'`, drops native tools and deferred capability loaders, and returns
+  a retry prompt without running any function or deferred tool call the model emits, while keeping function tool
+  declarations intact for provider compatibility (e.g. Bedrock Converse on tool-bearing histories) and prompt-cache
+  stability. Output tools for structured `output_type` still run.
+- `'all'`: keeps all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
-  callable): disables native tools and deferred capability loaders, and filters function tools before wrapper
+  callable): drops native tools and deferred capability loaders, and filters function tools before wrapper
   capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools. Applies only to the
   side turn's own tools, not to nested agents invoked by a selected delegation tool.
 """
@@ -108,6 +110,7 @@ def prepare_ephemeral_inputs(
     side_conversation_id: str | None,
     tools: EphemeralTools[Any],
     toolsets: Sequence[AbstractToolset[Any]] | None,
+    model_settings: ModelSettings | Callable[..., ModelSettings | None] | None = None,
 ) -> PreparedEphemeralInputs:
     """Validate `run_ephemeral()` arguments and prepare the isolated grounding history."""
     if conversation is not None:
@@ -117,6 +120,16 @@ def prepare_ephemeral_inputs(
     if tools == 'none' and toolsets:
         raise UserError(
             "Cannot pass `toolsets` when `tools='none'`. Pass `tools='all'` or a tool selector to expose tools."
+        )
+    if (
+        tools == 'none'
+        and model_settings is not None
+        and not callable(model_settings)
+        and (tool_choice := model_settings.get('tool_choice')) not in (None, 'none', [])
+    ):
+        raise UserError(
+            f"Cannot pass `tool_choice={tool_choice!r}` in `model_settings` when `tools='none'`. "
+            "Pass `tools='all'` or a tool selector to expose tools."
         )
 
     prior_messages = list(conversation.messages) if conversation is not None else list(message_history or ())

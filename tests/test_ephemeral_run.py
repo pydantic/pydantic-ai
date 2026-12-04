@@ -63,6 +63,7 @@ from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ToolChoice, ToolOrOutput
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
@@ -667,6 +668,16 @@ async def test_ephemeral_validation_and_error_cases():
 
     with pytest.raises(UserError, match="Cannot pass `toolsets` when `tools='none'`"):
         await agent.run_ephemeral('q', toolsets=[extra_ts])
+
+    conflicting_choices: tuple[ToolChoice, ...] = ('required', 'auto', ['base_tool'], ToolOrOutput(['base_tool']))
+    for conflicting_choice in conflicting_choices:
+        with pytest.raises(UserError, match=r"Cannot pass `tool_choice=.*` in `model_settings` when `tools='none'`"):
+            await agent.run_ephemeral('q', model_settings={'tool_choice': conflicting_choice})
+
+    await agent.run_ephemeral('q', model_settings={'tool_choice': 'none'})
+    await agent.run_ephemeral('q', model_settings={'tool_choice': []})
+    await agent.run_ephemeral('q', model_settings=lambda _ctx: {'tool_choice': 'none'})
+    await agent.run_ephemeral('q', tools='all', model_settings={'tool_choice': 'auto'})
 
     # Accepted `toolsets=` path: forwarded under `tools='all'` and filtered by a `ToolSelector`.
     seen_extra_tools: list[list[str]] = []
