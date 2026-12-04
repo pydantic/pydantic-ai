@@ -56,7 +56,10 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
-from pydantic_ai.toolsets.function import FunctionToolsetTool, tool_var_positional_field
+from pydantic_ai.toolsets.function import (
+    FunctionToolsetTool,
+    _tool_var_positional_field,  # pyright: ignore[reportPrivateUsage]
+)
 
 from ._operation import ToolsetCallToolParams
 
@@ -381,7 +384,7 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
         args_validator_func,
         ctx,
         args,
-        var_positional_field=tool_var_positional_field(tool),
+        var_positional_field=_tool_var_positional_field(tool),
     )
 
 

@@ -967,7 +967,9 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             return await tool.call_func(tool_args, ctx)
 
 
-def tool_var_positional_field(tool: ToolsetTool[Any]) -> str | None | _utils.Unset:
+def _tool_var_positional_field(  # pyright: ignore[reportUnusedFunction]  # Imported by tool_manager and durable_exec._toolset.
+    tool: ToolsetTool[Any],
+) -> str | None | _utils.Unset:
     """Return the tool's `*args` parameter name when known from its `FunctionSchema`, else `UNSET`."""
     while isinstance(tool, _CombinedToolsetTool):
         tool = tool.source_tool

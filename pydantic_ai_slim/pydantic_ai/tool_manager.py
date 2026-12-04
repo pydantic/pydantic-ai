@@ -44,7 +44,7 @@ from .messages import (
 )
 from .tools import DeferredToolRequests, DeferredToolResults, ToolApproved, ToolDefinition, ToolDenied
 from .toolsets.abstract import AbstractToolset, ToolsetTool
-from .toolsets.function import tool_var_positional_field
+from .toolsets.function import _tool_var_positional_field  # pyright: ignore[reportPrivateUsage]
 from .usage import RunUsage
 
 if TYPE_CHECKING:
@@ -699,7 +699,7 @@ class ToolManager(Generic[AgentDepsT]):
                     tool.args_validator_func,
                     ctx,
                     args_dict,
-                    var_positional_field=tool_var_positional_field(tool),
+                    var_positional_field=_tool_var_positional_field(tool),
                 )
             except (CallDeferred, ApprovalRequired) as e:
                 # Control flow, not a validation error: the arguments are valid and the validator

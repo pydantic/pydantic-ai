@@ -75,7 +75,9 @@ class ToolsetTool(Generic[AgentDepsT]):
 
     Called on every tool call, receiving `RunContext` followed by the schema-validated arguments
     matched to the validator's signature (positional-only parameters, positional-or-keyword parameters
-    preceding `*args`, and expanded `*args` positionally; remaining arguments as keyword args).
+    preceding `*args`, and expanded `*args` positionally when it matches the tool's variadic positional
+    parameter or when a non-`FunctionToolset` tool passes a sequence under that parameter's name;
+    remaining arguments as keyword args).
     The function should have the same typed parameters as the tool function,
     with `RunContext` as the first argument.
     Raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and
