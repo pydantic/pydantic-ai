@@ -152,14 +152,16 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
   message conversions omit capability parts, so follow-ups stay in server-side history.
-- **Framing and return values:** Each follow-up wraps returned text, files, and
-  [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
-  lines) in `<tool_result tool_name="..." tool_call_id="...">` tags, adding `outcome="failed"` for
-  handled failures, with a note that the tool wrote it (not the user or the application) so the
-  model reads it as the tool's output for that pending call rather than something the user said.
-  Text that looks like the frame's own tag or an application frame such as `<system>` is left in
-  place with a note naming the tool as its author, so it can't close the frame early or speak as
-  the application. [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is discarded.
+- **Framing and return values:** Each follow-up wraps returned text and files (adjacent text joined
+  on separate lines) in `<tool_result tool_name="..." tool_call_id="...">` tags, adding
+  `outcome="failed"` for handled failures, with a note that the tool wrote it (not the user or the
+  application) so the model reads it as the tool's output for that pending call rather than
+  something the user said. Text that looks like the frame's own tag or an application frame such as
+  `<system>` is left in place with a note naming the tool as its author, so it can't close the frame
+  early or speak as the application. Any [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content]
+  follows the frame as data of its own, as after a direct call's result, with a note naming the
+  tool, or the capability that contributed it.
+  [`ToolReturn.metadata`][pydantic_ai.messages.ToolReturn.metadata] is discarded.
 - **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` are
   delivered as failed follow-ups, whether the tool raises them or a `before_tool_execute` or
   `after_tool_execute` hook does. A `ValidationError` from such a hook is delivered the same way.

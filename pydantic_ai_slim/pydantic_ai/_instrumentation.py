@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 from urllib.parse import urlparse
 
@@ -17,7 +17,7 @@ from opentelemetry.baggage import get_baggage, remove_baggage
 from opentelemetry.trace import INVALID_SPAN, Span, SpanKind, Status, StatusCode, Tracer, get_current_span
 from opentelemetry.util.types import AttributeValue
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter
-from pydantic_core import PydanticSerializationError, to_json
+from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_graph._utils import get_traceparent
 
@@ -32,7 +32,15 @@ if TYPE_CHECKING:
     from genai_prices.types import PriceCalculation
 
     from pydantic_ai.capabilities.abstract import AbstractCapability
-    from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ModelResponse, MultiModalContent
+    from pydantic_ai.messages import (
+        BaseToolReturnPart,
+        InstructionPart,
+        ModelMessage,
+        ModelRequest,
+        ModelResponse,
+        MultiModalContent,
+        ToolResultAttachment,
+    )
     from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
     from pydantic_ai.models.instrumented import InstrumentationSettings
     from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
@@ -403,18 +411,61 @@ def _walk_binary_content(
         return f'Unable to redact binary content: {type(e).__name__}'
 
 
+def _redact_attachments(
+    attachments: Sequence[ToolResultAttachment], walk: Callable[[Any], object]
+) -> dict[str, object]:
+    """Redact a `ToolReturn`'s attachments, serialized only when there are any, as the type does."""
+    if not attachments:
+        return {}
+    return {
+        'attachments': [
+            {
+                'content': walk(attachment.content),
+                'tool_call_id': attachment.tool_call_id,
+                'tool_name': attachment.tool_name,
+                'capability_id': attachment.capability_id,
+            }
+            for attachment in attachments
+        ]
+    }
+
+
+def _redact_tool_return_part(part: BaseToolReturnPart[object, object], walk: Callable[[Any], object]) -> object:
+    """Redact the binary content in a tool return part, keeping its own serialization where its fields allow it.
+
+    Attachments are part of the result, so they can hold binary content too. An attachment's content must be
+    `UserContent`, which a redacted one isn't, so a part with attachments is serialized here instead.
+    """
+    from pydantic_ai._mcp_apps import redact_mcp_app_binary
+    from pydantic_ai.messages import ToolReturnPart
+
+    redacted = replace(part, content=walk(part.content), metadata=walk(redact_mcp_app_binary(part.metadata)))
+    if isinstance(redacted, ToolReturnPart) and redacted.attachments:
+        return {
+            **to_jsonable_python(replace(redacted, attachments=())),
+            **_redact_attachments(redacted.attachments, walk),
+        }
+    return redacted
+
+
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
-    from pydantic_ai.messages import BaseToolReturnPart, BinaryContent, ToolReturn, is_multi_modal_content
+    from pydantic_ai.messages import (
+        BaseToolReturnPart,
+        BinaryContent,
+        TextContent,
+        ToolReturn,
+        is_multi_modal_content,
+    )
 
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
     identity = id(value)
     if not isinstance(
-        value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
+        value, (BinaryContent, TextContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
     ):
         return value
     if identity in active:
@@ -436,10 +487,15 @@ def _replace_binary_content(
                     'kind': value.kind,
                     'identifier': value.identifier,
                 }
+            case TextContent():
+                # Its `metadata` is typed `Any`, so it can hold binary content, as in a tool result's attachment.
+                return replace(value, metadata=walk(value.metadata))
             case ToolReturn():
                 return {
                     'return_value': walk(value.return_value),
                     'content': walk(value.content),
+                    # Serialized only when there are any, as the type does.
+                    **_redact_attachments(value.attachments, walk),
                     'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
                     # Tool names, so never binary.
                     'tools': value.tools,
@@ -453,9 +509,8 @@ def _replace_binary_content(
                 part: BaseToolReturnPart[object, object] = value  # pyright: ignore[reportUnknownVariableType]
                 if not redact:
                     return part
-                redact_walk = partial(_replace_binary_content, active=active, media_part=None, redact=True)
-                return replace(
-                    part, content=redact_walk(part.content), metadata=redact_walk(redact_mcp_app_binary(part.metadata))
+                return _redact_tool_return_part(
+                    part, partial(_replace_binary_content, active=active, media_part=None, redact=True)
                 )
             case DeferredToolRequests():
                 # Carries the metadata a deferring tool attached, so the run's own output has to drop
@@ -648,6 +703,65 @@ def mcp_telemetry_url_ids(
     if toolset is not None:
         identities.update(mcp_telemetry_url_toolset_ids(toolset))
     return identities
+
+
+class _AttachmentIdMask:
+    """Masks the URL-derived MCP capability IDs on the attachments in a tool's result, wherever it keeps them."""
+
+    def __init__(self, capabilities: Iterable[AbstractCapability[Any]]) -> None:
+        self._capabilities = capabilities
+
+    @cached_property
+    def _url_ids(self) -> set[str]:
+        """Worked out on the first attachment, so a result without any skips it."""
+        return mcp_telemetry_url_ids(self._capabilities)
+
+    def attachments(self, attachments: Sequence[ToolResultAttachment]) -> Sequence[ToolResultAttachment]:
+        if not attachments:
+            return attachments
+        return [
+            replace(attachment, capability_id='[REDACTED]') if attachment.capability_id in self._url_ids else attachment
+            for attachment in attachments
+        ]
+
+    def walk(self, value: Any, active: frozenset[int] = frozenset()) -> Any:
+        from pydantic_ai.messages import BaseToolReturnPart, ToolReturn
+
+        if not isinstance(value, (ToolReturn, BaseToolReturnPart, dict, list, tuple)) or id(value) in active:
+            return value
+        active = active | {id(value)}
+        if isinstance(value, ToolReturn):
+            tool_return = cast(ToolReturn[Any], value)
+            return replace(
+                tool_return,
+                return_value=self.walk(tool_return.return_value, active),
+                attachments=self.attachments(tool_return.attachments),
+                metadata=self.walk(tool_return.metadata, active),
+            )
+        if isinstance(value, BaseToolReturnPart):
+            return self._part(cast(BaseToolReturnPart[Any, Any], value), active)
+        if isinstance(value, dict):
+            return {key: self.walk(item, active) for key, item in cast(dict[Any, Any], value).items()}
+        items = [self.walk(item, active) for item in cast(Sequence[Any], value)]
+        return items if isinstance(value, list) else tuple(items)
+
+    def _part(self, part: BaseToolReturnPart[Any, Any], active: frozenset[int]) -> Any:
+        from pydantic_ai.messages import ToolReturnPart
+
+        metadata = self.walk(part.metadata, active)
+        if isinstance(part, ToolReturnPart):
+            return replace(part, attachments=self.attachments(part.attachments), metadata=metadata)
+        return replace(part, metadata=metadata)
+
+
+def redact_mcp_attachment_ids(value: Any, capabilities: Iterable[AbstractCapability[Any]]) -> Any:
+    """`value` with the URL-derived MCP capability IDs on its attachments masked, as on tool definitions.
+
+    A tool that runs other tools keeps their content as attachments naming the capability that contributed each
+    one, on its `ToolReturn` or on the tool return parts it keeps in its metadata, so its tool span would otherwise
+    carry the ID that `_redact_mcp_tool_definition` masks.
+    """
+    return _AttachmentIdMask(capabilities).walk(value)
 
 
 def mcp_telemetry_url_toolset_ids(toolset: AbstractToolset[AgentDepsT]) -> set[str]:

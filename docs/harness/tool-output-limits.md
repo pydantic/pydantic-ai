@@ -188,7 +188,7 @@ newline does not add a line, but a blank final line counts. Requesting more line
 selects the whole text, subject to the same cap. Negative `keep_tail_lines` values are rejected.
 
 This applies to the text after serialization and optional ANSI stripping, independently
-for `ToolReturn.return_value` and textual `content`. Binary fallbacks are unchanged.
+for `ToolReturn.return_value`, textual `content`, and each text attachment. Binary fallbacks are unchanged.
 
 ## Layering with Shell
 
@@ -244,8 +244,8 @@ marker add to that length.
 
 ## Return values, content, and files
 
-A `ToolReturn` carries a `return_value` and an optional `content` that core renders as a
-separate, model-visible part which also persists in history. This capability measures and
+A `ToolReturn` carries a `return_value` and an optional `content` that core keeps with the
+tool's result in history and sends to the model as data after it. This capability measures and
 reduces both with the same bands, and they spill to distinct handles. Non-text `content` that
 overflows is left unreduced with a `warnings.warn`.
 
@@ -255,16 +255,30 @@ the model with its files as they are. A lone data item beside them is measured a
 several as one JSON list. When a band applies, the reduced text replaces that data, ahead of the
 files.
 
+`ToolReturn.attachments`, the content of the tools a tool called (such as Code Mode's nested
+calls), is reduced the same way: each text attachment is measured and reduced independently
+with the same bands, and a truncation or spill note lands on that attachment. Each attachment
+keeps its `tool_call_id`, `tool_name`, and `capability_id`, so the model still sees which call
+produced it. File attachments pass through unchanged, as files in a return value do, and so do
+`StructuredContent` attachments: the bands measure text, and a structured value is kept as it is.
+Because each attachment is reduced on its own, many nested calls that each stay under the band
+can still add up to a large result. To bound them at the source, scope the capability to the
+nested tools (with `tool_filter`, or by leaving it unset) so each nested call is reduced as it
+returns. When one capability covers both levels, keep a `Spill` band's `over` above the size of
+the note it writes, or the outer level spills the nested call's note a second time.
+
 ### `ToolReturn.metadata` is preserved
 
-Spill keys (`overflow_handle`, `overflow_bytes`, `overflow_content_handle`) live in
-`ToolReturn.metadata` alongside whatever the tool put there. A pre-existing mapping is copied
-in with stringified keys; a pre-existing non-mapping value (a string, a dataclass, anything
-that is not a `Mapping`) is kept under `original_metadata` rather than dropped. A list or tuple,
-the shape the AG-UI and Vercel AI adapters read UI events and chunks from, stays a list with the
-spill keys appended as one dict item, and a single event or chunk becomes such a list, so those
-events still reach the UI. Either way the caller's own metadata survives a spill and is readable
-from `metadata` on the resulting `ToolReturnPart` after `Agent.run`.
+Spill keys (`overflow_handle`, `overflow_bytes`, `overflow_content_handle`, and
+`overflow_attachment_handles`) live in `ToolReturn.metadata` alongside whatever the tool put
+there. `overflow_attachment_handles` is a list of `{'tool_call_id', 'handle'}` for each spilled
+attachment. A pre-existing mapping is copied in with stringified keys; a pre-existing
+non-mapping value (a string, a dataclass, anything that is not a `Mapping`) is kept under
+`original_metadata` rather than dropped. A list or tuple, the shape the AG-UI and Vercel AI
+adapters read UI events and chunks from, stays a list with the spill keys appended as one dict
+item, and a single event or chunk becomes such a list, so those events still reach the UI.
+Either way the caller's own metadata survives a spill and is readable from `metadata` on the
+resulting `ToolReturnPart` after `Agent.run`.
 
 ## Size unit
 
@@ -467,6 +481,9 @@ replay.
   invalid JSON. `Spill` includes a one-line shape sketch of the top level.
 - `ModelRetry` and tool errors never reach this hook (they are raised, not returned), so the
   model always gets the full error it needs to recover.
+- Each text item in `ToolReturn.attachments` is reduced with the same bands, independently,
+  with its truncation or spill note on that attachment and its attribution kept; file and
+  `StructuredContent` attachments pass through.
 - Every spill gets its own handle, including several oversized returns in one step and retries
   of the same call, so a spill never overwrites an earlier one. A `tool_call_id` reused later in
   the run spills under that run step's directory; every other handle keeps the documented shape,

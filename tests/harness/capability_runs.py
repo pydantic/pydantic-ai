@@ -9,8 +9,9 @@ across the routes a tool call can take, and the wire suite (`test_capability_voi
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 import pytest
@@ -19,13 +20,17 @@ from pydantic_ai import Agent, AgentRunResult, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.messages import (
     CapabilityPart,
+    CapabilitySource,
     InstructionCapabilityPart,
     ModelMessage,
     ModelRequest,
     OperatorSource,
     OperatorText,
+    StructuredContent,
     ToolCallPart,
+    ToolResultAttachment,
     ToolReturnPart,
+    UserContent,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
@@ -105,6 +110,14 @@ class Seen:
     """What a capability part tells the model, compared only for the probes, whose content is fixed."""
 
 
+def _said(content: str | StructuredContent | Sequence[UserContent]) -> object:
+    """`content` as the model reads it: one item alone reads the same as that item."""
+    if isinstance(content, str | StructuredContent):
+        return content
+    items = tuple(content)
+    return items[0] if len(items) == 1 else items
+
+
 def seen_part(part: object, *, with_content: bool = False) -> Seen:
     """What the model sees of `part`."""
     if not isinstance(part, CapabilityPart):
@@ -116,12 +129,42 @@ def seen_part(part: object, *, with_content: bool = False) -> Seen:
         part.source.authority,
         (part.rendering.voice, part.rendering.tag),
         part.scope,
-        part.model_content() if with_content else None,
+        _said(part.model_content()) if with_content else None,
     )
 
 
 CARRIERS = (ToolReturnPart, BackgroundToolResultPart)
 """Parts that carry what a call returned, which each route wraps its own way."""
+
+
+def _attachments_seen(attachments: Sequence[ToolResultAttachment], *, with_content: bool) -> Iterator[Seen]:
+    """What the model sees of a tool result's attachments, which are always data.
+
+    Each run of items one call made reaches the model as one framed part: content the capability that contributed the
+    tool would enqueue at `'none'`. Every case's tools come from a capability.
+    """
+    for (_, _, capability_id), group in groupby(
+        attachments, key=lambda attachment: (attachment.tool_call_id, attachment.tool_name, attachment.capability_id)
+    ):
+        assert capability_id is not None
+        items = [attachment.content for attachment in group]
+        yield Seen(
+            'pydantic_ai.capability_content',
+            CapabilitySource(capability_id, authority='none'),
+            capability_id,
+            'none',
+            ('data', 'capability_content'),
+            'conversation',
+            _said(items) if with_content else None,
+        )
+
+
+def _parts_seen(part: object, *, with_content: bool) -> Iterator[Seen]:
+    """What the model sees of `part`: a carrier's attachments, or the part."""
+    if isinstance(part, ToolReturnPart):
+        yield from _attachments_seen(part.attachments, with_content=with_content)
+    elif not isinstance(part, CARRIERS):
+        yield seen_part(part, with_content=with_content)
 
 
 def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = False) -> list[Seen]:
@@ -131,10 +174,10 @@ def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = Fals
     """
     requests = [message for message in messages if isinstance(message, ModelRequest)]
     return [
-        seen_part(part, with_content=with_content)
+        seen
         for request in requests[1:]
         for part in request.parts
-        if not isinstance(part, CARRIERS)
+        for seen in _parts_seen(part, with_content=with_content)
     ]
 
 
