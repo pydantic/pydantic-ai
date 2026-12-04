@@ -572,6 +572,9 @@ BLOCKBUSTER_EXEMPTIONS: list[tuple[str, str, str | tuple[str, ...]]] = [
     # `/sandbox local smol` looks for the `smolvm` CLI in the `PATH` directories, a few stats, to say what to install when
     # the user runs `/sandbox local` or `/sandbox local smol`, or a run reopens its VM.
     *((func, 'pydantic_ai_harness/_smolvm_cli.py', 'find_cli') for func in ('os.stat', 'os.access')),
+    # `/sandbox kubernetes` on Windows stats one file, `kubectl.exe` in Pax's working directory, when it asks whether
+    # the provider can start, including from the sync open of a resumed conversation's sandbox.
+    ('os.stat', 'pydantic_ai_pax/runtime/processes.py', 'working_directory_program'),
     # Capabilities resolve their executables, and clients their package versions, once when they're built.
     *(
         (func, f'pydantic_ai_harness/docker_container/{module}', constructor)

@@ -35,6 +35,16 @@ def windows_program(name: str) -> str | None:
     return None
 
 
+def working_directory_program(name: str) -> str | None:
+    """The file Windows would start from the process's working directory for the bare program `name`, if it is there.
+
+    For a program an SDK starts by name, taking no path to it, so Pax can refuse instead. As Windows does, a name
+    without an extension gets `.exe`.
+    """
+    filename = name if ntpath.splitext(name)[1] else f'{name}.exe'
+    return filename if Path(filename).is_file() else None
+
+
 def git_executable(*, windows: bool = os.name == 'nt') -> str:
     """How to start Git: `git` on POSIX, whose `PATH` lookup is kept; `git.exe` from `windows_program` on Windows.
 

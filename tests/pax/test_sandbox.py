@@ -2375,6 +2375,32 @@ class TestKubernetes:
             "Kubernetes support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[kubernetes]'."
         )
 
+    @pytest.mark.parametrize(
+        ('platform', 'filename', 'refused'),
+        [
+            ('win32', 'kubectl.exe', True),
+            # Windows appends only `.exe` to a bare `kubectl`.
+            ('win32', 'kubectl.cmd', False),
+            ('win32', 'kubectl', False),
+            ('linux', 'kubectl.exe', False),
+        ],
+    )
+    async def test_a_kubectl_in_the_working_directory(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, filename: str, refused: bool
+    ) -> None:
+        """Windows would start it instead of the `kubectl` on `PATH`, and the SDK takes no path to `kubectl`."""
+        monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
+        monkeypatch.setattr(kubernetes_provider, 'sys', SimpleNamespace(platform=platform))
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / filename).write_text('')
+        message = (
+            'The folder Pax runs in holds kubectl.exe, which Windows would run instead of the kubectl on PATH. '
+            'Move it out, or start Pax from another folder.'
+        )
+        # On the event loop, where `/sandbox` asks.
+        assert kubernetes_provider.KubernetesProvider().missing() == (message if refused else None)
+
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
         fake_cluster.pools.add('pax-pool')
         monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
