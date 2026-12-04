@@ -28,7 +28,13 @@ import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, ReinjectSystemPrompt, ToolSearch
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    FileUnderstanding,
+    ModelFallback,
+    ReinjectSystemPrompt,
+    ToolSearch,
+)
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -89,6 +95,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
@@ -7668,3 +7675,49 @@ def test_estimate_drops_loaded_capability_statements_from_before_a_compaction():
     without = estimate_token_count([ModelRequest(parts=[UserPromptPart('')]), compacted, window_opener])
 
     assert with_loaded == without
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('with_file', [True, False], ids=['file', 'no_file'])
+async def test_sliding_window_keeps_a_resumed_request_file_understanding_rewrote_out_of_new_messages(with_file: bool):
+    """
+    When the resumed request holds a file the model can't read, `FileUnderstanding` replaces it in history with a copy
+    that records the file's description, after the resuming step tracked the request. When `SlidingWindowCompaction`
+    later drops messages after it, `new_messages()` still starts right after the rewritten request, as it does for the
+    same run without the file. Regression test for https://github.com/pydantic/pydantic-ai/issues/15232.
+
+    Not a VCR test: `new_messages()` depends only on how the run changes the history between model requests, which
+    no provider response affects.
+    """
+    call_count = 0
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{call_count}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def describe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('A chart.')])
+
+    agent = Agent(
+        FunctionModel(model_function, profile=ModelProfile(supports_image_input=False)),
+        capabilities=[
+            FileUnderstanding(fallback_subagent_model=FunctionModel(describe)),
+            SlidingWindowCompaction(max_messages=4, keep_messages=2),
+        ],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'value'
+
+    content: list[str | BinaryContent] = ['Describe this.']
+    if with_file:
+        content.append(BinaryContent(b'\x89PNG', media_type='image/png'))
+    result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart(content)])])
+
+    # `FileUnderstanding` rewrote the resumed request only when it held the file.
+    assert ('__pydantic_ai__' in (result.all_messages()[0].metadata or {})) == with_file
+    assert result.new_messages() == result.all_messages()[1:]
