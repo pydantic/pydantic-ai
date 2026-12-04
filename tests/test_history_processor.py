@@ -2588,3 +2588,85 @@ def drop_first(ctx: RunContext[None], messages: list[ModelMessage]) -> list[Mode
         match=r"Unable to resolve the type annotations of 'drop_first': name 'RunContext' is not defined\.",
     ):
         await agent.run('Hello')
+
+
+@pytest.mark.parametrize('hook_name', ['prepare_model_request', 'after_model_request'])
+@pytest.mark.parametrize('operation', ['insert', 'remove'])
+async def test_hook_ctx_messages_mutation_preserves_new_messages_boundary(
+    hook_name: str,
+    operation: str,
+) -> None:
+    """Mutating `ctx.messages` in `prepare_model_request` or `after_model_request` on the
+    last step must keep `new_messages()` aligned with the current run's messages."""
+    from pydantic_ai.capabilities import Hooks
+    from pydantic_ai.models import ModelRequestContext
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    def mutate_messages(ctx: RunContext[None]) -> None:
+        if operation == 'insert':
+            ctx.messages.insert(0, ModelRequest(parts=[UserPromptPart('Inserted')]))
+        else:
+            del ctx.messages[0]
+
+    if hook_name == 'prepare_model_request':
+
+        async def prepare_hook(ctx: RunContext[None], request_context: ModelRequestContext) -> ModelRequestContext:
+            mutate_messages(ctx)
+            return request_context
+
+        capability = Hooks(prepare_model_request=prepare_hook)
+    else:
+
+        async def after_hook(
+            ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+        ) -> ModelResponse:
+            mutate_messages(ctx)
+            return response
+
+        capability = Hooks(after_model_request=after_hook)
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier question')]),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+    ]
+    agent = Agent(FunctionModel(reply), capabilities=[capability])
+
+    result = await agent.run('Question', message_history=history)
+    assert [type(m) for m in result.new_messages()] == [ModelRequest, ModelResponse]
+    assert result.new_messages()[0].parts[0].content == 'Question'  # type: ignore[union-attr]
+
+    # Resumed run (no user_prompt; history ends with a ModelRequest): only the new ModelResponse belongs to new_messages().
+    resumed_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier question')]),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+        ModelRequest(parts=[UserPromptPart('Resumed question')]),
+    ]
+    resumed_result = await agent.run(message_history=resumed_history)
+    assert [type(m) for m in resumed_result.new_messages()] == [ModelResponse]
+
+
+async def test_after_model_request_ctx_messages_mutation_streamed() -> None:
+    from pydantic_ai.capabilities import Hooks
+    from pydantic_ai.models import ModelRequestContext
+
+    async def stream_reply(messages: list[ModelMessage], info: AgentInfo):
+        yield 'done'
+
+    async def after_hook(
+        ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
+    ) -> ModelResponse:
+        ctx.messages.insert(0, ModelRequest(parts=[UserPromptPart('Inserted')]))
+        return response
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Earlier question')]),
+        ModelResponse(parts=[TextPart('Earlier answer')]),
+    ]
+    agent = Agent(FunctionModel(stream_function=stream_reply), capabilities=[Hooks(after_model_request=after_hook)])
+
+    async with agent.run_stream('Question', message_history=history) as stream_result:
+        assert await stream_result.get_output() == 'done'
+        assert [type(m) for m in stream_result.new_messages()] == [ModelRequest, ModelResponse]
+        assert stream_result.new_messages()[0].parts[0].content == 'Question'  # type: ignore[union-attr]

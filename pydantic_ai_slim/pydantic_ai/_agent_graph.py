@@ -3531,7 +3531,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             agent_stream._response_usage_recorded = True  # pyright: ignore[reportPrivateUsage]
             accounted_responses.append(response)
             capture_model_response_span_context(req_ctx, response, time_to_first_chunk)
-            return await _after_streamed_model_request(ctx.deps.root_capability, run_context, req_ctx, response)
+            history_len = len(ctx.state.message_history)
+            try:
+                return await _after_streamed_model_request(ctx.deps.root_capability, run_context, req_ctx, response)
+            finally:
+                _sync_new_message_index_after_history_change(ctx, history_len)
 
         def _tracked_handler(req_ctx: ModelRequestContext) -> Awaitable[_messages.ModelResponse]:
             return handler_verdict.track(_streaming_handler(req_ctx))
@@ -4080,6 +4084,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             )
         state.response = response
         capture_model_response_span_context(request_context, response)
+        history_len = len(ctx.state.message_history)
         try:
             with _after_model_request_load_window(run_context, response):
                 return await ctx.deps.root_capability.after_model_request(
@@ -4094,6 +4099,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             await self._cancel_rejected_job(request_context, outcome, state)
             self._raise_usage_limit_exceeded(ctx, unrecovered)
             raise
+        finally:
+            _sync_new_message_index_after_history_change(ctx, history_len)
 
     async def _send_attempt(
         self,
@@ -4801,7 +4808,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         compacting failed, the rest of the preparation is skipped: the attempt fails with that error.
         """
         root_capability = ctx.deps.root_capability
-        processed_context = await root_capability.prepare_model_request(run_context, request_context)
+        history_len = len(ctx.state.message_history)
+        try:
+            processed_context = await root_capability.prepare_model_request(run_context, request_context)
+        finally:
+            _sync_new_message_index_after_history_change(ctx, history_len)
         _raise_if_output_submitted(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
@@ -7532,6 +7543,26 @@ def _merged_stored_tail(
         return None
     # The stored request itself, with all its fields, unless cleaning merged it with others the store has.
     return cast(_messages.ModelRequest, given[boundary - 1] if boundary - first == 1 else stored[-1])
+
+
+def _sync_new_message_index_after_history_change(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]],
+    previous_len: int,
+) -> None:
+    """Recompute `new_message_index` when a hook inserts or removes messages in `ctx.messages`."""
+    history = ctx.state.message_history
+    delta = len(history) - previous_len
+    if delta == 0:
+        return
+    if ctx.deps.resumed_request_index is not None:
+        shifted = ctx.deps.resumed_request_index + delta
+        ctx.deps.resumed_request_index = shifted if shifted >= 0 else None
+    ctx.deps.new_message_index = _first_new_message_index(
+        history,
+        ctx.state.run_id,
+        resumed_request=ctx.deps.resumed_request,
+        resumed_request_index=ctx.deps.resumed_request_index,
+    )
 
 
 def _first_new_message_index(
