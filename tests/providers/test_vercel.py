@@ -107,9 +107,10 @@ def _family_fields(family_profile: ModelProfile | None) -> ModelProfile:
             {'json_schema_transformer': InlineDefsJsonSchemaTransformer},
         ),
         (
-            'cohere/command-r-plus',
-            cohere_model_profile('command-r-plus'),
-            {'may_tokenize_special_tokens_in_content': False},
+            # A reasoning model: the Cohere family profile sets nothing for the others.
+            'cohere/command-a-reasoning-08-2025',
+            cohere_model_profile('command-a-reasoning-08-2025'),
+            {'supports_thinking': True, 'thinking_always_enabled': True},
         ),
         (
             'deepseek/deepseek-chat',
