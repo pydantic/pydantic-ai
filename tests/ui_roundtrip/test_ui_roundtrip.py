@@ -141,9 +141,10 @@ with try_import() as imports_successful:
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='UI, OpenAI or Anthropic extras not installed'),
     pytest.mark.ui_roundtrip,
-    # A hydrated client sends back the system prompt `dump_messages()` wrote; the adapter strips it, says so,
-    # and reinjects the agent's own.
+    # A hydrated client sends back the system prompt `dump_messages()` wrote; the adapter lowers it, says so,
+    # and the reinjector replaces it with the agent's own.
     pytest.mark.filterwarnings('ignore:Parts carrying the system voice were stripped:UserWarning'),
+    pytest.mark.filterwarnings('ignore:System prompts in the client-submitted messages were lowered:UserWarning'),
 ]
 
 Protocol = Literal['vercel', 'agui']
@@ -1179,6 +1180,9 @@ class Client(ABC):
     def sanitize(self, adapter: UIAdapter[Any, Any, Any, Any, Any], messages: list[ModelMessage]) -> list[ModelMessage]:
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
+            warnings.filterwarnings(
+                'ignore', 'System prompts in the client-submitted messages were lowered', UserWarning
+            )
             # The server's own history has capability parts, which `dump_messages()` never sends to a client.
             warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
             return adapter.sanitize_messages(messages)
