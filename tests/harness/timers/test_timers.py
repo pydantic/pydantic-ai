@@ -26,6 +26,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelSource
 from pydantic_ai.models import CompletedStreamedResponse, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -173,6 +174,7 @@ async def test_standalone_one_shot_timer_wakes_run() -> None:
     assert wakeups[0].content == 'Check CI status'
     assert wakeups[0].fire_count == 1
     assert wakeups[0].schedule == 'one_shot'
+    assert wakeups[0].source == ModelSource('timers')
 
 
 async def test_standalone_recurring_timer_with_max_fires() -> None:

@@ -12,6 +12,7 @@ from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelSource
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.timers import TimerFiredPart
@@ -350,6 +351,7 @@ async def test_session_runtime_wakes_idle_session_for_scheduled_timer(tmp_path: 
     assert received_wakeups[0].content == 'Check status'
     assert received_wakeups[0].fire_count == 1
     assert received_wakeups[0].schedule == 'one_shot'
+    assert received_wakeups[0].source == ModelSource('timers')
 
 
 async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
@@ -418,3 +420,4 @@ async def test_user_prompt_clears_stale_wake_request(tmp_path: Path) -> None:
     ]
     assert len(received_wakeups) == 1
     assert received_wakeups[0].content == 'Background check'
+    assert received_wakeups[0].source == ModelSource('timers')

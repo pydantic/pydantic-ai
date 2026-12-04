@@ -334,8 +334,8 @@ class TimerRegistry:
         now = self.clock()
         timer_id = uuid4().hex[:8]
         # Random 32-bit hex collision guard; unreachable under normal timer counts.
-        while timer_id in self._active:  # pragma: no cover
-            timer_id = uuid4().hex[:8]
+        while timer_id in self._active:  # pragma: no branch
+            timer_id = uuid4().hex[:8]  # pragma: no cover
         record = ScheduledTimer(
             id=timer_id,
             prompt=prompt,
@@ -404,8 +404,7 @@ class TimerRegistry:
 
     async def _run_timer(self, timer_id: str) -> None:
         active = self._active.get(timer_id)
-        # Guard if cancelled before the scheduled task starts running.
-        if active is None:  # pragma: no cover
+        if active is None:
             return
         try:
             with active.scope:
