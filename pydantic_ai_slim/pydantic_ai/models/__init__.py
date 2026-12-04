@@ -6024,12 +6024,14 @@ the parts every adapter already knows how to map, or drops it. So an adapter mee
 step never ran on, which is one branch to check rather than one per part. The one exception is a `RetryFeedbackPart` on
 a model that sets `Model._renders_retry_feedback`: `prepare_messages` leaves it for that model to render.
 A deprecated `RetryPromptPart` or a request-side `CompactionPart` never reaches this branch either:
-adapters map their parts through `_sendable_request_parts`, which renders each into user-facing parts. An adapter
-that maps its parts without it, as `OpenAIDecisionsModel` does, needs an arm of its own for each.
+adapters map their parts through `_sendable_request_parts`, which renders each into user-facing parts. A custom
+model maps them through the public `sendable_request_parts`; an adapter that maps its parts without either, as
+`OpenAIDecisionsModel` does, needs an arm of its own for each.
 """
 
 
-# TODO(v3): remove `_legacy_retry_as_sendable` and `_sendable_request_parts` along with `RetryPromptPart`
+# TODO(v3): remove `_legacy_retry_as_sendable` and the `RetryPromptPart` arm of `_sendable_request_parts` along
+# with `RetryPromptPart`; `_sendable_request_parts` itself stays, as it backs `sendable_request_parts`
 def _legacy_retry_as_sendable(
     part: RetryPromptPart,  # pyright: ignore[reportDeprecated]
 ) -> ToolReturnPart | UserPromptPart:
@@ -6048,7 +6050,7 @@ def _legacy_retry_as_sendable(
     return UserPromptPart(content=part.model_response(), timestamp=part.timestamp)
 
 
-def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
+def _sendable_request_parts(
     parts: Sequence[ModelRequestPart],
 ) -> Generator[ModelRequestPart]:
     """A request's parts as an adapter maps them, with any deprecated `RetryPromptPart` rendered.
@@ -6064,6 +6066,24 @@ def _sendable_request_parts(  # pyright: ignore[reportUnusedFunction]
             yield UserPromptPart(_conversation_summary_text(part.content))
         else:
             yield part
+
+
+def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
+    """A request's parts as a model adapter maps them, for a [custom model](../models/overview.md#custom-models).
+
+    After [`prepare_messages`][pydantic_ai.models.Model.prepare_messages], which `Agent` runs before every request, a
+    request holds [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s,
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and
+    [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus a
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart] that a local compaction, such as Pydantic AI Harness's
+    `SummarizingCompaction`, stored as its summary. (A built-in model that renders a mid-conversation effort or
+    tool-availability change natively also keeps those parts; a custom model doesn't.) This renders the summary into a
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], as the built-in adapters send it: inside the frame that
+    says it's historical context, not new instructions. It also renders the deprecated `RetryPromptPart`, which
+    `prepare_messages` already converts, so that only matters to a caller of `Model.request` that skips it. Every
+    other part comes through unchanged, so an index into the request still lines up.
+    """
+    return list(_sendable_request_parts(parts))
 
 
 def _unprepared_part_error(part: _UnpreparedPart) -> UserError:  # pyright: ignore[reportUnusedFunction]
