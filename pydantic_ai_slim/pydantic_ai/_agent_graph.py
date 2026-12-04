@@ -39,7 +39,7 @@ from opentelemetry.trace import Tracer
 from pydantic import ValidationError
 from typing_extensions import TypeVar
 
-from pydantic_ai._fallback import AttemptLog
+from pydantic_ai._fallback import AttemptLog, has_no_actionable_output
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instrumentation import (
     DEFAULT_INSTRUMENTATION_VERSION,
@@ -857,6 +857,9 @@ class _HandlerState:
     """The current attempt's response, kept for history when a hook converts it into a `ModelRetry`."""
     usage_recorded: bool = False
     """Whether `response`'s usage was already committed at the provider boundary."""
+    over_limit_response: _messages.ModelResponse | None = None
+    """The billed response the request itself stopped on by crossing a usage limit, kept for history as
+    `'interrupted'` (see `ModelRequestNode._keep_over_limit_response`)."""
     accounted_responses: list[_messages.ModelResponse] = dataclasses.field(
         default_factory=list[_messages.ModelResponse]
     )
@@ -3547,18 +3550,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         else:
             wrap_awaitable = _tracked_handler(wrap_request_context)
 
-        # Bound before the task below starts, since an eager task factory runs the handler before `wrap` is assigned.
-        # `wrap` is only looked up once the consumer, which is handed the stream after that, has the model's response.
+        # These two are bound before the task below starts, since an eager task factory runs the handler before `wrap`
+        # is assigned. `wrap` is only looked up once the consumer, which is handed the stream after that, calls them.
         def rejection(
             streamed: _messages.ModelResponse, cut_short: bool, attempt: int
         ) -> Awaitable[_messages.ModelResponseRejectedEvent | None]:
             return self._stream_rejection(
                 ctx, streamed, cut_short, attempt, stream_done=stream_done, handler=handler_verdict, wrap=wrap
             )
-
-        # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
-        # consumer can't cut the model stream's shielded close short.
-        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
 
         async def _wrap_response() -> _messages.ModelResponse | None:
             """The response `wrap_model_request` finishes with after abandoning the stream.
@@ -3573,6 +3572,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return e.response
             except exceptions.ModelRetry:
                 return None
+
+        # The stream teardown waits for the request through `ScopedTask`, so a cancelled `anyio` scope around the
+        # consumer can't cut the model stream's shielded close short.
+        wrap = ScopedTask(_outside_attempts(wrap_awaitable))
 
         # Wait for handler to start or wrap to complete (short-circuit).
         # If outer cancellation arrives during this wait, drain both tasks before re-raising
@@ -3931,6 +3934,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     ctx, state.response, record_usage=not state.usage_recorded, described=state.described_attempts
                 )
             return await self._build_retry_node(ctx, e)
+        except exceptions.UsageLimitExceeded:
+            await _settle_pending(state.pending, None)
+            self._keep_over_limit_response(ctx, state)
+            raise
         except BaseException:
             await _settle_pending(state.pending, None)
             raise
@@ -3944,6 +3951,22 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             described=state.described_attempts,
             attempt=self._serving_attempt,
         )
+
+    def _keep_over_limit_response(
+        self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]], state: _HandlerState
+    ) -> None:
+        """Commit the billed response a usage limit stopped the request on, as `'interrupted'`.
+
+        A continued response (Anthropic `pause_turn`, OpenAI background mode) is checked against the limits mid-chain
+        and once merged, before the step commits it. Its segments were billed, so it's kept like any response that
+        crosses a limit (see `_finish_handling`), and a run resumed from the history doesn't request it again.
+
+        Only the response the request itself stopped on is kept: one a hook rejected or replaced stays out of history
+        even when the step then ends on a usage limit, as a `FallbackExceptionGroup` can.
+        """
+        response = state.over_limit_response
+        if response is not None and response is state.response:
+            self._append_response(ctx, replace(response, state='interrupted'), record_usage=False)
 
     async def _request_attempts(
         self,
@@ -3974,6 +3997,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             await self._prepare_for_attempt_model(ctx, run_context, request_context, baseline)
             state.response = None
             state.usage_recorded = False
+            state.over_limit_response = None
             try:
                 request_context, attempt_model, compaction, prepared = await self._prepare_and_compact_attempt(
                     ctx, run_context, request_context
@@ -4139,6 +4163,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _record_carried_attempts(ctx, request_context, error)
             if state.response is not None:
                 state.record(ctx, state.response, request_context)
+                if isinstance(error, exceptions.UsageLimitExceeded):
+                    state.over_limit_response = state.response
             if not isinstance(error, Exception):
                 raise error
             recovered = await self._recover_model_request_error(ctx, run_context, request_context, error, failed, start)
@@ -5454,11 +5480,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 raise exceptions.RetryModelRequest()
             if not root_capability._handles_model_request_error(run_context, request_context):  # pyright: ignore[reportPrivateUsage]
                 raise error
-            # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
-            return _stamp_ui_visibility(
-                await root_capability.on_model_request_error(run_context, request_context=request_context, error=error),
-                request_context.model_request_parameters,
+            recovered = await root_capability.on_model_request_error(
+                run_context, request_context=request_context, error=error
             )
+            if not isinstance(recovered, _messages.ModelResponse):
+                raise exceptions.UserError(
+                    f'An `on_model_request_error` hook returned {recovered!r} instead of a `ModelResponse`. '
+                    'Return a `ModelResponse` to recover from the error, or raise to let it propagate.'
+                ) from error
+            # Before `after_model_request` and the streamed replay, as `Model.request()`'s own response is stamped.
+            return _stamp_ui_visibility(recovered, request_context.model_request_parameters)
         except exceptions.RetryModelRequest as retry:
             failed.record(request_context, error, start, retry)
             raise
@@ -5717,18 +5748,6 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     __repr__ = dataclasses_no_defaults_repr
 
 
-def _has_no_actionable_output(response: _messages.ModelResponse) -> bool:
-    """Whether the response has no parts, or only thinking and text parts with empty content.
-
-    A `TextPart` with empty content carries no text output; adapters preserve such parts (e.g. when a gateway returns
-    a text item with `text: null`) so their IDs round-trip.
-    """
-    return all(
-        isinstance(p, _messages.ThinkingPart) or (isinstance(p, _messages.TextPart) and not p.content)
-        for p in response.parts
-    )
-
-
 @dataclasses.dataclass
 class _GatheredOutput:
     """The output a model response carries, gathered from its parts by `_gather_output`."""
@@ -5932,7 +5951,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                 'Resume it by running the agent with this message history and no new prompt.'
             )
 
-        if _has_no_actionable_output(self.model_response):
+        if has_no_actionable_output(self.model_response):
             try:
                 end = await self._end_without_output(ctx)
             except ToolRetryError as e:

@@ -66,6 +66,10 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         tool_config_key='prefect',
     )
 
+    # Tasks are keyed by their inputs, so a flow run an earlier release left in flight takes the new task as it
+    # would a tool call it hadn't made yet.
+    _records_wrapper_toolset_leaves = True
+
     def __init__(
         self,
         *,

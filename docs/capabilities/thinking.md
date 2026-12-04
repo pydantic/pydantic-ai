@@ -63,7 +63,7 @@ Provider-specific settings take precedence, with a `UserWarning` naming both whe
 | OpenAI Responses, Bedrock Mantle | Not sent | `reasoning.summary='auto'` when the request reasons | Not sent | There is no value that turns summaries off; leaving `summary` out does. `openai_reasoning_summary` takes precedence |
 | Bedrock (OpenAI GPT-5.6 and GPT-6) | Not sent | `reasoning.summary='auto'` unless thinking is off | Not sent | The Responses API shape these models take on Converse; the summary comes back as `reasoningText` |
 | Bedrock (OpenAI GPT-OSS) | Not sent | Not sent | `include_reasoning=False` | Any `include_reasoning` value, `True` included, drops the reasoning from the response |
-| Cerebras | Not sent | Not sent | `reasoning_format='hidden'` | `gpt-oss` only; Cerebras' other models reject `reasoning_format` |
+| Cerebras | Not sent | Not sent | `reasoning_format='hidden'` | Sent for `gpt-oss` only. Cerebras also documents `hidden` for GLM 5.3 Flash, which it serves only on dedicated endpoints; Pydantic AI doesn't send it there. Cerebras' Qwen, Kimi and Gemma models don't support `hidden` |
 | vLLM | Not sent | Not sent | `include_reasoning=False` | Via `extra_body`, under any `extra_body` you set |
 | OpenRouter | Not sent | Not sent | `reasoning.exclude=True` | Anthropic routes still return the thinking in `reasoning_details`, which becomes a [`ThinkingPart`][pydantic_ai.messages.ThinkingPart]. `openrouter_reasoning` takes precedence |
 
