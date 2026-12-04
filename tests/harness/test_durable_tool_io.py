@@ -54,9 +54,9 @@ from ._durable_cases import (
     installed,
     journal_breaks,
     observe_run,
-    one_call_per_response,
     scenario_agent,
     scenario_breaks,
+    streaming_one_call_per_response,
 )
 
 # Module scope builds the agents and registers their DBOS workflows, which DBOS requires before launch.
@@ -104,14 +104,14 @@ def _case_agent(name: str) -> Agent[None, str] | str:
     if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
         with pytest.raises(UserError, match='does not support durable execution') as exc_info:
             Agent(
-                one_call_per_response(calls.made, calls.model_profile),
+                streaming_one_call_per_response(calls.made, calls.model_profile),
                 name=f'{name}_agent',
                 deps_type=type(None),
                 capabilities=[*capabilities, durability],
             )
         return str(exc_info.value)
     return Agent(
-        one_call_per_response(calls.made, calls.model_profile),
+        streaming_one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
         capabilities=[*capabilities, durability],
@@ -148,7 +148,7 @@ def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[
     return counting_requests(monkeypatch, tmp_path)
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
+@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS, runs_calls=True))
 async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:
@@ -160,7 +160,8 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     assert calls is not None
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
-        assert await _WORKFLOWS[name]() == 'done'
+        output = await _WORKFLOWS[name]()
+    assert output == 'done'
     first_run = count_requests()
     assert first_run == Counter(calls.durable_steps.requests), (
         f'the calls made {dict(first_run)}, not each of {calls.durable_steps.requests} once'
@@ -177,7 +178,7 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     breaks += journal_breaks(
         [step['function_name'] for step in steps],
         prefix=f'{_AGENTS[name].name}__',
-        model_request='model.request',
+        model_requests=('model.request_stream',) if calls.durable_steps.streams else ('model.request',),
         calls=len(calls.made),
         expected=calls.durable_steps.dbos,
         engine='dbos',

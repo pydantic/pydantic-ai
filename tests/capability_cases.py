@@ -194,6 +194,10 @@ class DurableSteps:
     """Temporal activity names, without the `agent__<agent name>__` prefix: `toolset__<toolset id>__call_tool` for a
     function tool, which runs in its activity, `capability__<id>__<operation>` for a `durable_operation` that
     workflow code calls, and `mcp_server__<toolset id>__<operation>` for an MCP server."""
+    streams: bool = False
+    """Whether the run's model requests are streamed units (`model.request_stream`, `model_request_stream`), as they
+    are when a capability listens for events. The unit's name is persisted like the others, so a case whose model
+    unit flips between the two fails."""
     requests: tuple[str, ...] = ()
     """The requests the calls make once each, as the D1 suites count them in `REQUESTS`: a case's stand-in that
     stops making its request then fails `DURABLE_DBOS`, instead of passing with nothing to repeat."""
@@ -213,6 +217,10 @@ class Calls:
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
+    launches_python: str | None = None
+    """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
+    the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
+    A contract whose test only builds the case launches nothing, so its test isn't marked."""
     model_profile: ModelProfile | None = None
     """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
     the image media types a model accepts."""
@@ -731,6 +739,13 @@ RENAMED = Contract(
             'its documented `file_key` example matches `read_file` by name, so under a prefix it never '
             'deduplicates: https://github.com/pydantic/pydantic-ai/issues/13967'
         ),
+        **dict.fromkeys(
+            ('CodeMode', 'IPythonCodeMode', 'ToolBridge'),
+            Exempt(
+                'its tools come from its wrapper toolset, which `PrefixTools` leaves unprefixed: '
+                'https://github.com/pydantic/pydantic-ai/issues/14537'
+            ),
+        ),
     },
 )
 """A capability's tools behave the same under `prefix_tools()`: a tool, hook or event found by name breaks it."""
@@ -860,7 +875,7 @@ DECLARES_CALLS = Contract(
         ),
         'BubblewrappedWorkspace': Exempt('needs a sandbox backend: the `bwrap` binary and user namespaces'),
         'PlaywrightBrowser': Exempt('needs a browser that Playwright launches'),
-        **dict.fromkeys(('BackgroundTools', 'CodeMode', 'IPythonCodeMode', 'ToolBridge'), Exempt(_ROUTE)),
+        'BackgroundTools': Exempt(_ROUTE),
         'ToolSearch': Exempt(
             f'{PENDING_CALLS}; other tools run through it, so its calls run a tool of a case beside it'
         ),
@@ -869,9 +884,7 @@ DECLARES_CALLS = Contract(
                 'AskUser',
                 'ComputerUse',
                 'Peers',
-                'Permissions',
                 'Pixeltable',
-                'RepoContext',
                 'RequireVerification',
                 'ToolCallJudge',
                 'ToolOutputLimits',
@@ -969,6 +982,15 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
             )
         }
         for name in ('CompactOnRequest', 'PydanticAIDocs')
+    },
+    'IPythonCodeMode': {
+        engine: Support(
+            'refused',
+            "it refuses durable execution, as an engine can't replay a kernel's state",
+            raises='`IPythonCodeMode` does not support durable execution with',
+            issue=14494,
+        )
+        for engine in SUITE_ENGINES
     },
     'Timers': {
         engine: Support(
