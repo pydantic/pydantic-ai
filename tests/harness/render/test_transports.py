@@ -7,12 +7,12 @@ from datetime import date
 from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, computed_field, with_config
+from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, RunContext, Tool
+from pydantic_ai import Agent, RunContext, Tool, capture_run_messages
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolKind,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -350,6 +351,51 @@ async def test_json_function_arguments_cross_the_json_boundary_as_json_strings()
     }
 
 
+class Creds(BaseModel):
+    token: SecretStr = Field(alias='apiToken')
+
+
+def secret_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    del info
+    if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[TextPart('logged in')])
+    return ModelResponse(parts=[ToolCallPart('login', {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}})])
+
+
+async def test_secret_function_arguments_cross_the_json_boundary_as_their_values() -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret after the boundary.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the chained task run, and no provider request
+    is involved.
+    """
+    seen: list[tuple[str, str]] = []
+    runtime = RenderWorkflows[None](Workflows(), deps_type=type(None))
+    agent = Agent[None, str](
+        FunctionModel(secret_argument_model),
+        name='secret-arguments',
+        deps_type=type(None),
+        capabilities=[runtime],
+    )
+
+    @agent.tool_plain
+    async def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    async def run_agent_impl(ctx: TaskContext) -> str:
+        del ctx
+        return (await agent.run('log in')).output
+
+    run_agent = runtime.task(run_agent_impl)
+    pending = run_agent.func(RecordingTaskContext())
+    assert inspect.isawaitable(pending)
+
+    assert await pending == 'logged in'
+    assert seen == [('hunter2', 'swordfish')]
+
+
 class Venue(TypedDict):
     room: Annotated[str, Field(alias='roomName')]
 
@@ -581,7 +627,13 @@ async def test_unregistered_model_instance_is_rejected_before_dispatch() -> None
     assert context.task_names == []
 
 
-async def test_worker_context_keeps_availability_validation_and_enqueue_guards() -> None:
+async def test_worker_context_keeps_availability_validation_and_queue_guards() -> None:
+    """What a child task's tool enqueues reaches the parent only through the task's JSON result.
+
+    The child runs on a context rebuilt from JSON, with no live path to the parent's queue, so the parent's history
+    holding the message shows the result carried it. Replaying a recorded result isn't exercised here. Changing a
+    queued message inside the task still raises.
+    """
     runtime = RenderWorkflows[None](Workflows())
     agent = Agent[None, str](
         TestModel(call_tools=['inspect_context']),
@@ -597,8 +649,10 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         assert 'visible' in ctx.active_capability_ids
         assert ctx.is_tool_available('inspect_context')
         assert ctx.validation_context == {'worker_run_id': ctx.run_id}
+        enqueue_id = ctx.enqueue('carried to the parent')
+        assert enqueue_id is not None
         with pytest.raises(UserError, match='not supported inside a durable task'):
-            ctx.enqueue('cannot be transferred to the parent')
+            ctx.dequeue(enqueue_id)
         with pytest.raises(UserError, match='not supported inside a durable task'):
             ctx.cancel()
         with pytest.raises(UserError, match="'messages' is not available"):
@@ -606,8 +660,13 @@ async def test_worker_context_keeps_availability_validation_and_enqueue_guards()
         return 'context checked'
 
     context = RecordingTaskContext()
-    assert 'context checked' in await run_agent_in_task(agent, runtime, context)
+    with capture_run_messages() as messages:
+        assert 'context checked' in await run_agent_in_task(agent, runtime, context)
     assert 'worker-context-contract__function_toolset__<agent>.call_tool' in context.task_names
+    assert [part.content for message in messages for part in message.parts if isinstance(part, UserPromptPart)] == [
+        'go',
+        'carried to the parent',
+    ]
 
 
 async def test_model_compaction_preserves_settings_and_rebuilds_the_worker_model() -> None:

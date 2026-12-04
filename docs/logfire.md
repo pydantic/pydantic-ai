@@ -33,7 +33,7 @@ Here's an example showing details of running the [Weather Agent](examples/weathe
 
 ![Weather Agent Logfire](img/logfire-weather-agent.png)
 
-A trace is generated for the agent run, and spans are emitted for each model request and tool call.
+A trace is generated for the agent run, and spans are emitted for each model request and tool call. When a model request ends with an error, streamed or not, its span records an exception event and its status is set to ERROR. A failure that an [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] hook recovers from isn't recorded there, and neither is an error your own code raises while it consumes a stream.
 
 ## Using Logfire
 
@@ -317,7 +317,7 @@ In addition to spans, the instrumentation records the following [OpenTelemetry m
 |--------|------|-------------|
 | `gen_ai.client.token.usage` | `{token}` | Number of tokens used per model or embedding request, split by the `gen_ai.token.type` attribute (`input` or `output`). Defined by the GenAI semantic conventions. |
 | `operation.cost` | `{USD}` | Estimated monetary cost of each model or embedding request, recorded when a price is known for the model. |
-| `gen_ai.client.operation.time_to_first_chunk` | `s` | Time from issuing a streaming request to the first chunk being surfaced to the consumer. Only recorded for streaming requests; the same value is also set as an attribute of the same name on the model request span. |
+| `gen_ai.client.operation.time_to_first_chunk` | `s` | Time from issuing a streaming request to the first chunk being surfaced to the consumer. Only recorded for streaming requests; the same value is also set as the `gen_ai.response.time_to_first_chunk` attribute on the model request span. The span also still carries it under the metric's name, `gen_ai.client.operation.time_to_first_chunk`, which is deprecated there and will be removed in a future major version. |
 
 Each metric point carries the `gen_ai.provider.name` (and legacy `gen_ai.system`), `gen_ai.operation.name`, `gen_ai.request.model`, and `gen_ai.response.model` attributes, so histograms can be broken down by provider and model.
 
@@ -358,7 +358,7 @@ Version 6 is opt-in: it changes the role of messages you already receive, so pas
 
 Agent run spans carry the agent name under both `agent_name` and `gen_ai.agent.name` at every version, so a dashboard keyed on either name keeps working when you change versions.
 
-An agent run span records the run's conversation under `pydantic_ai.all_messages`, and `pydantic_ai.new_message_index` marks where the run's own messages start in it: for a run that completes, `all_messages[new_message_index:]` is its [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] in the same format. The index counts `pydantic_ai.all_messages` entries, not [`ModelMessage`][pydantic_ai.messages.ModelMessage]s: a request becomes one entry per role, so a system prompt and a user prompt are two. The attribute is left out when the index would be 0. For a run that fails, the index can be off; this existing limitation is tracked in [#14963](https://github.com/pydantic/pydantic-ai/issues/14963).
+An agent run span records the run's conversation under `pydantic_ai.all_messages`, and `pydantic_ai.new_message_index` marks where the run's own messages start in it: for a run that completes, `all_messages[new_message_index:]` is its [`new_messages()`][pydantic_ai.agent.AgentRunResult.new_messages] in the same format. The index counts `pydantic_ai.all_messages` entries, not [`ModelMessage`][pydantic_ai.messages.ModelMessage]s: a request becomes one entry per role, so a system prompt and a user prompt are two. The attribute is left out when the index would be 0. A run that fails records the last request it sent as `pydantic_ai.all_messages`, or the history it was given if it failed before its first request, and the index marks where the run's own messages start in it. For a run that fails, the index can miss where the run's own messages start when a [history processor](message-history.md#processing-message-history) both changes how many messages come before the run's own and drops or replaces some of the run's messages.
 
 #### Version 2 (deprecated)
 
@@ -448,9 +448,9 @@ Agent.instrument_all(instrumentation_settings)
 
 When `include_binary_content=False`, Pydantic AI excludes binary file data, including images, audio, and documents, from telemetry for user prompts, model responses, tool returns, the agent's output, output-function arguments, and run and tool deferral metadata. The media type remains recorded everywhere. When a value is recorded as a file rather than a message part, its vendor metadata and identifier are recorded too; Pydantic AI derives the identifier from the content when you do not set one.
 
-Media in what a tool or output function returns ([`BinaryContent`][pydantic_ai.messages.BinaryContent], media URLs and [`UploadedFile`][pydantic_ai.messages.UploadedFile]s) is recorded as the same `blob`, `uri` or `file` message part as in a user prompt, so a backend that renders media in messages renders it in tool results too. Like a prompt's, such a part keeps only its media type and modality when binary content is excluded.
+Media in what a tool or output function returns ([`BinaryContent`][pydantic_ai.messages.BinaryContent], media URLs and [`UploadedFile`][pydantic_ai.messages.UploadedFile]s) is recorded as the same `blob`, `uri` or `file` message part as in a user prompt, so a backend that renders media in messages renders it in tool results too. Like a prompt's, such a part keeps only its media type and modality when binary content is excluded. Media inside a tool return part is the exception: it keeps the part's own serialization.
 
-Binary content is found inside dictionaries, lists and [`ToolReturn`][pydantic_ai.messages.ToolReturn]s, but not inside your own types: a [`BinaryContent`][pydantic_ai.messages.BinaryContent] held as a field of a model or dataclass you define is still recorded in full.
+Binary content is found inside dictionaries, lists, [`ToolReturn`][pydantic_ai.messages.ToolReturn]s and tool return parts, like the [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s [Code Mode](harness/code-mode.md) records for the tools its code called, but not inside your own types: a [`BinaryContent`][pydantic_ai.messages.BinaryContent] held as a field of a model or dataclass you define is still recorded in full.
 
 ```python {title="excluding_binary_content.py"}
 from pydantic_ai import Agent, InstrumentationSettings

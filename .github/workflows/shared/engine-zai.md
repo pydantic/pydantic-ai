@@ -7,28 +7,26 @@
 # expression): gh-aw derives the api-proxy target host AND the
 # `--anthropic-api-base-path` from its parsed URL path at compile time. With a
 # vars expression the path can't be parsed, so the proxy drops the `/api/anthropic`
-# prefix and the upstream returns 404. The AWF api-proxy injects the selected Z.AI key
-# as `ANTHROPIC_API_KEY`, which AWF excludes from the agent container. GitHub resolves
-# the key expression before `awf` starts: `ZAI_BACKUP_API_KEY` when the agent-start
-# recheck in `shared/provider-health.md` reports `account=backup`, else `ZAI_API_KEY`.
+# prefix and the upstream returns 404. The AWF api-proxy injects `ZAI_API_KEY` as
+# `ANTHROPIC_API_KEY`, which AWF excludes from the agent container.
 # Z.AI Coding Plan exposes an Anthropic-compatible API at https://api.z.ai/api/anthropic.
 #
-# The public definition installs its published runtime. The repository policy is
-# staged outside the checkout and selected through the public PAI_AGENT seam.
+# The imported definition installs its runtime from the `requirements.txt` it names, which pins every package the
+# repository policy needs. `engine.version` below equals that revision's `lock_version`, so the definition takes its
+# hash-locked install. The repository policy is staged outside the checkout and selected through the public PAI_AGENT
+# seam.
 #
 # Required repo variable:
 #   GH_AW_ZAI_MODEL — unchanged model ID, prefixed with anthropic/ by each workflow.
 # `.github/workflows/AGENTS.md` says why GH_AW_MODEL stays set.
 # Required secret:
-#   ZAI_API_KEY — primary Coding Plan API key injected by the AWF api-proxy.
-# Optional secret:
-#   ZAI_BACKUP_API_KEY — backup Coding Plan API key, used only when the primary is unusable.
+#   ZAI_API_KEY — Coding Plan API key injected by the AWF api-proxy.
 #
 # Usage:
 #   imports:
 #     - shared/engine-zai.md
 imports:
-  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@2300ce936fe21676e62225171db8a04450acc117
+  - pydantic/pydantic-ai/src/pydantic_ai_harness/gh-aw/pydantic.md@3310ec2e71bd282911a85b2b7bfafbc2880487f0
 runtimes:
   uv: {}
 # Keep existing configurable budgets. AWF also has a fixed 10,000-credit cap.
@@ -59,10 +57,10 @@ models:
             output: 0.0000005
 engine:
   id: pydantic-ai
-  version: '0.76.0'
+  version: '0.77.0'
   env:
     ANTHROPIC_BASE_URL: https://api.z.ai/api/anthropic
-    ANTHROPIC_API_KEY: ${{ steps.agent_start_health.outputs.account == 'backup' && secrets.ZAI_BACKUP_API_KEY || secrets.ZAI_API_KEY }}
+    ANTHROPIC_API_KEY: ${{ secrets.ZAI_API_KEY }}
     PAI_AGENT: pydantic_ai_gh_aw_shim.agent:agent
     PAI_RESULT_METADATA: pydantic_ai_gh_aw_shim.agent:result_metadata
     PAI_OTEL_EXPORT_PATH: /tmp/gh-aw/pydantic-ai-private-otel.jsonl
@@ -166,9 +164,6 @@ safe-outputs:
         if: always() && steps.detector_checkout.outcome == 'success'
         continue-on-error: true
         uses: ./.gh-aw-detector/.github/actions/setup-douwebot-tools
-        env:
-          # The install has no lockfile. Skip dependency releases younger than 3 days, as gh-aw's Claude CLI install did.
-          NPM_CONFIG_MIN_RELEASE_AGE: '3'
       # A missing verdict concludes as a warning. Stop before the 20-minute job limit so it can.
       - name: Run OpenCode threat detection
         id: detection_agentic_execution
@@ -177,9 +172,8 @@ safe-outputs:
         timeout-minutes: 15
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Serve detection on both Coding Plan accounts when OpenCode Go refuses it before its first step.
+          # Serve detection on the Coding Plan when OpenCode Go refuses it before its first step.
           ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
-          ZAI_BACKUP_API_KEY: ${{ secrets.ZAI_BACKUP_API_KEY }}
           PYTHONPATH: ${{ runner.temp }}/douwebot-tools/python
           # Detection only reads, so a failed OpenCode run is retried. An invalid verdict is not.
           GH_AW_HARNESS_MAX_RETRIES: "3"

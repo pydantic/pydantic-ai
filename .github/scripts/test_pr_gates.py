@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -201,6 +202,7 @@ class _Step(BaseModel):
     id: str = ''
     name: str = ''
     condition: str = Field(default='', alias='if')
+    continue_on_error: str = Field(default='', alias='continue-on-error')
     run: str = ''
     uses: str = ''
     settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
@@ -240,11 +242,11 @@ def test_compatibility_workflow_has_no_privileged_triggers_or_duplicate_check_pr
 
 def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
-    assert set(workflow.on) == {'workflow_run', 'merge_group'}
+    assert set(workflow.on) == {'workflow_run'}
     assert workflow.on['workflow_run'].workflows == ['PR Bots', 'PR Review Gates Events', 'PR Review Checks']
     assert workflow.jobs['review-target'].condition == (
-        "github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion != 'cancelled' && "
-        "github.event.workflow_run.event != 'merge_group' && "
+        "github.event.workflow_run.event == 'merge_group' || "
+        "(github.event.workflow_run.conclusion != 'cancelled' && "
         "(github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' || "
         "github.event.workflow_run.conclusion != 'skipped'))"
     )
@@ -257,13 +259,15 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         'pull-requests': 'read',
     }
     assert publisher.environment == 'review-gates'
-    token, pending, *rest = publisher.steps
-    assert token.uses.startswith('actions/create-github-app-token@')
+    token, pending, *rest, queue_log = publisher.steps
+    assert re.fullmatch(r'actions/create-github-app-token@[0-9a-f]{40}', token.uses)
     assert token.settings == {
         'client-id': '${{ vars.REVIEW_GATES_APP_CLIENT_ID }}',
         'private-key': '${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}',
         'permission-statuses': 'write',
     }
+    # Only the token step reads the app's key.
+    assert REVIEW_WORKFLOW.read_text().count('secrets.') == 1
     status_token = f'${{{{ steps.{token.id}.outputs.token }}}}'
     assert pending.id == 'pending'
     assert pending.settings['github-token'] == status_token
@@ -275,11 +279,50 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         assert step.env['EXPECTED_HEAD_SHA'] == '${{ needs.review-target.outputs.head }}'
         assert step.env['EXPECTED_HEAD_REPOSITORY_ID'] == '${{ needs.review-target.outputs.repository }}'
     assert all(context in pending.settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
+    # The merge queue log runs last, reads with the job's token, and cannot fail the job.
+    assert queue_log.name == "Log the merge queue's entries"
+    assert queue_log.condition == "github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''"
+    assert queue_log.continue_on_error == 'true'
+    assert not queue_log.env and set(queue_log.settings) == {'script'}
+    query = queue_log.settings['script']
+    assert 'mergeQueue(branch: "main")' in query
+    # It logs each entry whole, so the selection is all it logs.
+    assert 'nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }' in query
+    assert 'createCommitStatus' not in query
     checkout = next(step for step in publisher.steps if step.uses.startswith('actions/checkout@'))
     assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     for job in workflow.jobs.values():
         for step in job.steps:
             assert '${{' not in step.run
+
+
+class _EnvironmentName(BaseModel):
+    name: str
+
+
+class _EnvironmentJob(BaseModel):
+    environment: str | _EnvironmentName = ''
+
+
+class _EnvironmentWorkflow(BaseModel):
+    jobs: dict[str, _EnvironmentJob]
+
+
+def test_the_review_gates_environment_has_one_user():
+    github_dir = REVIEW_WORKFLOW.parents[1]
+    users: list[tuple[str, str]] = []
+    for path in github_dir.glob('workflows/*.y*ml'):
+        document = yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        for job_id, job in _EnvironmentWorkflow.model_validate(document).jobs.items():
+            environment = job.environment if isinstance(job.environment, str) else job.environment.name
+            # GitHub ignores case in environment names, and an expression can resolve to any name.
+            if environment.lower() == 'review-gates' or '${{' in environment:
+                users.append((path.name, job_id))
+    assert users == [(REVIEW_WORKFLOW.name, 'review-statuses')]
+    actions = list(github_dir.glob('actions/*/action.y*ml'))
+    assert actions
+    named = re.compile(r'environment:.*review-gates', re.IGNORECASE)
+    assert not [path for path in actions if named.search(path.read_text(encoding='utf-8'))]
 
 
 def test_review_observer_is_read_only_and_schema_matches_the_trusted_publisher():
@@ -351,7 +394,7 @@ def test_observer_cannot_choose_the_status_target():
         ('pull-request', 'active'),
         ('producer', 'active'),
         ('checks-producer', 'active'),
-        ('group', 'active'),
+        ('checks-group', 'active'),
         ('foreign-pr', 'error'),
         ('wrong-sha', 'error'),
         ('wrong-repository', 'error'),
@@ -365,6 +408,11 @@ def test_observer_cannot_choose_the_status_target():
         ('observer-bot-event', 'error'),
         ('producer-review-event', 'error'),
         ('checks-producer-review-event', 'error'),
+        ('checks-group-branch', 'error'),
+        ('checks-group-base', 'error'),
+        ('checks-group-head', 'error'),
+        ('checks-group-path', 'error'),
+        ('checks-group-repository', 'error'),
         ('api-error', 'error'),
         ('moved-while-queued', 'stale'),
         ('repository-changed', 'stale'),
@@ -421,6 +469,19 @@ if (['checks-producer', 'checks-producer-review-event'].includes(data.scenario))
   serverRun.name = 'PR Review Checks'; serverRun.path = '.github/workflows/pr-review-checks.yml';
   serverRun.event = data.scenario === 'checks-producer' ? 'pull_request' : 'pull_request_review';
 }
+if (data.scenario.startsWith('checks-group')) {
+  serverRun.name = 'PR Review Checks'; serverRun.path = '.github/workflows/pr-review-checks.yml';
+  serverRun.event = 'merge_group'; serverRun.pull_requests = [];
+  serverRun.head_branch = 'gh-readonly-queue/main/pr-8-' + data.otherHead;
+  serverRun.head_repository = {id: 1, owner: {login: 'pydantic'}};
+}
+if (data.scenario === 'checks-group-branch') serverRun.head_branch = 'feature';
+if (data.scenario === 'checks-group-base') {
+  serverRun.head_branch = 'gh-readonly-queue/v1/pr-8-' + data.otherHead;
+}
+if (data.scenario === 'checks-group-head') serverRun.head_sha = 'main';
+if (data.scenario === 'checks-group-path') serverRun.path = '.github/workflows/bots.yml';
+if (data.scenario === 'checks-group-repository') serverRun.repository.full_name = 'other/pydantic-ai';
 // GitHub reports the base repository as a review run's head repository, even for a fork PR.
 if (['pull_request_review', 'pull_request_review_comment'].includes(serverRun.event)) {
   serverRun.head_repository = {id: 1, owner: {login: 'pydantic'}};
@@ -432,10 +493,9 @@ const context = {
     ...serverRun, id: 900, display_title: 'PR Review Gates Events #7 @ ' + data.otherHead,
     pull_requests: [{number: 7}], head_sha: data.otherHead,
     head_repository: {id: 777, owner: {login: 'victim'}}
-  }, pull_request: source, merge_group: {head_sha: data.head}}
+  }, pull_request: source}
 };
 if (data.scenario === 'native') context.eventName = 'pull_request_target';
-if (data.scenario === 'group') context.eventName = 'merge_group';
 const github = {
   rest: {
     actions: {getWorkflowRun: async args => {calls.push(['run', args]); return {data: serverRun};}},
@@ -503,9 +563,9 @@ console.log(JSON.stringify(results));
             assert output['outputs'] == {}
             continue
         assert output['returncode'] == 0
-        if scenario == 'group':
+        if scenario == 'checks-group':
             assert output['outputs'] == {'group': OLD_HEAD, 'active': 'true'}
-            assert output['calls'] == []
+            assert output['calls'] == [['run', {'owner': 'pydantic', 'repo': 'pydantic-ai', 'run_id': 900}]]
         else:
             expected: dict[str, str | int] = {'number': 8, 'head': OLD_HEAD, 'repository': 888}
             if outcome == 'active':
@@ -538,6 +598,54 @@ console.log(JSON.stringify(results));
             ]
         else:
             assert output['writes'] == []
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node.js is required to execute the workflow JavaScript')
+def test_merge_queue_log_lists_each_entry():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    script = workflow.jobs['review-statuses'].steps[-1].settings['script']
+    harness = (
+        """
+const results = [];
+for (const queue of JSON.parse(process.argv[1])) {
+  const logs = [];
+  const calls = [];
+  const core = {info: line => logs.push(line)};
+  const context = {repo: {owner: 'pydantic', repo: 'pydantic-ai'}};
+  const github = {graphql: async (query, variables) => {
+    calls.push(variables);
+    return {repository: {mergeQueue: queue}};
+  }};
+  async function log() {
+"""
+        + script
+        + """
+  }
+  try {
+    await log();
+    results.push({logs, calls});
+  } catch (error) {
+    results.push({logs, calls, error: error.message});
+  }
+}
+console.log(JSON.stringify(results));
+"""
+    )
+    entries: list[dict[str, object]] = [
+        {'position': 1, 'headCommit': {'oid': HEAD}, 'baseCommit': {'oid': OLD_HEAD}, 'pullRequest': {'number': 8}},
+        {'position': 2, 'headCommit': None, 'baseCommit': None, 'pullRequest': None},
+    ]
+    queues: list[dict[str, object] | None] = [{'entries': {'nodes': entries}}, {'entries': {'nodes': []}}, None]
+    result = subprocess.run(
+        ['node', '--input-type=module', '-e', harness, json.dumps(queues)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    calls = [{'owner': 'pydantic', 'name': 'pydantic-ai'}]
+    assert json.loads(result.stdout) == [
+        {'logs': [json.dumps(entry, separators=(',', ':')) for entry in entries], 'calls': calls},
+        {'logs': [], 'calls': calls},
+        {'logs': [], 'calls': calls, 'error': 'No merge queue returned for main'},
+    ]
 
 
 HEAD = 'a' * 40
@@ -786,6 +894,7 @@ def test_findings_before_a_clean_retry_still_make_the_head_unclean(state: str, l
     ('state', 'body', 'discussion', 'resolved', 'fails'),
     [
         pytest.param('APPROVED', 'Optional: consider this', '', True, False, id='resolved-optional'),
+        pytest.param('APPROVED', 'Optional, consider this', '', True, False, id='resolved-optional-comma'),
         pytest.param('UNVERIFIED', 'Optional: consider this', '', True, True, id='unverified-approval'),
         pytest.param('APPROVED', 'Optional: consider this', '', False, True, id='unresolved-optional'),
         pytest.param('APPROVED', 'Fix this', '', True, True, id='resolved-blocking'),
@@ -1610,6 +1719,13 @@ def test_publisher_binds_inline_comments_to_one_marked_review():
         json.loads(publication(result.model_copy(update={'verdict': 'INCOMPLETE'}), HEAD, 20, engine=None))['event']
         == 'COMMENT'
     )
+
+
+def test_publisher_body_fallback_writes_the_optional_prefix():
+    finding = Finding(path='a.py', line=3, side='RIGHT', body='Optional, rename this')
+    result = ReviewResult(verdict='APPROVE', comments=[finding], discussion='')
+    body = json.loads(publication(result, HEAD, 20, inline=False, engine=None))['body']
+    assert '\n\n### `a.py:3` (`RIGHT`)\n\nOptional: rename this\n\n' in body
 
 
 @pytest.mark.parametrize('engine', ['claude', 'opencode', 'opencode-zai', 'opencode-deepinfra'])

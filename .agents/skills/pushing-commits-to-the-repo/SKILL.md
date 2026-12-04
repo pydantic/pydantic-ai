@@ -98,6 +98,7 @@ For a removed PR, comment that it is ready to re-enqueue once its current head m
 
 A merge-queue removal posts no comment and leaves the PR open. Detect it as a new `removed_from_merge_queue` event in `gh api --paginate repos/pydantic/pydantic-ai/issues/<number>/timeline` while the PR is still open; a merge logs the same event.
 Diagnose the failed jobs of the PR's newest `merge_group` run (`head_branch` `gh-readonly-queue/main/pr-<number>-<sha>`) as step 2 of "After you push — the loop" requires.
+A merge group cancels its run once a job fails or times out, so most of its cancelled jobs neither passed nor failed. The `cancel-after-<job>` job that ran names the cause; a timed-out job also ends `cancelled`, and its log says it exceeded the maximum execution time.
 After diagnosing, post a PR comment that names each failed job and its cause, with evidence: your fix commit, a known flake, or a failure already on `main`.
 [Who merges](#who-merges) says whether you re-enqueue it.
 
@@ -152,6 +153,13 @@ Follow the title and template rules in the root `AGENTS.md`.
 Put every closing issue reference at the start of the body, immediately after any required
 attribution line. These references are the first non-attribution content; use one `Closes #<issue>`
 line per issue the PR will close. Put related but non-closing issues in the explanation instead.
+
+A delta that states or implies a security rule gets a human's eye before it ships: list each such
+sentence in the body under a `Security claims` heading, and ask the author to confirm them. A
+non-interactive run has nobody to ask, so it lists them under that heading and says in its handback
+that they are unconfirmed, rather than skipping the list or stalling on a question. This holds for
+every PR, the prose-only documentation path included, which is where such sentences are usually
+written. The heading and its list do not count toward the body limit below.
 
 Keep visible body content within 40 lines. Exclude template lines and collapsed `<details>`
 contents from the count. For a feature or behavior change, use this order:
@@ -715,11 +723,25 @@ maintainers run them, not something this repo can show you.
   to the earlier review instead. Read the run conclusion and the captured-head reviews, as step 3 requires.
 - **Wait for a pydanty run.** It adds `pydanty:is-working` when it starts. Poll every 15 minutes for
   up to 2 hours 30 minutes. Never push to the branch and never touch a thread while
-  `pydanty:is-working` is set. `pydanty:review-branch` reports either a review, `pydanty:reviewed`
-  on a clean pass, or `pydanty:rb-pending` — which means it deferred on red or conflicted CI and
-  will retry on its own, so fix CI rather than re-applying. `pydanty:review-lite` posts a review and
-  sets neither label. If nothing has landed at 2 hours 30 minutes, stop and hand the PR back saying
-  the run has not reported.
+  `pydanty:is-working` is set. The run has ended when `pydanty:is-working` clears. Read its verdict
+  from the first line of the newest pydanty status comment, not from labels or reviews: an earlier
+  run's `pydanty:reviewed` or change request can stay on the PR.
+  - `Approve.`: a clean pass. Pydanty adds `pydanty:reviewed` and posts no review.
+  - `No verdict:`, or `Not approved:` naming review checks that did not finish: the PR has not
+    passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
+    the run once. If the re-run also ends with no verdict, stop and hand the PR back with both runs.
+  - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
+    failed or was withheld, and posts no review. Stop and hand the PR back with the run.
+  - `This review attempt failed:`: pydanty retried the run on its own and kept `pydanty:is-working`
+    set until the retry ended. Read the verdict from the newest status comment, the retry's, and act
+    on that.
+  - Any other verdict: pydanty requests changes in a review, except on a PR pydanty opened.
+
+  `pydanty:review-branch` can also defer without reviewing: it adds `pydanty:rb-pending` on red or
+  conflicted CI and retries on its own, so fix CI rather than re-applying. If the run has neither
+  ended nor deferred at 2 hours 30 minutes, check for a newer pydanty status comment. A retry's
+  comment restarts the 2 hours 30 minutes. Otherwise stop and hand the PR back saying the run has
+  not reported.
 - **A pydanty remediation commit is a new HEAD.** Fast-forward before acting on the verdict, or you
   will read a head behind the PR. Then treat it as the loop preamble requires of any head change:
   capture the new SHA and restart the loop against it. Classify the remediation delta under the pre-push gate above.

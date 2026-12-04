@@ -92,27 +92,40 @@ def unmapped_choice_data(
     return {key: value for key, value in data.items() if value}
 
 
-class _ChatCompletionMessage(chat.ChatCompletionMessage):
+class LenientChatCompletionMessage(chat.ChatCompletionMessage):
     @field_validator('content', mode='before')
     @classmethod
     def _join_content_parts(cls, value: object) -> object:
         return split_content_parts(value)[0]
 
 
-class _ChatCompletionChoice(chat_completion.Choice):
+class LenientChatCompletionChoice(chat_completion.Choice):
     finish_reason: Annotated[str, Field(min_length=1)]  # type: ignore[reportIncompatibleVariableOverride]
     """OpenAI-compatible providers can return arbitrary `finish_reason` values (e.g. `"guardrail_intervened"`)."""
 
-    message: _ChatCompletionMessage  # type: ignore[reportIncompatibleVariableOverride]
+    message: LenientChatCompletionMessage  # type: ignore[reportIncompatibleVariableOverride]
     """OpenAI-compatible providers can return `content` as a list of parts rather than a string."""
 
 
 class LenientChatCompletion(chat.ChatCompletion):
-    """Relaxes validation on fields that OpenAI-compatible providers may return non-standard values for."""
+    """A `ChatCompletion` that tolerates the deviations OpenAI-compatible servers are known to send.
+
+    [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] validates non-streamed responses with it, and
+    [`OpenAIChatModel.validate_completion`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion] returns it.
+    It accepts:
+
+    - any non-empty string as a choice's `finish_reason`
+    - `content` given as a list of parts instead of a string, whose text parts are joined
+    - any string as `service_tier`
+    - non-string values in `metadata`
+
+    Anything else that doesn't match the OpenAI schema still fails validation; a subclass of `OpenAIChatModel` can repair
+    such a payload in `validate_completion` first.
+    """
 
     model_config = {'title': 'ChatCompletion'}
 
-    choices: list[_ChatCompletionChoice]  # type: ignore[reportIncompatibleVariableOverride]
+    choices: list[LenientChatCompletionChoice]  # type: ignore[reportIncompatibleVariableOverride]
 
     service_tier: str | None = None  # type: ignore[reportIncompatibleVariableOverride]
     """OpenAI-compatible providers can return arbitrary `service_tier` values (e.g. `"standard"`, `"on_demand"`)."""
@@ -122,7 +135,13 @@ class LenientChatCompletion(chat.ChatCompletion):
 
 
 class LenientChatCompletionChunk(ChatCompletionChunk):
-    """Relaxes strict Literal validation on fields that OpenAI-compatible providers may return non-standard values for."""
+    """A `ChatCompletionChunk` that tolerates the deviations OpenAI-compatible servers are known to send.
+
+    It accepts any string as `service_tier`. The OpenAI SDK builds the chunks of a streamed response without
+    validating them; a subclass of
+    [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse] can repair them in
+    [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
+    """
 
     model_config = {'title': 'ChatCompletionChunk'}
 

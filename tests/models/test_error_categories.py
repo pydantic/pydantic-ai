@@ -49,8 +49,10 @@ with try_import() as imports_successful:
     from botocore.exceptions import (
         BotoCoreError,
         ClientError,
+        CredentialRetrievalError,
         EndpointConnectionError,
         EventStreamError,
+        MetadataRetrievalError,
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
@@ -381,6 +383,16 @@ _ANTHROPIC_MESSAGE_START: tuple[str, dict[str, Any]] = (
         },
     },
 )
+
+# Recorded from the live API, which sends it for a request and a stream alike.
+_MISTRAL_INVALID_MODEL: dict[str, object] = {
+    'object': 'error',
+    'message': 'Invalid model: mistral-nonexistent-xyz',
+    'type': 'invalid_model',
+    'param': None,
+    'code': '1500',
+    'raw_status_code': 400,
+}
 
 _GEMINI_FREE_TIER_RATE_LIMIT: dict[str, Any] = {
     'error': {
@@ -1476,11 +1488,79 @@ CASES = [
         attrs={'status_code': 422, 'provider_error_code': '3051'},
     ),
     Case(
+        id='mistral-invalid-model',
+        model=_mistral,
+        handler=_json(400, _MISTRAL_INVALID_MODEL),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
+    ),
+    Case(
+        id='mistral-invalid-model-stream',
+        model=_mistral,
+        handler=_json(400, _MISTRAL_INVALID_MODEL),
+        categories=_NOT_FOUND,
+        attrs={'status_code': 400, 'provider_error_code': '1500', 'provider_error_type': 'invalid_model'},
+        stream=True,
+    ),
+    Case(
         id='mistral-rate-limit',
         model=_mistral,
         handler=_json(429, {'object': 'error', 'message': 'Requests rate limit exceeded', 'type': 'rate_limited'}),
         categories={ModelHTTPError, ModelRateLimitError},
         attrs={'status_code': 429, 'provider_error_code': None, 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-context-window-token-budget-untouched',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+            headers={'x-ratelimit-limit-tokens-minute': '500000', 'x-ratelimit-remaining-tokens-minute': '500000'},
+        ),
+        categories=_CONTEXT_WINDOW,
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-rate-limit-token-budget-partly-used',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+            headers={'x-ratelimit-limit-tokens-minute': '500000', 'x-ratelimit-remaining-tokens-minute': '120000'},
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
+    ),
+    Case(
+        id='mistral-rate-limit-1300-without-headers',
+        model=_mistral,
+        handler=_json(
+            429,
+            {
+                'object': 'error',
+                'message': 'Rate limit exceeded',
+                'type': 'rate_limited',
+                'param': None,
+                'code': '1300',
+                'raw_status_code': 429,
+            },
+        ),
+        categories={ModelHTTPError, ModelRateLimitError},
+        attrs={'status_code': 429, 'provider_error_code': '1300', 'provider_error_type': 'rate_limited'},
     ),
     Case(
         id='mistral-non-json-error',
@@ -1622,6 +1702,23 @@ CASES = [
         ),
         categories={ModelHTTPError, ModelQuotaExceededError},
         attrs={'status_code': 429, 'provider_error_code': 'organization_usage_limit_exceeded'},
+    ),
+    Case(
+        id='openai-chatgpt-usage-limit-reached',
+        model=_openai_responses,
+        handler=_json(
+            429,
+            {
+                'error': {
+                    'type': 'usage_limit_reached',
+                    'plan_type': 'plus',
+                    'resets_at': 1796100000,
+                    'limit_window_minutes': 300,
+                }
+            },
+        ),
+        categories={ModelHTTPError, ModelQuotaExceededError},
+        attrs={'status_code': 429, 'provider_error_type': 'usage_limit_reached'},
     ),
     Case(
         id='openai-too-many-requests',
@@ -3140,6 +3237,18 @@ def _bedrock_error(
             {ModelConnectionError},
             {'phase': 'connect'},
             id='connection',
+        ),
+        pytest.param(
+            lambda: CredentialRetrievalError(provider='container-role', error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'},
+            id='credential-retrieval',
+        ),
+        pytest.param(
+            lambda: MetadataRetrievalError(error_msg='response body'),
+            {ModelConnectionError},
+            {'phase': None, 'message': 'Failed to retrieve AWS credentials (`MetadataRetrievalError`)'},
+            id='metadata-retrieval',
         ),
     ],
 )

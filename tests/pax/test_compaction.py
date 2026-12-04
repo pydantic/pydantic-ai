@@ -1,10 +1,11 @@
-"""The built-in `compaction` plugin, loaded with `load_plugin` and driven through one `chat()` run."""
+"""The built-in `compaction` plugin, loaded with `collect` and driven through one `chat()` run."""
 
 import asyncio
 import io
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelHTTPError, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, ResolveModelId
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
@@ -39,8 +40,10 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
     FallbackCompaction,
+    RelevanceCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
+    compact_now,
     estimate_context_tokens,
     estimate_message_tokens,
     resolve_context_window,
@@ -68,12 +71,21 @@ from pydantic_ai_pax.plugins import (
     TaskInfo,
     Transcript,
     TurnEnd,
-    load_plugin,
+    collect,
 )
 from pydantic_ai_pax.plugins.loader import PluginLoader
+from pydantic_ai_pax.plugins.menus import FieldRow
 from pydantic_ai_pax.runtime.session_runtime import create_shell
 from pydantic_ai_pax.ui.menus import dialogs
+from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.pax.decision_models import (
+    NAME,
+    BrokenDecisionModel,
+    StubDecisionModel,
+    decision_host,
+    load_prepared,
+)
 from tests.pax.menu_script import Script, pick, typed
 from tests.pax.test_app_edges import inputs
 
@@ -84,7 +96,7 @@ def make_plugin(
     host = PluginHost[None](
         name='compaction', console=Console(file=io.StringIO()), settings=dict(settings), conversation=conversation
     )
-    return load_plugin(CompactionPlugin, host)
+    return collect(CompactionPlugin.from_host(host))
 
 
 def summary_prompt(summary_run: Sequence[ModelMessage]) -> str:
@@ -357,6 +369,39 @@ def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, stra
         CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'protected_tokens': 0})
     )
     assert chosen.max_fraction == 0.6 and protected_tails(chosen) == [0] * strategies
+    tokens = build_chain(
+        CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'threshold_tokens': 120_000})
+    )
+    assert (tokens.max_tokens, tokens.max_fraction) == (120_000, None), 'a token count replaces the fraction'
+    assert default.max_tokens is None
+
+
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+async def test_threshold_tokens_compacts_and_alerts_at_that_count(strategy: str) -> None:
+    """Far below 85% of the window, the token count alone triggers compaction and colours the gauge."""
+    session = Session(Agent(TestModel(custom_output_text='gist')), deps=None)
+    plugin = make_plugin(session, strategy=strategy, threshold_tokens=500, protected_tokens=0)
+    session.plugins = plugin.capabilities
+    old = 'old ' * 1000
+    session.replace_messages(
+        [
+            ModelRequest.user_text_prompt('first'),
+            ModelResponse(parts=[TextPart('reply')]),
+            ModelRequest.user_text_prompt(old),
+            ModelResponse(parts=[TextPart('reply')]),
+        ]
+    )
+    await session.prompt('new')
+    assert not any(
+        isinstance(part, UserPromptPart) and part.content == old
+        for message in session.messages
+        for part in message.parts
+    )
+    assert not plugin.host.status.context_alert, 'the compacted request is under the token count'
+    cramped = make_plugin(session, strategy=strategy, threshold_tokens=1, protected_tokens=50_000)
+    session.plugins = cramped.capabilities
+    await session.prompt('again')
+    assert cramped.host.status.context_alert, 'the protected tail still exceeds the token count'
 
 
 async def test_settings_are_validated_on_activation() -> None:
@@ -366,6 +411,8 @@ async def test_settings_are_validated_on_activation() -> None:
         make_plugin(strategy='magic')
     with pytest.raises(ValidationError):
         make_plugin(compact_at=0.5)
+    with pytest.raises(ValidationError):
+        make_plugin(threshold_tokens=0)
 
 
 @pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
@@ -561,10 +608,10 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         save_settings=saved.append,
     )
     source = CompactionSource(host)
-    strategy, threshold, protected, window, summarizer, background, start = source.rows()
+    compact_at, strategy, protected, window, summarizer, background, start = source.rows()
     assert [source.current(row) for row in source.rows()] == [
+        '85%',
         'summarization',
-        '0.85',
         '0',
         '(not set)',
         '(not set)',
@@ -572,8 +619,8 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
         '0.85',
     ]
     assert [row.default for row in source.rows()] == [
+        '85%',
         'summarization',
-        '0.85',
         '50000',
         '(not set)',
         '(not set)',
@@ -583,30 +630,78 @@ def test_settings_source_shows_validates_saves_and_resets() -> None:
     assert background.choices == ('true', 'false') and not background.allow_custom
     assert source.problem(start, '1') == 'Input should be less than 1'
     assert strategy.choices == ('summarization', 'truncation') and not strategy.allow_custom
-    assert threshold.allow_custom and not threshold.choices
-    assert source.problem(threshold, '0') == 'Input should be greater than 0'
-    assert source.problem(threshold, 'most') is not None
     assert source.problem(protected, '2.5') == 'Input should be a valid integer'
-    assert source.problem(threshold, '1') is None
-    assert source.apply(threshold, '0.7') == 'Saved Threshold.'
     assert source.apply(window, '200000') == 'Saved Context window.'
     assert source.apply(summarizer, 'openai:gpt-5-mini') == 'Saved Summarization model.'
     assert source.apply(strategy, 'truncation') == 'Saved Strategy.'
     assert source.apply(background, 'true') == 'Saved Background compaction.'
     assert source.apply(start, '0.9') == 'Saved Background start.'
+    assert source.apply(compact_at, '70%') == 'Saved Compact at.'
     assert saved[-1] == {
         'protected_tokens': 0,
-        'threshold': 0.7,
         'context_window': 200_000,
         'summarization_model': 'openai:gpt-5-mini',
         'strategy': 'truncation',
         'background_compaction': True,
         'background_start': 0.9,
+        'threshold': 0.7,
     }, 'only chosen settings are saved, so later default changes still apply'
     assert source.current(window) == '200000'
-    assert source.reset(threshold) == 'Reset Threshold.'
-    assert 'threshold' not in saved[-1] and source.current(threshold) == '0.85'
-    assert source.reset(threshold) == 'Reset Threshold.'
+    assert source.reset(window) == 'Reset Context window.'
+    assert 'context_window' not in saved[-1] and source.current(window) == '(not set)'
+
+
+def test_compact_at_row_steps_through_shares_or_takes_a_token_count() -> None:
+    """The settings menu edits `threshold` and `threshold_tokens` as one row, as `/auto-compact` does."""
+    saved: list[dict[str, JsonValue]] = []
+    host = PluginHost[None](
+        name='compaction', console=Console(file=io.StringIO()), settings={}, save_settings=saved.append
+    )
+    source = CompactionSource(host)
+
+    def row() -> FieldRow:
+        return source.rows()[0]
+
+    assert (row().label, row().default, row().allow_custom) == ('Compact at', '85%', True)
+    assert row().choices == ('50%', '60%', '70%', '80%', '85%', '90%')
+    assert row().choice_labels == {}, 'no window known yet, so no token counts'
+    host.status.context_window = 200_000
+    assert row().display('70%') == '70% - about 140k tokens'
+    assert row().display('85%') == '85% - about 170k tokens'
+
+    assert source.problem(row(), 'lots') == 'Type a token count such as 150k, or a share of the window such as 70%.'
+    assert source.problem(row(), '1.5') == 'Type a whole number of tokens.'
+    assert source.problem(row(), '0') == 'Input should be greater than 0'
+    assert source.problem(row(), '150%') == 'Type a share above 0% and up to 100%.'
+    assert source.problem(row(), '150k') is None
+    assert source.problem(row(), '100%') is None, 'the whole window is the highest share'
+
+    assert source.apply(row(), '150k') == 'Saved Compact at.'
+    assert saved[-1] == {'threshold_tokens': 150_000}
+    assert source.current(row()) == '150k'
+    assert row().choices[-1] == '150k', 'a token count is listed, so stepping can return to it'
+    assert source.apply(row(), '150500') == 'Saved Compact at.'
+    assert source.current(row()) == '150500'
+    assert source.apply(row(), '200k') == (
+        "Saved Compact at (at or above this model's 200k window, so it will not trigger here)."
+    ), 'saved all the same, for a larger model the user may switch to'
+    assert saved[-1] == {'threshold_tokens': 200_000}
+    for entered, shown in [('2m', '2m'), ('1.5m', '1.5m'), ('1,250,000', '1250k'), ('1,000,500', '1000500')]:
+        source.apply(row(), entered)
+        assert source.current(row()) == shown, entered
+        assert source.problem(row(), shown) is None, 'what the row shows can be typed back'
+    assert source.apply(row(), '75%') == 'Saved Compact at.'
+    assert saved[-1] == {'threshold': 0.75}, 'a share clears the token count'
+    assert row().choices == ('50%', '60%', '70%', '75%', '80%', '85%', '90%'), 'a saved share sits in order'
+    assert row().display('75%') == '75% - about 150k tokens'
+    assert source.apply(row(), '85%') == 'Saved Compact at.'
+    assert saved[-1] == {}, 'the default share is saved as no choice, so a later default still applies'
+    source.apply(row(), '150k')
+    assert saved[-1] == {'threshold_tokens': 150_000}
+    assert source.reset(row()) == 'Reset Compact at.'
+    assert saved[-1] == {} and source.current(row()) == '85%'
+    assert source.apply(row(), '100%') == 'Saved Compact at.'
+    assert saved[-1] == {'threshold': 1}
 
 
 async def test_configure_outside_a_terminal_explains_how() -> None:
@@ -617,9 +712,14 @@ async def test_configure_outside_a_terminal_explains_how() -> None:
     ('script', 'shown', 'saves'),
     [
         (
-            Script([pick('threshold'), MenuResult(cancelled=True)], [], [typed('0.5')]),
-            'Saved Threshold.',
+            Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('50%')], []),
+            'Saved Compact at.',
             [{'threshold': 0.5}],
+        ),
+        (
+            Script([pick('protected_tokens'), MenuResult(cancelled=True)], [], [typed('1000')]),
+            'Saved Protected tokens.',
+            [{'protected_tokens': 1000}],
         ),
         (Script([MenuResult(cancelled=True)], [], []), 'Compaction settings: nothing changed.', []),
     ],
@@ -634,7 +734,7 @@ async def test_configure_shows_the_settings_menu(
         settings={},
         save_settings=saved.append,
     )
-    plugin = load_plugin(CompactionPlugin, host).plugin
+    plugin = collect(CompactionPlugin.from_host(host)).plugin
     monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
     assert await plugin.configure() == shown
     assert saved == saves
@@ -652,7 +752,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder, compaction),
     )
     try:
@@ -675,6 +775,142 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         assert isinstance(chain, FallbackCompaction) and chain.max_fraction == 0.6
         assert isinstance(after.plugin, CompactionPlugin) and protected_tails(after.plugin.chain) == [1000, 1000]
         assert store.plugins()[0].settings == {'threshold': 0.6, 'protected_tokens': 1000}
+    finally:
+        await plugins.close('exit')
+
+
+async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -> None:
+    """`/auto-compact` saves a token count or a share and reloads the plugin, so the next run uses it."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
+    commands = Commands()
+    plugins = PluginLoader[None](
+        store=store,
+        console=Console(file=io.StringIO()),
+        commands=commands,
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(compaction,),
+    )
+
+    def chain() -> FallbackCompaction[None]:
+        loaded = plugins.entries()[0].loaded
+        assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
+        return loaded.plugin.chain
+
+    try:
+        await plugins.load_all()
+        assert await commands.execute_async('/auto-compact') == (
+            'Auto-compaction runs above 85% of the context window. Change it with /auto-compact 70%, 150k or reset, '
+            'or in the compaction settings.'
+        )
+        assert await commands.execute_async('/auto-compact 150k') == 'Auto-compaction now runs above 150,000 tokens.'
+        assert (chain().max_tokens, chain().max_fraction) == (150_000, None)
+        assert store.plugins()[0].settings == {'threshold_tokens': 150_000}
+        assert await commands.execute_async('/auto-compact 150,000') == (
+            'Auto-compaction unchanged: it runs above 150,000 tokens.'
+        ), 'the same count, written another way'
+        assert await commands.execute_async('/auto-compact') == (
+            'Auto-compaction runs above 150,000 tokens. Change it with /auto-compact 70%, 150k or reset, '
+            'or in the compaction settings.'
+        )
+        assert await commands.execute_async('/auto-compact 1.5m') == 'Auto-compaction now runs above 1,500,000 tokens.'
+        assert await commands.execute_async('/auto-compact 120,000') == 'Auto-compaction now runs above 120,000 tokens.'
+        assert await commands.execute_async('/auto-compact 4.1M') == 'Auto-compaction now runs above 4,100,000 tokens.'
+        assert await commands.execute_async('/auto-compact 1,500k') == (
+            'Auto-compaction now runs above 1,500,000 tokens.'
+        )
+        assert await commands.execute_async('/auto-compact 70%') == (
+            'Auto-compaction now runs above 70% of the context window.'
+        )
+        assert (chain().max_tokens, chain().max_fraction) == (None, 0.7)
+        assert store.plugins()[0].settings == {'threshold': 0.7}
+        assert await commands.execute_async('/auto-compact 85%') == (
+            'Auto-compaction now runs above 85% of the context window.'
+        )
+        assert store.plugins()[0].settings == {}, 'the default share is saved as no choice, as reset is'
+        assert await commands.execute_async('/auto-compact 85%') == (
+            'Auto-compaction unchanged: it runs above 85% of the context window.'
+        )
+        await commands.execute_async('/auto-compact 70%')
+        assert await commands.execute_async('/auto-compact RESET') == (
+            'Auto-compaction now runs above 85% of the context window.'
+        )
+        assert (chain().max_tokens, chain().max_fraction) == (None, 0.85)
+        assert store.plugins()[0].settings == {}
+    finally:
+        await plugins.close('exit')
+
+
+@pytest.mark.parametrize(
+    ('arguments', 'error'),
+    [
+        ('lots', '/auto-compact lots: Type a token count such as 150k, or a share of the window such as 70%.'),
+        ('1,5m', '/auto-compact 1,5m: Type a token count such as 150k, or a share of the window such as 70%.'),
+        ('inf', '/auto-compact inf: Type a token count such as 150k, or a share of the window such as 70%.'),
+        ('1.5', '/auto-compact 1.5: Type a whole number of tokens.'),
+        ('1.0005k', '/auto-compact 1.0005k: Type a whole number of tokens.'),
+        ('0', '/auto-compact 0: Input should be greater than 0'),
+        ('half%', '/auto-compact half%: Type a token count such as 150k, or a share of the window such as 70%.'),
+        ('150%', '/auto-compact 150%: Type a share above 0% and up to 100%.'),
+        ('150k 70%', 'Give one value: /auto-compact 150k, /auto-compact 70%, or /auto-compact reset.'),
+    ],
+)
+async def test_auto_compact_rejects_what_is_not_a_trigger(arguments: str, error: str) -> None:
+    plugin = make_plugin()
+    with pytest.raises(ValueError) as caught:
+        await plugin.commands.execute_async(f'/auto-compact {arguments}')
+    assert str(caught.value) == error
+
+
+async def test_auto_compact_needs_a_session_to_save() -> None:
+    with pytest.raises(ValueError, match='needs a Pax session'):
+        await make_plugin().commands.execute_async('/auto-compact 150k')
+
+
+def test_auto_compact_completes_its_forms() -> None:
+    command = make_plugin().commands.get('auto-compact')
+    assert command is not None
+    assert list(command.complete([''])) == ['150k', '70%', 'reset']
+    assert list(command.complete(['150k', ''])) == []
+
+
+async def test_auto_compact_alone_opens_the_compaction_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a terminal, bare `/auto-compact` opens `/plugins configure compaction`'s menu; an edit reloads the plugin."""
+    store = SettingsStore(tmp_path / 'settings.db')
+    compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
+    commands = Commands()
+    plugins = PluginLoader[None](
+        store=store,
+        console=Console(file=io.StringIO(), force_terminal=True),
+        commands=commands,
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
+        builtin=(compaction,),
+    )
+
+    def chain() -> FallbackCompaction[None]:
+        loaded = plugins.entries()[0].loaded
+        assert loaded is not None and isinstance(loaded.plugin, CompactionPlugin)
+        return loaded.plugin.chain
+
+    try:
+        await plugins.load_all()
+        script = Script([pick('compact_at'), MenuResult(cancelled=True)], [pick('70%')], [])
+        monkeypatch.setattr(dialogs, 'RUNNERS', script.runners)
+        assert await commands.execute_async('/auto-compact') == 'Saved Compact at.'
+        assert script.opened == ['list', 'choice', 'list']
+        assert chain().max_fraction == 0.7 and store.plugins()[0].settings == {'threshold': 0.7}
+
+        monkeypatch.setattr(dialogs, 'RUNNERS', Script([MenuResult(cancelled=True)], [], []).runners)
+        assert await commands.execute_async('/auto-compact') == (
+            'Auto-compaction unchanged: it runs above 70% of the context window.'
+        )
+        with without_terminal('/auto-compact'):
+            assert await commands.execute_async('/auto-compact') == (
+                'Auto-compaction runs above 70% of the context window. Change it with /auto-compact 70%, 150k or '
+                'reset, or in the compaction settings.'
+            )
     finally:
         await plugins.close('exit')
 
@@ -858,7 +1094,7 @@ async def test_a_finished_task_drops_its_background_summary() -> None:
         settings={'context_window': 10_000, 'protected_tokens': 0, 'background_compaction': True},
         tasks=lambda: tasks,
     )
-    plugin = load_plugin(CompactionPlugin, host)
+    plugin = collect(CompactionPlugin.from_host(host))
     assert isinstance(plugin.plugin, CompactionPlugin)
     chain = plugin.plugin.chain
     task = Agent(FunctionModel(model, stream_function=reply), deps_type=type(None), capabilities=plugin.capabilities)
@@ -881,27 +1117,115 @@ async def test_unloading_cancels_the_background_summary() -> None:
     assert session.conversation_id not in chain.background_conversations and model.written == 0
 
 
-async def test_background_settings_are_tagged_for_older_builds(tmp_path: Path) -> None:
+async def test_feature_settings_are_tagged_for_older_builds(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     compaction = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'compaction')
     plugins = PluginLoader[None](
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(compaction,),
     )
     try:
         await plugins.load_all()
         loaded = plugins.entries()[0].loaded
         assert loaded is not None
-        loaded.host.save_settings(CompactionSettings(background_compaction=True, background_start=0.9))
+        loaded.host.save_settings(
+            CompactionSettings(background_compaction=True, background_start=0.9, threshold_tokens=150_000)
+        )
         assert store.plugin_requirements('compaction') == {
             'background_compaction': ['compaction-background'],
             'background_start': ['compaction-background'],
+            'threshold_tokens': ['compaction-threshold-tokens'],
         }
     finally:
         await plugins.close('exit')
+
+
+@pytest.mark.parametrize('decision_model', [None, NAME])
+async def test_the_chain_without_a_decision_model_is_unchanged(
+    decision_model: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unset, or set to a model with no endpoint, which is said once and leaves compaction as it was."""
+    monkeypatch.delenv('SYSTEM_ONE_BASE_URL', raising=False)
+    output = io.StringIO()
+    console = Console(file=output, width=500)
+    plugin_host = decision_host('compaction', decision_model=decision_model, judge=NAME, console=console)
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == [
+        SummarizingCompaction,
+        SlidingWindowCompaction,
+    ]
+    notice = output.getvalue()
+    assert ('Relevance compaction is off' in notice) == (decision_model is not None)
+    assert decision_model is None or 'Or set base_url in /model settings system-one:nimble.' in notice
+
+
+@pytest.mark.parametrize(
+    ('strategy', 'chain'),
+    [
+        ('summarization', [RelevanceCompaction, SummarizingCompaction, SlidingWindowCompaction]),
+        ('truncation', [RelevanceCompaction, SlidingWindowCompaction]),
+    ],
+)
+async def test_a_decision_model_puts_relevance_compaction_first(strategy: str, chain: list[type[object]]) -> None:
+    judge = StubDecisionModel()
+    plugin_host = decision_host(
+        'compaction', decision_model=NAME, judge=judge, strategy=strategy, protected_tokens=9000
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    assert [type(strategy) for strategy in compaction.chain.fallback_chain] == chain
+    relevance = compaction.chain.fallback_chain[0]
+    assert isinstance(relevance, RelevanceCompaction)
+    assert relevance.model is judge and relevance.keep_tokens == 9000
+    assert (relevance.summarizer is not None) == (strategy == 'summarization')
+    assert (relevance.max_fraction, relevance.max_tokens) == (0.85, None)
+
+
+async def test_relevance_compaction_triggers_at_the_token_count_too() -> None:
+    """With `threshold_tokens` set, the judged step aims at the same trigger as the rest of the chain."""
+    plugin_host = decision_host('compaction', decision_model=NAME, judge=StubDecisionModel(), threshold_tokens=150_000)
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    relevance = compaction.chain.fallback_chain[0]
+    assert isinstance(relevance, RelevanceCompaction)
+    assert (relevance.max_fraction, relevance.max_tokens) == (None, 150_000)
+    assert (compaction.chain.max_fraction, compaction.chain.max_tokens) == (None, 150_000)
+
+
+@pytest.mark.parametrize('strategy', ['summarization', 'truncation'])
+@pytest.mark.parametrize(
+    'error',
+    [UnexpectedModelBehavior('Invalid System One answer.'), UsageLimitExceeded('The request_limit of 1 is used up')],
+)
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_a_failed_judgment_falls_back_to_the_rest_of_the_chain(strategy: str, error: Exception) -> None:
+    judge = BrokenDecisionModel(error)
+    settings = CompactionSettings.model_validate(
+        {'strategy': strategy, 'threshold': 0.5, 'protected_tokens': 1, 'context_window': 1000}
+    )
+    before = tool_rounds(6, 400)
+    chain = build_chain(settings, judge=judge)
+    after = await compact_now(chain, before, model=TestModel(custom_output_text='the gist'))
+    assert judge.judged and len(after) < len(before)
+    summarized = any(isinstance(part, CompactionPart) for message in after for part in message.parts)
+    assert summarized == (strategy == 'summarization')
+
+
+@pytest.mark.usefixtures('allow_model_requests')  # The stub decision model sends nothing.
+async def test_compact_summarizes_without_the_decision_model() -> None:
+    """`RelevanceCompaction` keeps a history under its target, so `/compact` leaves it out and still summarizes."""
+    judge = BrokenDecisionModel()
+    transcript = Transcript(messages=two_turns(), model=TestModel(custom_output_text='the gist'))
+    plugin_host = decision_host(
+        'compaction', decision_model=NAME, judge=judge, conversation=transcript, protected_tokens=0
+    )
+    notice = await (await load_prepared(CompactionPlugin, plugin_host)).commands.execute_async('/compact')
+    assert not judge.judged and notice is not None and notice.startswith('Compacted 4 messages down to 3')
+    assert any(isinstance(part, CompactionPart) for message in transcript.messages for part in message.parts)
 
 
 async def test_the_saved_context_window_is_each_request_models_profile(tmp_path: Path) -> None:
@@ -962,3 +1286,250 @@ async def test_a_saved_window_applies_to_the_model_another_resolver_builds(tmp_p
     assert plugin.host.status.context_window == 8_000
     response = session.messages[-1]
     assert isinstance(response, ModelResponse) and response.text == 'from the custom resolver'
+
+
+async def test_compaction_records_auxiliary_usage_in_cost_usage_and_footer(tmp_path: Path) -> None:
+    """Manual `/compact` (with `/new`/`/resume` persistence), discarded summaries, and truncation record compaction usage."""
+
+    def summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('the gist')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=300, output_tokens=40, cost=Decimal('0.0050')),
+        )
+
+    def long_summary_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('gist ' * 500)],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=500, cost=Decimal('0.0040')),
+        )
+
+    # 1. Manual `/compact` records compaction usage, updates footer cost, and persists across `/resume`.
+    store = SettingsStore(tmp_path / 'config.db')
+    seeded: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('hello there'),
+        ModelResponse(
+            parts=[TextPart(REPLY)],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=100, output_tokens=50, cost=Decimal('0.0100')),
+        ),
+        ModelRequest.user_text_prompt('and again'),
+        ModelResponse(
+            parts=[TextPart('yo')],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=120, output_tokens=10, cost=Decimal('0.0020')),
+        ),
+    ]
+    shell = create_shell(
+        Agent(FunctionModel(summary_model)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'protected_tokens': 0},
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=seeded,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        assert shell.status.cost == Decimal('0.0120')
+        notice = await shell.commands.execute_async('/compact')
+        assert notice is not None and notice.startswith('Compacted 4 messages down to 3')
+        # First response ($0.0100) was compacted away; kept tail ($0.0020) + compaction summary ($0.0050) = $0.0070.
+        assert shell.status.cost == Decimal('0.0070')
+        cost = await shell.commands.execute_async('/cost')
+        assert cost is not None and cost == (
+            'Retained history and auxiliary cost $0.0070: 470 tokens (420 in, 50 out) over 2 requests '
+            '(compaction 1 request, $0.0050)'
+        )
+        saved_id = shell.session.conversation_id
+        await shell.commands.execute_async('/new')
+        assert shell.status.cost is None
+        await shell.commands.execute_async(f'/resume {saved_id}')
+        assert shell.status.cost == Decimal('0.0070')
+        assert await shell.commands.execute_async('/cost') == cost
+
+        # 2. A discarded summary (not smaller) still records its billed summary request.
+        transcript = Transcript(messages=two_turns(), model=FunctionModel(long_summary_model))
+        plugin = make_plugin(transcript, protected_tokens=0)
+        assert (
+            await plugin.commands.execute_async('/compact')
+            == 'Nothing to compact: compacting would not make the conversation smaller.'
+        )
+        assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+        assert transcript.auxiliary_usage[0].usage.requests == 1
+        assert transcript.auxiliary_usage[0].usage.cost == Decimal('0.0040')
+
+        # 3. Truncation strategy makes no model request and records no auxiliary usage.
+        trunc_transcript = Transcript(messages=two_turns(), model=FunctionModel(summary_model))
+        await make_plugin(trunc_transcript, strategy='truncation', protected_tokens=0).commands.execute_async(
+            '/compact'
+        )
+        assert trunc_transcript.auxiliary_usage == ()
+    finally:
+        await shell.loader.close('exit')
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction')
+async def test_automatic_and_background_compaction_record_usage_once(tmp_path: Path) -> None:
+    """Automatic in-run compaction and background compaction record their summary request once per conversation."""
+    summary_calls = 0
+
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal summary_calls
+        summary_calls += 1
+        return ModelResponse(
+            parts=[TextPart('short summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
+        )
+
+    store = SettingsStore(tmp_path / 'config.db')
+    seeded: list[ModelMessage] = [
+        ModelRequest.user_text_prompt('start'),
+        ModelResponse(
+            parts=[TextPart('old ' * 4_000)],
+            model_name='gpt-4o',
+            usage=RequestUsage(input_tokens=9_000, output_tokens=50, cost=Decimal('0.0100')),
+        ),
+    ]
+    shell = create_shell(
+        Agent(FunctionModel(summarize, stream_function=reply)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={'protected_tokens': 0, 'context_window': 10_000},
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=seeded,
+        headless=True,
+    )
+    await shell.loader.load_all()
+    try:
+        # Running through `_prompt` exercises `_run_prompt`'s live `on_usage_changed` footer update too.
+        await shell._prompt('continue')  # pyright: ignore[reportPrivateUsage]
+        assert summary_calls == 1
+        assert [entry.source for entry in shell.session.auxiliary_usage] == ['compaction']
+        assert shell.session.auxiliary_usage[0].usage.requests == 1
+        assert shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
+        assert shell.status.cost == Decimal('0.0030')
+        cost = await shell.commands.execute_async('/cost')
+        assert cost is not None and 'compaction 1 request, $0.0030' in cost
+    finally:
+        await shell.loader.close('exit')
+
+    # Background compaction: recorded once when the background task finishes, not again on take_background_compaction.
+    class PricedSummaries(Summaries):
+        async def __call__(self, messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            response = await super().__call__(messages, info)
+            return replace(
+                response,
+                model_name='gpt-4o-mini',
+                usage=RequestUsage(input_tokens=400, output_tokens=20, cost=Decimal('0.0030')),
+            )
+
+    bg_model = PricedSummaries()
+    bg_store = SettingsStore(tmp_path / 'bg.db')
+    bg_shell = create_shell(
+        Agent(FunctionModel(bg_model, stream_function=reply)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=None,
+        store=bg_store,
+        builtin_plugins=[
+            PluginSettings(
+                id='compaction',
+                factory='pydantic_ai_pax.builtin_plugins.compaction',
+                settings={
+                    'protected_tokens': 0,
+                    'context_window': 10_000,
+                    'background_compaction': True,
+                },
+            )
+        ],
+        project=ProjectSettings(),
+        message_history=above_the_background_start(),
+        headless=True,
+    )
+    await bg_shell.loader.load_all()
+    try:
+        bg_shell.session.plugins = bg_shell.run_plugins()
+        await bg_shell.session.prompt('next')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await bg_model.started.wait()
+        bg_model.release.set()
+        notice = await bg_shell.commands.execute_async('/compact')
+        assert notice is not None and notice.startswith('Compacted 4 messages down to ')
+        assert bg_model.written == 1
+        assert [entry.source for entry in bg_shell.session.auxiliary_usage] == ['compaction']
+        assert bg_shell.session.auxiliary_usage[0].usage.requests == 1
+        assert bg_shell.session.auxiliary_usage[0].usage.cost == Decimal('0.0030')
+    finally:
+        await bg_shell.loader.close('exit')
+
+
+async def test_relevance_compaction_records_judge_and_summary_usage() -> None:
+    """With `run.decision_model` set, `CompactionPlugin` records both judge and summary requests under `compaction`."""
+    judge_calls = 0
+
+    def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal judge_calls
+        judge_calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'needed_verbatim': 0.1, 'still_matters': 0.8})],
+            model_name='judge-model',
+            usage=RequestUsage(input_tokens=80, output_tokens=10, cost=Decimal('0.0010')),
+        )
+
+    def summarize_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('reduced summary')],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=200, output_tokens=30, cost=Decimal('0.0050')),
+        )
+
+    transcript = Transcript()
+    plugin_host = decision_host(
+        'compaction',
+        decision_model=NAME,
+        judge=FunctionModel(judge_respond),
+        conversation=transcript,
+        threshold=0.5,
+        protected_tokens=1,
+        context_window=1000,
+    )
+    compaction = (await load_prepared(CompactionPlugin, plugin_host)).plugin
+    assert isinstance(compaction, CompactionPlugin)
+    await compact_now(
+        compaction.chain,
+        tool_rounds(4, 400),
+        model=FunctionModel(summarize_respond),
+        conversation_id=transcript.conversation_id,
+    )
+    assert judge_calls >= 1
+    assert [entry.source for entry in transcript.auxiliary_usage] == ['compaction']
+    recorded = transcript.auxiliary_usage[0].usage
+    assert recorded.requests == judge_calls + 1
+    assert recorded.input_tokens == judge_calls * 80 + 200
+    assert recorded.output_tokens == judge_calls * 10 + 30
+    assert recorded.cost == Decimal('0.0010') * judge_calls + Decimal('0.0050')

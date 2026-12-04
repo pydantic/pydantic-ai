@@ -37,6 +37,7 @@ from pydantic_ai_harness._line_slice import MAX_READ_CHARS, MAX_READ_LINES, Read
 from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness._typeguards import is_mapping, is_object_list, is_object_list_or_tuple
 from pydantic_ai_harness._usage import reserved_usage_limits
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEARCH_KIND
 from pydantic_ai_harness._workspace import METADATA_DIR, raise_tool_failure
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -136,6 +137,17 @@ class _Unit:
     suffix: str
 
 
+@positional_args_deprecated(
+    'bands',
+    'per_tool',
+    'tool_filter',
+    'over_tokens',
+    'tokenizer',
+    'store',
+    'strip_ansi',
+    'summary_prompt',
+    'serializer',
+)
 @dataclass
 class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     """Reduce oversized tool returns when they are produced, persisting the reduction.
@@ -189,6 +201,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     bands: Sequence[Band] = field(default_factory=_default_bands)
     """Ordered size bands. The first band whose `over` threshold is met wins."""
 
@@ -227,7 +240,6 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
     serialized text is only model-visible once a band triggers."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'tool_output_limits'
 
     _store: OverflowStore | WorkspaceOverflowStore = field(init=False, repr=False)
@@ -401,15 +413,18 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return original
 
         metadata: object
+        tools: list[str] | None
         if isinstance(result, ToolReturn):
             return_value: ToolReturnContent = result.return_value
             content = result.content
             metadata = result.metadata
+            tools = result.tools
             wrapped = True
         else:
             return_value = result
             content = None
             metadata = None
+            tools = None
             wrapped = False
 
         if isinstance(return_value, BaseException):
@@ -433,6 +448,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
             return_value=return_value,
             content=content,
             metadata=metadata,
+            tools=tools,
             new_value=new_value,
             value_handle=value_handle,
             value_bytes=value_bytes,
@@ -472,6 +488,7 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
         return_value: ToolReturnContent,
         content: str | Sequence[UserContent] | None,
         metadata: object,
+        tools: list[str] | None,
         new_value: object | None,
         value_handle: str | None,
         value_bytes: int,
@@ -487,6 +504,8 @@ class ToolOutputLimits(AbstractCapability[AgentDepsT]):
                 return_value=new_value if new_value is not None else return_value,
                 content=content_text if content_text is not None else content,
                 metadata=new_metadata,
+                # The deferred tools this call revealed: dropping them would hide those tools from the model.
+                tools=tools,
             )
             return wrapped_out
 
@@ -1059,6 +1078,18 @@ class _Reader:
         args = f"unit='bytes', offset={offset}, limit={MAX_READ_CHARS}"
         return f'the cut line continues at {self.call(args)}'
 
+    def past_end(
+        self, offset: int, total: int, limit: int, unit: ReadUnit, from_end: bool, pattern: str | None = None
+    ) -> str:
+        """The header note for a non-empty read whose `offset` selects nothing, naming the nearest read."""
+        if not total or offset < total:
+            return ''
+        args = ["unit='bytes'"] if unit == 'bytes' else []
+        args += [f'offset={max(0, total - limit)}', f'limit={limit}']
+        args += ['from_end=True'] if from_end else []
+        args += [] if pattern is None else [f'pattern={pattern!r}']
+        return f'; offset={offset} is past the end; the nearest {unit} are at {self.call(", ".join(args))}'
+
 
 def _reader_name(ctx: RunContext[Any]) -> str:
     """`read_tool_result` as it is called in this run step, for the hints that point to it."""
@@ -1099,10 +1130,10 @@ async def _read_slice(
         raise ModelRetry('`limit` must be >= 1.')
     if unit == 'bytes' and pattern is not None:
         raise ModelRetry("`pattern` filters lines, so it cannot be combined with `unit='bytes'`.")
-    if unit == 'bytes':
-        return await _guarded(handle, _byte_slice(store, handle, offset, min(limit, MAX_READ_CHARS), from_end))
-    limit = min(limit, MAX_READ_LINES)
     reader = _Reader(handle, reader_name)
+    if unit == 'bytes':
+        return await _guarded(handle, _byte_slice(store, offset, min(limit, MAX_READ_CHARS), from_end, reader))
+    limit = min(limit, MAX_READ_LINES)
     return await _guarded(handle, _line_slice(store, handle, offset, limit, from_end, pattern, reader))
 
 
@@ -1116,7 +1147,9 @@ async def _line_slice(
     next_lines = reader.call(f'offset={first + page.shown}{filtered}')
     more = f'the next lines are at {next_lines}' if page.shown < len(window) else ''
     capped = await _capped(store, page, more, reader)
-    return '\n'.join([f'[handle {handle!r}: {total:,} matching line(s); showing {page.shown}{capped}]', *page.lines])
+    past = reader.past_end(offset, total, limit, 'lines', from_end, pattern)
+    header = f'[handle {handle!r}: {total:,} matching line(s); showing {page.shown}{capped}{past}]'
+    return '\n'.join([header, *page.lines])
 
 
 async def _aiter(entries: Iterable[_Entry]) -> AsyncIterator[_GroupedEntry]:
@@ -1124,13 +1157,14 @@ async def _aiter(entries: Iterable[_Entry]) -> AsyncIterator[_GroupedEntry]:
         yield entry
 
 
-async def _byte_slice(store: OverflowStore, handle: str, offset: int, limit: int, from_end: bool) -> str:
+async def _byte_slice(store: OverflowStore, offset: int, limit: int, from_end: bool, reader: _Reader) -> str:
     """Slice raw stored bytes, decoding a multi-byte UTF-8 sequence cut at either edge as U+FFFD.
 
     A forward read keeps only the slice; a read from the end keeps the last `offset + limit` bytes.
     """
     total = 0
     kept = bytearray()
+    handle = reader.handle
     async with aclosing(iter_payload(store, handle)) as chunks:
         async for chunk in chunks:
             if from_end:
@@ -1146,7 +1180,8 @@ async def _byte_slice(store: OverflowStore, handle: str, offset: int, limit: int
     else:
         start = min(offset, total)
         end = start + len(kept)
-    header = f'[handle {handle!r}: bytes {start}-{end} of {total} (end exclusive)]'
+    past = reader.past_end(offset, total, limit, 'bytes', from_end)
+    header = f'[handle {handle!r}: bytes {start}-{end} of {total} (end exclusive){past}]'
     return '\n'.join([header, kept.decode('utf-8', errors='replace')]) if kept else header
 
 
