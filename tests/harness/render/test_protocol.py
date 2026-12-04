@@ -551,14 +551,15 @@ async def test_run_context_serialization_is_exhaustive() -> None:
 
 async def test_a_child_task_tool_reads_the_runs_user_id() -> None:
     """`user_id` crosses the task boundary only when set, and a tool in the child task reads the run's."""
-    runtime = RenderWorkflows[None](Workflows())
-    agent = Agent(TestModel(), name='user-id', deps_type=type(None), capabilities=[runtime])
-
-    @agent.tool
-    async def whoami(ctx: RunContext[None]) -> str:
-        return f'user={ctx.user_id}'
-
     for user_id in ('u-render', None):
+        # A runtime per run: `run_agent_in_task` registers its entry task on the runtime it's given.
+        runtime = RenderWorkflows[None](Workflows())
+        agent = Agent(TestModel(), name='user-id', deps_type=type(None), capabilities=[runtime])
+
+        @agent.tool
+        async def whoami(ctx: RunContext[None]) -> str:
+            return f'user={ctx.user_id}'
+
         carried: set[str] = set()
         context = TaskBoundary(tamper_request=rewrite_tool_context(carried.update))
         assert f'user={user_id}' in await run_agent_in_task(agent, runtime, context, user_id=user_id)
