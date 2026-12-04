@@ -25,7 +25,9 @@ import pytest
 ROOT = Path(__file__).parent.parent
 DOCS = ROOT / 'docs'
 
-FENCE = re.compile(r'^(?P<reason><!--[ \t]*test="skip":[^\n]*-->[ \t]*\n)?```python(?P<attrs>[^\n]*)$', re.MULTILINE)
+FENCE = re.compile(
+    r'^(?:<!--[ \t]*test="skip":(?P<reason>[^\n]*?)-->[ \t]*\n)?```python(?P<attrs>[^\n]*)$', re.MULTILINE
+)
 
 UNEXPLAINED: dict[str, int] = {
     'durable_execution/temporal.md': 19,
@@ -131,8 +133,8 @@ def _unexplained_skips(path: Path) -> list[int]:
     for match in FENCE.finditer(text):
         if 'test="skip"' not in match.group('attrs'):
             continue
-        if match.group('reason'):
-            continue
+        if (match.group('reason') or '').strip():
+            continue  # an empty `test="skip":` comment is not a reason
         lines.append(text.count('\n', 0, match.start('attrs')) + 1)
     return lines
 
