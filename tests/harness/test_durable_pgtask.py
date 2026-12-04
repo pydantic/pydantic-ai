@@ -30,7 +30,7 @@ pytest.importorskip('pgtask')
 pytest.importorskip('psycopg')
 
 import anyio
-from pgtask import Client, JSONValue, Task, TaskRegistry, Worker
+from pgtask import Client, JSONValue, Task, TaskDefinition, TaskRegistry, Worker
 from psycopg import AsyncConnection
 
 from pydantic_ai_harness.pgtask import PGTaskDurability
@@ -88,7 +88,6 @@ class _Run:
     """A task the suite started: what its handler runs, and what each attempt returned."""
 
     task_id: str
-    registry: TaskRegistry
     agent: Agent[None, str]
     prompt: str
     outputs: list[str | BaseException] = field(default_factory=list[str | BaseException])
@@ -99,13 +98,25 @@ class _Run:
 
 @dataclass
 class PGTaskEngine:
-    """pgtask on a real schema: a run is a task, and recovery is pgtask's retry of it from its stored checkpoints."""
+    """pgtask on a real schema: a run is a task, and recovery is pgtask's retry of it from its stored checkpoints.
+
+    One worker works every task the suite starts, on a queue of the engine's own. A pgtask `Task` holds its worker's
+    connection pool, and an attempt's `Task` outlives it wherever the attempt left a reference to it (a background
+    task an MCP client started copies the context that holds it, for one). A worker per attempt would leave those pools
+    open, one per such attempt, until the server runs out of connections.
+    """
 
     dsn: str
     client: Client
+    registry: TaskRegistry
     name: str = 'pgtask'
     runs: dict[str, _Run] = field(default_factory=dict[str, _Run])
     """The tasks the suite started, by task id."""
+    definition: TaskDefinition[JSONValue, JSONValue] = field(init=False)
+
+    def __post_init__(self) -> None:
+        # The retry is due an hour after each failure, so the worker never claims it before `recover` makes it due.
+        self.definition = self.registry.task(_TASK, retry_delay=3600)(self._handle)
 
     def durability(self) -> PGTaskDurability[None]:
         return PGTaskDurability[None]()
@@ -124,12 +135,9 @@ class PGTaskEngine:
         raise _Recover
 
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
-        registry = TaskRegistry(queue_name=f'suite_{uuid4().hex[:12]}')
-        # The retry is due an hour after each failure, so a worker never claims it before `recover` makes it due.
-        definition = registry.task(_TASK, retry_delay=3600)(self._handle)
         # Enough attempts for the suite to recover the run more than once.
-        handle = await self.client.enqueue(definition.request(None, max_attempts=10))
-        run = self.runs[handle.id] = _Run(handle.id, registry, agent, prompt)
+        handle = await self.client.enqueue(self.definition.request(None, max_attempts=10))
+        run = self.runs[handle.id] = _Run(handle.id, agent, prompt)
         await self._attempt(run)
         run.record = await self._checkpoints(run)
         # No step had a checkpoint when the first attempt began, so none of its steps ran again.
@@ -158,18 +166,12 @@ class PGTaskEngine:
         return await self._engine_run(started, retained=retained)
 
     async def _attempt(self, run: _Run) -> None:
-        """Work the task with a real worker until its next attempt has failed, then stop the worker."""
+        """Wait for the worker to claim the task and for its next attempt to fail."""
         attempts = len(run.outputs)
-        worker = Worker(self.dsn, run.registry, concurrency=1, poll_interval=0.05, max_query_connections=4)
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(worker.run)
-            try:
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    # real-wait: the worker is a native thread pool, so the task's state in Postgres is all there is to await
-                    while not await self._failed_attempt(run, attempts + 1):  # real-wait: see above
-                        await anyio.sleep(0.05)  # real-wait: see above
-            finally:
-                worker.shutdown()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            # real-wait: the worker is a native thread pool, so the task's state in Postgres is all there is to await
+            while not await self._failed_attempt(run, attempts + 1):  # real-wait: see above
+                await anyio.sleep(0.05)  # real-wait: see above
         assert len(run.outputs) == attempts + 1, 'pgtask did not claim an attempt of the task'
 
     async def _failed_attempt(self, run: _Run, attempt: int) -> bool:
@@ -222,7 +224,15 @@ class TestPGTask(BuiltInEngineSuite):
     @classmethod
     async def engine(cls, pgtask_dsn: str) -> AsyncIterator[PGTaskEngine]:  # noqa: F811
         # pgtask's `Client` cannot be closed, so the class holds one for all of its runs.
-        yield PGTaskEngine(pgtask_dsn, await Client.connect(pgtask_dsn, max_query_connections=1))
+        client = await Client.connect(pgtask_dsn, max_query_connections=1)
+        engine = PGTaskEngine(pgtask_dsn, client, TaskRegistry(queue_name=f'suite_{uuid4().hex[:12]}'))
+        worker = Worker(pgtask_dsn, engine.registry, concurrency=1, poll_interval=0.05, max_query_connections=4)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(worker.run)
+            try:
+                yield engine
+            finally:
+                worker.shutdown()
 
     @pytest.fixture
     def can_fork_mid_run(self) -> bool:
