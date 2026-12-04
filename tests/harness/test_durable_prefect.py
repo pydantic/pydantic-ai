@@ -129,7 +129,8 @@ class PrefectEngine:
         started = _Flow(asyncio.create_task(run_agent()))
         # The flow can end before its first attempt hands the run over, if it raises outside the agent run.
         await asyncio.wait({first, started.task}, return_when=asyncio.FIRST_COMPLETED)
-        if not first.done():  # pragma: no cover - only a flow that fails outside the agent run gets here
+        # Only a flow that fails outside the agent run gets here.
+        if not first.done():  # pragma: no cover
             started.task.result()
             raise AssertionError('the flow ended before its first attempt finished the agent run')
         flow_run_id, output = first.result()

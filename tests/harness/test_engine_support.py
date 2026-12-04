@@ -267,10 +267,7 @@ def test_the_cases_refer_to_the_public_calls() -> None:
         for name, calls in public.items():
             case = cases[name].calls
             assert name in PUBLIC and case is not None, f'{name} has public calls but no case that refers to them'
-            assert (case.made, case.build, case.follow_ups) == (calls.made, calls.build, calls.follow_ups), name
-            assert case.build is calls.build, (
-                f'{name} defines its calls again instead of referring to `CALLS[{name!r}]`'
-            )
+            assert case is calls, f'{name} defines its calls again instead of referring to `CALLS[{name!r}]`'
 
 
 def test_test_only_cases_only_shrink() -> None:

@@ -56,7 +56,8 @@ class CaseWorkflow:
 
     @workflow.run
     async def run(self, name: str) -> str:
-        return (await AGENTS[name].run(PROMPT)).output
+        # Only `record_durable_histories.py` runs it now that `TestTemporal` runs `DurableEngineSuite`'s workflow.
+        return (await AGENTS[name].run(PROMPT)).output  # pragma: no cover
 
 
 @workflow.defn(name='CaseWorkflow')
