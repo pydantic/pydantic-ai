@@ -89,6 +89,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
+from .._context_size import mark_context_window
 from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
@@ -2327,6 +2328,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
@@ -2381,6 +2383,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     response = streamed.get()
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit.
