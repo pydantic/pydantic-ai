@@ -84,6 +84,16 @@ def _hold_writes_until_both_read(store: ConversationStore, monkeypatch: pytest.M
     monkeypatch.setattr(store, 'write_record', write_after_both_read)
 
 
+async def _left_branch(store: ConversationStore) -> tuple[Conversation, str]:
+    """A saved conversation that has left a branch, and that branch's tip."""
+    original = Conversation(messages=[_prompt('first'), _prompt('old branch')])
+    tip = (await store.save(original))[-1].id
+    current = await store.branch(original.conversation_id, at=1, expected_revision=original.revision)
+    current.messages.append(_prompt('current branch'))
+    await store.save(current)
+    return current, tip
+
+
 class ConversationStoreContract:
     @pytest.fixture
     def backend(self) -> Backend:
@@ -298,6 +308,49 @@ class ConversationStoreContract:
         assert await last(2) == messages[1:]
         assert await last(1) == messages[2:]
         assert await last(0) == []
+
+    @pytest.mark.parametrize('delete', ['before the read', 'after the read', None])
+    async def test_branching_back_to_a_left_branch_while_the_conversation_is_deleted(
+        self, backend: Backend, delete: str | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = backend.store
+        current, tip = await _left_branch(store)
+        read_history = store.read_history
+
+        async def read_around_delete(head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+            if head_id == tip and delete == 'before the read':
+                await store.delete(current.conversation_id)
+            history = await read_history(head_id, limit=limit)
+            if head_id == tip and delete == 'after the read':
+                await store.delete(current.conversation_id)
+            return history
+
+        monkeypatch.setattr(store, 'read_history', read_around_delete)
+        branch = store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+        if delete is None:
+            assert [
+                part.content
+                for message in (await branch).messages
+                for part in message.parts
+                if isinstance(part, UserPromptPart)
+            ] == ['first', 'old branch']
+        else:
+            with pytest.raises(ConversationConflict):
+                await branch
+
+    async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_is_a_storage_error(
+        self, backend: Backend, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = backend.store
+        current, tip = await _left_branch(store)
+        read_history = store.read_history
+
+        async def read_a_missing_entry(head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
+            return await read_history('missing-entry' if head_id == tip else head_id, limit=limit)
+
+        monkeypatch.setattr(store, 'read_history', read_a_missing_entry)
+        with pytest.raises(LookupError, match='missing-entry'):
+            await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
 
     async def test_deleting_a_conversation_keeps_a_branch_a_fork_left(self, backend: Backend) -> None:
         store = backend.store
