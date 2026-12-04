@@ -31,6 +31,15 @@ from pydantic_ai.conversation_store import (
     ConversationStore,
 )
 from pydantic_ai.models.test import TestModel
+from tests._conversation_branches import (
+    DeleteTiming,
+    Operation,
+    delete_around_tip_read,
+    read_a_missing_entry_for_tip,
+    return_to_left_branch,
+    save_left_branch,
+    user_prompts,
+)
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
@@ -82,16 +91,6 @@ def _hold_writes_until_both_read(store: ConversationStore, monkeypatch: pytest.M
         await write_record(record, new_entries=new_entries, expected_revision=expected_revision)
 
     monkeypatch.setattr(store, 'write_record', write_after_both_read)
-
-
-async def _left_branch(store: ConversationStore) -> tuple[Conversation, str]:
-    """A saved conversation that has left a branch, and that branch's tip."""
-    original = Conversation(messages=[_prompt('first'), _prompt('old branch')])
-    tip = (await store.save(original))[-1].id
-    current = await store.branch(original.conversation_id, at=1, expected_revision=original.revision)
-    current.messages.append(_prompt('current branch'))
-    await store.save(current)
-    return current, tip
 
 
 class ConversationStoreContract:
@@ -310,61 +309,56 @@ class ConversationStoreContract:
         assert await last(0) == []
 
     @pytest.mark.parametrize('operation', ['branch', 'fork'])
-    @pytest.mark.parametrize('delete', ['before the read', 'after the read', None])
+    async def test_returning_to_a_left_branch_restores_it(self, backend: Backend, operation: Operation) -> None:
+        store = backend.store
+        current, tip = await save_left_branch(store)
+
+        returned = await return_to_left_branch(store, operation, current, tip)
+
+        assert user_prompts(returned) == ['first', 'old branch']
+
+    @pytest.mark.parametrize(
+        'operation, delete, named_suffix',
+        [
+            ('branch', 'before the read', ''),
+            ('branch', 'after the read', ''),
+            ('fork', 'before the read', ''),
+            # The fork read its history before the delete, so writing the new conversation conflicts.
+            ('fork', 'after the read', '-fork'),
+        ],
+    )
     async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
-        self, backend: Backend, operation: str, delete: str | None, monkeypatch: pytest.MonkeyPatch
+        self,
+        backend: Backend,
+        operation: Operation,
+        delete: DeleteTiming,
+        named_suffix: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         store = backend.store
-        current, tip = await _left_branch(store)
-        read_history = store.read_history
+        current, tip = await save_left_branch(store)
+        delete_around_tip_read(monkeypatch, store, current.conversation_id, tip, delete)
 
-        async def read_around_delete(head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
-            if head_id == tip and delete == 'before the read':
-                await store.delete(current.conversation_id)
-            history = await read_history(head_id, limit=limit)
-            if head_id == tip and delete == 'after the read':
-                await store.delete(current.conversation_id)
-            return history
+        returned = return_to_left_branch(store, operation, current, tip, fork_id=f'{current.conversation_id}-fork')
 
-        monkeypatch.setattr(store, 'read_history', read_around_delete)
-        fork_id = f'{current.conversation_id}-fork'
-        returned = (
-            store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
-            if operation == 'branch'
-            else store.fork(current.conversation_id, from_entry=tip, new_conversation_id=fork_id)
-        )
         # A fork needs only the history, which a backend that keeps a deleted conversation's entries still has.
-        if delete is None or operation == 'fork' and not backend.collects_garbage:
-            assert [
-                part.content
-                for message in (await returned).messages
-                for part in message.parts
-                if isinstance(part, UserPromptPart)
-            ] == ['first', 'old branch']
-        else:
-            with pytest.raises(ConversationConflict) as raised:
-                await returned
-            # A fork that read its history before the delete conflicts on writing the new conversation.
-            wrote_fork = operation == 'fork' and delete == 'after the read'
-            assert raised.value.conversation_id == (fork_id if wrote_fork else current.conversation_id)
+        if operation == 'fork' and not backend.collects_garbage:
+            assert user_prompts(await returned) == ['first', 'old branch']
+            return
+        with pytest.raises(ConversationConflict) as raised:
+            await returned
+        assert raised.value.conversation_id == current.conversation_id + named_suffix
 
     @pytest.mark.parametrize('operation', ['branch', 'fork'])
     async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_is_a_storage_error(
-        self, backend: Backend, operation: str, monkeypatch: pytest.MonkeyPatch
+        self, backend: Backend, operation: Operation, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         store = backend.store
-        current, tip = await _left_branch(store)
-        read_history = store.read_history
+        current, tip = await save_left_branch(store)
+        read_a_missing_entry_for_tip(monkeypatch, store, tip)
 
-        async def read_a_missing_entry(head_id: str | None, *, limit: int | None = None) -> list[ConversationEntry]:
-            return await read_history('missing-entry' if head_id == tip else head_id, limit=limit)
-
-        monkeypatch.setattr(store, 'read_history', read_a_missing_entry)
         with pytest.raises(LookupError, match='missing-entry'):
-            if operation == 'branch':
-                await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
-            else:
-                await store.fork(current.conversation_id, from_entry=tip)
+            await return_to_left_branch(store, operation, current, tip)
 
     async def test_deleting_a_conversation_keeps_a_branch_a_fork_left(self, backend: Backend) -> None:
         store = backend.store
