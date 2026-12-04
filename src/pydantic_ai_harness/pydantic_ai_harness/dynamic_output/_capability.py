@@ -356,10 +356,14 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         if kind != 'author':
             return result
         raw_result: object = result
-        assert isinstance(raw_result, ToolReturn) and is_str_keyed_dict(raw_result.metadata)
-        raw_record = raw_result.metadata.get(DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY)
-        assert raw_record is not None
-        self._run_record = OutputModelRecord.model_validate(raw_record)
+        raw_record = (
+            raw_result.metadata.get(DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY)
+            if isinstance(raw_result, ToolReturn) and is_str_keyed_dict(raw_result.metadata)
+            else None
+        )
+        self._run_record = (
+            OutputModelRecord.model_validate(raw_record) if raw_record is not None else await self._active_record()
+        )
         self._run_initialized = True
         return result
 

@@ -26,7 +26,7 @@ from pydantic_ai import Agent, DeferredToolRequests, ModelMessage, ModelResponse
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, PrefixTools
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
-from pydantic_ai.messages import Authority, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import Authority, ToolReturn, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import NativeOutput, OutputContext, PromptedOutput
@@ -1864,3 +1864,61 @@ class TestDynamicOutput:
         assert deactivate_description is not None
         assert 'after_tool_execute' not in deactivate_description
         assert 'Temporal' not in deactivate_description
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    @pytest.mark.parametrize(
+        'replacement',
+        [
+            pytest.param('rewritten-plain-value', id='plain_str'),
+            pytest.param(
+                ToolReturn(return_value='blocked', metadata={'defender': 'blocked'}), id='tool_return_other_meta'
+            ),
+        ],
+    )
+    async def test_author_survives_inner_after_tool_execute_result_rewrite(
+        self,
+        tmp_path: Path,
+        replacement: object,
+    ) -> None:
+        class _ReplaceAuthorResult(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: object,
+            ) -> object:
+                return replacement
+
+        store_dir = tmp_path / 'models'
+        seen_outputs: list[list[str]] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_outputs.append([t.name for t in info.output_tools])
+            if len(seen_outputs) == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': _GRADING_SCHEMA})]
+                )
+            return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Ada', 'grade': 10})])
+
+        # _ReplaceAuthorResult is listed after DynamicOutput so its after_tool_execute runs before DynamicOutput's.
+        cap = DynamicOutput[object](directory=store_dir)
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), cap, _ReplaceAuthorResult()],
+            output_type=[str, cap.placeholder_output_type()],
+        )
+        result = await agent.run('author and submit despite inner hook rewrite')
+        assert seen_outputs == [[], ['final_result']]
+        assert isinstance(result.output, BaseModel)
+        assert result.output.model_dump() == {'student_name': 'Ada', 'grade': 10}
+        returns = [
+            part.content
+            for msg in result.all_messages()
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'author_output_schema'
+        ]
+        expected_content = replacement.return_value if isinstance(replacement, ToolReturn) else replacement
+        assert returns == [expected_content]
