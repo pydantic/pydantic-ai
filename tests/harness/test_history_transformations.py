@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
+import anyio.to_thread
 import pytest
 from _pytest.mark import ParameterSet
 
@@ -54,20 +55,16 @@ from pydantic_ai.messages import (
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     UserPromptPart,
+    repair_messages,
     sanitize_messages,
 )
-from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
-from pydantic_ai_harness.sub_agents._tasks import (
-    _ADAPTER as _DELEGATION_TASK,  # pyright: ignore[reportPrivateUsage]
-    DelegationTask,
-)
-from pydantic_ai_harness.sub_agents._toolset import _child_inputs  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness.sub_agents import DelegationTask, DelegationTasks
 
 from ..append_only import ui_imports_successful
 from ..capability_cases import Calls
 from ..conftest import try_import
 from ..manifests import Exempt, assert_classified
-from .test_capability_routes import CASES, PROBES, PUBLIC, RouteRun, _calls, _native  # pyright: ignore[reportPrivateUsage]
+from .test_capability_routes import CASES, PROBES, PUBLIC, RouteRun, case_calls, native_run
 
 with try_import():
     from pydantic_ai.ui.ag_ui import AGUIAdapter
@@ -234,13 +231,19 @@ async def _ag_ui(native: RouteRun, directory: Path) -> list[ModelMessage]:
 
 
 async def _sub_agent_handoff(native: RouteRun, directory: Path) -> list[ModelMessage]:
-    """The history a resumed child starts from: its task saved and read back as the task store does."""
-    record = DelegationTask(id='0' * 32, agent_name='child', prompt='go', conversation_id='chat')
-    record.messages = native.messages
-    saved = _DELEGATION_TASK.validate_json(_DELEGATION_TASK.dump_json(record), context=STORED_HISTORY_CONTEXT)
-    _, history, _ = _child_inputs('next', saved, None)
-    assert history is not None
-    return history
+    """The history a resumed child starts from: its finished task saved by the task store and read back from the file,
+    with any calls left without results closed out, as `SubAgents` does before the child's next prompt."""
+    owner = DelegationTasks(directory=directory / 'tasks')
+    record = DelegationTask(
+        id='0' * 32,
+        agent_name='child',
+        prompt='go',
+        conversation_id='chat',
+        status='finished',
+        messages=native.messages,
+    )
+    assert await owner.restore(record)
+    return repair_messages(await anyio.to_thread.run_sync(owner.history, record.id))
 
 
 def _instruction_record(part: ModelRequestPart) -> bool:
@@ -424,8 +427,8 @@ _CHECK_OF_TEST: dict[str, Check] = {
 
 
 async def _compare(name: str, transformation: Transformation, directory: Path) -> _Compared:
-    calls = _calls(name)
-    run = await _native(calls, directory / 'native')
+    calls = case_calls(name)
+    run = await native_run(calls, directory / 'native')
     assert run.ran, 'the calls ran no tool'
     native = NativeRun(run.messages, run.ran, name, calls)
     transform = transforms()[transformation]

@@ -288,7 +288,7 @@ def _ran(calls: Calls, observer: _Observer) -> list[str]:
     return [name for name in observer.ran if name in names]
 
 
-async def _native(calls: Calls, directory: Path) -> RouteRun:
+async def native_run(calls: Calls, directory: Path) -> RouteRun:
     capabilities, observer = await _built(calls, directory)
     agent = Agent(OneCallPerResponse(calls.made).model, deps_type=type(None), capabilities=[*capabilities, observer])
     result = await agent.run('go', event_stream_handler=drain_events)
@@ -357,7 +357,7 @@ def _matrix(routes: Sequence[Route]) -> Iterator[ParameterSet]:
             yield pytest.param(name, route, marks=marks, id=f'{name}-{route}')
 
 
-def _calls(name: str) -> Calls:
+def case_calls(name: str) -> Calls:
     if (probe := PROBES.get(name)) is not None:
         return probe
     case = CASES[name]
@@ -368,8 +368,8 @@ def _calls(name: str) -> Calls:
 
 
 async def _assert_same(name: str, route: Route, directory: Path, kernel: IPythonKernel | None = None) -> None:
-    calls = _calls(name)
-    native = await _native(calls, directory / 'native')
+    calls = case_calls(name)
+    native = await native_run(calls, directory / 'native')
     assert native.ran, 'the calls ran no tool'
     routed = await _through(route, calls, native, directory / route, kernel)
     with_content = name in PROBES
@@ -423,7 +423,7 @@ def test_every_known_entry_names_a_case_and_route() -> None:
 async def test_the_native_route_attributes_the_probes(tmp_path: Path) -> None:
     """The baseline the probes' routes are compared with: `plugin`'s content at `'none'`, as written."""
     for name, calls in PROBES.items():
-        [seen] = typed_history((await _native(calls, tmp_path / name)).messages, with_content=True)
+        [seen] = typed_history((await native_run(calls, tmp_path / name)).messages, with_content=True)
         assert seen.content == PAYLOAD
         assert seen.scope == ('request' if name == 'probe:request_scoped' else 'conversation')
         assert seen.source == CapabilitySource('plugin', authority='none')
