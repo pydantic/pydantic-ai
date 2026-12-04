@@ -285,8 +285,8 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
         'document.xlsx',
         'document.pptx',
     },
-    # OpenAI Chat Completions rejects Office documents.
-    'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
+    # PPTX stays: `DocumentMediaType` doesn't list it, so the profile can't refuse it.
+    'openai_chat': {'document.pptx'},
     # Groq's `qwen/qwen3.8-27b` reads only PNG, JPEG, GIF and WebP images.
     'groq': {'image.heic', 'image.avif', 'image.bmp', 'image.tiff'},
     'anthropic': _PPTX_NOT_JUDGED,
