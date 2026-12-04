@@ -108,7 +108,7 @@ from . import (
 from ._appended_messages import AppendedMessages
 from ._cancel import RunCancellation
 from ._capability_loads import deferred_capability_ids, keep_loaded_state
-from ._capability_parts import has_capability_parts
+from ._capability_parts import capability_frames, has_capability_parts, operator_frame_tags, warn_operator_lookalike
 from ._compaction_requests import CompactionRequests, RequestedCompaction
 from ._compaction_view import CompactionView
 from ._context_size import (
@@ -4884,6 +4884,28 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             await self._prepare_attempt(ctx, run_context, request_context, prepared)
         return request_context, attempt_model, compaction, prepared
 
+    def _with_capability_frames(
+        self,
+        run_context: RunContext[DepsT],
+        parameters: models.ModelRequestParameters,
+        messages: Sequence[_messages.ModelMessage],
+    ) -> models.ModelRequestParameters:
+        """`parameters` carrying the frames of the capabilities active on this request, for `prepare_messages`.
+
+        Where the application's own system prompt or instructions contain the tag of one of them, it warns once per tag
+        and agent, and the request's span records the tag. The text itself goes out unchanged.
+        """
+        frames = capability_frames(
+            run_context.capabilities, run_context.active_capability_ids, parameters.function_tools
+        )
+        if frames is None:
+            return parameters
+        operator_tags = operator_frame_tags(frames, messages, parameters.instruction_parts)
+        warn_operator_lookalike(run_context.agent, frames, run_context.capabilities, operator_tags)
+        # Like the framing announcement, these aren't serialized with the parameters, so a durable activity that
+        # re-prepares the messages doesn't note copies of them.
+        return replace(parameters, _capability_frames=frames, _lookalike_operator_tags=tuple(operator_tags))
+
     async def _prepare_attempt(
         self,
         ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
@@ -4927,7 +4949,9 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             _keep_default_output_mode(ctx.state, model, model_settings, request_context.model_request_parameters),
             model_settings,
         )
-        request_context.model_request_parameters = model_request_parameters
+        request_context.model_request_parameters = model_request_parameters = self._with_capability_frames(
+            run_context, model_request_parameters, messages
+        )
 
         run_context.model_settings = model_settings
 

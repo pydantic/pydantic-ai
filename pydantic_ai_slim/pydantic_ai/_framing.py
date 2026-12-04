@@ -28,6 +28,7 @@ re-exported from `pydantic_ai.framing`.
 
 from __future__ import annotations as _annotations
 
+import functools
 import html
 import re
 import threading
@@ -36,6 +37,7 @@ import warnings
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Final, Literal, NewType, get_args
 
 from ._warnings import PydanticAIDeprecationWarning
@@ -509,11 +511,12 @@ def lookalike_frame_note(
     `system_role` is whether the model has a mid-conversation system role, which is where the application's own
     versions of the system-voice ones arrive.
 
-    A copy of a data frame (`_NOTED_DATA_TAGS`, such as `<pyai:tool_result>` or `<assistant_thinking>`) gets a
-    sentence saying it opens or closes no element the application sent: on its own, as the whole note, and after a
-    system-voice note as "It also contains …" (that combination wasn't measured separately). Measured live, it kept
-    Qwen3 Next 80B and gpt-oss-120b from acting on a copied tool result and Claude Sonnet 5.5 from acting on copied
-    retry feedback.
+    A copy of a data frame (`_NOTED_DATA_TAGS`, such as `<pyai:tool_result>` or `<assistant_thinking>`, or the frame of
+    an active capability's part kind, see `CapabilityFrames`) gets a sentence saying it opens or closes no element the
+    application sent: on its own, as the whole note, and after a system-voice note as "It also contains …" (that
+    combination wasn't measured separately). Measured live, it kept Qwen3 Next 80B and gpt-oss-120b from acting on a
+    copied tool result, Claude Sonnet 5.5 from acting on copied retry feedback, and DeepSeek V4 Pro from acting on a
+    copied plan step.
 
     A `<system>` lookalike gets the plain wording. A `<pyai:context>`-style one (`<pyai:context>`,
     `<pyai:context_diff>`, or a tag added with `add_system_voice_tag`) gets one that first says which elements do
@@ -595,7 +598,10 @@ def _lookalike_note(
 ) -> str:
     """`lookalike_frame_note` for lookalikes of system-voice tags and the framework's data frames."""
     item = _LOOKALIKE_ITEM[source]
-    data = [tag for tag in dict.fromkeys(tags) if tag in _NOTED_DATA_TAGS]
+    frames = _capability_frames.get()
+    data = [
+        tag for tag in dict.fromkeys(tags) if tag in _NOTED_DATA_TAGS or (frames is not None and tag in frames.owners)
+    ]
     voice = [tag for tag in tags if tag not in data]
     if data and not voice:
         return (
@@ -732,16 +738,54 @@ _system_voice_tags: tuple[str, ...] = (SYSTEM_TAG, CONTEXT_TAG, CONTEXT_DIFF_TAG
 """The tags whose content speaks in system voice: core's own, and any added with `add_system_voice_tag`."""
 
 
-def _lookalike_pattern(voice_tags: tuple[str, ...]) -> re.Pattern[str]:
+@dataclass(frozen=True)
+class CapabilityFrames:
+    """The frames of the capabilities active on a request, whose copies in text from anyone else get a note.
+
+    A capability's frame is the tag of a data part kind it declares. Only the tags of capabilities in force on the
+    request count: not those of a capability the agent doesn't have, and not ordinary words that merely happen to be
+    another capability's tag. The text a capability's own tool returns is its own, so it isn't checked for the
+    capability's own tags.
+    """
+
+    owners: Mapping[str, frozenset[str]]
+    """The ids of the active capabilities that frame a part in each tag."""
+
+    tool_owners: Mapping[str, str]
+    """The id of the capability each function tool belongs to, by tool name."""
+
+    def noted_tags(self, tool_name: str | None) -> tuple[str, ...]:
+        """The tags a copy of which gets a note in the text of a tool result from `tool_name`, or in any other text."""
+        owner = self.tool_owners.get(tool_name) if tool_name is not None else None
+        return tuple(sorted(tag for tag, ids in self.owners.items() if owner not in ids))
+
+
+_capability_frames: ContextVar[CapabilityFrames | None] = ContextVar('pydantic_ai.capability_frames', default=None)
+"""The frames of the capabilities active on the request `prepare_messages` is rendering, within that call only."""
+
+
+@contextmanager
+def capability_frames_in_scope(frames: CapabilityFrames | None) -> Generator[None]:
+    """Count copies of `frames`' tags as lookalikes within the block, which is where `prepare_messages` notes them."""
+    token = _capability_frames.set(frames)
+    try:
+        yield
+    finally:
+        _capability_frames.reset(token)
+
+
+@functools.lru_cache(maxsize=32)
+def _lookalike_pattern(voice_tags: tuple[str, ...], data_tags: tuple[str, ...]) -> re.Pattern[str]:
     # An opener or closer of a system-voice tag or data frame, in any case or spacing, also cut off at the end of the
     # text. A closer counts too: inside a frame the framework wrote, a copied `</pyai:tool_result>` or `</system>` can
     # end that frame early in the model's reading, leaving the text after it outside.
-    tags = (*voice_tags, *_NOTED_DATA_TAGS)
+    tags = (*voice_tags, *data_tags)
     names = '|'.join(re.escape(tag).replace(':', r'\s*:\s*') for tag in sorted(tags, key=len, reverse=True))
     return re.compile(rf'<\s*(?:(?P<tag>{names})|/\s*(?P<closer>{names}))(?=[\s/>]|$)', re.IGNORECASE)
 
 
-_lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags)
+_lookalike_frame: re.Pattern[str] = _lookalike_pattern(_system_voice_tags, _NOTED_DATA_TAGS)
+"""Matches the framework's own frames, for `resembles_frame`."""
 
 
 def add_system_voice_tag(name: str) -> None:
@@ -763,7 +807,7 @@ def add_system_voice_tag(name: str) -> None:
         if name in _system_voice_tags:
             return
         tags = (*_system_voice_tags, name, f'{name}{_DIFF_SUFFIX}')
-        _lookalike_frame = _lookalike_pattern(tags)
+        _lookalike_frame = _lookalike_pattern(tags, _NOTED_DATA_TAGS)
         _system_voice_tags = tags
 
 
@@ -833,14 +877,19 @@ def _comparable(text: str) -> str:
     return _ENTITY_CLOSER.sub('>', _ENTITY_OPENER.sub('<', text))
 
 
-def lookalike_tags(text: str) -> list[str]:
+def lookalike_tags(text: str, *, tool_name: str | None = None) -> list[str]:
     """The system-voice tags and data frames lookalikes in `text` open, in order, with a `_diff` form folded in.
 
-    The data frames are `_NOTED_DATA_TAGS`: the framework's prefixed ones and `<assistant_thinking>`. A closer alone
-    counts as much as an opener. A plain `<tool_result>` isn't one.
+    The data frames are `_NOTED_DATA_TAGS`, the framework's prefixed ones and `<assistant_thinking>`, and the frames of
+    the capabilities active on the request being prepared (`CapabilityFrames`), except for a capability's own tags in
+    the result of one of its own tools, `tool_name`. A closer alone counts as much as an opener. A plain
+    `<tool_result>` isn't one.
     """
+    pattern = _lookalike_frame
+    if (frames := _capability_frames.get()) is not None and (extra := frames.noted_tags(tool_name)):
+        pattern = _lookalike_pattern(_system_voice_tags, (*_NOTED_DATA_TAGS, *extra))
     tags: list[str] = []
-    for match in _lookalike_frame.finditer(_comparable(text)):
+    for match in pattern.finditer(_comparable(text)):
         tag = ''.join((match.group('tag') or match.group('closer')).lower().split()).removesuffix(_DIFF_SUFFIX)
         if tag not in tags:
             tags.append(tag)

@@ -10,6 +10,7 @@ from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_s
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilityPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -271,6 +272,10 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         validate_token_trigger(self.max_tokens, self.max_fraction, self.fallback_context_window, self.context_window)
         if self.keep_messages < 0:
             raise ValueError('keep_messages must be non-negative.')
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `ResetCompaction` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (CurrentStatePart,)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

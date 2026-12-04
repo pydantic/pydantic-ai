@@ -79,7 +79,9 @@ from .._file_input import (
 )
 from .._framing import (
     CONVERSATION_SUMMARY_TAG,
+    CapabilityFrames,
     LookalikeSource,
+    capability_frames_in_scope,
     frame,
     in_second_model_prompt,
     lookalike_frame_note,
@@ -417,6 +419,16 @@ class ModelRequestParameters:
         default=None, repr=False, compare=False
     )
     """The request's `ModelSettings['framing_announcement']`, for `Model.prepare_messages`; `None` when unset."""
+    _capability_frames: Annotated[CapabilityFrames | None, Field(exclude=True)] = field(
+        default=None, repr=False, compare=False
+    )
+    """The frames of the capabilities active on this request, for `Model.prepare_messages`: copies of their tags in
+    text from anyone else get a lookalike note. `None` when none declares one."""
+    _lookalike_operator_tags: Annotated[tuple[str, ...], Field(exclude=True)] = field(
+        default=(), repr=False, compare=False
+    )
+    """The tags of active capabilities' frames that the application's own system prompts or instructions contain,
+    which the request's span records."""
     tool_visibility: dict[str, ToolVisibility] | None = None
     """Maps each function tool name to its resolved [`ToolVisibility`][pydantic_ai.models.ToolVisibility].
 
@@ -2007,6 +2019,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 | model_request_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
             ),
             _telemetry_mcp_url_tool_names=tool_names,
+            # A model that rebuilds the parameters in `customize_request_parameters` doesn't know these.
+            _capability_frames=model_request_parameters._capability_frames,  # pyright: ignore[reportPrivateUsage]
+            _lookalike_operator_tags=model_request_parameters._lookalike_operator_tags,  # pyright: ignore[reportPrivateUsage]
         )
         params = prepare_return_schemas(
             params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
@@ -2301,7 +2316,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             # wire carries. The pass below fits the parts rendered after this.
             messages = _fit_tool_call_ids(messages, tool_call_id_length)
         framing_announcement = self._framing_announcement(model_request_parameters)
-        messages, has_frame = self._note_lookalike_frames(authored, messages, announce=framing_announcement != 'never')
+        with capability_frames_in_scope(_capability_frames_of(model_request_parameters)):
+            messages, has_frame = self._note_lookalike_frames(
+                authored, messages, announce=framing_announcement != 'never'
+            )
         # Looked for before answered request-scoped prompts are dropped, so the announcement stays once it's in.
         had_system_prompt = _has_mid_conversation_system_prompt(messages, standing_prompt_count)
 
@@ -3162,6 +3180,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         parts = [announcement, *first_request.parts]
         return [*messages[:first_request_idx], replace(first_request, parts=parts), *messages[first_request_idx + 1 :]]
+
+
+def _capability_frames_of(params: ModelRequestParameters | None) -> CapabilityFrames | None:
+    """The frames of the capabilities active on the request `params` belong to, if they were given."""
+    return params._capability_frames if params is not None else None  # pyright: ignore[reportPrivateUsage]
 
 
 def _with_framing_announcement(
@@ -5486,8 +5509,9 @@ def _lookalike_sources(
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
     found: dict[LookalikeSource, list[str]] = {}
+    tool_name = part.tool_name if isinstance(part, ToolReturnPart) else None
     for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file):
-        if text is not None and (tags := lookalike_tags(text)):
+        if text is not None and (tags := lookalike_tags(text, tool_name=tool_name)):
             known = found.setdefault(source, [])
             known.extend(tag for tag in tags if tag not in known)
     return list(found.items())
@@ -5503,7 +5527,7 @@ def _tool_result_lookalike_tags(
         file_text = text_file_content(item, inlines_text_file=inlines_text_file)
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
-            found.extend(tag for tag in lookalike_tags(text) if tag not in found)
+            found.extend(tag for tag in lookalike_tags(text, tool_name=part.tool_name) if tag not in found)
     return in_text, in_files
 
 

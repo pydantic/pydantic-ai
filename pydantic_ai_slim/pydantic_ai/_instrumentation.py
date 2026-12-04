@@ -48,6 +48,8 @@ RUN_ID_BAGGAGE_KEY = 'gen_ai.agent.call.id'
 CONVERSATION_ID_BAGGAGE_KEY = 'gen_ai.conversation.id'
 ROOT_CONVERSATION_ID_ATTRIBUTE = 'pydantic_ai.root_conversation_id'
 """The top-level run's `conversation_id`, set on the spans of a run started inside it whose own differs."""
+LOOKALIKE_OPERATOR_TAG_ATTRIBUTE = 'pydantic_ai.lookalike_operator_tag'
+"""The tags of an active capability's frames that the application's own system prompt or instructions contain."""
 
 GEN_AI_SYSTEM_ATTRIBUTE = 'gen_ai.system'
 GEN_AI_REQUEST_MODEL_ATTRIBUTE = 'gen_ai.request.model'
@@ -1046,6 +1048,11 @@ def _prepare_model_request_span_context(
     if tool_definitions := build_tool_definitions(prepared_parameters):
         attributes['gen_ai.tool.definitions'] = safe_to_json(tool_definitions).decode()
     attributes.update(model_settings_attributes(prepared_settings))
+    # The tags are found by scanning the application's prompt text, so they follow the content controls.
+    if settings.include_content and (
+        operator_tags := prepared_parameters._lookalike_operator_tags  # pyright: ignore[reportPrivateUsage]
+    ):
+        attributes[LOOKALIKE_OPERATOR_TAG_ATTRIBUTE] = list(operator_tags)
     return prepared, attributes
 
 

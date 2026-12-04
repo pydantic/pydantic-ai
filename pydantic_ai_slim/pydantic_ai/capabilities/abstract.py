@@ -27,6 +27,7 @@ from pydantic_ai.messages import (
     AgentStreamEvent,
     Authority,
     CapabilityInstructionSource,
+    CapabilityPart,
     ModelMessage,
     ModelResponse,
     ToolCallPart,
@@ -333,6 +334,15 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     hooks (so third-party capabilities don't need to set a flag manually) is tracked
     in [#5477](https://github.com/pydantic/pydantic-ai/issues/5477).
     """
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        """The [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] kinds this capability enqueues, which it frames in tags.
+
+        Internal, in-tree only. While the capability is active, a copy of the tag one of its data kinds is framed in,
+        in text a user, a tool or a file wrote, gets a lookalike note, and a system prompt or instruction of the
+        application that contains the tag gets a warning. Left empty, none of the capability's tags are watched.
+        """
+        return ()
 
     @property
     def _cancellation_error_types(self) -> tuple[type[BaseException], ...]:

@@ -28,6 +28,7 @@ from pydantic_ai import AgentRunResult, AgentStreamEvent, CapabilityEvent, RunCo
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UserError
 from pydantic_ai.messages import (
+    CapabilityPart,
     EnqueuedMessagesEvent,
     FinalResultEvent,
     ModelMessage,
@@ -1343,6 +1344,13 @@ def enqueue_while_open(
 
 class DelegationReports(AbstractCapability[object]):
     """Use core's queued-message seam for automated reports and child joins."""
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `DelegationReports` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (
+            TaskOutputPart,
+            TaskQuestionPart,
+        )
 
     def __init__(
         self,
