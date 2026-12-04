@@ -279,11 +279,15 @@ async def _check_rebinding_name() -> None:
     async def public_for_the_guard(host: str) -> tuple[str, ...]:
         return ('93.184.216.34',)
 
+    connect_answers: list[tuple[str, ...]] = []
+
     async def real_answer_at_connect(host: str) -> tuple[str, ...] | None:
         try:
-            return await real_getaddrinfo(host)
+            answer = await real_getaddrinfo(host)
         except OSError:
             return None
+        connect_answers.append(answer)
+        return answer
 
     async with await _serve('127.0.0.1', _SECRET_ROUTES) as secret:
         url = f'http://127.0.0.1.nip.io:{secret.port}/'
@@ -298,6 +302,7 @@ async def _check_rebinding_name() -> None:
             proxy_module.resolve_host = egress_module.resolve_host  # pyright: ignore[reportPrivateImportUsage]
             egress_module.resolution_cache.clear()
         assert 'net::ERR_SOCKS_CONNECTION_FAILED' in navigated, navigated
+        assert ('127.0.0.1',) in connect_answers, connect_answers
         assert not secret.hits, (secret.hits, navigated)
         await _run_tools(CDPBrowser[object](chrome_sandbox=_SANDBOX, block_private_addresses=False), [_navigate(url)])
         assert secret.hits, 'control failed, server unreachable'

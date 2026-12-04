@@ -253,11 +253,15 @@ async def _check_rebinding_name() -> None:
     async def public_for_the_guard(host: str) -> tuple[str, ...]:
         return ('93.184.216.34',)
 
+    connect_answers: list[tuple[str, ...]] = []
+
     async def real_answer_at_connect(host: str) -> tuple[str, ...] | None:
         try:
-            return await real_getaddrinfo(host)
+            answer = await real_getaddrinfo(host)
         except OSError:
             return None
+        connect_answers.append(answer)
+        return answer
 
     server, port = await _serve_secret()
     async with server:
@@ -273,6 +277,7 @@ async def _check_rebinding_name() -> None:
             proxy_module.resolve_host = egress_module.resolve_host  # pyright: ignore[reportPrivateImportUsage]
             egress_module.resolution_cache.clear()
         assert _SECRET not in blocked, blocked
+        assert ('127.0.0.1',) in connect_answers, connect_answers
         (open_nav,) = await _run_tools(
             PlaywrightBrowser[object](block_private_addresses=False), [('navigate', {'url': name_url})]
         )
