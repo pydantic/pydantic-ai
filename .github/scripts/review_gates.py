@@ -577,9 +577,7 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             # Commit statuses belong to the head commit, so open PRs at one head share every `Gate:` status.
             if shared := github.pulls_sharing_head(pull):
                 others = ', '.join(f'#{number}' for number in shared)
-                failure = (
-                    f'Other open PRs share this head commit: {others}. Close all but one PR, or push a new commit.'
-                )
+                failure = f'Other open PRs share this head commit: {others}. Close all but one and rerun PR Review Gates, or push a new commit.'
                 verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
                 break
             reviews = github.reviews()

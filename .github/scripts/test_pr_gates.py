@@ -209,10 +209,15 @@ class _Step(BaseModel):
     env: dict[str, str] = Field(default_factory=dict[str, str])
 
 
+class _Environment(BaseModel):
+    name: str
+    deployment: str = ''
+
+
 class _Job(BaseModel):
     name: str = ''
     condition: str = Field(default='', alias='if')
-    environment: str = ''
+    environment: str | _Environment = ''
     permissions: dict[str, str] = Field(default_factory=dict[str, str])
     steps: list[_Step]
 
@@ -258,7 +263,7 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         'issues': 'read',
         'pull-requests': 'read',
     }
-    assert publisher.environment == 'review-gates'
+    assert publisher.environment == _Environment(name='review-gates', deployment='false')
     token, pending, *rest, queue_log = publisher.steps
     assert re.fullmatch(r'actions/create-github-app-token@[0-9a-f]{40}', token.uses)
     assert token.settings == {
@@ -296,12 +301,8 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
             assert '${{' not in step.run
 
 
-class _EnvironmentName(BaseModel):
-    name: str
-
-
 class _EnvironmentJob(BaseModel):
-    environment: str | _EnvironmentName = ''
+    environment: str | _Environment = ''
 
 
 class _EnvironmentWorkflow(BaseModel):

@@ -378,7 +378,9 @@ skips again.
 The publisher job posts every `Gate:` status with a token from the `pydantic-ai-review-gates` app,
 which holds only the commit statuses permission. Its key, `REVIEW_GATES_APP_PRIVATE_KEY`, and
 `REVIEW_GATES_APP_CLIENT_ID` live in the `review-gates` environment. That environment admits only
-`main`, the branch of the job's `workflow_run` runs, and no other job uses it.
+`main`, the branch of the job's `workflow_run` runs, and no other job uses it. The job sets
+`deployment: false`, so its runs create no deployment records; a custom deployment protection rule on
+the environment would fail the job.
 Every read uses `GITHUB_TOKEN`, which holds no statuses permission. A run that cannot create the app
 token therefore writes no status, and the head keeps its earlier `Gate:` statuses until a run
 creates the token.

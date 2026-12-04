@@ -143,7 +143,10 @@ jobs:
       issues: read
       pull-requests: read
     # Holds the `pydantic-ai-review-gates` app key. It admits only `main`, where `workflow_run` runs.
-    environment: review-gates
+    environment:
+      name: review-gates
+      # The job needs the environment's secret, variable and branch policy, not a deployment record per run.
+      deployment: false
     steps:
       # The app's token can write only commit statuses. Every `Gate:` status goes out as the app, and
       # every read uses `GITHUB_TOKEN`. When this step fails, no step writes a status, so the head keeps
