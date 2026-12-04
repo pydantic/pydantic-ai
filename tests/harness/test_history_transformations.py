@@ -198,9 +198,10 @@ async def _type_adapter(native: RouteRun, directory: Path) -> list[ModelMessage]
 
 async def _sanitize(native: RouteRun, directory: Path) -> list[ModelMessage]:
     with warnings.catch_warnings():
-        # It warns about the system prompts and capability parts it strips, as `drops` expects.
+        # It warns about the system prompts, capability parts and reserved metadata it strips, as `drops` expects.
         warnings.filterwarnings('ignore', 'Parts carrying the system voice were stripped', UserWarning)
         warnings.filterwarnings('ignore', 'Capability parts were dropped', UserWarning)
+        warnings.filterwarnings('ignore', 'Framework-reserved `__pydantic_ai__` metadata was dropped', UserWarning)
         return sanitize_messages(native.messages, strip_system_prompts=True)
 
 
