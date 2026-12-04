@@ -104,7 +104,8 @@ class DBOSEngine:
         try:
             with SetWorkflowID(workflow_id):
                 output: str | BaseException = await _run_agent(agent.name, prompt)
-        except Exception as error:
+        # No case or scenario fails a DBOS run now, but the suite judges a failing one by what it raised.
+        except Exception as error:  # pragma: lax no cover
             output = error
         units, failed = await self._units(workflow_id)
         return EngineRun(workflow_id, output, units, failed=failed)
@@ -120,7 +121,8 @@ class DBOSEngine:
         try:
             # The default 1s result poll would add up to a second on top of the internal queue's own poll.
             output: str | BaseException = await handle.get_result(polling_interval_sec=0.01)
-        except Exception as error:
+        # As in `run`: no recovery fails under DBOS now.
+        except Exception as error:  # pragma: lax no cover
             output = error
         units, failed = await self._units(handle.workflow_id)
         return EngineRun(handle.workflow_id, output, units, failed=failed)
