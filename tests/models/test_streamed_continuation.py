@@ -27,7 +27,7 @@ import pytest
 from pydantic_ai import Agent, Conversation, capture_run_messages
 from pydantic_ai._agent_graph import _interrupted_stream_response  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._run_context import RunContext
-from pydantic_ai.capabilities import AbstractCapability, Hooks
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ModelFallback
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -473,6 +473,46 @@ async def test_cost_limit_mid_continuation_cancels_job(
 
 
 @pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('output_tokens_limit', 'expected_texts'),
+    [
+        pytest.param(150, ['a', 'b'], id='mid-chain'),
+        pytest.param(250, ['a', 'b', 'c'], id='completed-merge'),
+    ],
+)
+async def test_usage_limit_on_a_continuation_keeps_the_merged_response(
+    stream: bool, output_tokens_limit: int, expected_texts: list[str]
+) -> None:
+    """A continued response that crosses a token or cost limit is kept in the captured history, as `'interrupted'`.
+
+    Its segments were billed, so a run resumed from the captured messages doesn't request them again. It's
+    `'interrupted'`, not `'suspended'`, as the run cancelled the job and stopped before acting on it. The scripted
+    stream reports a segment's usage before its text, so the streamed response keeps only the text before the trip.
+    """
+    model = _continuation_model(stream, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
+    agent = Agent(model)
+    limits = UsageLimits(output_tokens_limit=output_tokens_limit)
+    usage = RunUsage()
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        if stream:
+            async with agent.run_stream('go', usage_limits=limits, usage=usage) as result:
+                await result.get_output()
+        else:
+            await agent.run('go', usage_limits=limits, usage=usage)
+
+    response = messages[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+    texts = [part.content for part in response.parts if isinstance(part, TextPart)]
+    assert texts == (expected_texts[:-1] + [''] if stream else expected_texts)
+    # The kept response is the merge through the segment the limit stopped on, with every segment's billed usage.
+    assert response.provider_response_id == f'r{len(expected_texts)}'
+    assert response.usage == RequestUsage(input_tokens=len(expected_texts), output_tokens=100 * len(expected_texts))
+    # Keeping the response in history doesn't bill it again: the run counts each segment once.
+    assert (usage.input_tokens, usage.output_tokens) == (len(expected_texts), 100 * len(expected_texts))
+
+
+@pytest.mark.parametrize('stream', [False, True])
 async def test_cost_limit_mid_continuation_prices_the_segment_before_checking(stream: bool) -> None:
     """A segment that reports no cost of its own is priced before the check, so one over the limit alone stops the turn."""
     model = _continuation_model(
@@ -908,7 +948,9 @@ async def test_nonstream_usage_limit_mid_continuation_cancels_job() -> None:
 async def test_nonstream_usage_limit_mid_continuation_keeps_billed_usage(resumed: bool) -> None:
     """A continuation that trips a limit leaves the usage billed so far on the run's usage.
 
-    A resumed run counts only what it billed itself, not the suspended response it resumed from history.
+    A resumed run counts only what it billed itself, not the suspended response it resumed from history. The
+    response is kept in history, so it counts as the run's one request step, and on a resumed run it replaces the
+    suspended response it continued.
     """
 
     def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -923,7 +965,7 @@ async def test_nonstream_usage_limit_mid_continuation_keeps_billed_usage(resumed
         )
         history = [ModelRequest(parts=[UserPromptPart(content='go')]), seed]
     usage = RunUsage()
-    with pytest.raises(UsageLimitExceeded):
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded):
         await Agent(FunctionModel(fn)).run(
             None if resumed else 'go',
             message_history=history,
@@ -931,7 +973,13 @@ async def test_nonstream_usage_limit_mid_continuation_keeps_billed_usage(resumed
             usage_limits=UsageLimits(input_tokens_limit=5),
         )
 
-    assert usage == RunUsage(input_tokens=100, output_tokens=1)
+    assert usage == RunUsage(requests=1, input_tokens=100, output_tokens=1)
+    responses = [message for message in messages if isinstance(message, ModelResponse)]
+    assert [
+        (response.state, [part.content for part in response.parts if isinstance(part, TextPart)])
+        for response in responses
+    ] == [('interrupted', ['earlier', 'paused'] if resumed else ['paused'])]
+    assert messages[-1] is responses[0]
 
 
 async def test_nonstream_usage_limit_on_completed_merge_does_not_cancel() -> None:
@@ -1834,3 +1882,27 @@ async def test_cancel_through_wrapper_model_delegates() -> None:
 
     assert len(inner.cancelled) == 1
     assert inner.cancelled[0].provider_response_id == 'r1'
+
+
+async def test_usage_limit_on_a_continuation_an_error_hook_replaced_stays_out_of_history() -> None:
+    """The continued response a limit stopped on isn't kept when an error hook replaced it and the step still ends on the limit.
+
+    Here `ModelFallback` rejects the hook's response, and the chain then raises the limit its attempts exceeded.
+    """
+
+    @dataclass
+    class RecoverWithNope(AbstractCapability[Any]):
+        async def on_model_request_error(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('nope')])
+
+    def reject_nope(response: ModelResponse) -> bool:
+        return any(isinstance(part, TextPart) and part.content == 'nope' for part in response.parts)
+
+    model = _continuation_model(False, [RequestUsage(input_tokens=1, output_tokens=100)] * 3)
+    agent = Agent(model, capabilities=[RecoverWithNope(), ModelFallback(model, fallback_on=reject_nope)])
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=150))
+
+    assert [type(message) for message in messages] == [ModelRequest]

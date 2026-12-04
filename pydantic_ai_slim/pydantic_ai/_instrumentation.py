@@ -1349,6 +1349,8 @@ def open_model_request_span(
 
                 attributes_to_set = response_attributes(accounted_response, response_model, price_calculation)
                 if time_to_first_chunk is not None:
+                    attributes_to_set['gen_ai.response.time_to_first_chunk'] = time_to_first_chunk
+                    # Deprecated: the metric's name, recorded on the span before the conventions named the attribute.
                     attributes_to_set['gen_ai.client.operation.time_to_first_chunk'] = time_to_first_chunk
                 span.set_attributes(attributes_to_set)
                 span.update_name(f'{operation} {request_model}')

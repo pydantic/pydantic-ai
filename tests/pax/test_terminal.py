@@ -111,6 +111,7 @@ async def test_drop_in_plugin_commands_and_hooks(tmp_path: Path) -> None:
     assert 'stopped: exit' in text
 
 
+@pytest.mark.moves_cache_prefix(reason='disables coder mid-session, changing the offered tools')
 async def test_coder_is_a_builtin_plugin(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     offered: list[set[str]] = []
