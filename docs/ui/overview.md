@@ -142,24 +142,31 @@ async def on_cancel(cancelled: RunCancelled) -> None:
     print(f'cancelled after {len(messages)} messages')
 
 
-async def run(events: AsyncIterator[BaseChunk], queue: asyncio.Queue[BaseChunk | None]) -> None:
+async def run(
+    events: AsyncIterator[BaseChunk], queue: asyncio.Queue[BaseChunk | Exception | None]
+) -> None:
+    sentinel: Exception | None = None
     try:
         async for event in events:
             queue.put_nowait(event)  # (1)!
+    except Exception as exc:
+        sentinel = exc
     finally:
-        queue.put_nowait(None)
+        queue.put_nowait(sentinel)
 
 
 async def relay(
     events: AsyncIterator[BaseChunk], cancellation_token: CancellationToken
 ) -> AsyncIterator[BaseChunk]:
-    queue: asyncio.Queue[BaseChunk | None] = asyncio.Queue()
+    queue: asyncio.Queue[BaseChunk | Exception | None] = asyncio.Queue()
     task = asyncio.create_task(run(events, queue))
     runs.add(task)  # (2)!
     task.add_done_callback(runs.discard)
     try:
-        while (event := await queue.get()) is not None:
-            yield event
+        while (item := await queue.get()) is not None:
+            if isinstance(item, Exception):
+                raise item
+            yield item
     finally:
         cancellation_token.cancel()  # (3)!
 
