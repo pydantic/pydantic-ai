@@ -356,8 +356,9 @@ class Instrumentation(AbstractCapability[Any]):
             finally:
                 _otel_detach(token)
                 # Off the loop: serializing a long or large history takes long enough to stall every other task.
-                mutated_history = await run_in_executor_to_completion(partial(self._finish_run_span, span, ctx, result))
-                if mutated_history:
+                if span.is_recording() and await run_in_executor_to_completion(
+                    partial(self._finish_run_span, span, ctx, result)
+                ):
                     warnings.warn(
                         'In-place mutation of messages already in the history was detected during this run: '
                         "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
@@ -372,8 +373,6 @@ class Instrumentation(AbstractCapability[Any]):
 
         Returns whether `wrap_run` should warn that the run mutated messages already in its history in place.
         """
-        if not span.is_recording():
-            return False
         # A lazy sandbox may acquire its ref only after the span starts.
         if (workspace_ref := ctx.workspace.ref) is not None:
             span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
