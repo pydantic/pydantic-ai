@@ -708,5 +708,5 @@ async def _skill_authority(workspace: Workspace, skill_file: str) -> Authority:
     The wrapper never raises a level, so a plain workspace offers its skills as before and a lowered one lowers them.
     """
     directory = workspace.paths.dirname(await workspace.resolve(skill_file))
-    view = AuthorityWorkspace(workspace, authority='operator', path_authority={directory: 'operator'})
+    view = AuthorityWorkspace(workspace, lower={directory: 'operator'})
     return await view.authority_of(skill_file)

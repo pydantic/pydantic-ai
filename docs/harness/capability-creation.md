@@ -136,7 +136,7 @@ model that it changes nothing.
 
 With `defer_loading=True`, a run starts before the capability loads, so these checks, and the writable `LocalWorkspace` one above, refuse each authoring tool call instead, failing the run.
 
-`creation.load_active(workspace)` makes the same checks against `workspace` before it loads anything. It checks only the workspace it is given, so pass the one the run uses: configure the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability, and pass the same object to both. For a `directory` outside the working directory, name it in an `AuthorityWorkspace`, whose `path_authority` refuses `~` paths:
+`creation.load_active(workspace)` makes the same checks against `workspace` before it loads anything. It checks only the workspace it is given, so pass the one the run uses: configure the workspace with `agent.run(..., workspace=...)` rather than a `LocalWorkspace` capability, and pass the same object to both. For a `directory` outside the working directory, name it in an `AuthorityWorkspace`, whose `lower` refuses `~` paths:
 
 ```python
 from pathlib import Path
@@ -147,8 +147,7 @@ from pydantic_ai_harness import CapabilityCreation
 
 workspace = AuthorityWorkspace(
     Workspace(LocalWorkspaceBackend('./project')),
-    authority='operator',
-    path_authority={'/var/lib/my-app/authored': 'operator'},
+    lower={'/var/lib/my-app/authored': 'operator'},
 )
 creation = CapabilityCreation(directory=Path('/var/lib/my-app/authored'))
 agent = Agent('{{ anthropic:medium }}', capabilities=[creation])

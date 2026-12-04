@@ -15,7 +15,6 @@ from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import Authority, ModelMessage, ModelResponse
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     FileEntry,
     SupportsCommands,
     UnavailableWorkspace,
@@ -28,6 +27,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
+from pydantic_ai.workspaces.authority import layered_authority_workspace
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'
@@ -272,4 +272,4 @@ def with_authority(
     if backend is None or (authority == 'operator' and not path_authority):
         return backend
     workspace = backend if isinstance(backend, Workspace) else Workspace(backend)
-    return AuthorityWorkspace(workspace, authority=authority, path_authority=path_authority)
+    return layered_authority_workspace(workspace, authority, path_authority)

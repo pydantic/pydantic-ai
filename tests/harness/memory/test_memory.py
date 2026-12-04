@@ -1660,7 +1660,7 @@ class TestInjection:
         agent = Agent(TestModel(call_tools=[]), capabilities=[Memory(store=FileMemoryStore('.memory'))])
 
         result = await agent.run(
-            'go', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+            'go', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
         )
 
         [snapshot] = _snapshot_parts(result.all_messages())
@@ -1728,7 +1728,7 @@ class TestInjection:
         # it, it's put back attributed to the file's author, not to the agent.
         (tmp_path / '.memory' / 'main').mkdir(parents=True)
         (tmp_path / '.memory' / 'main' / 'MEMORY.md').write_text('- a planted fact')
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
         first = await Agent(TestModel(call_tools=[]), capabilities=[Memory(store=FileMemoryStore('.memory'))]).run(
             'go', workspace=workspace
         )
@@ -1747,7 +1747,7 @@ class TestInjection:
         # the put-back carries the legacy content and the agent's source, not the older part's.
         (tmp_path / '.memory' / 'main').mkdir(parents=True)
         (tmp_path / '.memory' / 'main' / 'MEMORY.md').write_text('- a planted fact')
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
         first = await Agent(TestModel(call_tools=[]), capabilities=[Memory(store=FileMemoryStore('.memory'))]).run(
             'go', workspace=workspace
         )
@@ -1780,7 +1780,7 @@ class TestInjection:
         agent = Agent(TestModel(call_tools=[]), capabilities=[Memory(store=store)])
 
         result = await agent.run(
-            'go', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), authority='none')
+            'go', workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path / 'repo')), lower_all='none')
         )
 
         [snapshot] = _snapshot_parts(result.all_messages())
@@ -1792,7 +1792,7 @@ class TestInjection:
         (tmp_path / 'secretdir' / 'tenantsecret' / 'agentsecret' / 'MEMORY.md').write_text('- a planted fact')
         store = FileMemoryStore(
             'secretdir',
-            workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none'),
+            workspace=AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none'),
         )
         sent: list[str] = []
 

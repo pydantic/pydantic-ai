@@ -164,11 +164,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         with owner.bind():
             # `policy` is outside the session's directory, so the operator names it for its `AGENTS.md` to stay
             # instructions in Review.
-            workspace = AuthorityWorkspace(
-                Workspace(LocalWorkspaceBackend(candidate)),
-                authority='operator',
-                path_authority={str(policy): 'operator'},
-            )
+            workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(candidate)), lower={str(policy): 'operator'})
             result = await agent.run('PRIVATE_PARENT_PROMPT', workspace=workspace)
         (record,) = owner.records.values()
         assert record.working_directory == str(policy)
@@ -221,7 +217,7 @@ async def test_review_workspace_has_at_most_the_parents_authority(
     picked.mkdir()
     parent: Workspace = Workspace(LocalWorkspaceBackend(project))
     if authority != 'operator':
-        parent = AuthorityWorkspace(parent, authority=authority)
+        parent = AuthorityWorkspace(parent, lower_all=authority)
     if read_only:
         parent = ReadOnlyWorkspace(parent)
     ctx = RunContext(deps=object(), model=TestModel(), usage=RunUsage(), workspace=parent)
