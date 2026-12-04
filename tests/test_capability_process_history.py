@@ -154,7 +154,7 @@ async def test_each_capability_processes_history_right_before_its_before_model_r
 ):
     """At each capability's position: its `process_history`, then its `before_model_request`, through wrappers too.
 
-    A processor gets what the hooks ahead of it left, including a later capability's request-only note, and its
+    A processor gets what the hooks ahead of it left, including an earlier capability's request-only note, and its
     result is what's sent and kept.
     """
     log: list[str] = []
