@@ -587,7 +587,8 @@ async def test_completion_refresh_keeps_popup_without_selecting_stale_results(
         live.feed('tab')
         live.feed('down')
         assert live.buffer.text == '/h'
-        assert all('\x1b[7m' not in row for row in live.frame()[-3:-1])
+        accent = theme.sgr(theme.ACCENT)
+        assert all('\x1b[7m' not in row and not row.startswith(accent) for row in live.frame()[-3:-1])
         if dismiss:
             live.feed('escape')
         release.set()
@@ -626,8 +627,56 @@ async def test_suggestions_expand_the_prompt_box() -> None:
         assert highlighted(live) == ['/help Help']
         live.feed('down')
         frame = live.frame()
-        selected = next(row for row in frame if 'hello' in row and '\x1b[7m' in row)
-        assert selected.startswith('\x1b[7m') and selected.endswith('\x1b[0m')
+        accent = theme.sgr(theme.ACCENT)
+        selected = next(
+            row
+            for row in frame
+            if 'hello' in row and row.startswith(accent) and not Text.from_ansi(row).plain.startswith('❯')
+        )
+        assert selected.endswith('\x1b[0m')
+        assert '\x1b[7m' not in selected
+        style = Text.from_ansi(selected).get_style_at_offset(live.console, 0)
+        assert not style.reverse and style.bgcolor is None
+
+
+@pytest.mark.parametrize(
+    ('theme_name', 'background', 'truecolor'),
+    [
+        ('default', None, False),
+        ('default', None, True),
+        ('default', '#ffffff', False),
+        ('default', '#ffffff', True),
+        ('tokyo_night', None, True),
+        ('github_light', None, True),
+    ],
+)
+async def test_selected_suggestion_uses_theme_accent_across_themes(
+    monkeypatch: pytest.MonkeyPatch,
+    theme_name: str,
+    background: str | None,
+    truecolor: bool,
+) -> None:
+    """Selected completion uses theme accent foreground rather than reverse video across dark and light themes."""
+    monkeypatch.setenv('COLORTERM', 'truecolor' if truecolor else '')
+    with theme.use(lambda: theme_name, background=background):
+        async with editor() as (live, pipe, _):
+            live.commands.register(Command(name='hello', description='Hello command', handler=lambda args: 'hi'))
+            pipe.send_text('/he')
+            await popup_shows(live, 'Hello command')
+            await best_match_shows(live, '/help ')
+            frame = live.frame()
+            accent = theme.sgr(theme.ACCENT)
+            muted = theme.sgr(theme.MUTED)
+            rows = [row for row in frame if not Text.from_ansi(row).plain.startswith('❯')]
+            selected = next(row for row in rows if '/help' in row)
+            unselected = next(row for row in rows if '/hello' in row)
+            assert selected.startswith(accent) and selected.endswith('\x1b[0m')
+            assert unselected.startswith(muted) and unselected.endswith('\x1b[0m')
+            assert '\x1b[7m' not in selected
+            selected_style = Text.from_ansi(selected).get_style_at_offset(live.console, 0)
+            expected_style = Text.from_ansi(f'{accent}x\x1b[0m').get_style_at_offset(live.console, 0)
+            assert selected_style.color == expected_style.color
+            assert not selected_style.reverse and selected_style.bgcolor is None
 
 
 async def test_completion_iteration_is_bounded_before_materializing() -> None:
@@ -690,7 +739,12 @@ async def popup_shows(live: LivePrompt, text: str) -> None:
 
 def highlighted(live: LivePrompt) -> list[str]:
     """The plain text of highlighted suggestion rows."""
-    return [Text.from_ansi(row).plain.strip() for row in live.frame() if row.startswith('\x1b[7m')]
+    accent = theme.sgr(theme.ACCENT)
+    return [
+        Text.from_ansi(row).plain.strip()
+        for row in live.frame()
+        if row.startswith(accent) and not Text.from_ansi(row).plain.startswith('❯')
+    ]
 
 
 async def best_match_shows(live: LivePrompt, text: str) -> None:
