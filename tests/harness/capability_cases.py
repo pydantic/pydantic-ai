@@ -30,14 +30,18 @@ import io
 import tempfile
 import warnings
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import anyio
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, BinaryContent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs, Toolset
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
@@ -139,7 +143,6 @@ from ..capability_cases import (
     Narrows,
     Rejected,
     Unbuildable,
-    echo,
     with_echo,
 )
 from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -425,12 +428,43 @@ def _check_advisor(merged: Advisor[None]) -> None:
     assert merged.max_tokens == 4096
 
 
+@dataclass
+class _FinishAtNextRequest(AbstractCapability[None]):
+    """Lets the background `echo` finish only once the run makes its next model request.
+
+    Its result then always arrives as a follow-up, one more request later. A result that arrived before that request
+    would join the history as a second request in a row instead, which depends on how the tasks are scheduled.
+    """
+
+    requested: anyio.Event = field(default_factory=anyio.Event)
+    requests: int = 0
+
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.requests += 1
+        if self.requests > 1:
+            self.requested.set()
+        return request_context
+
+
 def _background_echo(_: Path) -> list[AbstractCapability[None]]:
     """`BackgroundTools` with its default selector, beside an `echo` tool marked to run in the background.
 
     Selecting by metadata rather than by name keeps the tool selected under a prefix.
     """
-    return [BackgroundTools(), Toolset(FunctionToolset([echo], id='echo', metadata={'background': True}))]
+    finish = _FinishAtNextRequest()
+
+    async def echo(text: str) -> str:
+        """Return `text`."""
+        await finish.requested.wait()
+        return text
+
+    return [
+        BackgroundTools(),
+        finish,
+        Toolset(FunctionToolset([echo], id='echo', metadata={'background': True})),
+    ]
 
 
 def _check_background_tools(merged: BackgroundTools[None]) -> None:
