@@ -74,13 +74,15 @@ If the application already stores what the agent needs to remember about an acco
 ```python {test="skip" lint="skip"}
 from dataclasses import dataclass
 
+from myapp.db import Database, Invoice  # your own database client and models
+
 from pydantic_ai import Agent, RunContext
 
 
 @dataclass
 class Deps:
     account_id: str
-    db: Database  # your own database client
+    db: Database
 
 
 agent = Agent('openai:gpt-5.2', deps_type=Deps)
