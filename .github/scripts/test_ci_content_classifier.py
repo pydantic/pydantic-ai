@@ -814,14 +814,14 @@ def test_live_service_images_daily_runs_the_ci_jobs_on_their_floating_tags():
         assert actual == json.loads(expected), name
 
 
-def test_clai2_clipboard_job_is_gated_on_the_classifier_output():
+def test_pax_clipboard_job_is_gated_on_the_classifier_output():
     job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-clipboard'])
 
     assert "needs.classify.outputs.clai2_changed == 'true'" in job['if']
     assert "github.ref_type != 'tag'" in job['if']
 
 
-def test_clai2_web_workflow_is_gated_on_the_classifier_output():
+def test_pax_web_workflow_is_gated_on_the_classifier_output():
     job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-web'])
 
     assert job['if'] == (
@@ -829,7 +829,7 @@ def test_clai2_web_workflow_is_gated_on_the_classifier_output():
     )
 
 
-def test_clai2_bleeding_validates_the_published_commit():
+def test_pax_bleeding_validates_the_published_commit():
     bleeding = _workflow(WORKFLOW.with_name('pax-bleeding.yml'))
     jobs = bleeding['jobs']
     validate = TypeAdapter(dict[str, object]).validate_python(jobs['validate'])
