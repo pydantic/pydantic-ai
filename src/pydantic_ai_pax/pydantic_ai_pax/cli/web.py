@@ -19,6 +19,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import DepsT, SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
+from pydantic_ai_pax.runtime.permissions import chose_mode, floor_notice
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace, workspace_directory
@@ -86,6 +87,8 @@ async def run_web(
         launch_plugins=launch_plugins,
     )
     if (notice := undecided_notice(shell.session.trust)) is not None:
+        console.print(notice, markup=False)
+    if (notice := floor_notice(chose_mode(store), shell.session.trust)) is not None:
         console.print(notice, markup=False)
     with open(os.devnull, 'w', encoding='utf-8') as sink:
         # Sessions opened from the browser log nothing: their output would interleave with this one's.

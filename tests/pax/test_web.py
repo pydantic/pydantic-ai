@@ -168,6 +168,8 @@ def make_web(tmp_path: Path) -> Iterator['MakeWeb']:
     def make(
         agent: Agent[None, str], settings: dict[str, JsonValue] | None = None, extra: Sequence[PluginSettings] = ()
     ) -> Web:
+        store = SettingsStore(tmp_path / 'config.db')
+        store.set('run.permissions', 'full')  # `tmp_path` is untrusted, so `read-only` holds unless you chose a mode.
         shell = create_shell(
             agent,
             deps=None,
@@ -175,7 +177,7 @@ def make_web(tmp_path: Path) -> Iterator['MakeWeb']:
             usage_limits=None,
             console=Console(file=io.StringIO(), width=100),
             settings=None,
-            store=SettingsStore(tmp_path / 'config.db'),
+            store=store,
             builtin_plugins=[
                 PluginSettings(
                     id='web',

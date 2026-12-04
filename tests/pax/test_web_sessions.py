@@ -113,6 +113,10 @@ class Fleet:
 
     def _build(self, directory: Path) -> SessionRuntime[None, str]:
         joined = getattr(self, 'launch', None)
+        store = SettingsStore(self.root / 'config.db') if joined is None else None
+        if store is not None:
+            # These folders are untrusted, which makes a session `read-only` unless you chose a mode; choose `full`.
+            store.set('run.permissions', 'full')
         runtime = create_shell(
             self.agents.get(directory.name) or Agent(TestModel()),
             deps=None,
@@ -120,7 +124,7 @@ class Fleet:
             usage_limits=None,
             console=Console(file=io.StringIO(), width=100),
             settings=None,
-            store=SettingsStore(self.root / 'config.db') if joined is None else None,
+            store=store,
             builtin_plugins=[WEB, *self.builtin] if joined is None else (),
             project=ProjectSettings(),
             headless=True,

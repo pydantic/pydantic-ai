@@ -31,6 +31,7 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, Terminal
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
+from pydantic_ai_pax.cli import cli, headless, web
 from pydantic_ai_pax.cli.headless import run_headless
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
@@ -47,7 +48,9 @@ from pydantic_ai_pax.runtime.permissions import (
     approval_question,
     ask_call_approvals,
     call_approval_question,
+    chose_mode,
     decision,
+    floor_notice,
     proposed_diff,
     session_permissions,
 )
@@ -55,6 +58,7 @@ from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.speculation import SpeculationCounters
 from pydantic_ai_pax.runtime.speculative_mode import speculative_capabilities
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, trust_scope, undecided_notice
 from tests.pax.test_speculative_mode import streamed
 
 COMMAND = 'rm -rf doomed'
@@ -96,7 +100,13 @@ def recording_approver(asked: list[PermissionRequest]) -> Approver:
 
 
 def runtime(
-    tmp_path: Path, agent: Agent[None, str], plugins: Sequence[AgentCapability[None]] = ()
+    tmp_path: Path,
+    agent: Agent[None, str],
+    plugins: Sequence[AgentCapability[None]] = (),
+    *,
+    trusted: bool = True,
+    settings: Settings | None = None,
+    store: SettingsStore | None = None,
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     shell = create_shell(
@@ -105,14 +115,15 @@ def runtime(
         plugins=plugins,
         usage_limits=None,
         console=Console(file=output, force_terminal=False, width=200),
-        settings=Settings(model=None, code_mode=False),
+        settings=settings or Settings(model=None, code_mode=False),
         store=None,
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,
         workspace=tmp_path,
-        process=ClaiProcess.open(SettingsStore(tmp_path / 'config.db')),
+        process=ClaiProcess.open(store or SettingsStore(tmp_path / 'config.db')),
         signals=False,
+        trust=WorkspaceTrust(scope=trust_scope(tmp_path), trusted=trusted),
     )
     return shell, output
 
@@ -495,6 +506,128 @@ def test_settings_copy_the_harness_permission_mode() -> None:
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)
 
 
+@pytest.mark.parametrize(
+    ('trusted', 'chosen', 'runs'),
+    [
+        pytest.param(False, None, False, id='untrusted-no-choice'),
+        pytest.param(False, 'full', True, id='untrusted-explicit-full'),
+        pytest.param(True, None, True, id='trusted'),
+    ],
+)
+async def test_an_untrusted_folder_is_read_only_unless_you_chose_a_mode(
+    tmp_path: Path, trusted: bool, chosen: str | None, runs: bool
+) -> None:
+    """The folder's `rm -rf` is held, and denied where no one can be asked, unless trusted or `full` was chosen."""
+    ran: list[str] = []
+    settings = Settings(model=None, code_mode=False, permissions='full')  # The mode a trusted folder keeps.
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=trusted, settings=settings)
+    if chosen:
+        shell.send_input(f'/permissions {chosen}')
+    shell.send_input('/permissions')
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    text = output.getvalue()
+    assert ran == ([COMMAND] if runs else [])
+    assert (f'Tool said: {UNANSWERED}' in text) is not runs
+    assert ('Permissions: Read only' in text) is not runs
+    assert ('read-only' in shell.status.text()) is not runs
+
+
+async def test_trusting_the_folder_lifts_the_floor_and_a_projects_mode_is_no_choice(tmp_path: Path) -> None:
+    ran: list[str] = []
+    settings = Settings(model=None, code_mode=False, permissions='full')  # as a project file's `full` arrives
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, settings=settings)
+    shell.send_input('clean up')
+    shell.send_input('/trust yes')
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    assert await shell.run() == 'exit'
+    assert ran == [COMMAND]
+    assert f'Tool said: {UNANSWERED}' in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ('trust_decision', 'chosen', 'lines', 'runs'),
+    [
+        (None, None, ('undecided', 'floor'), False),
+        (False, None, ('floor',), False),
+        (None, 'full', ('undecided',), True),
+        (False, 'full', (), True),
+        (True, None, (), True),
+    ],
+)
+async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    trust_decision: bool | None,
+    chosen: str | None,
+    lines: tuple[str, ...],
+    runs: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    if chosen:
+        store.set('run.permissions', chosen)
+    if trust_decision is not None:
+        store.set_workspace_trust(tmp_path.resolve(), trusted=trust_decision)
+    trust = WorkspaceTrust.saved(store, tmp_path.resolve())
+    notices = {'undecided': undecided_notice(trust), 'floor': floor_notice(chose_mode(store), trust)}
+    ran: list[str] = []
+    code = await headless.run_headless(
+        text='clean up',
+        settings=store.load().model_copy(update={'model': None, 'permissions': 'full'}),
+        store=store,
+        project=ProjectSettings(),
+        agent=removing_agent(tmp_path, ran),
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ''.join(f'{notices[line]}\n' for line in lines)
+    assert ran == ([COMMAND] if runs else [])
+
+
+@pytest.mark.parametrize(
+    ('trust_decision', 'chosen', 'floor'),
+    [(None, None, True), (False, None, True), (None, 'full', False), (False, 'full', False), (True, None, False)],
+)
+async def test_web_launch_prints_the_floor_notice_only_for_an_untrusted_folder_you_chose_no_mode_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_decision: bool | None, chosen: str | None, floor: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = SettingsStore(tmp_path / 'config.db')
+    if chosen:
+        store.set('run.permissions', chosen)
+    if trust_decision is not None:
+        store.set_workspace_trust(tmp_path.resolve(), trusted=trust_decision)
+
+    async def serve(shell: SessionRuntime[None, str], **_: object) -> None:
+        return None
+
+    monkeypatch.setattr(web, '_serve_web', serve)
+    output = io.StringIO()
+    console = Console(file=output, width=1000)
+    await web.run_web(
+        settings_for=cli._settings_for(store, model=None, request_limit=None),  # pyright: ignore[reportPrivateUsage]
+        store=store,
+        project=ProjectSettings(),
+        console=console,
+    )
+    text = output.getvalue()
+    assert ('Permissions are read-only here, as this folder is untrusted' in text) is floor
+
+
+@pytest.mark.parametrize(('trusted', 'shown'), [(False, 'read-only'), (True, 'full')])
+async def test_the_value_plugins_read_for_the_web_chip_is_the_effective_mode(
+    tmp_path: Path, trusted: bool, shown: str
+) -> None:
+    settings = Settings(model=None, code_mode=False, permissions='full')
+    shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted, settings=settings)
+    assert shell.live_session.setting('run.permissions') == shown
+    assert shell.live_session.setting('run.code_mode') is False
+
+
 async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> None:
     """`web` asks about an agent's own approvals; a call `Permissions` holds stays with the `/permissions` handler."""
     asked: list[str] = []
@@ -512,3 +645,51 @@ async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> 
     assert results is not None and asked == ['plain']
     assert list(results.approvals) == ['plain']
     assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None
+
+
+async def test_another_sessions_saved_mode_does_not_lift_this_sessions_floor(tmp_path: Path) -> None:
+    """Session B saves `/permissions full` in the shared store; untrusted session A, which chose nothing, still asks."""
+    store = SettingsStore(tmp_path / 'config.db')
+    ran: list[str] = []
+    first, _ = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, store=store)
+    second, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=False, store=store)
+    second.send_input('/permissions full')
+    second.send_input('/exit')
+    await second.run()
+    assert store.overrides()['run.permissions'] == 'full'
+    assert second.live_session.setting('run.permissions') == 'full'
+    assert first.live_session.setting('run.permissions') == 'read-only'
+    first.send_input('clean up')
+    first.send_input('/exit')
+    await first.run()
+    assert ran == []
+
+
+async def test_resetting_a_chosen_mode_brings_the_floor_back(tmp_path: Path) -> None:
+    """A choice lifts the floor only while it stands: after the setting is reset, the untrusted folder holds again."""
+    store = SettingsStore(tmp_path / 'config.db')
+    ran: list[str] = []
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, store=store)
+    shell.send_input('/permissions full')
+    shell.send_input('/exit')
+    await shell.run()
+    assert shell.live_session.setting('run.permissions') == 'full'
+    shell.context.reset_setting('run.permissions')
+    assert shell.live_session.setting('run.permissions') == 'read-only'
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    await shell.run()
+    assert ran == []
+    assert f'Tool said: {UNANSWERED}' in output.getvalue()
+
+
+async def test_a_sessions_own_permissions_choice_lifts_its_floor(tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    ran: list[str] = []
+    shell, _ = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=False, store=store)
+    shell.send_input('/permissions full')
+    shell.send_input('clean up')
+    shell.send_input('/exit')
+    await shell.run()
+    assert shell.live_session.setting('run.permissions') == 'full'
+    assert ran == [COMMAND]

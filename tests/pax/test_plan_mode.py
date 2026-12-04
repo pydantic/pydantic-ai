@@ -111,6 +111,8 @@ def _shell(
     output = io.StringIO()
     con = console or Console(file=output, width=100, color_system=None)
     store = SettingsStore(tmp_path / 'config.db')
+    # These tests are about plan mode, not trust: an untrusted folder starts read-only, which would ask about writes.
+    store.set_workspace_trust(tmp_path.resolve(), trusted=True)
     shell = create_shell(
         agent or Agent(TestModel()),
         deps=None,

@@ -1060,6 +1060,8 @@ async def test_a_custom_agent_with_task_control_shows_its_tasks_questions(tmp_pa
         FunctionModel(stream_function=parent),
         capabilities=[SubAgents(agents=[SubAgent(helper, description='Helps.')], task_control=TaskControl())],
     )
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')  # An untrusted folder is `read-only` unless you chose a mode.
     output = io.StringIO()
     shell = create_shell(
         agent,
@@ -1068,7 +1070,7 @@ async def test_a_custom_agent_with_task_control_shows_its_tasks_questions(tmp_pa
         usage_limits=None,
         console=Console(file=output, width=200),
         settings=Settings(model=None, permissions='full'),
-        store=SettingsStore(tmp_path / 'config.db'),
+        store=store,
         builtin_plugins=(),
         project=ProjectSettings(),
         headless=True,

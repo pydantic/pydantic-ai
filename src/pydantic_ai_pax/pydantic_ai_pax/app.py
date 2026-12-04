@@ -29,6 +29,7 @@ from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
+from pydantic_ai_pax.runtime.permissions import floor_notice
 from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -185,6 +186,7 @@ async def chat(
         transcript.capture(console),
     ):
         await _decide_trust(shell, console=console)
+        _say_read_only(shell, console=console)
     fresh = False
     warming: Thread | None = None
     served: WebHandoff | None = None
@@ -378,6 +380,12 @@ async def _decide_trust(
     if not trusted:
         held = '' if trust.scope.remembered else ' for this session'
         console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+
+
+def _say_read_only(shell: SessionRuntime[DepsT, OutputT], *, console: Console) -> None:
+    """Say that the untrusted folder made `shell`'s session `read-only`, once the trust question is answered."""
+    if (notice := floor_notice(shell.context.chose_permissions, shell.session.trust)) is not None:
+        console.print(notice, style=theme.color(theme.INFO), markup=False)
 
 
 async def _start_session(

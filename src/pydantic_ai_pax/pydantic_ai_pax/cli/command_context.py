@@ -13,6 +13,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
 from pydantic_ai_pax.config import (
     NULLABLE_STRING_SETTINGS,
+    PERMISSIONS_SETTING,
     SETTING_FIELDS,
     SETTING_KEYS,
     STRING_SETTINGS,
@@ -63,8 +64,15 @@ class CommandContext:
     saved: Callable[[str], None] = lambda key: None
     """Told the key `/set` saved or reset, once applied here, so the process's other live sessions can follow."""
 
+    chose_permissions: bool = field(init=False)
+    """Whether you chose a `run.permissions` mode for this session: saved before it started, or by its own `/set`.
+
+    Another session saving one does not count, so an untrusted folder's `read-only` floor stays under this one.
+    """
+
     def __post_init__(self) -> None:
         """Keep the configured model selectable, including preferences saved before the model list existed."""
+        self.chose_permissions = PERMISSIONS_SETTING in self.store.overrides()
         if self.settings.model:
             self.store.add_model(name=self.settings.model)
 
@@ -177,6 +185,7 @@ class CommandContext:
         with self.edits:
             value, settings = self.validate(key, raw)
             self.store.set(key, value)
+            self.chose_permissions = self.chose_permissions or key == PERMISSIONS_SETTING
             self._apply(key, settings)
         return f'Saved {key}. ' + self._when(key)
 
@@ -249,6 +258,7 @@ class CommandContext:
         """Forget the saved override and apply the default now."""
         with self.edits:
             self.store.reset(key)
+            self.chose_permissions = False if key == PERMISSIONS_SETTING else self.chose_permissions
             updated = self.settings.model_dump(exclude_unset=True)
             updated.pop(SETTING_FIELDS[key], None)
             self._apply(key, Settings.model_validate(updated))

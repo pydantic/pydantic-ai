@@ -105,6 +105,7 @@ from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
 from pydantic_ai_pax.runtime.permissions import (
+    effective_permissions,
     has_approval_handler,
     permissions_command,
     session_permissions,
@@ -500,7 +501,9 @@ def create_shell(
         Command(
             name='permissions',
             description='Choose what runs without asking: /permissions [full|auto|read-only]',
-            handler=lambda args: permissions_command(context, args),
+            handler=lambda args: permissions_command(
+                context, args, mode=lambda: effective_permissions(context, session.trust)
+            ),
             complete=lambda args: PERMISSION_MODES if len(args) <= 1 else (),
             during_turn=True,
             args_during_turn=True,
@@ -631,7 +634,10 @@ def create_shell(
     ) -> AskUserResponse | None:
         return await shell.ask_in_composer(request, approval=approval, preamble=preamble)
 
-    status = Status(fields=lambda: context.settings.footer_fields, permissions=lambda: context.settings.permissions)
+    status = Status(
+        fields=lambda: context.settings.footer_fields,
+        permissions=lambda: effective_permissions(context, session.trust),
+    )
     _attach_trust(session, trust, process=process, status=status, commands=commands)
     status.restore_text_age(session.messages)
     loader = SessionPlugins[DepsT](
@@ -651,7 +657,9 @@ def create_shell(
         can_wake=None if headless else (lambda: shell.can_wake),
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
         sessions=sessions,
-        setting=context.setting,
+        setting=lambda key: (
+            effective_permissions(context, session.trust) if key == PERMISSIONS else context.setting(key)
+        ),
         tasks=lambda: shell.tasks if shell.session.delegations is not None else None,
         workspace=lambda: Path(session.workspace),
         running=lambda: shell.turning,
@@ -1170,7 +1178,9 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         self.status.plan_mode = lambda: self.plan_mode.active
         self.permissions = session_permissions(
-            lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
+            lambda: (
+                'read-only' if self.plan_mode.pending_on else effective_permissions(self.context, self.session.trust)
+            )
         )
 
     def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:

@@ -383,3 +383,53 @@ async def test_banner_keeps_brand_colours_under_every_theme(
         line.get_style_at_offset(console, len(line.plain) - len(line.plain.lstrip())).color for line in logo_rows
     ]
     assert colours == [Color.parse(colour) for colour in expected]
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_chat_says_when_an_untrusted_folder_starts_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted: bool
+) -> None:
+    """With the folder's trust already saved, the notice comes from the public entry point, and only if it is untrusted."""
+    monkeypatch.chdir(tmp_path)
+    inputs(monkeypatch, ['/exit'])
+    output = io.StringIO()
+    store = SettingsStore(tmp_path / 'config.db')
+    store.set_workspace_trust(tmp_path.resolve(), trusted=trusted)
+    await chat(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        console=Console(file=output, width=200),
+        store=store,
+    )
+    assert ('Permissions are read-only here, as this folder is untrusted' in output.getvalue()) is not trusted
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+async def test_chat_says_read_only_after_the_trust_question_is_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trusted: bool
+) -> None:
+    """In a folder nobody decided about, the question is asked first, and only answering No gets the notice after it."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    inputs(monkeypatch, ['/exit'])
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, width=200)
+
+    async def ask_trust(details: str, *, console: Console, target: str = 'this folder') -> bool:
+        console.print('Do you trust this folder?', markup=False)
+        return trusted
+
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.trust_prompt.ask_trust', ask_trust)
+    await chat(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        console=console,
+        store=SettingsStore(tmp_path / 'config.db'),
+    )
+    text = Text.from_ansi(output.getvalue()).plain
+    notice = 'Permissions are read-only here, as this folder is untrusted'
+    assert text.count('Do you trust this folder?') == 1
+    if trusted:
+        assert notice not in text
+    else:
+        assert text.index('Do you trust this folder?') < text.index(notice)
