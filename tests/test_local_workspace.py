@@ -7,7 +7,9 @@ import errno
 import math
 import os
 import shlex
+import shutil
 import signal
+import stat
 import threading
 from asyncio import base_subprocess
 from contextlib import suppress
@@ -873,3 +875,49 @@ async def test_copy_leaves_no_partial_copy_when_it_fails(
         await Workspace(LocalWorkspaceBackend(tmp_path)).copy(source, 'copy')
 
     assert _tree(tmp_path) == before
+
+
+@pytest.mark.parametrize('operation', ['copy', 'move across filesystems'])
+async def test_a_private_file_is_never_copied_where_others_can_read_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """The copy is written with the umask's mode before `copy2` copies the source's, so it's written somewhere private."""
+    secret = tmp_path / 'secret.txt'
+    secret.write_text('s')
+    secret.chmod(0o600)
+    if operation != 'copy':
+        _cross_device_for(monkeypatch, secret)
+    copy2 = shutil.copy2
+    staging_modes: list[int] = []
+
+    def spy(src: Path, dst: Path) -> object:
+        staging_modes.append(stat.S_IMODE(Path(dst).parent.stat().st_mode))
+        return copy2(src, dst)
+
+    monkeypatch.setattr(shutil, 'copy2', spy)
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    await (workspace.copy if operation == 'copy' else workspace.move)('secret.txt', 'out/copied.txt')
+
+    assert staging_modes == [0o700]
+    assert stat.S_IMODE((tmp_path / 'out' / 'copied.txt').stat().st_mode) == 0o600
+    assert sorted(path.name for path in (tmp_path / 'out').iterdir()) == ['copied.txt']
+
+
+async def test_a_copied_directory_symlink_stays_a_directory_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows makes a file symlink unless told otherwise, and `target` doesn't exist from where the copy goes."""
+    (tmp_path / 'target').mkdir()
+    (tmp_path / 'link').symlink_to('target', target_is_directory=True)
+    symlink_to = Path.symlink_to
+    kinds: list[bool] = []
+
+    def spy(self: Path, target: str, target_is_directory: bool = False) -> None:
+        kinds.append(target_is_directory)
+        symlink_to(self, target, target_is_directory)
+
+    monkeypatch.setattr(Path, 'symlink_to', spy)
+    await Workspace(LocalWorkspaceBackend(tmp_path)).copy('link', 'sub/link')
+
+    assert kinds == [True]
+    assert os.readlink(tmp_path / 'sub' / 'link') == 'target'

@@ -2376,7 +2376,7 @@ class _FailingWriteBackend(FilesystemOnlyWorkspaceBackend):
 async def test_a_tree_copy_that_fails_partway_removes_what_it_wrote() -> None:
     """Only the tree this call created goes: `src` and everything else stay."""
     files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b', '/workspace/other.txt': b'o'}
-    inner = FakeWorkspace('failing-tree', files)
+    inner = FakeWorkspace('failing-tree', files.copy())
     workspace = Workspace(_FailingWriteBackend(inner, '/workspace/dst/sub/b.txt'))
 
     for operation in (workspace.copy, workspace.move):
@@ -2445,6 +2445,50 @@ async def test_a_plain_wrapper_uses_the_backends_own_move() -> None:
     assert inner.files == {'/workspace/b.txt': b'a'}
 
 
+class _LoggedWrites(WrapperWorkspace):
+    """A wrapper overriding `write_bytes`, so its `move` and `copy` go through its file methods."""
+
+    def __init__(self, wrapped: Workspace) -> None:
+        super().__init__(wrapped)
+        self.writes: list[str] = []
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.writes.append(path)
+        await self.wrapped.write_bytes(path, data)
+
+
+def _local_tree(root: Path) -> dict[str, str | None]:
+    """Every entry under `root`, with a file's text, `None` for a directory and `'-> target'` for a symlink."""
+    return {
+        path.relative_to(root).as_posix(): (
+            f'-> {os.readlink(path)}' if path.is_symlink() else path.read_text() if path.is_file() else None
+        )
+        for path in sorted(root.rglob('*'))
+    }
+
+
+@posix_only
+async def test_a_tree_copy_through_file_methods_refuses_a_directory_symlink_before_writing(tmp_path: Path) -> None:
+    """Copying what a directory symlink leads to could recurse without end, or copy a tree into itself."""
+    (tmp_path / 'tree' / 'sub').mkdir(parents=True)
+    (tmp_path / 'tree' / 'a.txt').write_text('a')
+    (tmp_path / 'tree' / 'sub' / 'loop').symlink_to('..', target_is_directory=True)
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'b.txt').write_text('b')
+    (tmp_path / 'link').symlink_to('src', target_is_directory=True)
+    before = _local_tree(tmp_path)
+    logged = _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+
+    for operation in (logged.copy, logged.move):
+        with pytest.raises(OSError, match='a symlink to a directory, without a backend that copies itself'):
+            await operation('tree', 'copied')
+        with pytest.raises(ValueError, match=r"^cannot copy '\S+/link' into itself$"):
+            await operation('link', 'src/out')
+
+    assert _local_tree(tmp_path) == before
+    assert logged.writes == []
+
+
 @posix_only
 async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them(tmp_path: Path) -> None:
     """The wrapped workspace's own move and copy would skip the wrapper's `write_bytes`, and with it its policy."""
@@ -2453,10 +2497,7 @@ async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them
     (tmp_path / 'dir' / 'x.txt').write_text('x')
 
     def tree() -> dict[str, str | None]:
-        return {
-            path.relative_to(tmp_path).as_posix(): path.read_text() if path.is_file() else None
-            for path in sorted(tmp_path.rglob('*'))
-        }
+        return _local_tree(tmp_path)
 
     class NoWrites(WrapperWorkspace):
         async def write_bytes(self, path: str, data: bytes) -> None:
@@ -2468,16 +2509,7 @@ async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them
             await operation('a.txt', 'b.txt')
     assert tree() == {'a.txt': 'a', 'dir': None, 'dir/x.txt': 'x'}
 
-    class LoggedWrites(WrapperWorkspace):
-        def __init__(self, wrapped: Workspace) -> None:
-            super().__init__(wrapped)
-            self.writes: list[str] = []
-
-        async def write_bytes(self, path: str, data: bytes) -> None:
-            self.writes.append(path)
-            await self.wrapped.write_bytes(path, data)
-
-    logged = LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    logged = _LoggedWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
     await logged.copy('dir', 'copied')
     await logged.move('a.txt', 'b.txt')
 
