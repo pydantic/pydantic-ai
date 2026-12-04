@@ -538,26 +538,29 @@ class RestateChangedInstructions(AbstractCapability[AgentDepsT]):
         first_values = _first_instruction_values(messages)
         if first_values is None:
             return request_context
-        texts = [
-            part.content
-            for part in request_context.model_request_parameters.instruction_parts or ()
-            if self._tracks(part) and first_values.get(part.id) != part.content
-        ]
+        texts: list[str] = []
+        for part in request_context.model_request_parameters.instruction_parts or ():
+            tracked_id = self._tracked_id(part)
+            if tracked_id is not None and first_values.get(tracked_id) != part.content:
+                texts.append(part.content)
         if texts:
             ctx.enqueue(*_reminder_parts(texts))
         return request_context
 
-    def _tracks(self, part: InstructionPart) -> bool:
+    def _tracked_id(self, part: InstructionPart) -> InstructionId | None:
+        """The id of `part` if this capability repeats it, else `None`."""
         instruction_id = part.id
-        return (
+        if (
             part.on_change == 'append'
             and instruction_id is not None
             and instruction_id.source.kind in ('agent', 'run')
             and (self.names is None or instruction_id.name in self.names)
-        )
+        ):
+            return instruction_id
+        return None
 
 
-def _first_instruction_values(messages: Sequence[ModelMessage]) -> dict[InstructionId | None, str] | None:
+def _first_instruction_values(messages: Sequence[ModelMessage]) -> dict[InstructionId, str] | None:
     """The text each append-mode instruction had when the latest instruction baseline was recorded.
 
     `None` before the conversation records one, which is its first request: nothing can have changed yet.
@@ -567,7 +570,11 @@ def _first_instruction_values(messages: Sequence[ModelMessage]) -> dict[Instruct
             continue
         for part in reversed(message.parts):
             if isinstance(part, InstructionBaselinePart):
-                return {item.id: item.content for item in part.instructions if isinstance(item, InstructionPart)}
+                return {
+                    item.id: item.content
+                    for item in part.instructions
+                    if isinstance(item, InstructionPart) and item.id is not None
+                }
     return None
 
 
