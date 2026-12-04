@@ -51,6 +51,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusLink, StatusSegment
 
@@ -58,13 +59,15 @@ if TYPE_CHECKING:
     from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, resolve_key
     from pydantic_ai_pax.mcp.tokens import OAuthSignIn
     from pydantic_ai_pax.pkce import PKCESignIn, PublicClient
-    from pydantic_ai_pax.plugins.keys import browser_sign_in, choose_key
+    from pydantic_ai_pax.plugins.keys import KeySlot, browser_sign_in, choose_key
     from pydantic_ai_pax.plugins.sign_in import (
         SignInMethod,
         SignInRequiredError,
+        is_signed_in,
         run_subcommand,
         sign_in_command,
         sign_in_now,
+        sign_in_subcommands,
         warn_if_signed_out,
     )
     from pydantic_ai_pax.ui.prompt.line_input import read_line
@@ -94,6 +97,7 @@ __all__ = (
     'HostEvent',
     'InstallProgress',
     'KeyReference',
+    'KeySlot',
     'LiveSession',
     'LiveSessions',
     'LoadedPlugin',
@@ -146,12 +150,14 @@ __all__ = (
     'build_spinner',
     'choose_key',
     'collect',
+    'is_signed_in',
     'load_plugin',
     'read_line',
     'resolve_key',
     'run_subcommand',
     'sign_in_command',
     'sign_in_now',
+    'sign_in_subcommands',
     'warn_if_signed_out',
 )
 
@@ -1202,6 +1208,14 @@ class PluginHost(Generic[DepsT]):
         attributes, such as `conversation` and `status`, always name the session that loaded it.
         """
 
+    def warn(self, message: str) -> None:
+        """Print a warning to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.WARNING), markup=False)
+
+    def info(self, message: str) -> None:
+        """Print an informational notice to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.INFO), markup=False)
+
     async def resolve_model(self, name: str) -> Model | str:
         """Resolve a model ID, saved chain, or account through the session's providers.
 
@@ -1653,6 +1667,7 @@ _HANDLERS: dict[type[HostEvent], str] = {
 # Re-exported lazily to avoid import cycles (e.g. `mcp` imports `plugins`) and keep UI/keyring/HTTP modules off startup.
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'KeyReference': ('pydantic_ai_pax.config.api_keys', 'KeyReference'),
+    'KeySlot': ('pydantic_ai_pax.plugins.keys', 'KeySlot'),
     'OAuthSignIn': ('pydantic_ai_pax.mcp.tokens', 'OAuthSignIn'),
     'PKCESignIn': ('pydantic_ai_pax.pkce', 'PKCESignIn'),
     'PublicClient': ('pydantic_ai_pax.pkce', 'PublicClient'),
@@ -1661,11 +1676,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     'SignInRequiredError': ('pydantic_ai_pax.plugins.sign_in', 'SignInRequiredError'),
     'browser_sign_in': ('pydantic_ai_pax.plugins.keys', 'browser_sign_in'),
     'choose_key': ('pydantic_ai_pax.plugins.keys', 'choose_key'),
+    'is_signed_in': ('pydantic_ai_pax.plugins.sign_in', 'is_signed_in'),
     'read_line': ('pydantic_ai_pax.ui.prompt.line_input', 'read_line'),
     'resolve_key': ('pydantic_ai_pax.config.api_keys', 'resolve_key'),
     'run_subcommand': ('pydantic_ai_pax.plugins.sign_in', 'run_subcommand'),
     'sign_in_command': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_command'),
     'sign_in_now': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_now'),
+    'sign_in_subcommands': ('pydantic_ai_pax.plugins.sign_in', 'sign_in_subcommands'),
     'warn_if_signed_out': ('pydantic_ai_pax.plugins.sign_in', 'warn_if_signed_out'),
 }
 

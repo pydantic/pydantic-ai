@@ -2354,15 +2354,19 @@ class TestKubernetes:
     """Kubernetes, through the fake cluster the harness's own Kubernetes tests use."""
 
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
-            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as CLAI_KUBERNETES_WARM_POOL, '
-            "and its namespace as CLAI_KUBERNETES_NAMESPACE if it is not 'default'. "
+            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
+            "and its namespace as PAX_KUBERNETES_NAMESPACE if it is not 'default'. "
             "kubectl's current context names the cluster."
         )
-        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'legacy-pool')
+        assert provider.missing() is None
+        monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
@@ -2372,14 +2376,17 @@ class TestKubernetes:
         )
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'sandboxes')
+        fake_cluster.pools.add('pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_NAMESPACE', 'pax-sandboxes')
+        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'legacy-sandboxes')
         provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
         ref, backend = await provider.create(github=GITHUB)
         [(namespace, claim)] = fake_cluster.claims
         assert ref == backend.ref == WorkspaceRef(provider='kubernetes', id=f'{namespace}/{claim}')
         # No time limit: the claim lives until `/sandbox delete`.
         assert fake_cluster.created == [
-            ('pool', 'sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
+            ('pax-pool', 'pax-sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
         ]
         await give_github_login(backend, GITHUB)
         assert signed_in(Path(os.environ['HOME'])) == SIGNED_IN
@@ -2391,6 +2398,17 @@ class TestKubernetes:
         await provider.delete(ref)
         assert fake_cluster.claims == {}
         ref, backend = await provider.create(github=None)
+        await provider.close(backend)
+        await provider.delete(ref)
+        # Legacy `CLAI_KUBERNETES_*` fallback still reaches the cluster when `PAX_KUBERNETES_*` is unset.
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.delenv('PAX_KUBERNETES_NAMESPACE', raising=False)
+        ref, backend = await provider.create(github=None)
+        assert fake_cluster.created[-1] == (
+            'pool',
+            'legacy-sandboxes',
+            {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180},
+        )
         await provider.close(backend)
         await provider.delete(ref)
 
