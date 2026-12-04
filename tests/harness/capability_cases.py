@@ -348,7 +348,12 @@ _COMMANDS = (
 
 
 def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
-    """The tools, path accesses, and limits `file_system` allows, out of fixed probes."""
+    """The tools, path accesses, and limits `file_system` allows, out of fixed probes.
+
+    Path accesses are probed with the check every file tool runs before touching a path, not by calling the tools:
+    a probe the policy allows, like a write to `.env`, would otherwise be carried out. The public route is covered by
+    `test_a_file_system_beside_coder_restricts_coders_file_tools`.
+    """
     # The unfiltered toolset, whose tools `read_only` narrows below as `FileSystem.get_toolset` does.
     toolset = file_system._file_system_toolset()  # pyright: ignore[reportPrivateUsage]
     tools = {name for name in toolset.tools if not file_system.read_only or name in READ_ONLY_TOOL_NAMES}
@@ -367,7 +372,12 @@ def _file_system_allows(file_system: FileSystem[None]) -> frozenset[object]:
 
 
 def _shell_allows(shell: Shell[None]) -> frozenset[object]:
-    """The tools, commands, and limits `shell` allows, out of fixed probes."""
+    """The tools, commands, and limits `shell` allows, out of fixed probes.
+
+    Commands are probed with the check every command tool runs before spawning, not by calling the tools: a probe the
+    policy allows, like `rm -rf build`, would otherwise run. The public route is covered by
+    `test_a_shell_beside_coder_restricts_coders_shell`.
+    """
     toolset = shell.get_toolset()
     allowed: set[object] = {('tool', name) for name in toolset.tools}
     for command in _COMMANDS:
