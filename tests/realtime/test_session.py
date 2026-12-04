@@ -11286,7 +11286,7 @@ async def test_runs_started_by_realtime_setup_hooks_are_for_the_session_user_not
 
     @inner.instructions
     def record(ctx: RunContext) -> str:
-        seen.append((ctx.prompt or '', ctx.user_id))
+        seen.append((str(ctx.prompt), ctx.user_id))
         return ''
 
     @dataclass
