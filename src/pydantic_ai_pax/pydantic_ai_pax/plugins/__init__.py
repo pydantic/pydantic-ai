@@ -1036,8 +1036,9 @@ class PluginHost(Generic[DepsT]):
 
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
-        last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, and
-        `send_input` and `interrupt` drive the prompt as the keyboard does; see the methods of the
+        last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
+        and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
+        check automated idle wake-up turns with no user prompt; see the methods and properties of the
         same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
@@ -1087,10 +1088,10 @@ class PluginHost(Generic[DepsT]):
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and `ask_in_composer` follow
-        `live.current()`, the session whose moment, command, or run is being handled, else the session that
-        loaded it (once that one has closed, the oldest live session). Its other attributes, such as
-        `conversation` and `status`, always name the session that loaded it.
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
+        `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
+        else the session that loaded it (once that one has closed, the oldest live session). Its other
+        attributes, such as `conversation` and `status`, always name the session that loaded it.
         """
 
     async def resolve_model(self, name: str) -> Model | str:

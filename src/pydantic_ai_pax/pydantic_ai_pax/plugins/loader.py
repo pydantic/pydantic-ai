@@ -213,8 +213,9 @@ class SessionPlugins(Generic[DepsT]):
         in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
-        `conversation`, `status`, `submit_prompt`, `send_input`, `interrupt`, `sessions`, `setting`, `tasks`,
-        `workspace`, `default_model`, `default_model_name`, `composer`, and `commands` are handed to every host; see `PluginHost` for the defaults. `running`
+        `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `interrupt`, `sessions`,
+        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, and `commands`
+        are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
         """

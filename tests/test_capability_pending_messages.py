@@ -3525,7 +3525,11 @@ async def test_before_prompt_data_precedes_the_question_and_an_instruction_chang
 
 
 def test_pending_message_queue_watch_append() -> None:
-    """`PendingMessageQueue.watch_append` fires on `append`, stops after exit, and ignores `append_in_call_order`."""
+    """`PendingMessageQueue.watch_append` fires on `append`, stops after exit, and ignores `append_in_call_order`.
+
+    Not a VCR test: `watch_append` is an in-process notification hook with no model-visible effect, and the
+    ordering path it deliberately ignores (`append_in_call_order`) is invisible to a recording.
+    """
     queue = PendingMessageQueue()
     events: list[int] = []
 

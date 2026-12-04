@@ -23,6 +23,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    ConversationDeleted,
     PluginHost,
     SessionEnd,
     SessionStart,
@@ -210,21 +211,33 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
 
     plugin.timers.schedule(prompt='Wake active', delay_seconds=10, conversation_id=host.conversation.conversation_id)
     plugin.timers.schedule(prompt='Later', delay_seconds=60, conversation_id=host.conversation.conversation_id)
-    plugin.timers.schedule(prompt='Wake other', delay_seconds=10, conversation_id='other-conv')
+    plugin.timers.schedule(prompt='Deleted conv timer', delay_seconds=60, conversation_id='deleted-conv')
     await clock.advance(10)
     assert wakes == 1
     assert len(plugin.timers.list_timers(conversation_id=host.conversation.conversation_id)) == 1
+    assert plugin.timers.waiting(conversation_id=host.conversation.conversation_id)
     await clock.advance(1)
     assert wakes == 1
 
+    # Same-conversation title update keeps timers and does not re-wake.
     await plugin.on_conversation_changed(
         ConversationChanged(conversation_id=host.conversation.conversation_id, title='Same')
     )
     assert wakes == 1
+    assert len(plugin.timers.list_timers(conversation_id=host.conversation.conversation_id)) == 1
+
+    # Switching conversations cancels the left conversation's active timers and queued wake-ups.
+    left_id = host.conversation.conversation_id
     await plugin.on_conversation_changed(ConversationChanged(conversation_id='other-conv', title='Other'))
-    assert wakes == 2
-    await plugin.on_conversation_changed(ConversationChanged(conversation_id='idle-conv', title='Idle'))
-    assert wakes == 2
+    assert wakes == 1
+    assert not plugin.timers.has_active(conversation_id=left_id)
+    assert not plugin.timers.waiting(conversation_id=left_id)
+
+    # Deleting a conversation cancels its timers too.
+    assert plugin.timers.has_active(conversation_id='deleted-conv')
+    await plugin.on_conversation_deleted(ConversationDeleted(conversation_id='deleted-conv'))
+    assert not plugin.timers.has_active(conversation_id='deleted-conv')
+    assert not plugin.timers.waiting(conversation_id='deleted-conv')
 
     await plugin.on_session_end(SessionEnd(reason='exit'))
     assert not plugin.timers.is_open

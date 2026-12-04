@@ -2,7 +2,8 @@
 
 The built-in `timers` plugin: harness `Timers` backed by a session-scoped `TimerRegistry`
 that wakes an idle interactive Pax prompt when a timer fires. Disabled in headless `-p` mode
-because unattended one-shot runs have no idle prompt to wake.
+and non-TTY line-mode sessions (`host.can_wake` is `False`) because neither has an interactive
+prompt to wake.
 """
 
 import asyncio
@@ -15,7 +16,15 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.timers import TimerRegistry, Timers
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.plugins import ConversationChanged, DepsT, Plugin, PluginHost, SessionEnd, SessionStart
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    ConversationDeleted,
+    DepsT,
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+)
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -103,9 +112,11 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if event.conversation_id == self._conversation_id:
             return
+        self.timers.cancel_all(conversation_id=self._conversation_id)
         self._conversation_id = event.conversation_id
-        if self.timers.waiting(conversation_id=event.conversation_id):
-            self.host.wake()
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        self.timers.cancel_all(conversation_id=event.conversation_id)
 
     def _on_wakeup(self, conversation_id: str | None) -> None:
         if conversation_id == self.host.conversation.conversation_id:
