@@ -2579,9 +2579,10 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
       still counts against the tool's retry budget. An output tool's validation failure lands here
       too; output that had no call to answer is a
       [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] instead.
-    - `'skipped'`: The agent loop did not execute the call because a final result was already processed,
-      e.g. an extra output tool call, or a function tool call under `end_strategy='early'`. The content is
-      a short note saying so, which the model sees as an ordinary result.
+    - `'skipped'`: The agent loop did not execute the call, or did not collect the result of a call its tool
+      deferred while running, because a final result was already processed: e.g. an extra output tool call,
+      or a function tool call under `end_strategy='early'`. The content is a short note saying so, which the
+      model sees as an ordinary result.
 
     `'failed'` and `'retried'` are mapped to a provider's native error channel (e.g. Anthropic
     `is_error`, Bedrock `status='error'`) — see
