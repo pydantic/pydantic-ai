@@ -395,9 +395,10 @@ APPROVED_ONLY: dict[str, JsonValue] = {
     'run.speculative_code_mode': True,
     'run.permissions': 'full',
     'run.instructions': 'Project rule.',
-    'accounts.pool': False,
+    'accounts.pool': True,
     'sessions.naming': False,
     'sessions.naming_model': 'test:namer',
+    'sessions.import_external': False,
     'run.decision_model': 'system-one:nimble',
 }
 """A non-default value for each key that waits for approval, by `/set` key."""
@@ -461,7 +462,7 @@ def test_a_changed_value_waits_again(tmp_path: Path) -> None:
     [
         (None, 'auto', True),
         (None, 'read-only', True),
-        (None, 'full', True),
+        (None, 'full', False),
         ('full', 'read-only', True),
         ('auto', 'read-only', True),
         ('auto', 'auto', True),
@@ -480,7 +481,7 @@ def test_permissions_no_wider_than_your_own_apply_at_once(
         store.set('run.permissions', saved)
     project = load_project_settings(tmp_path, store=store)
     settings = cli._settings_for(store, model=None, request_limit=None)(project)  # pyright: ignore[reportPrivateUsage]
-    assert settings.permissions == (declared if at_once else (saved or 'full'))
+    assert settings.permissions == (declared if at_once else (saved or 'auto'))
     assert project.pending == ({} if at_once else {'run.permissions': declared})
     assert project.approved == frozenset(), 'applying at once is not an approval'
 

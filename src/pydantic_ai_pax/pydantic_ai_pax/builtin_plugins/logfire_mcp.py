@@ -22,7 +22,7 @@ import anyio
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from keyring.errors import KeyringError
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
@@ -40,9 +40,8 @@ from pydantic_ai_pax.logfire_oauth import DeviceAuth, LogfireSignIn, forget, sta
 from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import SUBCOMMANDS, run_subcommand, warn_if_signed_out
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
 KEY_NAME = 'LOGFIRE_API_KEY'
@@ -281,22 +280,16 @@ _ROWS = (
         allow_custom=False,
     ),
 )
-_FLAGS = ('read_only', 'include_instructions', 'oauth')
 
 
-class LogfireMCPSource:
+class LogfireMCPSource(ModelFieldSource[LogfireMCPSettings]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'Logfire'
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Every edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> LogfireMCPSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(LogfireMCPSettings)
+        super().__init__(host, LogfireMCPSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with the key marked when it is gone from `/keys`."""
@@ -310,43 +303,9 @@ class LogfireMCPSource:
 
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
-        settings = self.settings
         if row.key == 'key':
-            return settings.key.name if settings.key else _KEY.default
-        value: object = getattr(settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self.save(LogfireMCPSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: LogfireMCPSettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
-
-    def _updated(self, row: FieldRow, raw: str) -> LogfireMCPSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if row.key in _FLAGS and raw in ('true', 'false'):
-            value = raw == 'true'
-        data[row.key] = value
-        return LogfireMCPSettings.model_validate(data)
+            return self.settings.key.name if self.settings.key else _KEY.default
+        return super().current(row)
 
 
 def _key_note(key: KeyReference | None) -> str:

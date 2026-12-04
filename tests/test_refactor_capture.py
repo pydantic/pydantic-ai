@@ -3392,12 +3392,24 @@ def test_capture_records_only_the_tool_metadata_json_can_write(run: RunCapture, 
     )
 
 
+@pytest.fixture(scope='module')
+def prefect_imported() -> None:
+    """Import the Prefect integration before `pytester` snapshots `sys.modules`, so its teardown keeps the Prefect modules.
+
+    Prefect registers metrics in `prometheus_client`'s process-wide registry when it is imported. That registry
+    outlives the teardown whenever `prometheus_client` was imported before the snapshot, as collecting another test
+    module can do, so importing Prefect again in the same process would raise `Duplicated timeseries`.
+    """
+    importlib.import_module('pydantic_ai.durable_exec.prefect')
+
+
 @pytest.mark.skipif(
     any(importlib.util.find_spec(name) is None for name in ('temporalio', 'dbos', 'prefect')),
     reason='`temporalio`, `dbos` or `prefect` not installed',
 )
 # `DBOS` is one instance per process, which the DBOS test modules launch once per module on their worker.
 @pytest.mark.xdist_group(name='dbos')
+@pytest.mark.usefixtures('prefect_imported')
 def test_capture_records_durable_names_workflows_and_cache_keys(
     run: RunCapture, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -3419,7 +3431,6 @@ def test_capture_records_durable_names_workflows_and_cache_keys(
     Compared with a capture of the Temporal and cache key tests carrying other text, the summary counts each durable
     kind and its targets, and lists the tests whose durable records changed.
     """
-    importlib.import_module('pydantic_ai.durable_exec.prefect')
     run(tmp_path, durable=True).assert_outcomes(passed=4)
 
     records = [json.loads(line) for line in (tmp_path / 'main.jsonl').read_text().splitlines()]
@@ -4634,6 +4645,7 @@ def test_normalized_replaces_values_that_change_between_runs():
             # `TestModel`'s output holds a tool's return as JSON text.
             'latency_ms_in_text': '{"latency_ms":12.5}',
             'gen_ai.client.operation.time_to_first_chunk': 0.000741666997782886,
+            'gen_ai.response.time_to_first_chunk': 0.000741666997782886,
             'plan': 'Current plan:\n1. [ ] [0a1b2c3d] a\n2. [x] [4e5f6a7b] b',
             'added_step': "Added step 'a' with id: 0a1b2c3d",
             'echoed_step_id': {'task_id': '0a1b2c3d'},
@@ -4731,6 +4743,7 @@ def test_normalized_replaces_values_that_change_between_runs():
             'latency_ms': 'LATENCY',
             'latency_ms_in_text': '{"latency_ms":"LATENCY"}',
             'gen_ai.client.operation.time_to_first_chunk': 'DURATION',
+            'gen_ai.response.time_to_first_chunk': 'DURATION',
             'plan': 'Current plan:\n1. [ ] [STEP_ID] a\n2. [x] [STEP_ID] b',
             'added_step': "Added step 'a' with id: STEP_ID",
             'echoed_step_id': {'task_id': '0a1b2c3d'},
