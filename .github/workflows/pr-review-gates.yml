@@ -19,16 +19,16 @@ permissions: {}
 # A wake-up that `review-target` skips takes a group of its own, so it cannot cancel an evaluation.
 # So does a merge group's wake-up, whose `review-statuses` job queues per merge-group SHA instead.
 # Concurrency cancels a wake-up only for a newer run, which wakes this workflow too. A wake-up
-# cancelled by hand has no newer run, so its head waits for the next event. Merge groups are never cancelled.
+# cancelled by hand has no newer run, so its head waits for the next event. Nothing cancels a merge group's wake-up.
 concurrency:
   group: >-
-    pr-review-gates-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' &&
+    pr-review-gates-${{ github.event.workflow_run.conclusion != 'cancelled' &&
     github.event.workflow_run.event != 'merge_group' &&
     (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
     github.event.workflow_run.conclusion != 'skipped') &&
     format('{0}-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) ||
     format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+  cancel-in-progress: true
 
 jobs:
   review-target:
@@ -150,7 +150,7 @@ jobs:
       # its earlier `Gate:` statuses.
       - name: Create the review gates status token
         id: status-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.REVIEW_GATES_APP_CLIENT_ID }}
           private-key: ${{ secrets.REVIEW_GATES_APP_PRIVATE_KEY }}
@@ -221,7 +221,7 @@ jobs:
       # `Log the merge queue's entries` records what the merge queue reports for each group; the change that reads those
       # entries here removes the step.
       - name: Log the merge queue's entries
-        if: github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''
+        if: needs.review-target.outputs.group != ''
         continue-on-error: true
         timeout-minutes: 1
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0

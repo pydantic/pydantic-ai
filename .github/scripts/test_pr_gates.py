@@ -281,7 +281,7 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
     assert all(context in pending.settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
     # The merge queue log runs last, reads with the job's token, and cannot fail the job.
     assert queue_log.name == "Log the merge queue's entries"
-    assert queue_log.condition == "github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''"
+    assert queue_log.condition == "needs.review-target.outputs.group != ''"
     assert queue_log.continue_on_error == 'true'
     assert not queue_log.env and set(queue_log.settings) == {'script'}
     query = queue_log.settings['script']
