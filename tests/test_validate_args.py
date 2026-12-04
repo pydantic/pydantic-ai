@@ -261,10 +261,13 @@ def test_mcp_capability_forwards_validate_args():
         pytest.param({'local': 'https://example.com/mcp'}, id='local-url'),
     ],
 )
-def test_mcp_capability_forwards_validate_args_to_the_toolset_it_builds(location: dict[str, Any]):
-    """The toolset `MCP` builds from a URL gets `validate_args` too. Building it opens no session."""
+@pytest.mark.parametrize('constructor', ['__init__', 'from_spec'])
+def test_mcp_capability_forwards_validate_args_to_the_toolset_it_builds(constructor: str, location: dict[str, Any]):
+    """The toolset `MCP` builds from a URL gets `validate_args` too, however it was constructed. Building it opens no session."""
     toolsets: list[AbstractToolset[Any]] = []
-    toolset = MCP(validate_args=True, **location).get_toolset()
+    location = {'url': 'https://example.com/mcp', **location}
+    construct = MCP if constructor == '__init__' else MCP.from_spec
+    toolset = construct(location.pop('url'), validate_args=True, **location).get_toolset()
     assert toolset is not None
     toolset.apply(toolsets.append)
 
