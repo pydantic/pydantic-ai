@@ -1982,6 +1982,68 @@ async def test_durability_model_error_retry_after_delays_next_attempt(
     assert _retry_after_attempts[1] - _retry_after_attempts[0] < 10
 
 
+_fallback_retry_after_attempts: list[float] = []
+
+
+def _fallback_rate_limited_fn(retry_after: float) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if retry_after == 0.05:
+            _fallback_retry_after_attempts.append(time.monotonic())
+        raise ModelHTTPError.for_category(
+            ModelRateLimitError, status_code=429, model_name='test-model', retry_after=retry_after
+        )
+
+    return model_fn
+
+
+# Both models are rate-limited; the retry policy's own backoff would wait 30 seconds before the second attempt.
+fallback_retry_after_agent = Agent(
+    FallbackModel(FunctionModel(_fallback_rate_limited_fn(0.2)), FunctionModel(_fallback_rate_limited_fn(0.05))),
+    name='durability_fallback_retry_after',
+    capabilities=[
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=30)),
+            )
+        )
+    ],
+)
+
+
+@workflow.defn
+class FallbackRetryAfterWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            return (await fallback_retry_after_agent.run('hi')).output
+        except Exception as error:
+            cause: BaseException | None = error
+            while cause is not None and not isinstance(cause, ApplicationError):
+                cause = cause.__cause__
+            assert isinstance(cause, ApplicationError)
+            return f'{cause.type} {cause.next_retry_delay}'
+
+
+async def test_durability_fallback_group_waits_the_shortest_retry_after(client: Client):
+    """When every model in a `FallbackModel` chain asked for a wait, Temporal waits the shortest of them before
+    attempting the model request again, rather than the retry policy's backoff."""
+    _fallback_retry_after_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackRetryAfterWorkflow],
+        plugins=[AgentPlugin(fallback_retry_after_agent)],
+    ):
+        output = await client.execute_workflow(
+            FallbackRetryAfterWorkflow.run, id=FallbackRetryAfterWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert output == 'FallbackExceptionGroup 0:00:00.050000'
+    assert len(_fallback_retry_after_attempts) == 2
+    # Well before the policy's 30-second backoff.
+    assert _fallback_retry_after_attempts[1] - _fallback_retry_after_attempts[0] < 10
+
+
 # --- Subclasses of the framework's non-retryable errors aren't retried either ---
 
 
@@ -6309,6 +6371,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -6360,6 +6423,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -6403,6 +6467,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='stop',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
             ]
         )

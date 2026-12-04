@@ -86,6 +86,7 @@ from pydantic_ai.capabilities import (
     ResolveModelId,
     SelectModel,
     Toolset,
+    WrapModelRequestHandler,
     WrapperCapability,
     durable_operation,
 )
@@ -118,6 +119,7 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelRetry,
     RunCancelled,
+    SkipModelRequest,
     SuspendedResponseExpired,
     ToolFailed,
     UnexpectedModelBehavior,
@@ -157,7 +159,7 @@ from pydantic_ai.realtime import (
     WebRTCSession,
 )
 from pydantic_ai.tool_manager import ToolManager
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolAnnotations, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets._instruction_collection import flatten_instruction_contributions, make_contribution
@@ -1425,6 +1427,70 @@ async def test_prefect_flow_retry_after_the_rejection_dispatch_appears_replays_t
     assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == snapshot(
         ['function_tool_call', 'function_tool_result', 'model_response_rejected']
     )
+
+
+async def test_prefect_flow_retry_past_a_cut_short_stream_replays_the_rejection_handler(
+    allow_model_requests: None,
+) -> None:
+    """A flow retry past a stream `wrap_model_request` cut short replays the handler run for its rejection (#15349).
+
+    The model task streams to completion, so the cut happens while the flow replays the completed stream. The
+    rejection's attempt is timed by the model task, whose cached result the retry hands over, so the rejection's
+    handler task gets the same cache key.
+    """
+    # Per flow attempt: the first part was seen, and the stream was cut short.
+    attempts: list[tuple[asyncio.Event, asyncio.Event]] = []
+    handled: list[str] = []
+
+    class CutShort(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            first_part_seen, stream_cut = attempts[-1]
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_part_seen.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            stream_cut.set()
+            raise SkipModelRequest(ModelResponse(parts=[TextPart(content='Blocked.')]))
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            first_part_seen, stream_cut = attempts[-1]
+            async for event in stream:
+                yield event
+                if isinstance(event, PartStartEvent) and not first_part_seen.is_set():
+                    first_part_seen.set()
+                    # Before the next part, as the cut leaves it unsent.
+                    await stream_cut.wait()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        yield 'answer.'
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, ModelResponseRejectedEvent):
+                handled.append(repr(event.reason))
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        name='cut_short_retry_agent',
+        capabilities=[CutShort(), PrefectDurability[object](event_stream_handler=handler)],
+    )
+
+    @flow(retries=1, name='test_prefect_flow_retry_past_a_cut_short_stream')
+    async def retried_after_the_cut() -> str:
+        attempts.append((asyncio.Event(), asyncio.Event()))
+        result = await agent.run('When does the store open?')
+        if len(attempts) == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await retried_after_the_cut() == 'Blocked.'
+    assert len(attempts) == 2
+    assert len(handled) == 1
 
 
 async def test_event_stream_handler_property_outside_flow() -> None:
@@ -2793,6 +2859,13 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
     assert key_for(ModelRequestParameters(function_tools=[tool_def])) == snapshot('feac05e3f14461938e4e34e24d9c1493')
     assert key_for(history) == snapshot('b738f0514ffcdc82afbe3d15062093a1')
     assert key_for(replace(tool_def, ui_visibility='private')) != key_for(tool_def)
+    # Left out of the key only while unset: a set annotation is keyed, so tools that differ only in it don't share a
+    # cached result.
+    annotated = replace(tool_def, annotations=ToolAnnotations(long_running=True))
+    assert key_for(annotated) != key_for(tool_def)
+    assert key_for(ModelRequestParameters(function_tools=[annotated])) != key_for(
+        ModelRequestParameters(function_tools=[tool_def])
+    )
     stamped_history: list[ModelMessage] = [
         ModelResponse(
             parts=[ToolCallPart(tool_name='get_weather', args='{}', tool_call_id='call_1', ui_visibility='private')]
@@ -2804,6 +2877,21 @@ def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
         ),
     ]
     assert key_for(stamped_history) != key_for(history)
+
+
+def test_cache_policy_keeps_a_set_pricing_provider_in_the_key():
+    """An unset `pricing_provider` stays out of the key, as an unset `ui_visibility` does; a set one stays in.
+
+    The cached model response carries it, so a response priced as one provider must not be reused for another.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(value: Any) -> str | None:
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
+
+    response = ModelResponse(parts=[TextPart('Paris.')])
+    assert key_for(replace(response, pricing_provider='doubleword')) != key_for(response)
 
 
 def test_cache_policy_keys_leave_out_a_responses_request_timing():
@@ -3427,6 +3515,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live RealtimeSession, not hashable run state; sessions don't run inside Prefect tasks
         '_cancellation',  # runtime-only cancellation controller; carries no run inputs and must not fork the cache key
+        '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
@@ -5929,6 +6018,45 @@ async def test_prefect_task_wrapped_tool_enqueue_reaches_the_model() -> None:
 
     assert await run_agent() == ['run', 'later']
     assert _user_prompts((await agent.run('run')).all_messages()) == ['run', 'later']
+
+
+async def test_prefect_allows_in_flight_in_flow_code_and_rejects_it_in_tasks() -> None:
+    """`ctx.in_flight` works in flow code, such as a capability hook, and raises in a task."""
+    errors: list[str] = []
+    live: list[int] = []
+
+    def record(ctx: RunContext[object]) -> None:
+        with pytest.raises(UserError) as exc_info:
+            _ = ctx.in_flight
+        errors.append(str(exc_info.value))
+
+    class InFlightInFlowCode(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            live.append(len(ctx.in_flight.live()))
+
+    async def in_task(ctx: RunContext[object]) -> str:
+        record(ctx)
+        return 'checked'
+
+    agent = Agent(
+        TestModel(),
+        deps_type=object,
+        name='prefect_in_flight',
+        tools=[in_task],
+        capabilities=[InFlightInFlowCode(), PrefectDurability()],
+    )
+
+    @flow
+    async def run_agent() -> None:
+        await agent.run('run')
+
+    await run_agent()
+    assert live == [0]
+    assert errors == snapshot(
+        [
+            "`ctx.in_flight` is not supported inside a durable task: the durable runtime replays the task's recorded result without re-running your code, so work it started or registered would be lost.",
+        ]
+    )
 
 
 @dataclass(kw_only=True)

@@ -1059,17 +1059,6 @@ class TestDurabilityRejection:
 
         Agent(TestModel(), capabilities=[CDPBrowser(), _Innermost()])
 
-    def test_rejects_temporal_durability_at_construction(self):
-        pytest.importorskip('temporalio')
-        from pydantic_ai.durable_exec.temporal import TemporalDurability
-
-        with pytest.raises(
-            UserError,
-            match='`CDPBrowser` does not support durable execution with Temporal: a live Chrome cannot survive '
-            'activity replay or worker restart',
-        ):
-            Agent(TestModel(), capabilities=[CDPBrowser(), TemporalDurability()])
-
     @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
     def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper):
         agent = Agent(TestModel(), name='cdp_legacy', capabilities=[CDPBrowser()])

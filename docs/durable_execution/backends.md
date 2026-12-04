@@ -236,6 +236,14 @@ Function tool arguments arrive as JSON-decoded values, not the Python values the
 produces. Override `ParameterTransports.prepare_function_call` to return
 [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s result, which
 looks the tool up again when it wasn't transported and validates the arguments worker-side.
+When you override it, Pydantic AI prepares the arguments of a function tool whose parameters take a
+`Json` value or a secret before your `function_call` transport dumps them: each `Json` value is a JSON
+string again, and each `SecretStr`, `SecretBytes` or `Secret[T]` is its value rather than the
+`'**********'` Pydantic writes in JSON mode, so the tool gets what it would outside a durable engine.
+Your engine then stores those secrets as it stores the arguments; see
+[Secrets in tool arguments](overview.md#secrets-in-tool-arguments). Only revalidation turns these
+values back into the ones the tool takes, so override `prepare_function_call` only to revalidate:
+return `revalidate_function_call`'s result, or call it first.
 Reading a field that wasn't carried raises a `UserError` instead of returning a default that could
 be mistaken for run state. Override `unavailable_field_message` to word that error for your engine.
 Your users can subclass your context and override `serialize_run_context` to carry more fields.
