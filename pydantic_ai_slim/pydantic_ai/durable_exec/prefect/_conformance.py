@@ -16,8 +16,7 @@ _WAIT_REFUSED = 'does not support waiting for external events yet'
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _PART_TIMESTAMP_IN_KEY = Support(
     'broken',
-    "a retry runs again the tasks after a workspace read, as the read's tool part, defined outside `pydantic_ai`, "
-    'keeps its timestamp in their cache keys',
+    "a retry runs the tasks after a file read again, as the read's tool return keeps its timestamp in their cache keys",
     match=r'\(ran again\)',
     issue=15909,
 )
