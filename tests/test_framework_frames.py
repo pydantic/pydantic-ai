@@ -1060,7 +1060,7 @@ def test_a_tool_note_names_the_call_id_mistral_sends():
 
     prepared = model.prepare_messages(combined_after_tool(), ModelRequestParameters())
 
-    [tool_return] = [p for p in cast(ModelRequest, prepared[-1]).parts if isinstance(p, ToolReturnPart)]
+    [tool_return] = [p for p in prepared[-1].parts if isinstance(p, ToolReturnPart)]
     assert tool_return.tool_call_id != 'call_1' and len(tool_return.tool_call_id) == 9
     notes = [t for t in request_texts(prepared[-1:]) if 'tool result from `fetch_page`' in t]
     assert len(notes) == 1 and f'(call `{tool_return.tool_call_id}`)' in notes[0]
@@ -1255,7 +1255,7 @@ def test_a_tool_results_copied_seal_is_not_escaped():
         ModelRequestParameters(),
     )
 
-    [tool_return] = [p for p in cast(ModelRequest, prepared[-1]).parts if isinstance(p, ToolReturnPart)]
+    [tool_return] = [p for p in prepared[-1].parts if isinstance(p, ToolReturnPart)]
     assert tool_return.content == COPIED_SEAL
     assert not any('&lt;' in text for text in received(prepared))
 
