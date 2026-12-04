@@ -1014,6 +1014,7 @@ def test_google_gemini_3_pro():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
@@ -1142,6 +1143,7 @@ def test_google_gemini_3_7_flash_thinking_levels():
                     'image/heif',
                     'image/jpeg',
                     'image/png',
+                    'image/tiff',
                     'image/webp',
                 }
             ),
