@@ -940,8 +940,15 @@ def _provider_spec_target(provider_class: type[Provider[Any]]) -> Callable[..., 
 
 
 def _provider_spec_factory(provider_class: type[Provider[Any]]) -> Callable[..., Provider[Any]]:
-    """What creates a provider from its spec arguments: the class itself if they're those of `__init__`, else `from_spec`."""
-    if _provider_spec_target(provider_class) is provider_class.__init__:
+    """What creates a provider from its spec arguments: its `from_spec`, or else the class itself.
+
+    The class itself is used when `from_spec` is an override it inherits while its own `__init__` takes the spec
+    arguments.
+    """
+    if (
+        _provider_spec_target(provider_class) is provider_class.__init__
+        and provider_class.from_spec.__func__ is not Provider.from_spec.__func__
+    ):
         return provider_class
     return provider_class.from_spec
 
