@@ -12,6 +12,7 @@ import subprocess
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
@@ -21,7 +22,7 @@ from pydantic import TypeAdapter
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -33,8 +34,10 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.ask_user import AskUserAnswer
+from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse, Question, QuestionOption
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_pax.builtin_plugins import web as web_module
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin, live as live_module, workspace_tools as tools_module
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, create_app
@@ -50,6 +53,8 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
     OrchestratorEvent,
     OrchestratorMessage,
     QuestionAsked,
+    QuestionInfo,
+    Questions,
     ServerMessage,
     SessionsChanged,
     Snapshot,
@@ -58,11 +63,13 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.service import WebService
 from pydantic_ai_pax.builtin_plugins.web.workspace_tools import SessionAnswer, WorkspaceTools, summarize
 from pydantic_ai_pax.builtin_plugins.web.workspaces import checkouts, open_workspace, required_workspaces
-from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, WorktreeKind
+from pydantic_ai_pax.builtin_plugins.workspaces import Workspace, Workspaces, WorktreeKind
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import ConversationChanged, LiveSession
+from pydantic_ai_pax.plugins import ConversationChanged, LiveSession, PluginHost, Transcript
+from pydantic_ai_pax.plugins.process_plugins import handling
+from pydantic_ai_pax.runtime.permissions import APPROVE, APPROVE_SESSION, DENY, HEADER as APPROVAL_HEADER
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 
@@ -592,6 +599,228 @@ async def test_a_live_change_queued_before_a_switch_does_not_end_the_stream(tmp_
             message = await anext(received, None)
         assert isinstance(message, LiveChanged), 'the stream ended while the session was still live'
         assert [entry.id for entry in message.sessions] == [before]
+
+
+@pytest.fixture
+def workspace_view(monkeypatch: pytest.MonkeyPatch) -> tuple[WorkspaceTools, SessionView]:
+    host = PluginHost[None](name='web', console=Console(file=io.StringIO()), settings={}, conversation=Transcript())
+    service = WebService(host=host)
+    view = SessionView(LocalClient(service, service.default().session.id))
+
+    async def followed(workspace_id: str, *, start: bool = False) -> SessionView:
+        return view
+
+    tools = WorkspaceTools(service)
+    monkeypatch.setattr(tools, 'view', followed)
+    return tools, view
+
+
+@pytest.mark.parametrize('with_metadata', [False, True], ids=['held-call', 'permissions'])
+@pytest.mark.parametrize('choice', [APPROVE_SESSION, None], ids=['answer', 'decline'])
+async def test_tool_approvals_wait_for_the_human(
+    workspace_view: tuple[WorkspaceTools, SessionView], with_metadata: bool, choice: str | None
+) -> None:
+    """The orchestrator hides and refuses approval choices while browser replies remain available.
+
+    This is local UI routing, which a provider recording cannot exercise.
+    """
+    tools, view = workspace_view
+    answerer = tools.service.answerer
+    # Exercise both kinds of approval card through their producers.
+    call = ToolCallPart('example', {}, tool_call_id='human-only-request')
+    responses: list[PermissionDecision] = []
+    human_answer = AskUserAnswer(header=APPROVAL_HEADER, selected=(APPROVE,))
+
+    async def ask() -> None:
+        if with_metadata:
+            response = await answerer.approve(
+                PermissionRequest(call=call, action='write', subject='example.txt', reason='Human choice')
+            )
+        else:
+            response = await answerer.approve_call(call)
+        responses.append(response)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        [questions] = answerer.questions
+        request = answerer.request(call.tool_call_id)
+        view.apply(QuestionAsked(questions=questions))
+
+        reading = await tools.session_read('workspace')
+        waiting = await tools.session_wait('workspace')
+        for summary in (reading, waiting):
+            assert 'Workspace workspace is waiting on a tool approval' in summary
+            assert 'Ask the user' in summary
+            assert 'end your turn' in summary
+            assert 'Resume waiting only after the user confirms they have answered.' in summary
+            assert request.id not in summary
+            assert request.questions[0].question not in summary
+            assert all(option.label not in summary for option in request.questions[0].options)
+        assert 'session_answer' not in waiting
+        assert await tools.session_wait('workspace') == waiting
+
+        answers = None if choice is None else [SessionAnswer(header=APPROVAL_HEADER, selected=[choice])]
+        assert 'Ask the user' in await tools.session_answer('workspace', request.id, answers)
+        assert responses == []
+        assert answerer.questions == [questions]
+        assert view.questions == {request.id: questions}
+
+        # The browser can still answer the pending request.
+        tools.service.default().answer(request.id, [human_answer])
+    assert responses == [PermissionDecision(approved=True)]
+    assert answerer.questions == []
+
+
+async def test_ordinary_questions_still_work_beside_an_approval(
+    workspace_view: tuple[WorkspaceTools, SessionView],
+) -> None:
+    """An ordinary question stays answerable beside a held approval; provider recordings do not exercise UI routing."""
+    tools, view = workspace_view
+    answerer = tools.service.answerer
+    held = Questions(
+        id='held',
+        questions=[QuestionInfo(header='Review', question='Private approval text', options=[])],
+        tool_approval=True,
+    )
+    view.apply(QuestionAsked(questions=held))
+    request = AskUserRequest(
+        id='ordinary',
+        questions=(
+            Question(
+                header=APPROVAL_HEADER,
+                question='Which colour?',
+                options=(QuestionOption(label='Blue'), QuestionOption(label='Red')),
+            ),
+        ),
+    )
+    responses: list[AskUserResponse] = []
+
+    async def ask() -> None:
+        responses.append(await answerer(request))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        [questions] = answerer.questions
+        view.apply(QuestionAsked(questions=questions))
+        for summary in (await tools.session_read('workspace'), await tools.session_wait('workspace')):
+            assert 'Question request ordinary:' in summary
+            assert f'{APPROVAL_HEADER}: Which colour? Options: Blue' in summary
+            assert 'Workspace workspace is waiting on a tool approval' in summary
+            assert 'Private approval text' not in summary
+        assert 'Answer with `session_answer`' in await tools.session_wait('workspace')
+        assert await tools.session_answer(
+            'workspace', request.id, [SessionAnswer(header=APPROVAL_HEADER, selected=['Blue'])]
+        ) == ('Answered. Wait with `session_wait`.')
+    assert responses == [AskUserResponse(answers=(AskUserAnswer(header=APPROVAL_HEADER, selected=('Blue',)),))]
+    assert view.questions == {'held': held}
+
+
+async def test_held_call_keeps_the_terminal_answer_path() -> None:
+    """A held call accepts a human terminal denial; provider recordings do not exercise this UI answer path."""
+
+    async def terminal(request: AskUserRequest) -> AskUserResponse:
+        assert request.questions[0].header == APPROVAL_HEADER
+        return AskUserResponse(answers=(AskUserAnswer(header=APPROVAL_HEADER, selected=(DENY,)),))
+
+    answerer = live_module.BrowserAnswerer(publish=lambda message, session: None, terminal=terminal)
+    call = ToolCallPart('example', {}, tool_call_id='inert-terminal-approval')
+    assert await answerer.approve_call(call) == PermissionDecision(approved=False)
+    assert answerer.questions == []
+
+
+@pytest.mark.parametrize('summary_tool', ['session_read', 'session_wait'])
+async def test_the_orchestrator_reports_workspace_approvals_to_the_human(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summary_tool: str
+) -> None:
+    """A real orchestrator turn receives a human handoff while a workspace approval stays pending.
+
+    A deterministic model checks local routing and transport without depending on a provider response.
+    """
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
+
+    def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        part = (
+            ToolCallPart(summary_tool, {'workspace': 'inert'})
+            if not returned(messages)
+            else TextPart('Please answer the approval in workspace inert, then tell me to continue.')
+        )
+        return streamed(ModelResponse(parts=[part]))
+
+    async with parent(tmp_path, model=FunctionModel(stream_function=stream)) as made:
+        checkout = tmp_path / 'checkout'
+        checkout.mkdir()
+        made.tools.workspaces().registry.save(
+            Workspace(
+                id='inert',
+                kind='local-worktree',
+                backend='local-worktree',
+                repo='',
+                ref='',
+                branch='inert',
+                path=checkout,
+                root=tmp_path,
+                created=datetime(2026, 1, 1, tzinfo=UTC),
+                teardown='keep',
+            )
+        )
+        view = await made.tools.view('inert', start=True)
+        assert view.session is not None
+        assert made.built == [checkout]
+        channel = made.service.session(view.session.id)
+        runtime = made.shell.process.live.runtime(view.session.id)
+        assert runtime is not None
+        # A fallback to the default session would send the card to the parent, away from this view.
+        made.service.choose(made.shell.live_session)
+        assert made.service.default().id != channel.id
+        made.web.own_agent = True
+        handlers: list[HandleDeferredToolCalls[None]] = [
+            cap for cap in made.web.get_capabilities() if isinstance(cap, HandleDeferredToolCalls)
+        ]
+        call = ToolCallPart('example', {}, tool_call_id='inert-approval')
+        results: list[DeferredToolResults] = []
+
+        async def ask() -> None:
+            # SessionRuntime.loop uses this context for the workspace's commands and turns.
+            with handling(runtime.live_session):
+                ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+                for handler in handlers:
+                    result = await handler.handle_deferred_tool_calls(
+                        ctx, requests=DeferredToolRequests(approvals=[call])
+                    )
+                    if result is not None and call.tool_call_id in result.approvals:
+                        results.append(result)
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert call.tool_call_id in view.questions
+            assert made.service.answerer.asked(made.service.default().id) == []
+            with made.service.hub.subscribe() as page:
+                await made.orchestrator.send('Check the workspace session.')
+                seen = await converse(made.orchestrator, page.queue, [])
+            end = seen[-1]
+            assert isinstance(end, TurnEnded) and end.outcome == 'completed'
+            called = [event.item.name for event in seen if isinstance(event, ItemAdded) and event.item.kind == 'tool']
+            assert called == [summary_tool]
+            [summary] = returned((await made.orchestrator.load()).messages)
+            assert 'Workspace inert is waiting on a tool approval' in summary
+            assert 'Ask the user to answer it in that session, then end your turn.' in summary
+            assert call.tool_call_id not in summary
+            assert APPROVE not in summary
+            assert DENY not in summary
+            refused = await made.tools.session_answer(
+                'inert', call.tool_call_id, [SessionAnswer(header=APPROVAL_HEADER, selected=[APPROVE])]
+            )
+            assert 'Workspace inert is waiting on a tool approval' in refused
+            assert results == []
+            assert call.tool_call_id in view.questions
+            channel.answer(call.tool_call_id, [AskUserAnswer(header=APPROVAL_HEADER, selected=(DENY,))])
+        await anyio.wait_all_tasks_blocked()
+        [result] = results
+        assert isinstance(result.approvals[call.tool_call_id], ToolDenied)
+        assert view.questions == {}
 
 
 async def test_commands_are_not_forwarded(tmp_path: Path, repository: Path) -> None:

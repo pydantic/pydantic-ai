@@ -3820,6 +3820,8 @@ many sessions run at once.
   turn here, a hollow ring while another Pax runs it, **Needs input** while it asks
   you a question, and a bold title while it has changes you have not seen.
   **Attention** (Cmd/Ctrl+Alt+U) lists only those sessions.
+  When the [workspace orchestrator](../PLUGINS.md#orchestrator-an-agent-that-runs-workspaces) reports a
+  tool approval, open that workspace's session and answer its approval card there.
 - **Archiving.** A session's menu archives it, or every session of its branch, and a
   project's menu archives all its chats. The sidebar's **Archived** view lists them
   with **Unarchive**.

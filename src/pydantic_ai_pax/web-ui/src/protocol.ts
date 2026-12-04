@@ -98,8 +98,10 @@ export interface Questions {
   id: string
   questions: QuestionInfo[]
   asker: string | null
-  /** Set when the question asks to approve a held tool call: answer it with one of its labels, or a reason to deny. */
+  /** Details for a call held by Permissions. Other held calls set tool_approval instead. */
   approval: ApprovalInfo | null
+  /** Server-set marker for a held tool call without ApprovalInfo. */
+  tool_approval: boolean
 }
 
 export interface SessionInfo {

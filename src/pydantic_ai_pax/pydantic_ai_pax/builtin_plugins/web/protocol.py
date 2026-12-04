@@ -163,7 +163,9 @@ class Questions:
     asker: str | None = None
     """Who asks when it is not the conversation itself, such as a delegated task."""
     approval: ApprovalInfo | None = None
-    """Set when the question asks to approve a held tool call; its one question's labels approve or deny it."""
+    """Details for a call held by Permissions. Other held calls set `tool_approval` instead."""
+    tool_approval: bool = False
+    """Server-set marker for a held tool call without `ApprovalInfo`."""
 
 
 @dataclass(kw_only=True)
@@ -1303,12 +1305,19 @@ def _add_tool_call(history: _HistoryEntriesContext, part: ToolCallPart) -> None:
         history.edits[part.tool_call_id] = part
 
 
-def questions_info(request: AskUserRequest, *, asker: str | None, approval: ApprovalInfo | None = None) -> Questions:
+def questions_info(
+    request: AskUserRequest,
+    *,
+    asker: str | None,
+    approval: ApprovalInfo | None = None,
+    tool_approval: bool = False,
+) -> Questions:
     """The browser's copy of an `ask_user_question` request, or of the question approving a held call."""
     return Questions(
         id=request.id,
         asker=asker,
         approval=approval,
+        tool_approval=tool_approval,
         questions=[
             QuestionInfo(
                 header=question.header,
