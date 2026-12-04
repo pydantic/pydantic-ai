@@ -91,7 +91,7 @@ async def shell(declaration: PluginSettings = ENABLED, *, terminal: bool = True)
         # A terminal opens the settings menu; no colours keep the output plain to assert on.
         console=Console(file=output, width=200, force_terminal=terminal, color_system=None),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(declaration,),
     )
     await plugins.load_all()
