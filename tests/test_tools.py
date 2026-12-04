@@ -7029,17 +7029,22 @@ async def test_json_string_for_the_whole_arguments_gets_a_retry_hint():
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         state['calls'] += 1
-        if state['calls'] > 1:
-            return ModelResponse(parts=[TextPart('done')])
-        return ModelResponse(parts=[ToolCallPart('save', json.dumps(json.dumps({'name': 'x'})))])
+        if state['calls'] == 1:
+            return ModelResponse(parts=[ToolCallPart('save', json.dumps(json.dumps({'name': 'x'})))])
+        if state['calls'] == 2:
+            return ModelResponse(parts=[ToolCallPart('save', {'name': 'x'})])
+        return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent(FunctionModel(model))
+    saved: list[str] = []
 
     @agent.tool_plain
     def save(name: str) -> str:
-        return 'ok'  # pragma: no cover - the arguments never validate
+        saved.append(name)
+        return 'ok'
 
     result = await agent.run('go')
+    assert saved == ['x']
     (retry,) = [
         part
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
