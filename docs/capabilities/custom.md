@@ -899,6 +899,9 @@ class Ledger(AbstractCapability[None]):
     description = 'Reads and updates the ledger.'
     defer_loading = True
 
+    async def for_run(self, ctx: RunContext[None]) -> 'Ledger':
+        return Ledger()  # each run gets its own instance, so runs don't share a session
+
     async def on_activate(self, ctx: RunContext[None]) -> None:
         self.session = await open_ledger_session()
 
@@ -1666,6 +1669,73 @@ When `for_run` returns a new instance, the capability's configuration is re-extr
 Under [Temporal](../durable_execution/temporal.md#agent-names-and-toolset-ids) or [Prefect](../durable_execution/prefect.md#agent-requirements), the tools in a toolset `get_wrapper_toolset` adds under an `id` are the ones it added when the agent was constructed. A toolset it adds for a run must match that one, rebuilt with the same functions (or methods of the same object) and the same settings for a `FunctionToolset`, or the same instance otherwise, or the run raises a [`UserError`][pydantic_ai.exceptions.UserError].
 
 Never mutate `self` inside `for_run` — return a new instance instead. When `for_run` returns the original unchanged, the configuration cached at agent construction is reused, so mutations to `self` would not be picked up.
+
+## Setting up lazily {#lazy-setup}
+
+A capability can be [deferred](on-demand.md), loaded by the model or your code partway through a run, and a run may never load it. Resources should therefore be started when the capability becomes active, not when it is built or when the run starts. These rules keep a capability correct whether it is always on or loaded mid-run:
+
+1. **Put the resources a capability needs in a toolset it owns, or start them on first use.** [`get_toolset()`][pydantic_ai.capabilities.AbstractCapability.get_toolset] toolsets are entered when the capability becomes active, and a deferred capability's are entered only when it is [loaded](on-demand.md#connecting-waits-for-the-load). If entering one fails, the load fails with a readable error instead of ending the run. Don't start resources in `__init__`, `for_run` or `before_run`.
+2. **Treat `before_run` as a check, not as setup.** It runs only for capabilities active when the run starts, so anything the capability's tools need must also work when `before_run` never ran. Setup and teardown that must also work when the capability is loaded mid-run go in [`on_activate` and `on_deactivate`](#activation-hooks).
+3. **Put instructions that need I/O in the capability's own instructions.** A deferred capability's [instructions](#providing-instructions) are resolved when it is loaded and arrive with the load, so the I/O happens then rather than at the start of every run.
+4. **Don't block or wait for activation inside a hook.** Per-step hooks such as `before_model_request` only run once the capability is active. To branch on whether it is, read [`ctx.capability_active`][pydantic_ai.tools.RunContext.capability_active] or [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids].
+5. **Keep per-run state on the run, not the capability instance.** The instance is shared by every run of the agent; see [per-run state isolation](#per-run-state-isolation).
+
+```python {title="lazy_setup.py"}
+from typing import Any
+
+from pydantic_ai import Agent, ToolCallPart
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.toolsets import FunctionToolset
+
+events: list[str] = []
+
+
+class LedgerToolset(FunctionToolset[Any]):
+    async def __aenter__(self):
+        events.append('opened')  # stands in for connecting to a service
+        return self
+
+    async def __aexit__(self, *args):
+        events.append('closed')
+        return None
+
+
+class Ledger(AbstractCapability[Any]):
+    id = 'ledger'
+    description = 'Reads and updates the ledger.'
+    defer_loading = True
+
+    def get_toolset(self):
+        return LedgerToolset()  # nothing is opened until the model loads `ledger`
+
+
+def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart(f'events before the answer: {events}')])
+
+
+agent = Agent(FunctionModel(model_fn), capabilities=[Ledger()])
+
+result = agent.run_sync('Check the ledger.')
+print(result.output)
+#> events before the answer: ['opened']
+print(events)
+#> ['opened', 'closed']
+```
+
+Which hook to use for what:
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run] | Once per run, before any run hook | Returning a fresh instance for per-run state. Don't start resources here |
+| [`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] | Once, as the run starts, for capabilities active then | Checks that concern the run as a whole. Not setup |
+| [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] | Each time the capability becomes active, including when [loaded mid-run](on-demand.md#activation-hooks) | Setup that isn't a toolset: a client, a background task, a claim on a resource |
+| [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] | When the run ends, also if it fails or is cancelled | Releasing what `on_activate` set up |
+| [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] | After the run produces a result | Changing the result. Not cleanup, as it's skipped when there's no result |
+| Owned toolset `__aenter__` | When the capability becomes active | Connections and processes the capability's tools use |
 
 ## Dynamically building a capability
 
