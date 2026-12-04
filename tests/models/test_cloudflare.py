@@ -19,7 +19,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.models import infer_model
 from pydantic_ai.providers.cloudflare import CloudflareProvider
 
@@ -226,6 +226,26 @@ async def test_tool_roundtrip(cloudflare_provider: CloudflareProvider, request_c
             ),
         ]
     )
+
+
+async def test_document_input_not_supported(
+    cloudflare_provider: CloudflareProvider,
+    request_capture: RequestCapture,
+    document_content: BinaryContent,
+):
+    """A PDF prompt is refused before any request is sent."""
+    model = CloudflareChatModel(
+        '@cf/meta/llama-4-scout-17b-16e-instruct',
+        provider=cloudflare_provider,
+    )
+    agent = Agent(model)
+
+    with pytest.raises(
+        UserError,
+        match="'cloudflare' provider does not support document input",
+    ):
+        await agent.run(['Describe this document.', document_content])
+    assert request_capture.paths == []
 
 
 async def test_unlisted_model_rejects_tool_output(

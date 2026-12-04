@@ -53,6 +53,8 @@ def test_chat_profiles(model_name: str, vision: bool, tools: bool, native_output
     assert profile.get('supports_tools') is tools
     assert profile.get('supports_json_schema_output') is native_output
     assert profile.get('openai_supports_strict_tool_definition') is False
+    # Workers AI takes no `file` parts, so the chat layer refuses documents too.
+    assert profile.get('openai_chat_supports_document_input') is False
 
 
 async def test_profile_overrides():
