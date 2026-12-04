@@ -9602,6 +9602,19 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.backend"
       ]
     },
+    "Workspace.copy": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read",
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.copy",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::WorkspaceCall.execute"
+      ]
+    },
     "Workspace.durable_policy": {
       "engines": [
         "durable_exec"
@@ -9649,6 +9662,19 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.make_dir",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::WorkspaceCall.execute"
+      ]
+    },
+    "Workspace.move": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read",
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.move",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::WorkspaceCall.execute"
       ]
     },
@@ -9796,9 +9822,11 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._claim_explicit_workspace",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._unit_workspace",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace._ensure",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.copy",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.exists",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.list_dir",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.make_dir",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.move",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.read_bytes",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.realpath",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace.ref",

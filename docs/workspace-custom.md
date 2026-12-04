@@ -94,6 +94,10 @@ class RootedWrites(WrapperWorkspace):
 
 - `run()` bypasses file-method policies, and so do shell and grep tools built on it, unless the wrapper
   refuses or rewrites commands too. A `run()` override takes and forwards `cwd`.
+- A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir` or `remove` gets
+  [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
+  from its own file methods, so `RootedWrites` also checks where a move or copy writes. Override `move` and
+  `copy` too to keep the backend's own, which can be atomic.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.
@@ -272,6 +276,11 @@ Supply it from a capability's [`get_workspace`](#supplying-a-workspace-from-a-ca
 
 A backend whose shell and paths aren't POSIX says so with
 [`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform].
+
+A backend whose provider can move or copy files itself can also implement
+[`SupportsMove`][pydantic_ai.workspaces.SupportsMove] and [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy].
+Both are optional: without them, `Workspace.move` and `Workspace.copy` read, write and remove files through the
+backend's file methods. `Workspace` checks the paths before calling either, so a backend only moves or copies.
 
 ### Resolving symlinks
 

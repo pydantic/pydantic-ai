@@ -58,7 +58,18 @@ WORKSPACE_OPERATION_ID = CapabilityOperationId('workspace', operation='call')
 _BYTES_CONFIG = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
 
 WorkspaceMethod: TypeAlias = Literal[
-    'ensure', 'run', 'read_bytes', 'write_bytes', 'stat', 'list_dir', 'make_dir', 'remove', 'exists', 'realpath'
+    'ensure',
+    'run',
+    'read_bytes',
+    'write_bytes',
+    'stat',
+    'list_dir',
+    'make_dir',
+    'remove',
+    'move',
+    'copy',
+    'exists',
+    'realpath',
 ]
 
 
@@ -101,6 +112,8 @@ class WorkspaceCall:
 
     method: WorkspaceMethod
     path: str = ''
+    destination: str = ''
+    """Where `move` and `copy` put `path`."""
     data: bytes = b''
     command: WorkspaceCommand = ''
     shell: bool = False
@@ -141,6 +154,12 @@ class WorkspaceCall:
                 return WorkspaceCallResult()
             case 'remove':
                 await workspace.remove(self.path)
+                return WorkspaceCallResult()
+            case 'move':
+                await workspace.move(self.path, self.destination)
+                return WorkspaceCallResult()
+            case 'copy':
+                await workspace.copy(self.path, self.destination)
                 return WorkspaceCallResult()
             case 'exists':
                 return WorkspaceCallResult(flag=await workspace.exists(self.path))
@@ -342,6 +361,16 @@ class DurableWorkspace(WrapperWorkspace):
         if not self._in_container():
             return await self.wrapped.remove(path)
         await self._call(WorkspaceCall(method='remove', path=path))
+
+    async def move(self, src: str, dst: str) -> None:
+        if not self._in_container():
+            return await self.wrapped.move(src, dst)
+        await self._call(WorkspaceCall(method='move', path=src, destination=dst))
+
+    async def copy(self, src: str, dst: str) -> None:
+        if not self._in_container():
+            return await self.wrapped.copy(src, dst)
+        await self._call(WorkspaceCall(method='copy', path=src, destination=dst))
 
     async def exists(self, path: str) -> bool:
         if not self._in_container():
