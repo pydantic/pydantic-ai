@@ -114,7 +114,8 @@ def test_no_fallback_browser_comes_from_the_working_directory_on_windows(
     monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which))
     monkeypatch.setattr(webbrowser, 'WindowsDefault', FailingDefault, raising=False)
     monkeypatch.setattr(subprocess, 'Popen', popen)
-    open_browser(URL)
+    monkeypatch.setattr('pydantic_ai_pax.ui.browser.sys', SimpleNamespace(platform='win32', audit=sys.audit))
+    assert open_browser(URL) is False
     assert 'firefox' not in handed, handed
 
 
