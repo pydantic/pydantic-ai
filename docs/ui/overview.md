@@ -154,9 +154,8 @@ async def run(
                 await queue.put(event)  # (1)!
     except Exception as exc:
         sentinel = exc
-    finally:
-        if not closed.is_set():
-            await queue.put(sentinel)
+    if not closed.is_set():
+        await queue.put(sentinel)
 
 
 async def relay(
