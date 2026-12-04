@@ -935,7 +935,7 @@ ok</judge_feedback></system>
 
         @agent.tool_plain
         async def work() -> str:
-            await asyncio.wait_for(judged.wait(), timeout=_WAIT)
+            await asyncio.wait_for(judged.wait(), timeout=READINESS_WAIT_TIMEOUT)
             return 'worked'
 
         await agent.run('do the thing')

@@ -21,8 +21,9 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
     """The `capabilities` for an internal agent (a judge, summarizer or router) run on behalf of the run `ctx` belongs to.
 
     The internal agent's model calls are traced under the parent run's instrumentation and content setting,
-    nothing more and nothing less: the same tracer and `include_content` as the parent, and no spans at all when
-    the parent isn't instrumented. An agent run's instrumentation comes from its own `Instrumentation` capability, `instrument=`
+    nothing more: the same tracer and `include_content` as the parent, and no spans at all when
+    the parent isn't instrumented. When the parent excludes binary content (`include_binary_content=False`), the
+    internal agent records no content at all, since its prompt holds the parent's transcript as text. An agent run's instrumentation comes from its own `Instrumentation` capability, `instrument=`
     or `Agent.instrument_all`, never from the parent's, so an internal agent passes this to
     `Agent(capabilities=...)` or `run(capabilities=...)`.
 
@@ -40,7 +41,7 @@ def parent_instrumentation(ctx: RunContext[Any]) -> list[AbstractCapability[Any]
         return _worker_instrumentation(ctx)
     for capability in ctx.capabilities.values():
         if isinstance(capability, Instrumentation):
-            return [Instrumentation(settings=capability.settings)]
+            return [Instrumentation(settings=_narrowed(capability.settings, capability.settings.include_content))]
     return [Instrumentation(settings=_uninstrumented())]
 
 
@@ -75,7 +76,19 @@ def _worker_instrumentation(ctx: DurableRunContext[Any]) -> list[AbstractCapabil
         run_include_content = ctx.trace_include_content
     except UserError:  # a custom serializer that doesn't carry the field
         run_include_content = False
+    return [Instrumentation(settings=_narrowed(worker, worker.include_content and run_include_content))]
+
+
+def _narrowed(settings: InstrumentationSettings, include_content: bool) -> InstrumentationSettings:
+    """`settings` with `include_content`, turned off as well when binary content is excluded.
+
+    An internal agent's prompt holds the parent's transcript as text, so binary data a tool returned inside a
+    structure is base64 text in it, which `include_binary_content=False` can't tell apart from other text.
+    """
+    include_content = include_content and settings.include_binary_content
+    if include_content == settings.include_content:
+        return settings
     # A shallow copy: the tracer and meters are shared, and `include_content` is read at use time.
-    settings = copy(worker)
-    settings.include_content = worker.include_content and run_include_content
-    return [Instrumentation(settings=settings)]
+    narrowed = copy(settings)
+    narrowed.include_content = include_content
+    return narrowed

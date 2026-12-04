@@ -48,15 +48,21 @@ async def test_internal_run_is_traced_under_an_instrumented_parent(capfire: Capt
     assert _parent_of(spans, 'invoke_agent inner') == 'invoke_agent parent'
 
 
-@pytest.mark.parametrize('include_content', [True, False])
-async def test_internal_run_follows_the_parents_content_setting(capfire: CaptureLogfire, include_content: bool) -> None:
-    settings = InstrumentationSettings(include_content=include_content)
+@pytest.mark.parametrize(
+    ('include_content', 'include_binary_content', 'recorded'),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+async def test_internal_run_follows_the_parents_content_setting(
+    capfire: CaptureLogfire, include_content: bool, include_binary_content: bool, recorded: bool
+) -> None:
+    """Without binary content the internal run records no content: its prompt can hold binary data as text."""
+    settings = InstrumentationSettings(include_content=include_content, include_binary_content=include_binary_content)
     await Agent(TestModel(), name='parent', capabilities=[Inner(), Instrumentation(settings=settings)]).run('hi')
 
     spans = _spans(capfire)
     inner = [span for span in spans if span['attributes'].get('gen_ai.agent.name') == 'inner']
     assert inner
-    assert ('inner prompt' in str(inner)) == include_content
+    assert ('inner prompt' in str(inner)) == recorded
 
 
 async def test_internal_run_is_traced_under_instrument_all(capfire: CaptureLogfire) -> None:
@@ -138,6 +144,17 @@ async def test_a_durable_context_that_does_not_carry_content_records_none(capfir
 
 async def test_a_durable_context_never_widens_a_worker_that_excludes_content(capfire: CaptureLogfire) -> None:
     Agent.instrument_all(InstrumentationSettings(include_content=False))
+    await _durable_internal_run(trace_include_content=True)
+
+    spans = _spans(capfire)
+    assert [span['name'] for span in spans if 'inner' in span['name']] == ['invoke_agent inner']
+    assert 'inner prompt' not in str(spans)
+
+
+async def test_a_durable_context_records_no_content_on_a_worker_that_excludes_binary_content(
+    capfire: CaptureLogfire,
+) -> None:
+    Agent.instrument_all(InstrumentationSettings(include_content=True, include_binary_content=False))
     await _durable_internal_run(trace_include_content=True)
 
     spans = _spans(capfire)
