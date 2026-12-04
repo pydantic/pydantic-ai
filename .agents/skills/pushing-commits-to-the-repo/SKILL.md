@@ -743,6 +743,7 @@ maintainers run them, not something this repo can show you.
     the run once. If the re-run also ends with no verdict, report both runs, and ask the author to
     choose the second opinion again from the surface table above without the `pydanty:*` rows.
     Recommend `local`: douwebot already reviewed this head.
+    Do not wait for a pydanty fix.
   - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
     failed or was withheld, and posts no review. Stop and hand the PR back with the run.
   - `This review attempt failed:`: pydanty retried the run on its own and kept `pydanty:is-working`
