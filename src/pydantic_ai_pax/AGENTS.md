@@ -32,7 +32,7 @@ capability, or `@on_event` on your own capability); `get_commands` for
 `/commands`; `render` for custom output; `get_status_segments`, `get_spinners`,
 `get_model_providers`, and `get_side_panels` (pages the web UI shows beside the
 chat); `configure` for a settings menu; `on_session_start`,
-`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, and `on_install_progress` for Pax's own moments;
+`on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, and `on_install_progress` for Pax's own moments;
 `prepare` for async reads the `get_*` methods depend on. The
 settings model is the class's type parameter (`Plugin[Settings]`), validated into
 `self.settings`. `self.host` is a `PluginHost`, the plugin's runtime context
@@ -77,14 +77,17 @@ they agree in the same PR.
   returned the thing from a `get_*` method or it did not; `has_configure` and
   `has_render` compare against the base-class default.
 - **Only shell-owned moments.** `on_session_start`, `on_session_end`,
-  `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
+  `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
   `on_fork_end`, `on_install_progress`.
   Startup load failures happen before an agent run, so core's `before_run` cannot
   observe them. The loader reports them after trying every enabled plugin so
   observability can receive failures that preceded its own load. Which conversation
   the shell holds, and its title, change between runs (`/new`, `/resume`, background
   naming); core only sees a `conversation_id` per run. `Session._publish` is the one
-  place `ConversationChanged` is fired from. `/commands` never reach the agent, so no core
+  place `ConversationChanged` is fired from. Deleting a saved conversation in `/resume`
+  or `host.sessions.delete`, or claiming an explicit unused ID with `--session-id`, also
+  happens outside any agent run; `Session.deleted` is the one place `ConversationDeleted`
+  is fired from. `/commands` never reach the agent, so no core
   hook sees them; the shell fires `CommandEnd` around `_execute_command`, outside the scope
   Esc cancels: a refused `/plugins` fires its refusal instead, and a cancelled command
   fires nothing. A delegated task's own events never enter the parent run's stream, and a
@@ -215,7 +218,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   user's Pax configuration directory. Hosts rely on a configuration that the user's
   saved settings cannot change.
 - **Project declarations rank just above built-ins and start off.**
-  `.clai/settings.json` (`project_settings.py`) may declare plugins; the loader
+  `.pax/settings.json` (with `.clai/settings.json` fallback; `project_settings.py`) may declare plugins; the loader
   takes them as `project=`, every one `enabled=False`, because a repository
   must not run code as the user on launch. `/plugins enable` is the approval
   and persists the approved declaration in the store. Precedence is store,
@@ -235,7 +238,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   contents (read through `host.settings_database`), stopping a `before_tool`
   call on a mismatch. `approve` refuses a file it cannot read, so an empty
   digest never matches.
-- **Project settings beyond display wait for approval.** `.clai/settings.json`
+- **Project settings beyond display wait for approval.** `.pax/settings.json` (or `.clai/settings.json`)
   keys in `SAFE_PROJECT_KEYS` (`display.*`) apply at once; every other key is
   `pending` until `/project approve` stores that exact value for the project
   root in the store's `approved_project_settings` table, so a changed value
@@ -365,8 +368,10 @@ one that is not.
   `PLUGINS.md` for the repository layout, trust boundary, and checkout management.
 - Anything that is "edit named, validated fields" uses `field_menu.py`: a
   `FieldSource` supplies rows, current values, validation, apply, and reset;
-  `FieldMenu` builds the widgets; `run_flow` is the loop. `/set` and per-model
-  settings are two sources, not two editors. Do not write a third editor.
+  `FieldMenu` builds the widgets; `run_flow` is the loop. For Pydantic-backed
+  plugin settings, use or subclass `ModelFieldSource` in `plugins/menus.py`
+  rather than writing a `FieldSource` by hand. `/set` and per-model settings
+  are two sources, not two editors. Do not write a third editor.
 - `/set` edits go through `CommandContext.set_setting` / `reset_setting`, the
   same path as the typed command, so validation lives in one place.
 - Multi-line text goes through `text_editor.edit_text`: `$VISUAL` or `$EDITOR`
@@ -421,9 +426,10 @@ colours. On a dark or unknown background it is unchanged.
 (or the palette's own text contrast); `test_theme_preview.py` checks both for every palette.
 
 Echo the user's own text through `rendering.prompt_line`, which paints it on
-`theme.prompt_background()`: under a palette, its background moved towards its text, on a truecolor
-terminal only (`theme.truecolor()`, as `theme.sgr` decides). The default theme has no tint, on a light
-terminal background as on a dark one.
+`theme.prompt_background()`: under a palette, its background moved towards its text, and under `default`,
+the terminal's OSC 11 reported background moved towards white on dark terminals or black on light ones, on
+a truecolor terminal only (`theme.truecolor()`, as `theme.sgr` decides). A `COLORFGBG` guess or unanswered
+query keeps bold text alone.
 
 ## Source layout
 
@@ -453,7 +459,11 @@ which older builds sharing the database still import. The `clai2-bleeding` relea
 name so existing installs keep updating. The keyring service is `pydantic-ai-pax`: `credential_store` copies an
 encryption key saved under `pydantic-clai2` and keeps the old entry for older builds, and older per-entry logins are
 still read from `pydantic-clai2`. The config and state folders moved to `pydantic-ai-pax`: `paths.py` moves a
-`pydantic-clai2` folder on first use and leaves a symlink, so older builds still share it.
+`pydantic-clai2` folder on first use and leaves a symlink, so older builds still share it. `/update` in a
+`pydantic-clai2` `uv tool` environment installs `pydantic-ai-pax` as its own tool, at the running version when
+nothing is newer, and restarts as `pax`, leaving the old environment and its `clai2` command in place, so the shim
+needs no release after V1. Where another `clai2` session already moved, so that environment's metadata names the same
+build, it restarts into that `pax` without installing.
 
 ## File map
 
@@ -511,8 +521,10 @@ switches. Different versions can share the same settings database.
   If a change introduces a migration, test failure rollback as well as success.
 - When a plugin setting's valid values or meaning depend on code other builds may
   lack, add a feature name to `SUPPORTED_FEATURES` in `config/features.py` and tag
-  the setting (`host.settings(Model, requires=...)`, or `CAPABILITY_REQUIREMENTS`
-  for a `module:Class` capability). Tags live in the `plugin_requirements` table;
+  the setting with class-level `Plugin.requires`, or `CAPABILITY_REQUIREMENTS` for
+  a `module:Class` capability. Call `host.settings(Model, requires=...)` from an
+  overridden `from_host` only when tags depend on the saved values themselves, as
+  `MCPPlugin` does. Tags live in the `plugin_requirements` table;
   never add a field to `PluginSettings`, a key to its `settings`, or bump
   `user_version`, since older builds reject all three. A build lacking a feature
   drops only that setting and uses the default. Run setup `UserError`s are caught

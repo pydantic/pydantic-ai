@@ -4,10 +4,11 @@ import io
 import logging
 import sqlite3
 import sys
+import types
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import cast
+from typing import Generic, TypeVar, cast
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue
@@ -19,6 +20,11 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capabi
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_pax.builtin_plugins.aoe import AoePlugin
+from pydantic_ai_pax.builtin_plugins.coder import CoderPlugin
+from pydantic_ai_pax.builtin_plugins.compaction import CompactionPlugin
+from pydantic_ai_pax.builtin_plugins.logfire import LogfirePlugin
+from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings, features
 from pydantic_ai_pax.config.features import check_feature_name
@@ -33,7 +39,7 @@ from pydantic_ai_pax.config.plugin_requirements import (
 )
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, TurnStart
+from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart, TurnStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.capability_guard import CapabilitySetupError
 from pydantic_ai_pax.runtime.session import Session
@@ -566,3 +572,89 @@ async def test_untagged_setup_error_costs_one_turn_then_the_capability(tmp_path:
         assert delegates(shell.loader.capabilities())
     finally:
         await shell.loader.close('exit')
+
+
+async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = Harness(tmp_path)
+    await harness.loader.command(
+        ['add', 'repo_context', 'pydantic_ai_pax.builtin_plugins.repo_context', '{"global_files": false}']
+    )
+    assert tags(harness.store, 'repo_context') == {'global_files': ['repo-context-global-files']}
+    monkeypatch.setattr(features, 'SUPPORTED_FEATURES', features.SUPPORTED_FEATURES - {'repo-context-global-files'})
+    older = PluginLoader[None](
+        store=harness.store,
+        console=Console(file=io.StringIO()),
+        commands=Commands(),
+        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=harness.store.load()),
+    )
+    await older.load('repo_context')
+    entry = next(entry for entry in older.entries() if entry.name == 'repo_context')
+    assert entry.loaded is not None
+    assert (
+        entry.ignored == 'repo_context: ignored saved global_files (needs repo-context-global-files); using defaults.'
+    )
+
+
+def test_plugin_class_requires_passes_tags_through_from_host() -> None:
+    class Options(BaseModel):
+        mode: str = 'plain'
+        color: str = 'blue'
+
+    class Tagged(Plugin[Options]):
+        requires = {'mode': ['fancy-mode']}
+
+    class Child(Tagged):
+        pass
+
+    class Untagged(Plugin[Options]):
+        pass
+
+    assert Plugin.requires == {}
+    assert Tagged.requires == {'mode': ['fancy-mode']}
+    assert Child.requires == {'mode': ['fancy-mode']}
+
+    tagged_host = PluginHost[None](name='tagged', console=Console(file=io.StringIO()), settings={'mode': 'fancy'})
+    plugin = Tagged.from_host(tagged_host)
+    assert plugin.settings == Options(mode='fancy', color='blue')
+    assert tagged_host.requirements == {'mode': frozenset({'fancy-mode'})}
+
+    child_host = PluginHost[None](name='child', console=Console(file=io.StringIO()), settings={})
+    Child.from_host(child_host)
+    assert child_host.requirements == {'mode': frozenset({'fancy-mode'})}
+
+    preset = {'color': frozenset({'existing-feature'})}
+    untagged_host = PluginHost[None](
+        name='untagged', console=Console(file=io.StringIO()), settings={}, requirements=preset
+    )
+    Untagged.from_host(untagged_host)
+    assert untagged_host.requirements == preset
+
+    with pytest.raises(ValueError, match='Options has no setting missing'):
+        types.new_class('UnknownKey', (Plugin[Options],), exec_body=lambda ns: ns.update(requires={'missing': ['a']}))
+
+    with pytest.raises(ValueError, match='lowercase words'):
+        types.new_class('BadFeature', (Plugin[Options],), exec_body=lambda ns: ns.update(requires={'mode': ['Bad']}))
+
+    with pytest.raises(ValueError, match='NoSettings has no setting mode'):
+        types.new_class('BareWithRequires', (Plugin,), exec_body=lambda ns: ns.update(requires={'mode': ['a']}))
+
+    # An unspecialized generic base defers validation until a subclass binds its settings model.
+    settings_t = TypeVar('settings_t', bound=BaseModel)
+
+    class GenericTagged(Plugin[settings_t], Generic[settings_t]):
+        requires = {'mode': ['fancy-mode']}
+
+    class ConcreteTagged(GenericTagged[Options]):
+        pass
+
+    assert ConcreteTagged.requires == {'mode': ['fancy-mode']}
+
+
+def test_builtin_plugins_declare_supported_requires() -> None:
+    for plugin_cls in (AoePlugin, CoderPlugin, CompactionPlugin, LogfirePlugin, RepoContextPlugin):
+        assert plugin_cls.requires
+        for required_features in plugin_cls.requires.values():
+            for feature in required_features:
+                assert feature in features.SUPPORTED_FEATURES
