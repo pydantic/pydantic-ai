@@ -1369,12 +1369,21 @@ def fail_cache_prefix_violations(request: pytest.FixtureRequest, vcr: Cassette |
     check_cache_prefix_stability(request.node, vcr)
 
 
+def _in_benchmark_session(request: pytest.FixtureRequest) -> bool:
+    """Whether this session only runs `tests/benchmarks/`, whose dependency audit refuses `tests/` imports."""
+    args = request.config.args
+    return bool(args) and all(
+        Path(argument.split('::', 1)[0]).resolve().is_relative_to(Path(__file__).parent / 'benchmarks')
+        for argument in args
+    )
+
+
 @pytest.fixture(autouse=True)
 def fail_function_model_prefix_violations(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[None]:
     """Check the prompt-cache prefix of `FunctionModel` and `TestModel` conversations, which no cassette records."""
-    if request.node.get_closest_marker('benchmark') is not None:
+    if request.node.get_closest_marker('benchmark') is not None or _in_benchmark_session(request):
         # Recording copies every request inside the code a benchmark measures.
         yield
         return
