@@ -81,7 +81,7 @@ Each kind of text this capability sends the model has a default authority, set b
 | The judge's feedback (a `Steer` message) | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
 | The note that a judge steered | The library's fixed wording | In the application's voice, as operator text |
 
-There's no option to raise a kind's authority. A capability's own `authority` (set with `with_authority()`) lowers its operator-voice text, so it reaches the model as data instead. See [capability parts](../capabilities/custom.md#capability-parts) for how a source's authority decides how text is framed.
+There's no option to raise a kind's authority. A capability's own `authority` (set with [`with_authority()`][pydantic_ai.capabilities.AbstractCapability.with_authority]) lowers its operator-voice text, so it reaches the model as data instead. See [capability parts](../capabilities/custom.md#capability-parts) for how a source's authority decides how text is framed.
 
 ## Cadence and window
 
