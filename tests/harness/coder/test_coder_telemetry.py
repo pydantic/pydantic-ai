@@ -14,7 +14,6 @@ from inline_snapshot import snapshot
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
-from pydantic_ai._instrumentation import CapabilityRecord
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -29,10 +28,11 @@ with try_import() as otel_sdk_installed:
 
 pytestmark = [pytest.mark.skipif(not otel_sdk_installed(), reason='opentelemetry-sdk not installed')]
 
-_RECORDS = TypeAdapter(dict[str, list[CapabilityRecord]])
+# The span attribute's JSON, read as plain data: the claim is about what a backend receives, not a Python type.
+_RECORDS = TypeAdapter(dict[str, list[dict[str, object]]])
 
 
-async def _recorded_capabilities(tmp_path: Path, *, include_content: bool) -> dict[str, list[CapabilityRecord]]:
+async def _recorded_capabilities(tmp_path: Path, *, include_content: bool) -> dict[str, list[dict[str, object]]]:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))

@@ -545,7 +545,10 @@ async def test_a_lowered_bundle_is_recorded_as_configured() -> None:
 
 
 def test_capability_records_without_a_root_capability() -> None:
-    """Without a root capability there are no bundles, so each capability is its own record."""
+    """Without a root capability there are no bundles, so each capability is its own record.
+
+    Unit, not VCR: an agent run always has a root capability, so this input only reaches `capability_records` directly.
+    """
     from pydantic_ai._instrumentation import capability_records
 
     records = capability_records(
@@ -641,12 +644,19 @@ async def test_url_derived_mcp_toolset_id_is_never_recorded(include_content: boo
 
 
 def test_class_path_passes_over_a_framework_class_not_exported_under_its_name() -> None:
-    """A public-looking class only in a private module records as the nearest exported class it extends."""
+    """A public-looking class only in a private module records as the nearest exported class it extends.
+
+    Unit, not VCR: the claim is about the class path the helper resolves, which no provider exchange contains.
+    """
     assert public_class_path(OutputToolset) == 'pydantic_ai.toolsets.AbstractToolset'
 
 
 def test_class_path_falls_back_to_the_defining_module_when_no_export_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without the exporting modules in `sys.modules`, as in a Temporal sandbox with lazy passthrough disabled, the nearest framework class records under its defining module instead of failing the run."""
+    """Without the exporting modules in `sys.modules`, the nearest framework class records under its defining module.
+
+    As in a Temporal sandbox with lazy passthrough disabled, where failing would fail the run. Unit, not VCR: it needs
+    `sys.modules` without the exporting modules, which a recorded run can't set up.
+    """
     from types import SimpleNamespace
 
     from pydantic_ai import _instrumentation
