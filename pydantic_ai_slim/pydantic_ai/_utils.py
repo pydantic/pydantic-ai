@@ -1390,8 +1390,21 @@ def has_yaml_structured_suffix(media_type: str) -> bool:
     return media_type.split(';', 1)[0].strip().endswith('+yaml')
 
 
+_INLINED_FILE_ATTRIBUTE_ESCAPES = str.maketrans(
+    {'"': '&quot;'} | {line_break: f'&#{ord(line_break)};' for line_break in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'}
+)
+"""A `"` and every character `str.splitlines` breaks a line at, as a character reference."""
+
+
 def format_inlined_text_file(text: str, *, media_type: str, identifier: str) -> str:
-    """Format text file content with delimiters for inlining into a text prompt."""
+    """Format text file content with delimiters for inlining into a text prompt.
+
+    The identifier and media type are written with `_INLINED_FILE_ATTRIBUTE_ESCAPES`, so each stays inside its quotes
+    on its own line. Everything else goes in as written: text in the file or in those values that resembles a framework
+    frame gets a lookalike note from `Model.prepare_messages` instead.
+    """
+    identifier = identifier.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
+    media_type = media_type.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
     return '\n'.join(
         [
             f'-----BEGIN FILE id="{identifier}" type="{media_type}"-----',
