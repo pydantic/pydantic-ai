@@ -12000,17 +12000,17 @@ async def test_adapter_dump_load_skipped_calls_round_trip():
     result = await agent.run('Go.')
     ui_messages = VercelAIAdapter.dump_messages(result.all_messages())
     [assistant] = [msg for msg in ui_messages if msg.role == 'assistant']
-    states = {
-        part.tool_call_id: (part.state, part.call_provider_metadata)  # pyright: ignore[reportAttributeAccessIssue]
+    # Every call dumps as neutral `output-available`; only the skipped ones carry the claim.
+    metadata = {
+        part.tool_call_id: part.call_provider_metadata
         for part in assistant.parts
-        if part.type.startswith('tool-')
+        if isinstance(part, ToolOutputAvailablePart)
     }
-    assert states['out1'][0] == 'output-available'
-    assert 'outcome' not in (states['out1'][1] or {}).get('pydantic_ai', {})
+    assert set(metadata) == {'out1', 'out2', 'fn'}
+    assert 'outcome' not in (metadata['out1'] or {}).get('pydantic_ai', {})
     for tool_call_id in ('out2', 'fn'):
-        state, metadata = states[tool_call_id]
-        assert state == 'output-available'
-        assert metadata is not None and metadata['pydantic_ai']['outcome'] == 'skipped'
+        claims = metadata[tool_call_id]
+        assert claims is not None and claims['pydantic_ai']['outcome'] == 'skipped'
 
     reloaded = VercelAIAdapter.load_messages(ui_messages)
     outcomes = {
@@ -12024,7 +12024,12 @@ async def test_adapter_dump_load_skipped_calls_round_trip():
 
 
 async def test_adapter_load_skipped_claim_on_tool_input_error_part():
-    """A skipped call that the live stream closed with `tool-input-error` reloads as `'skipped'`, not `'failed'`."""
+    """A skipped call that the live stream closed with `tool-input-error` reloads as `'skipped'`, not `'failed'`.
+
+    The part has the shape the AI SDK keeps for that chunk, with the claim in `resultProviderMetadata` (see
+    `tests/ui_roundtrip`). Not VCR-backed: it pins local deserialization of a client-supplied claim and makes no
+    model request.
+    """
     ui_messages = [
         UIMessage(
             id='a',
@@ -12033,15 +12038,17 @@ async def test_adapter_load_skipped_claim_on_tool_input_error_part():
                 ToolOutputErrorPart(
                     type='tool-lookup',
                     tool_call_id='fn',
-                    input={},
+                    input={'query': 'hi'},
                     error_text='Tool not executed - a final result was already processed.',
                     provider_executed=False,
-                    call_provider_metadata={'pydantic_ai': {'outcome': 'skipped'}},
+                    result_provider_metadata={'pydantic_ai': {'outcome': 'skipped'}},
                 )
             ],
         )
     ]
     reloaded = VercelAIAdapter.load_messages(ui_messages)
+    [called] = [part for message in reloaded for part in message.parts if isinstance(part, ToolCallPart)]
+    assert called.args_as_dict() == {'query': 'hi'}
     [returned] = [part for message in reloaded for part in message.parts if isinstance(part, ToolReturnPart)]
     assert returned.outcome == 'skipped'
     assert returned.content == 'Tool not executed - a final result was already processed.'

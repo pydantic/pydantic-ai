@@ -327,6 +327,8 @@ async def test_a_skipped_calls_stub_is_not_wrapped():
     assert stub.content == 'Tool not executed - a final result was already processed.'
     # The stub itself is what it is on every other model: only this profile's outgoing copy treats it differently.
     assert stub.outcome == 'skipped'
+    # Not a success, so its status text isn't read as the tool's result.
+    assert stub.typed_content is None
 
 
 @pytest.mark.parametrize('status', sorted(TOOL_STATUS_TEXTS))
