@@ -81,7 +81,11 @@ class StrategyFailure:
                 continue
             if issubclass(cls, BaseExceptionGroup):
                 return cls(self.message, [failure.restore() for failure in self.exceptions])
-            error = cls.__new__(cls)
+            try:
+                error = cls.__new__(cls)
+            except TypeError:
+                # A class whose `__new__` needs arguments of its own can't be rebuilt from the record: try a base.
+                continue
             Exception.__init__(error, *self.args)
             vars(error).update(self.attributes)
             return error
@@ -178,10 +182,28 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
                 _route.reset(token)
         if not has_durable_operations(strategy) or not _dispatches(ctx, root.id):
             return await strategy.compact(messages, ctx)
+        # Capture an error any composite on the path handles, not only this one: an outer `FallbackCompaction`
+        # moves on from a `TieredCompaction` whose tier raised, even when the tiers don't skip errors themselves.
+        handle_errors = handle_errors or bool(root._handled_errors_along(path))
         result = await root._compact_strategy(ctx, list(path), messages, handle_errors)
         if isinstance(result, StrategyFailure):
-            raise result.restore(self._handled_errors() if handle_errors else ())
+            raise result.restore(root._handled_errors_along(path))
         return result
+
+    def _handled_errors_along(self, path: Sequence[int]) -> tuple[type[Exception], ...]:
+        """The errors this composite and every composite on *path* below it handle.
+
+        A nested strategy's error can be handled by any composite it sits in, like a `FallbackCompaction` around
+        the `TieredCompaction` whose tier raised, so the operation captures any of them.
+        """
+        handled = list(self._handled_errors())
+        composite: ComposingCompaction[AgentDepsT] = self
+        for index in path[:-1]:
+            child = composite._nested_strategies()[index]
+            assert _is_composite(child), 'a nested path only passes through composites'
+            composite = child
+            handled.extend(composite._handled_errors())
+        return tuple(dict.fromkeys(handled))
 
     @durable_operation('compact_strategy')
     async def _compact_strategy(
@@ -198,7 +220,7 @@ class ComposingCompaction(AbstractCapability[AgentDepsT]):
             assert _is_composite(child), 'a nested path only passes through composites'
             parent = child
         strategy = parent._nested_strategies()[path[-1]]
-        handled = parent._handled_errors() if handle_errors else ()
+        handled = self._handled_errors_along(path) if handle_errors else ()
         try:
             return await strategy.compact(messages, ctx)
         except handled as error:

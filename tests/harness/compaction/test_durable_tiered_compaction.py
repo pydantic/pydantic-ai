@@ -23,7 +23,7 @@ except ImportError:  # pragma: lax no cover
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.exceptions import ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
 from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -78,8 +78,18 @@ def _local_errors() -> tuple[type[Exception], type[Exception]]:
 _SummaryError, _SummaryTimeout = _local_errors()
 
 
+class _NeedsArgs(ModelAPIError):
+    """A `ModelAPIError` whose `__new__` needs an argument of its own, so it can't be rebuilt from the record."""
+
+    def __new__(cls, model_name: str, extra: int) -> _NeedsArgs:
+        return super().__new__(cls, model_name, 'needs args')
+
+    def __init__(self, model_name: str, extra: int) -> None:
+        super().__init__(model_name, 'needs args')
+
+
 def _summarizer(
-    label: str, *, fail: bool = False, error: type[Exception] | None = None, keep_messages: int = 1
+    label: str, *, fail: bool = False, error: Callable[[str], Exception] | None = None, keep_messages: int = 1
 ) -> SummarizingCompaction[None]:
     def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         _summary_calls.append(label)
@@ -199,6 +209,31 @@ _group_error = _workflow(
         FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], max_tokens=1, id='chain'),
     ),
 )
+_fallback_around_tiered = _workflow(
+    'fallback_around_tiered',
+    _agent(
+        'fallback_around_tiered',
+        FallbackCompaction(
+            [
+                TieredCompaction(tiers=[_summarizer('tier', fail=True)], target_tokens=1),
+                _summarizer('backup'),
+            ],
+            max_tokens=1,
+            id='outer',
+        ),
+    ),
+)
+_needs_args = _workflow(
+    'needs_args_fallback',
+    _agent(
+        'needs_args_fallback',
+        FallbackCompaction(
+            [_summarizer('odd', error=lambda label: _NeedsArgs(label, 1)), _summarizer('next')],
+            max_tokens=1,
+            id='chain',
+        ),
+    ),
+)
 _anonymous = _workflow(
     'anonymous_nested_summarizer',
     _agent('anonymous_nested_summarizer', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
@@ -301,3 +336,24 @@ async def test_fallback_matches_an_exception_group_after_crossing_the_step(dbos:
     assert summaries == ['next summary']
     assert _summary_calls == ['group', 'group', 'next']
     assert operations == ['group_error_fallback__capability__chain.compact_strategy'] * 2
+
+
+async def test_an_outer_fallback_moves_on_from_a_tier_that_raised(dbos: DBOS) -> None:
+    """A tier that raises inside the step is captured for the outer `FallbackCompaction`, which falls back.
+
+    `TieredCompaction` doesn't skip errors here, so only the outer composite handles it.
+    """
+    summaries, operations = await _run_twice(dbos, _fallback_around_tiered)
+
+    assert summaries == ['backup summary']
+    assert _summary_calls == ['tier', 'backup']
+    assert operations == ['fallback_around_tiered__capability__outer.compact_strategy'] * 2
+
+
+async def test_an_error_that_cant_be_rebuilt_falls_back_to_a_base_class(dbos: DBOS) -> None:
+    """A `fallback_on` error whose `__new__` needs arguments is rebuilt as its nearest base the composite handles."""
+    summaries, operations = await _run_twice(dbos, _needs_args)
+
+    assert summaries == ['next summary']
+    assert _summary_calls == ['odd', 'next']
+    assert operations == ['needs_args_fallback__capability__chain.compact_strategy'] * 2
