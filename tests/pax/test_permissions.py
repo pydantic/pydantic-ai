@@ -606,14 +606,15 @@ async def test_web_launch_prints_the_floor_notice_only_for_an_untrusted_folder_y
         return None
 
     monkeypatch.setattr(web, '_serve_web', serve)
-    console = Console(file=io.StringIO(), width=1000)
+    output = io.StringIO()
+    console = Console(file=output, width=1000)
     await web.run_web(
         settings_for=cli._settings_for(store, model=None, request_limit=None),  # pyright: ignore[reportPrivateUsage]
         store=store,
         project=ProjectSettings(),
         console=console,
     )
-    text = console.file.getvalue()  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
+    text = output.getvalue()
     assert ('Permissions are read-only here, as this folder is untrusted' in text) is floor
 
 
