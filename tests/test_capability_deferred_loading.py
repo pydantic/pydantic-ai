@@ -4757,12 +4757,17 @@ async def test_loader_without_deferred_capabilities_adds_no_tool_and_no_catalog(
 
 
 def test_search_then_load_is_recognized_by_tool_kind_under_a_custom_name() -> None:
-    """A framework-fabricated `search_tools` exchange after a load is recognized, whatever the load tool is called."""
+    """A framework-fabricated `search_tools` exchange after a load is recognized, whatever the load tool is called.
+
+    Unit (not VCR): the claim is the history a model with a reveal channel sends for a legacy exchange, which
+    `Model.prepare_messages` returns before any request is built.
+    """
+    pytest.importorskip('anthropic')
     from pydantic_ai import _utils
-    from pydantic_ai.models import (
-        ModelRequestParameters,
-        _legacy_fabricated_tool_search_reveals,  # pyright: ignore[reportPrivateUsage]
-    )
+    from pydantic_ai.messages import ToolAvailabilityDeltaPart
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
 
     search_id = f'{_utils.TOOL_CALL_ID_PREFIX}abc'
     messages: list[ModelMessage] = [
@@ -4786,11 +4791,23 @@ def test_search_then_load_is_recognized_by_tool_kind_under_a_custom_name() -> No
             ]
         ),
     ]
-    params = ModelRequestParameters(
-        function_tools=[ToolDefinition(name='refund_status', capability_id='refunds')],
+    model = AnthropicModel('claude-opus-5-5', provider=AnthropicProvider(api_key='test'))
+    _, params = model.prepare_request(
+        None,
+        ModelRequestParameters(
+            function_tools=[
+                ToolDefinition(name='read_skill'),
+                ToolDefinition(name='refund_status', defer_loading=True, capability_id='refunds'),
+            ],
+            revealed_tool_names={'refund_status'},
+        ),
     )
 
-    assert _legacy_fabricated_tool_search_reveals(messages, params) == {search_id: ['refund_status']}
+    prepared = model.prepare_messages(messages, params)
+
+    parts = [part for message in prepared for part in message.parts]
+    assert not any(isinstance(part, ToolCallPart) and part.tool_name == _SEARCH_TOOLS_NAME for part in parts)
+    assert [part.tools_added for part in parts if isinstance(part, ToolAvailabilityDeltaPart)] == [['refund_status']]
 
 
 def test_vercel_round_trip_keeps_the_load_kind_under_a_custom_name() -> None:
