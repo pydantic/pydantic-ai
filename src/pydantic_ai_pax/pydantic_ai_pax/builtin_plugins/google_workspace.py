@@ -177,6 +177,10 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
             return f'Google Workspace uses the saved key {TOKEN_LABEL} again.'
         return super().reset(row)
 
+    def save_services(self, services: Sequence[str]) -> None:
+        """Read, validate, and save the enabled Workspace products off the event loop."""
+        self.save(GoogleWorkspaceSettings.model_validate({**self.settings.model_dump(), 'services': list(services)}))
+
     async def edit_services(self, dialogs: Dialogs) -> list[str]:
         """Toggle products until Done or Esc; each toggle is saved, and the last product cannot be removed."""
         messages: list[str] = []
@@ -201,11 +205,7 @@ class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
                     messages.append(_AT_LEAST_ONE)
                 continue
             services = [name for name in SERVICES if (name in chosen) != (name == service)]
-            await to_thread.run_sync(
-                lambda services=services: self.save(
-                    GoogleWorkspaceSettings.model_validate({**self.settings.model_dump(), 'services': services})
-                )
-            )
+            await to_thread.run_sync(self.save_services, services)
             messages.append(f'Products: {", ".join(services)}.')
 
 

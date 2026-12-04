@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import io
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import Enum, StrEnum
+from pathlib import Path
 from typing import Annotated, Literal
 
 import pytest
@@ -66,6 +70,30 @@ class _SparseSettings(BaseModel):
     def _only_chosen(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
         dumped: dict[str, JsonValue] = handler(self)
         return {key: value for key, value in dumped.items() if key in self.model_fields_set}
+
+
+class _StrCode(StrEnum):
+    ONE = '1'
+    TRUE = 'true'
+
+
+class _TextEnum(Enum):
+    ONE = '1'
+
+
+@dataclass(frozen=True)
+class _Point:
+    x: int
+
+
+class _StringBackedSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    folder: Path = Path('default')
+    code: _StrCode = _StrCode.ONE
+    label: _TextEnum = _TextEnum.ONE
+    when: datetime | None = None
+    point: _Point | None = None
 
 
 class _AliasedStrict(BaseModel):
@@ -265,3 +293,40 @@ def test_aliased_fields_apply_and_reset(model: type[_AliasedStrict | _AliasedDef
     assert source.reset(row) == 'Reset URL.'
     assert source.settings.api_url == 'https://default.example'
     assert saved[-1] == {'apiUrl': 'https://default.example'}
+
+
+def test_string_backed_types_stay_text_and_round_trip() -> None:
+    host, _ = _host()
+    source = ModelFieldSource(host, _StringBackedSettings, title='StringBacked')
+
+    folder_row = FieldRow(key='folder', label='Folder', description='Folder.', default='default')
+    assert source.apply(folder_row, '2024') == 'Saved Folder.'
+    assert source.settings.folder == Path('2024')
+    assert source.current(folder_row) == '2024'
+    assert source.apply(folder_row, 'true') == 'Saved Folder.'
+    assert source.settings.folder == Path('true')
+    assert source.current(folder_row) == 'true'
+
+    code_row = FieldRow(key='code', label='Code', description='Code.', default='1')
+    assert source.apply(code_row, 'true') == 'Saved Code.'
+    assert source.settings.code is _StrCode.TRUE
+    assert source.apply(code_row, '1') == 'Saved Code.'
+    assert source.settings.code is _StrCode.ONE
+    assert source.current(code_row) == '1'
+
+    label_row = FieldRow(key='label', label='Label', description='Label.', default='1')
+    assert source.apply(label_row, '1') == 'Saved Label.'
+    assert source.settings.label is _TextEnum.ONE
+    assert source.current(label_row) == '1'
+
+    when_row = FieldRow(key='when', label='When', description='When.', default='(not set)')
+    # Must stay raw text rather than JSON-decoding `'2024'` into `int(2024)`.
+    assert source.parse(when_row, '2024') == '2024'
+    assert source.apply(when_row, '2026-12-03T12:00:00Z') == 'Saved When.'
+    assert source.settings.when == datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    assert source.current(when_row) == '2026-12-03T12:00:00Z'
+
+    point_row = FieldRow(key='point', label='Point', description='Point.', default='(not set)')
+    assert source.apply(point_row, '{"x": 3}') == 'Saved Point.'
+    assert source.settings.point == _Point(x=3)
+    assert source.current(point_row) == '{"x": 3}'

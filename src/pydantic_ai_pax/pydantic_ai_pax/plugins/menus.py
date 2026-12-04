@@ -7,10 +7,11 @@ web UI as dialogs in the page, so one declaration serves both.
 """
 
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, field, is_dataclass
+from enum import Enum
 from types import NoneType, UnionType
-from typing import Annotated, Generic, Literal, Protocol, TypeVar, Union, get_args, get_origin
+from typing import Annotated, Generic, Literal, Protocol, TypeVar, Union, get_args, get_origin, is_typeddict
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from pydantic_core import to_jsonable_python
@@ -98,23 +99,28 @@ def first_error(exc: ValueError) -> str:
     return exc.errors()[0]['msg'] if isinstance(exc, ValidationError) else str(exc)
 
 
-def _leaf_types(annotation: object) -> tuple[object, ...]:
-    """Flatten `Annotated`, unions, and `Literal` values into their runtime leaf types."""
+def _type_needs_json(annotation: object) -> bool:
+    """Whether a single non-union, non-`Literal` annotation accepts a non-string JSON value."""
+    if is_typeddict(annotation) or is_dataclass(annotation):
+        return True
+    target = get_origin(annotation) or annotation
+    if not isinstance(target, type) or issubclass(target, (str, bytes)):
+        return False
+    if issubclass(target, Enum):
+        return any(not isinstance(member.value, str) for member in target)
+    return issubclass(target, (int, float, Sequence, Mapping, AbstractSet, BaseModel))
+
+
+def _needs_json(annotation: object) -> bool:
+    """Whether `annotation` accepts a non-string JSON value (`bool`, number, array, or object)."""
     origin = get_origin(annotation)
     if origin is Annotated:
-        return _leaf_types(get_args(annotation)[0])
+        return _needs_json(get_args(annotation)[0])
     if origin in (Union, UnionType):
-        return tuple(leaf for arg in get_args(annotation) for leaf in _leaf_types(arg))
+        return any(_needs_json(arg) for arg in get_args(annotation))
     if origin is Literal:
-        values: tuple[object, ...] = get_args(annotation)
-        return tuple(type(value) for value in values)
-    return (annotation,)
-
-
-def _accepts(annotation: object) -> tuple[bool, bool]:
-    """Whether `annotation` accepts a `str`, and whether it accepts any non-`str`, non-`None` value."""
-    leaves = {leaf for leaf in _leaf_types(annotation) if leaf not in (None, NoneType)}
-    return str in leaves, bool(leaves - {str})
+        return any(not isinstance(value, (str, NoneType)) for value in get_args(annotation))
+    return _type_needs_json(annotation)
 
 
 class ModelFieldSource(Generic[_SettingsT]):
@@ -152,7 +158,7 @@ class ModelFieldSource(Generic[_SettingsT]):
         """The active value as the user would type it.
 
         Returns `row.default` for `None` when the model field defaults to `None` (otherwise `NOT_SET`),
-        `(hidden)` for a non-`None` `secret=True` row, strings as-is, and all other values as JSON.
+        `(hidden)` for a non-`None` `secret=True` row, string values as-is, and all other values as JSON.
         """
         value: object = getattr(self.settings, row.key)
         if value is None:
@@ -160,25 +166,21 @@ class ModelFieldSource(Generic[_SettingsT]):
             return row.default if field_info is not None and field_info.default is None else NOT_SET
         if row.secret:
             return '(hidden)'
-        if isinstance(value, str):
-            return value
-        return json.dumps(to_jsonable_python(value))
+        jsonable = to_jsonable_python(value)
+        if isinstance(jsonable, str):
+            return jsonable
+        return json.dumps(jsonable)
 
     def parse(self, row: FieldRow, raw: str) -> JsonValue:
         """Convert typed text `raw` into the JSON value for `row`, matching the model field's type."""
         field_info = self._model.model_fields.get(row.key)
-        if field_info is None:
-            return raw
-        accepts_str, accepts_other = _accepts(field_info.annotation)
-        if not accepts_other:
+        if field_info is None or not _needs_json(field_info.annotation):
             return raw
         try:
             parsed = _JSON.validate_json(raw)
         except ValidationError:
             return raw
-        if accepts_str and isinstance(parsed, str):
-            return raw
-        return parsed
+        return raw if isinstance(parsed, str) else parsed
 
     def updated(self, row: FieldRow, raw: str) -> _SettingsT:
         """Validate the settings with `row` changed to `raw`, without saving."""
