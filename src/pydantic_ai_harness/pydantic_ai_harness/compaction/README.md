@@ -1046,6 +1046,9 @@ still one request.
 
 Each chunk is a summary request of the run, and the `compact_messages` span records how many there
 were as `compaction.summary_calls`. A `RelevanceCompaction` summarizer fits its request the same way.
+Under durable execution, a summary is one durable operation however many chunks it takes: a replay
+reuses the recorded summary, but a summary retried after a crash, before its result was recorded,
+sends every chunk request again, on Temporal as real model calls inside the activity.
 
 ## A summary that fails
 
@@ -1063,8 +1066,8 @@ Under Temporal, a failed summary currently arrives as `ActivityError` wrapping a
 `ApplicationError`, so it still propagates
 ([#12291](https://github.com/pydantic/pydantic-ai/issues/12291)). Under AWS Lambda and Azure
 Durable Task, it reaches the run as the engine's own error type too, so it propagates rather than
-being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS and Prefect
-re-raise it with its type, so the attempt is skipped there.
+being skipped ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)). DBOS, Prefect,
+Absurd and pgtask re-raise it with its type, so the attempt is skipped there.
 
 ## A summary that isn't smaller
 
@@ -1090,7 +1093,8 @@ under the parent run's `conversation_id`, so its requests, spans, and cost group
 conversation.
 
 With a durable-execution capability attached, the summary call runs as a contributed durable
-operation, so replay uses the recorded summary instead of calling the model again; with `model`
+operation, so replay uses the recorded summary instead of calling the model again (an operation
+retried before its result was recorded calls it again, once per chunk for a chunked summary); with `model`
 unset, it uses the run's model. Durable execution recovers the operation by the capability's stable
 default `id`. Overriding it orphans recorded operations of in-flight workflows, so keep it fixed
 once a workflow is live.
