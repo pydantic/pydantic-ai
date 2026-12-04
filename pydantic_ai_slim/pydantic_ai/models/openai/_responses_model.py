@@ -664,7 +664,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         _, timeout = self._build_request_options(settings)
         stream_id_lanes = self.profile.get('openai_responses_supports_websocket_stream_id')
         if stream_id_lanes is None:
-            # This is the one host-based exception `models/AGENTS.md` names: lanes on an endpoint that doesn't route
+            # This is one of the host-based exceptions `models/AGENTS.md` names: lanes on an endpoint that doesn't route
             # events by `stream_id` hand one conversation another's answer, while lanes off only send concurrent
             # requests over HTTP. OpenAI runs named lanes; Azure OpenAI and xAI document one response in flight per
             # connection, and xAI accepts a `stream_id` without echoing it on its events. The socket's host is
