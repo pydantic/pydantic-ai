@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
-    from .cdp_browser import CDPBrowser
+    from .cdp_browser import CDPBrowser, CDPDriver
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
     from .docker_sandbox import DockerSandbox as DockerSandbox, DockerSandboxBackend as DockerSandboxBackend  # pyright: ignore[reportDeprecated]
+    from .dynamic_output import DynamicOutput
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
+    from .timers import Timers
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
@@ -145,6 +147,7 @@ __all__ = [
     'BubblewrapWorkspace',
     'CapabilityCreation',
     'CDPBrowser',
+    'CDPDriver',
     'ClampOversizedMessages',
     'ClearToolResults',
     'CodeMode',
@@ -167,6 +170,7 @@ __all__ = [
     'DetectLoops',
     'DockerContainer',
     'DockerContainerBackend',
+    'DynamicOutput',
     'DynamicWorkflow',
     'E2BSandbox',
     'E2BSandboxBackend',
@@ -229,6 +233,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -287,6 +292,7 @@ _LAZY_EXPORTS = {
     'BubblewrapWorkspace': 'bubblewrap_sandbox',
     'CapabilityCreation': 'capability_creation',
     'CDPBrowser': 'cdp_browser',
+    'CDPDriver': 'cdp_browser',
     'ClampOversizedMessages': 'compaction',
     'ClearToolResults': 'compaction',
     'CodeMode': 'code_mode',
@@ -309,6 +315,7 @@ _LAZY_EXPORTS = {
     'DetectLoops': 'detect_loops',
     'DockerContainer': 'docker_container',
     'DockerContainerBackend': 'docker_container',
+    'DynamicOutput': 'dynamic_output',
     'DynamicWorkflow': 'dynamic_workflow',
     'E2BSandbox': 'e2b_sandbox',
     'E2BSandboxBackend': 'e2b_sandbox',
@@ -369,6 +376,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'Timers': 'timers',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
