@@ -30,7 +30,7 @@ from pydantic_ai.common_tools.web_fetch import (
     web_fetch_tool,
 )
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import BinaryContent, ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -1928,6 +1928,12 @@ class TestWebFetchToolFactory:
         assert tool.name == 'web_fetch'
 
 
+async def _fetch_page() -> str:
+    result = await WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)('https://example.com')
+    assert not isinstance(result, BinaryContent)
+    return result['content']
+
+
 async def test_meta_charset_is_honored_when_content_type_has_no_charset():
     response = httpx2.Response(
         200,
@@ -1937,9 +1943,9 @@ async def test_meta_charset_is_honored_when_content_type_has_no_charset():
     )
     with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = response
-        result = await web_fetch_tool().function(url='https://example.com')
+        result = await _fetch_page()
 
-    assert result['content'] == 'café'
+    assert result == 'café'
 
 
 async def test_web_fetch_capability_local_callable_honors_meta_charset():
@@ -1979,9 +1985,9 @@ async def test_meta_charset_http_equiv_variant_is_honored():
     )
     with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = response
-        result = await web_fetch_tool().function(url='https://example.com')
+        result = await _fetch_page()
 
-    assert result['content'] == 'café'
+    assert result == 'café'
 
 
 def _charset_response(content: bytes, content_type: str = 'text/html') -> httpx2.Response:
@@ -1998,9 +2004,9 @@ async def test_meta_charset_is_ignored_outside_html():
     response = _charset_response('<meta charset="latin-1"> café'.encode(), content_type='text/plain')
     with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = response
-        result = await web_fetch_tool().function(url='https://example.com')
+        result = await _fetch_page()
 
-    assert result['content'] == '<meta charset="latin-1"> café'
+    assert result == '<meta charset="latin-1"> café'
 
 
 @pytest.mark.parametrize('charset', ['rot_13', 'no-such-charset'])
@@ -2011,9 +2017,9 @@ async def test_unusable_meta_charset_falls_back_to_utf8(charset: str):
     )
     with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = response
-        result = await web_fetch_tool().function(url='https://example.com')
+        result = await _fetch_page()
 
-    assert result['content'] == 'café'
+    assert result == 'café'
 
 
 async def test_meta_charset_after_the_first_kilobyte_is_ignored():
@@ -2022,6 +2028,6 @@ async def test_meta_charset_after_the_first_kilobyte_is_ignored():
     response = _charset_response(body)
     with patch('pydantic_ai.common_tools.web_fetch.safe_download', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = response
-        result = await web_fetch_tool().function(url='https://example.com')
+        result = await _fetch_page()
 
-    assert result['content'] == 'café'
+    assert result == 'café'
