@@ -1226,6 +1226,9 @@ async def test_tool_calls_limit_counts_calls_approved_inline():
 
     Approving on resume with `deferred_tool_results` already counted them, and calls without `requires_approval`
     are counted before any runs, so none of the approved calls run either.
+
+    This is about the framework's own deferred-call accounting, which is deterministic and independent of any provider,
+    so a `FunctionModel` stands in for a recorded run.
     """
     executed: list[str] = []
 
@@ -1250,6 +1253,34 @@ async def test_tool_calls_limit_counts_calls_approved_inline():
     ):
         await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=2))
     assert executed == []
+
+
+@pytest.mark.parametrize(('approve', 'tool_calls_limit', 'expected_executed'), [(True, 3, 3), (False, 1, 0)])
+async def test_tool_calls_limit_inline_approvals_within_limit(
+    approve: bool, tool_calls_limit: int, expected_executed: int
+):
+    """Approved calls that fit under the limit run and are counted once; denied calls aren't counted."""
+    executed: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('Done.')])
+        return ModelResponse(parts=[ToolCallPart('delete', {}, tool_call_id=f'call_{i}') for i in range(3)])
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(approvals={call.tool_call_id: approve for call in requests.approvals})
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[HandleDeferredToolCalls(handler)])
+
+    @agent.tool_plain(requires_approval=True)
+    def delete() -> str:
+        executed.append('delete')
+        return 'deleted'
+
+    result = await agent.run('Delete', usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
+    assert result.output == 'Done.'
+    assert len(executed) == expected_executed
+    assert result.usage.tool_calls == expected_executed
 
 
 def test_usage_unknown_provider():
