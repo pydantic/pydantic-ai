@@ -110,7 +110,9 @@ The default wording is available to see what a noun replaces. The tool's descrip
 from pydantic_ai.capabilities import CapabilityLoader
 
 print(CapabilityLoader.DEFAULT_TOOL_DESCRIPTION.format(singular='playbook'))
-#> Load a listed playbook whenever it is plausibly relevant to the task. Loading makes the playbook instructions and any tools it provides available.
+"""
+Load a listed playbook whenever it is plausibly relevant to the task. Loading makes the playbook instructions and any tools it provides available.
+"""
 ```
 
 Loads are recognized by the kind of tool, not its name or wording, so conversations recorded under `load_capability` keep their loaded capabilities when resumed on an agent with a different name or noun, and the other way around. Without a `CapabilityLoader`, the agent uses `load_capability` with the default wording.
