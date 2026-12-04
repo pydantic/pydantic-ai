@@ -76,6 +76,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
@@ -109,13 +110,14 @@ with try_import() as logfire_imports_successful:
     from logfire.testing import CaptureLogfire
 
 with try_import() as anthropic_imports_successful:
-    from pydantic_ai.providers.anthropic import AnthropicProvider
+    from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: F401  # pyright: ignore[reportUnusedImport]
 
 with try_import() as groq_imports_successful:
     from pydantic_ai.providers.groq import GroqProvider
 
 with try_import() as openai_imports_successful:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+    from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 
@@ -744,7 +746,7 @@ def test_agent_from_spec_model_override():
     assert agent.model is model
 
 
-def _model_spec(provider: Any, name: str = 'openai-chat:qwen/qwen3') -> dict[str, Any]:
+def _model_spec(provider: dict[str, Any] | str, name: str = 'openai-chat:qwen/qwen3') -> dict[str, Any]:
     return {'model': {'name': name, 'provider': provider}}
 
 
@@ -788,31 +790,36 @@ def test_agent_from_spec_model_with_provider_without_secret(monkeypatch: pytest.
         (
             {'OpenAI': {'base_url': 'https://proxy.example.com/v1'}},
             'openai:gpt-5.2',
-            'OpenAIProvider',
-            'OpenAIResponsesModel',
+            lambda: OpenAIProvider,
+            lambda: OpenAIResponsesModel,
         ),
         (
             {'openai-chat': {'base_url': 'https://proxy.example.com/v1'}},
             'openai-chat:gpt-5.2',
-            'OpenAIProvider',
-            'OpenAIChatModel',
+            lambda: OpenAIProvider,
+            lambda: OpenAIChatModel,
         ),
         (
             {'Azure': {'azure_endpoint': 'https://my.openai.azure.com'}},
             'azure:gpt-5.2',
-            'AzureProvider',
-            'OpenAIChatModel',
+            lambda: AzureProvider,
+            lambda: OpenAIChatModel,
         ),
         (
             {'azure': {'azure_endpoint': 'https://my.openai.azure.com'}},
             'openai-responses:gpt-5.2',
-            'AzureProvider',
-            'OpenAIResponsesModel',
+            lambda: AzureProvider,
+            lambda: OpenAIResponsesModel,
         ),
     ],
+    ids=['OpenAI-responses', 'openai-chat', 'Azure-chat', 'azure-responses'],
 )
 def test_agent_from_spec_model_with_provider_name(
-    monkeypatch: pytest.MonkeyPatch, provider: dict[str, Any], name: str, provider_class: str, model_class: str
+    monkeypatch: pytest.MonkeyPatch,
+    provider: dict[str, Any],
+    name: str,
+    provider_class: Callable[[], type[Provider[Any]]],
+    model_class: Callable[[], type[Model]],
 ) -> None:
     """Class-style and provider names both build the provider class, with the provider's own defaults."""
     monkeypatch.setenv('OPENAI_API_KEY', 'openai-key')
@@ -821,9 +828,10 @@ def test_agent_from_spec_model_with_provider_name(
 
     agent = Agent.from_spec(_model_spec(provider, name))
 
-    assert isinstance(agent.model, OpenAIChatModel | OpenAIResponsesModel)
-    assert type(agent.model).__name__ == model_class
-    assert type(agent.model._provider).__name__ == provider_class  # pyright: ignore[reportPrivateUsage]
+    model = agent.model
+    assert isinstance(model, OpenAIChatModel | OpenAIResponsesModel)
+    assert isinstance(model, model_class())
+    assert isinstance(model._provider, provider_class())  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
@@ -910,7 +918,6 @@ def test_agent_from_spec_model_with_provider_errors(
         Agent.from_spec(model_spec)
 
 
-@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 @pytest.mark.skipif(
     not openai_imports_successful() or not anthropic_imports_successful(), reason='openai or anthropic not installed'
 )
@@ -922,7 +929,6 @@ def test_agent_from_spec_model_with_provider_for_another_model_class() -> None:
     assert str(exc_info.value) == snapshot(
         "Provider 'OpenAICompatible' (OpenAICompatibleProvider) cannot be used with model 'anthropic:claude-sonnet-4-6', which needs a provider like `AnthropicProvider`."
     )
-    assert AnthropicProvider.__name__ in str(exc_info.value)
 
 
 def test_agent_from_spec_model_with_unknown_provider() -> None:
@@ -1132,7 +1138,7 @@ def test_model_spec_json_schema() -> None:
     for name, class_key in _PROVIDER_CLASS_KEYS.items():
         try:
             _builtin_provider_class(name)
-        except ImportError:  # pragma: no cover
+        except ImportError:  # pragma: lax no cover
             continue
         expected_names |= {name, class_key}
     assert expected_names - (names_without_arguments | names_with_arguments.keys()) == set()
@@ -1194,7 +1200,7 @@ def test_spec_provider_names() -> None:
     for name, class_key in _PROVIDER_CLASS_KEYS.items():
         try:
             provider_class = _builtin_provider_class(name)
-        except ImportError:  # pragma: no cover
+        except ImportError:  # pragma: lax no cover
             continue
         assert provider_class.get_serialization_name() == class_key
         resolved.add(provider_class)
@@ -1208,7 +1214,7 @@ def test_spec_provider_names() -> None:
             continue
         try:
             module = importlib.import_module(f'pydantic_ai.providers.{module_info.name}')
-        except ImportError:  # pragma: no cover
+        except ImportError:  # pragma: lax no cover
             continue
         members: list[Any] = list(vars(module).values())
         provider_classes = [
@@ -1236,7 +1242,7 @@ def test_every_spec_provider_api_key_takes_secret_str() -> None:
     for name in _PROVIDER_CLASS_KEYS:
         try:
             target = _provider_spec_target(_builtin_provider_class(name))
-        except ImportError:  # pragma: no cover
+        except ImportError:  # pragma: lax no cover
             continue
         hints = get_type_hints(target)
         if 'api_key' in hints and SecretStr not in get_args(hints['api_key']):
