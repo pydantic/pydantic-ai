@@ -112,9 +112,6 @@ from pydantic_ai_harness import (
     WrapUpAtLimits,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
-from pydantic_ai_harness.background_tools._capability import (
-    _backgrounded_call,  # pyright: ignore[reportPrivateUsage]
-)
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
@@ -458,11 +455,15 @@ def _background_echo(_: Path) -> list[AbstractCapability[None]]:
     """
     finish = _FinishAtNextRequest()
 
-    async def echo(text: str) -> str:
+    async def echo(ctx: RunContext[None], text: str) -> str:
         """Return `text`."""
-        # Only a background task waits: a call that runs in the foreground, such as one code mode dispatches, holds
-        # up the next request itself.
-        if _backgrounded_call.get() is not None:
+        # Only a call that runs in the background waits: one the run awaits holds up the next request itself, such
+        # as one another tool dispatches (code mode's `run_code`), or any call of a run whose tools run sequentially.
+        tool_manager = ctx.tool_manager
+        dispatcher = tool_manager.ctx if tool_manager is not None else None
+        dispatched = dispatcher is not None and dispatcher.tool_call_id is not None
+        sequential = tool_manager is not None and tool_manager.get_parallel_execution_mode() == 'sequential'
+        if not dispatched and not sequential:
             await finish.requested.wait()
         return text
 
