@@ -550,6 +550,17 @@ def test_gateway_doubleword_keeps_the_routes_output_and_system_prompt_flags(mode
     assert {key: profile.get(key) for key in keys} == dict.fromkeys(keys, True)
 
 
+def test_gateway_doubleword_gpt_oss_cannot_force_tool_choice():
+    """The Harmony family profile layers over the route's, so `openai/gpt-oss-*` loses forced tool choice there (the matrix pins its schema transformer).
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    profile = provider.model_profile('openai/gpt-oss-120b')
+    assert profile is not None
+    assert profile.get('supports_forced_tool_choice') is False
+
+
 @pytest.mark.parametrize(
     'model_name, may_tokenize',
     [('deepseek-ai/DeepSeek-V4.1-Flash', True), ('Qwen/Qwen3-30B-A3B', True), ('gpt-5', False)],
