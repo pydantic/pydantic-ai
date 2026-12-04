@@ -138,6 +138,8 @@ _CAPABILITY_ID_ATTR = 'pydantic_ai.capability.id'
 _CAPABILITY_NAMESPACE_ATTR = 'pydantic_ai.capability.namespace'
 _STANDARD_PREFIXES = ('gen_ai.', 'error.', 'exception.', 'http.', 'url.', 'server.', 'file.', 'process.')
 """OpenTelemetry namespaces any capability may use for the attributes they define."""
+RESERVED_NAMESPACE_ROOTS = frozenset(('pydantic_ai', *(prefix.removesuffix('.') for prefix in _STANDARD_PREFIXES)))
+"""First segments a `capability_namespace` can't start with: Pydantic AI's own and the OpenTelemetry ones above."""
 _FIRST_PARTY_PACKAGES = ('pydantic_ai', 'pydantic_ai_harness')
 
 
@@ -203,8 +205,9 @@ def _check_keys(
 class RunInstrumentation:
     """What a capability adds to the run's trace, through [`RunContext.instrumentation`][pydantic_ai.tools.RunContext.instrumentation].
 
-    These are for capabilities: from a capability hook, a tool a capability contributes, or its `for_run`. Every
-    span and decision carries `pydantic_ai.capability.id`, the run's id for the capability using the context, so a
+    These are for capabilities: from a capability hook or a tool a capability contributes. Avoid a capability's
+    `for_run`: it runs before the run's tracing settings are final, so a span from there can use a tracer or content
+    setting the run then drops. Every span and decision carries `pydantic_ai.capability.id`, the run's id for the capability using the context, so a
     trace says which capability did what. Application code, which isn't a capability, uses `logfire.span` or its own
     tracer instead, and gets a `UserError` here. Without a capability to name, the spans are recorded without the
     id: in a capability's `for_run` when it has no explicit `id`, as its run id comes later, and inside a durable
@@ -216,9 +219,7 @@ class RunInstrumentation:
     capability in `pydantic_ai` or `pydantic_ai_harness`, with `pydantic_ai.<namespace>.`. Standard OpenTelemetry
     namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) are also allowed;
     any other key raises a `UserError`. The namespace is stamped as `pydantic_ai.capability.namespace`, also in
-    `for_run` before the capability has its run id. Meant for tool and model request hooks and `before_run`:
-    `for_run` runs before the run's tracing settings are final, so a span from there can use a tracer or content
-    setting the run then drops.
+    `for_run` before the capability has its run id.
 
     Nothing is recorded when the run isn't traced. `attributes` are always recorded; `content`, which can quote what
     the span is about, only when the run captures content, and then replaces an attribute of the same key.
@@ -250,9 +251,8 @@ class RunInstrumentation:
             capability = ctx._capability or (ctx.capabilities.get(capability_id) if capability_id else None)  # pyright: ignore[reportPrivateUsage]
             if capability is None:
                 raise UserError(
-                    '`RunContext.instrumentation` is for capabilities: call it from a capability hook, a tool a '
-                    'capability contributes, or its `for_run`. Application code should use `logfire.span` or its own '
-                    'tracer.'
+                    '`RunContext.instrumentation` is for capabilities: call it from a capability hook or a tool a '
+                    'capability contributes. Application code should use `logfire.span` or its own tracer.'
                 )
         capability = _recording_capability(capability)
         _check_keys(capability, attributes, content)

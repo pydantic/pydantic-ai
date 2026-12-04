@@ -922,7 +922,7 @@ def test_an_application_subclass_of_a_first_party_capability_keeps_its_prefix():
     assert (span.attributes or {})['pydantic_ai.guardrail.action'] == 'blocked'
 
 
-@pytest.mark.parametrize('namespace', ['', 'acme..x', '.acme'])
+@pytest.mark.parametrize('namespace', ['', 'acme..x', '.acme', 'pydantic_ai.foo', 'gen_ai', 'http.acme'])
 def test_an_invalid_capability_namespace_is_rejected_at_class_definition(namespace: str):
     with pytest.raises(UserError, match='invalid `capability_namespace`'):
 

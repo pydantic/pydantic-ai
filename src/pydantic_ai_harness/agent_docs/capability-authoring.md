@@ -433,14 +433,14 @@ Content:
   and record the outcome as an attribute.
 - Raised means failed: let the exception reach `ctx.instrumentation.open_span`, which sets ERROR and `error.type`. A failure
   the capability turns into something the model reads, such as a timeout reported as a tool result,
-  leaves the status unset and records `pydantic_ai.<name>.outcome`. Never set `error.type` yourself, and
+  leaves the status unset and records `pydantic_ai.<namespace>.outcome`. Never set `error.type` yourself, and
   never on a span whose status is unset.
 - Record structured content as JSON, never as a Python `repr` or `str()` of a dict: tool arguments as
   `call.args_as_json_str()`, other values through `pydantic_core.to_json`.
 - `content=` and `attributes=` are built even when nothing is recorded, so pass plain values. When
   building a content value costs something or can raise, such as `str()` of an object a guard returned
   or a serialized message, build it only `if ctx.trace_include_content` and pass `None` otherwise:
-  `content={'guardrail.replacement': str(replacement)} if ctx.trace_include_content else None`. Don't
+  `content={'pydantic_ai.guardrail.replacement': str(replacement)} if ctx.trace_include_content else None`. Don't
   test `span.is_recording()` for this: `record_decision` gives you no span, and a span records when the
   run is traced without content too.
 
@@ -448,7 +448,7 @@ Names:
 
 - Keep span names low-cardinality, starting with the capability's namespace and saying what
   happened (`guardrail blocked input`, `spend budget exhausted`). The variable part is an attribute:
-  one span with `compaction.strategy`, not one span name per strategy. The one variable part allowed
+  one span with `pydantic_ai.compaction.strategy`, not one span name per strategy. The one variable part allowed
   is a trailing tool name on a span that mirrors core's `execute_tool {tool_name}`, with the name also
   in `gen_ai.tool.name`. Some existing names (`memory.write`, `repair_tool_arguments`, `loop detected`,
   `compact_messages`) don't follow this; they stay, since dashboards filter on them.
@@ -461,7 +461,7 @@ Names:
 - Reuse an OpenTelemetry semantic-convention attribute where one fits (`gen_ai.conversation.compacted`,
   `process.exit.code`) instead of coining a new name. A span about one tool call names it with
   `gen_ai.tool.name` and `gen_ai.tool.call.id`, never a capability-specific spelling. Its arguments stay
-  `pydantic_ai.<name>.arguments`, because `gen_ai.tool.call.arguments` is a content attribute reserved
+  `pydantic_ai.<namespace>.arguments`, because `gen_ai.tool.call.arguments` is a content attribute reserved
   for the `execute_tool` span. Never set `gen_ai.operation.name` on a capability span: GenAI backends
   count spans that have it as model or agent operations.
 
