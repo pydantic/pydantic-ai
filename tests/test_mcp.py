@@ -3739,6 +3739,14 @@ class TestMCPToolsetKeptTools:
         )
         async with agent:
             assert connections == []
+            # Entered, but no session is open yet, so what the server reports isn't available.
+            assert toolset.is_running is True
+            with pytest.raises(AttributeError):
+                toolset.server_info
+            with pytest.raises(AttributeError):
+                toolset.capabilities
+            with pytest.raises(AttributeError):
+                toolset.instructions
             result = await agent.run('go')
             assert len(connections) == 1
             # The session outlives the run while the toolset stays entered.
