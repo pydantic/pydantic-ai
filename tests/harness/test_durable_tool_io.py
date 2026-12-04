@@ -425,8 +425,19 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
 
 
-_TEMPORAL_REFUSES = {name for name, cell in engine_table('temporal').support.items() if cell.level == 'refused'}
-"""The cases Temporal refuses when the agent is built, which Prefect may not accept either."""
+def _temporal_refuses() -> set[str]:
+    """The cases Temporal refuses when the agent is built, which Prefect may not accept either.
+
+    Temporal's table imports its SDK, which a lane with only DBOS and Prefect lacks; it then leaves nothing out.
+    """
+    try:
+        table = engine_table('temporal')
+    except ImportError:  # pragma: lax no cover
+        return set()
+    return {name for name, cell in table.support.items() if cell.level == 'refused'}
+
+
+_TEMPORAL_REFUSES = _temporal_refuses()
 
 
 @pytest.mark.parametrize(
