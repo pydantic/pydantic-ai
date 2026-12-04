@@ -164,13 +164,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         trimmed = messages[cutoff:]
         if self.preserve_first_user_message:
             trimmed = prepend_first_user_message(messages, cutoff, trimmed)
-            # Core merges consecutive requests in the request view, so the head re-added above can
-            # carry a receipt from an earlier compaction, not just the user's original turn.
-            if trimmed and isinstance(trimmed[0], ModelRequest):
-                kept_parts = [part for part in trimmed[0].parts if not is_receipt_part(part)]
-                # Leave an all-receipt head alone: `_without_receipts` drops those wholesale.
-                if kept_parts and len(kept_parts) != len(trimmed[0].parts):
-                    trimmed = [replace(trimmed[0], parts=kept_parts), *trimmed[1:]]
+            trimmed = self._drop_receipt_from_preserved_head(trimmed)
         protected_tail = len(messages) - cutoff if self.keep_tokens else 0
         trimmed = reinject_pinned(messages, trimmed, protected_tail=protected_tail)
         if self.receipts:
@@ -214,6 +208,25 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
                 and all(is_receipt_part(part) for part in message.parts)
             )
         ]
+
+    @staticmethod
+    def _drop_receipt_from_preserved_head(trimmed: list[ModelMessage]) -> list[ModelMessage]:
+        """*trimmed* with any receipt stripped from its preserved head request.
+
+        Core merges consecutive requests in the request view, so the head re-added by
+        `prepend_first_user_message` can carry a receipt from an earlier compaction, not
+        just the user's original turn. An all-receipt head is left alone: `_without_receipts`
+        drops those wholesale.
+        """
+        if not trimmed:
+            return trimmed
+        head = trimmed[0]
+        if not isinstance(head, ModelRequest):
+            return trimmed
+        kept_parts = [part for part in head.parts if not is_receipt_part(part)]
+        if not kept_parts or len(kept_parts) == len(head.parts):
+            return trimmed
+        return [replace(head, parts=kept_parts), *trimmed[1:]]
 
     @staticmethod
     def _dropped_messages(messages: list[ModelMessage], retained: list[ModelMessage]) -> list[ModelMessage]:
