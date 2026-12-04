@@ -1812,11 +1812,11 @@ def test_gate_uses_shared_calculator_with_base_attributes(
 
 
 LOCKED = ChangedFile(filename='tests/models/test_claude_agent_compliance.py')
-PUSHED = datetime(2026, 11, 26, 12, tzinfo=UTC)
+COMPLIANCE_PUSHED_AT = datetime(2026, 11, 26, 12, tzinfo=UTC)
 
 
 def approval(
-    at: datetime = PUSHED + timedelta(minutes=5),
+    at: datetime = COMPLIANCE_PUSHED_AT + timedelta(minutes=5),
     user: review_gates.ReviewUser = MAINTAINER,
     head: str = HEAD,
     state: str = 'APPROVED',
@@ -1890,17 +1890,21 @@ def test_only_a_maintainers_approval_of_the_head_counts(approvals: list[review_g
 
 
 def test_a_maintainers_later_request_for_changes_withdraws_their_approval():
-    github = locked_pr(approval(), approval(PUSHED + timedelta(minutes=10), state='CHANGES_REQUESTED'))
+    github = locked_pr(approval(), approval(COMPLIANCE_PUSHED_AT + timedelta(minutes=10), state='CHANGES_REQUESTED'))
     assert compliance(github).failures == [NEEDS_APPROVAL]
 
 
 @pytest.mark.parametrize(
     ('at', 'events'),
     [
-        pytest.param(PUSHED - timedelta(minutes=5), [], id='approved before the push'),
+        pytest.param(COMPLIANCE_PUSHED_AT - timedelta(minutes=5), [], id='approved before the push'),
         pytest.param(
-            PUSHED + timedelta(minutes=5),
-            [review_gates.IssueEvent(event='head_ref_force_pushed', created_at=PUSHED + timedelta(minutes=10))],
+            COMPLIANCE_PUSHED_AT + timedelta(minutes=5),
+            [
+                review_gates.IssueEvent(
+                    event='head_ref_force_pushed', created_at=COMPLIANCE_PUSHED_AT + timedelta(minutes=10)
+                )
+            ],
             id='a force push after the approval',
         ),
     ],
