@@ -30,6 +30,7 @@ KnownModelName = TypeAliasType(
         'bedrock-mantle:openai.gpt-oss-120b',
         'bedrock-mantle:openai.gpt-oss-20b',
         'bedrock:deepseek.v3.2',
+        'bedrock:global.amazon.ergo-1.0',
         'bedrock:global.amazon.nova-2-lite-v1:0',
         'bedrock:global.anthropic.claude-fable-5-2',
         'bedrock:global.anthropic.claude-haiku-4-5-20251001-v1:0',
@@ -47,6 +48,8 @@ KnownModelName = TypeAliasType(
         'bedrock:global.openai.gpt-6-luna',
         'bedrock:global.openai.gpt-6.1-sol',
         'bedrock:global.openai.gpt-6.1-terra',
+        'bedrock:global.openai.gpt-6.2-astra',
+        'bedrock:global.openai.gpt-6.2-sol',
         'bedrock:global.xai.grok-4.7',
         'bedrock:global.zai.glm-5.3',
         'bedrock:google.gemma-3-27b-it',
@@ -76,6 +79,10 @@ KnownModelName = TypeAliasType(
         'bedrock:zai.glm-4.7',
         'cerebras:gpt-oss-120b',
         'cerebras:qwen-3.8-27b',
+        'cloudflare-decisions:@cf/cloudflare/clef',
+        'cloudflare-decisions:@cf/cloudflare/clef-flash',
+        'cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct',
+        'cloudflare:@cf/openai/gpt-oss-20b',
         'cohere:command-a-03-2025',
         'cohere:command-a-plus-05-2026',
         'cohere:command-a-reasoning-08-2025',
@@ -102,6 +109,7 @@ KnownModelName = TypeAliasType(
         'gateway/anthropic:claude-sonnet-4-6',
         'gateway/anthropic:claude-sonnet-5-5',
         'gateway/bedrock:deepseek.v3.2',
+        'gateway/bedrock:global.amazon.ergo-1.0',
         'gateway/bedrock:global.amazon.nova-2-lite-v1:0',
         'gateway/bedrock:global.anthropic.claude-fable-5-2',
         'gateway/bedrock:global.anthropic.claude-haiku-4-5-20251001-v1:0',
@@ -119,6 +127,8 @@ KnownModelName = TypeAliasType(
         'gateway/bedrock:global.openai.gpt-6-luna',
         'gateway/bedrock:global.openai.gpt-6.1-sol',
         'gateway/bedrock:global.openai.gpt-6.1-terra',
+        'gateway/bedrock:global.openai.gpt-6.2-astra',
+        'gateway/bedrock:global.openai.gpt-6.2-sol',
         'gateway/bedrock:global.xai.grok-4.7',
         'gateway/bedrock:google.gemma-3-27b-it',
         'gateway/bedrock:minimax.minimax-m2.5',
@@ -310,4 +320,7 @@ KnownModelName = TypeAliasType(
 `KnownModelName` is provided as a concise way to specify a model. It lists the models to pick from, not every
 model a provider accepts: per provider and model line, the newest model of the newest generation and of the
 previous one. Any other `'<provider>:<model>'` string works too.
+
+Being listed here does not make a model a good choice for your agent. Choose one with the
+[Pydantic AI Model Registry](https://pydantic.dev/models/), which has each model's prices and benchmark scores.
 """

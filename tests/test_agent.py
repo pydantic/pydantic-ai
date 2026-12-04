@@ -3,12 +3,13 @@ import inspect
 import json
 import re
 import sys
+import threading
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import FrameType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
@@ -55,6 +56,7 @@ from pydantic_ai import (
     RetryFeedbackPart,
     RetryInfo,
     RunContext,
+    SpeechPart,
     SystemPromptPart,
     TemplateStr,
     TextPart,
@@ -111,9 +113,11 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.canonical_system_utils import StampedModel
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
@@ -143,6 +147,7 @@ if TYPE_CHECKING:
     from pydantic_ai.providers.vllm import VLLMProvider
 else:
     try:
+        from pydantic_ai.models.openai import OpenAIChatModel
         from pydantic_ai.providers.alibaba import AlibabaProvider
         from pydantic_ai.providers.azure import AzureProvider
         from pydantic_ai.providers.cerebras import CerebrasProvider
@@ -168,6 +173,7 @@ else:
         AlibabaProvider = AzureProvider = CerebrasProvider = DeepSeekProvider = None
         CrusoeProvider = FireworksProvider = GitHubProvider = HerokuProvider = None
         MetaProvider = MoonshotAIProvider = NebiusProvider = OllamaProvider = OpenAIProvider = None
+        OpenAIChatModel = None
         OpenRouterProvider = OtariProvider = OVHcloudProvider = SambaNovaProvider = StavProvider = None
         TogetherProvider = VercelProvider = VLLMProvider = None
 
@@ -216,6 +222,7 @@ from .conftest import (
     no_leaked_tasks,
 )
 from .continuation_utils import ScriptedContinuationModel, scripted_response
+from .model_lifecycle_utils import CheckpointingLifecycleModel, LifecycleTrackingModel
 
 requires_openai = pytest.mark.skipif(OpenAIProvider is None, reason='openai not installed')  # pyright: ignore[reportUnnecessaryComparison]
 requires_anthropic = pytest.mark.skipif(AnthropicProvider is None, reason='anthropic not installed')  # pyright: ignore[reportUnnecessaryComparison]
@@ -6967,6 +6974,46 @@ def test_infer_name_keeps_name_already_set():
     assert my_agent.name == 'fig_tree'
 
 
+def test_infer_name_keeps_first_name_of_racing_threads(monkeypatch: pytest.MonkeyPatch):
+    """A run keeps the name another thread's run inferred while this run read its caller's frame.
+
+    Thread A's run passes the `name` checks, then waits while thread B's run infers the name `b_agent`, then
+    finds its own name `a_agent`. Not a public-API test: the race needs B to name the agent while A's
+    `_infer_name` reads its caller's frame, and no public hook runs there.
+    """
+    shared = Agent('test')
+    a_checked = threading.Event()
+    b_named = threading.Event()
+    entry_point_caller = AbstractAgent._entry_point_caller  # pyright: ignore[reportPrivateUsage]
+
+    def gated_entry_point_caller(self: AbstractAgent[object, str], function_frame: FrameType) -> FrameType | None:
+        if threading.current_thread().name == 'A':
+            a_checked.set()
+            b_named.wait(READINESS_WAIT_TIMEOUT)
+        return entry_point_caller(self, function_frame)
+
+    monkeypatch.setattr(AbstractAgent, '_entry_point_caller', gated_entry_point_caller)
+
+    def run_a() -> None:
+        a_agent = shared
+        a_agent.run_sync('Hello')
+
+    def run_b() -> None:
+        a_checked.wait(READINESS_WAIT_TIMEOUT)
+        b_agent = shared
+        try:
+            b_agent.run_sync('Hello')
+        finally:
+            b_named.set()
+
+    threads = [threading.Thread(target=run_a, name='A'), threading.Thread(target=run_b, name='B')]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(READINESS_WAIT_TIMEOUT)
+    assert shared.name == 'b_agent'
+
+
 async def test_agent_name_changes():
     my_agent = Agent('test')
 
@@ -10802,6 +10849,8 @@ def test_binary_content_serializable():
                 'model_name': 'test',
                 'model_id': 'test:test',
                 'provider_name': 'test',
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'provider_details': None,
                 'provider_response_id': None,
                 'provider_url': None,
@@ -10886,6 +10935,8 @@ def test_image_url_serializable_missing_media_type():
                 'model_name': 'test',
                 'model_id': 'test:test',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
@@ -10976,6 +11027,8 @@ def test_image_url_serializable():
                 'model_name': 'test',
                 'model_id': 'test:test',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
@@ -11547,6 +11600,105 @@ async def test_provider_aexit_without_aenter_then_async_with():
         assert provider._own_http_client is not None  # pyright: ignore[reportPrivateUsage]
         assert not provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
     assert provider._own_http_client.is_closed  # pyright: ignore[reportPrivateUsage]
+
+
+@requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_agent_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await agent.__aexit__(None, None, None)
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
+async def test_agent_exit_in_cancelled_scope_closes_provider():
+    """An agent whose exit runs inside a cancelled scope still closes its provider, and a later entry starts over.
+
+    The exit's lock acquire is a cancellation checkpoint. If the cancellation lands there, the agent counts as
+    entered for good, so no later pair enters or exits its model. No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+async def test_agent_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a model that doesn't shield it, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    agent = Agent(CheckpointingLifecycleModel(events, include_exit_exception=False))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            scope.cancel()
+    assert events == ['enter']
+
+    async with agent:
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit']
+
+
+async def test_agent_exit_in_cancelled_scope_raises_close_error():
+    """A close that fails while a cancelled scope unwinds raises, as it does from every other exit.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    agent = Agent(LifecycleTrackingModel(events, include_exit_exception=False, fail_exit=True))
+
+    with pytest.raises(ValueError, match='exit failed'):
+        with anyio.CancelScope() as scope:
+            async with agent:
+                scope.cancel()
+                await anyio.sleep_forever()
+    assert events == ['enter', 'exit']
+
+    with pytest.raises(ValueError, match='exit failed'):
+        async with agent:
+            assert events == ['enter', 'exit', 'enter']
+    assert events == ['enter', 'exit', 'enter', 'exit']
+
+
+@requires_openai
+async def test_provider_exit_in_cancelled_scope_closes_client():
+    """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry reopens it.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+
+    with anyio.CancelScope() as scope:
+        async with provider:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with provider:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
 
 
 @requires_openai
@@ -14696,6 +14848,77 @@ async def test_streamed_text_before_trailing_native_tool_call_is_output():
     assert result.output == 'It is sunny.'
     async with agent.run_stream('What is the weather?') as stream_result:
         assert await stream_result.get_output() == 'It is sunny.'
+
+
+@pytest.mark.parametrize(
+    'parts,expected',
+    [
+        pytest.param(
+            [TextPart('written '), SpeechPart(speaker='assistant', transcript='spoken')],
+            'written spoken',
+            id='text-speech',
+        ),
+        pytest.param(
+            [SpeechPart(speaker='assistant', transcript='spoken '), TextPart('written')],
+            'spoken written',
+            id='speech-text',
+        ),
+        pytest.param(
+            [
+                TextPart('Let me search.'),
+                *_native_web_search_parts(),
+                SpeechPart(speaker='assistant', transcript='spoken'),
+            ],
+            'spoken',
+            id='text-native-tool-speech',
+        ),
+    ],
+)
+async def test_streamed_speech_transcript_is_output(parts: list[ModelResponsePart], expected: str):
+    """Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it."""
+    agent = Agent(StampedModel(lambda _: parts, canonical_system=None))
+
+    async def handle_events(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    result = await agent.run('What is the weather?', event_stream_handler=handle_events)
+    assert result.output == expected
+    async with agent.run_stream('What is the weather?') as stream_result:
+        assert await stream_result.get_output() == expected
+    async with agent.run_stream('What is the weather?') as stream_result:
+        outputs = [output async for output in stream_result.stream_output(debounce_by=None)]
+    assert outputs[-1] == expected
+
+
+class _SpokenWeather(BaseModel):
+    summary: str
+
+
+def _parse_spoken_weather(text: str) -> _SpokenWeather:
+    return _SpokenWeather.model_validate_json(text)
+
+
+@pytest.mark.parametrize(
+    'output_type',
+    [
+        pytest.param(PromptedOutput(_SpokenWeather), id='prompted-output'),
+        pytest.param(TextOutput(_parse_spoken_weather), id='text-output-function'),
+    ],
+)
+async def test_streamed_speech_transcript_is_not_parsed(output_type: OutputSpec[_SpokenWeather]):
+    """`run_stream()` can't retry, so a transcript doesn't join text that a schema or a `TextOutput` function parses.
+
+    Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it.
+    """
+    parts: list[ModelResponsePart] = [
+        TextPart('{"summary": "sunny"}'),
+        SpeechPart(speaker='assistant', transcript='It is sunny.'),
+    ]
+    agent = Agent(StampedModel(lambda _: parts, canonical_system=None), output_type=output_type)
+
+    async with agent.run_stream('What is the weather?') as stream_result:
+        assert await stream_result.get_output() == _SpokenWeather(summary='sunny')
 
 
 def test_agent_native_tools_runtime_vs_agent_level():
