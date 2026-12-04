@@ -910,7 +910,9 @@ and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
-by them, and Pax says so.
+by them, and Pax says so. On Windows, Pax's own Git and GitHub CLI calls look for
+`git.exe` and `gh.exe` only in absolute `PATH` directories other than its working
+directory, and never for a batch file such as `gh.cmd`.
 
 First select `openai-codex:gpt-6-astra` with `/model`, then open `/model settings openai-codex:gpt-6-astra`
 (or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol,
