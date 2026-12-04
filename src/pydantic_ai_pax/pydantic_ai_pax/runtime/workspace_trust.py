@@ -3,7 +3,8 @@
 Every folder starts untrusted. The interactive shell asks the first time it starts in one (`ui/menus/trust_prompt.py`),
 and `/trust` changes the answer later. The answer sets the `authority` of the session's `LocalWorkspace`: trusted, the
 folder's files are `'operator'`, as yours; untrusted, they are `'none'`, the repository's. Either way the agent reads,
-edits and runs code there as before: trust decides only the voice the folder's own files reach the model in.
+edits and runs code there as before: trust decides the voice the folder's own files reach the model in, and whether
+its agent definitions load at all.
 
 The answer is kept in the user's settings database, never in the repository, so a repository cannot trust itself;
 and nothing the repository holds is read to decide whether to ask. Inside a Git repository it is kept for the
@@ -13,7 +14,7 @@ home folder, or the filesystem root, it holds for the session only, so Pax asks 
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
 reach the model as the repository's, not in the instructions, and `SubAgents` doesn't load an untrusted folder's agent
-definitions at all (the run warns naming them). TODO: a `/sandbox` conversation's workspace comes from the sandbox
+definitions at all. TODO: a `/sandbox` conversation's workspace comes from the sandbox
 plugin, which doesn't take this decision yet.
 """
 
@@ -285,7 +286,7 @@ class RepositoryFiles:
     """What the repository around a folder holds that trust is about, by path relative to that folder."""
 
     trusted: tuple[str, ...] = ()
-    """Instruction files, skill folders and agent folders: what reaches the model as yours once trusted (agent folders are not loaded at all while untrusted)."""
+    """Instruction files, skill folders and agent folders: what reaches the model as yours once trusted."""
     approved_separately: tuple[tuple[str, str], ...] = ()
     """Each file that waits for its own approval, trusted or not, with the command that approves it."""
     agent_folders: bool = False
