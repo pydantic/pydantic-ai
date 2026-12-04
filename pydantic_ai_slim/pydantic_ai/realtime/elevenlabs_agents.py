@@ -397,6 +397,7 @@ class _AgentToolConfig(BaseModel):
     parameters: dict[str, Any] | None = None
     expects_response: bool | None = None
     response_timeout_secs: int | None = None
+    pre_tool_speech: str | None = None
 
 
 class _AgentPromptConfig(BaseModel):
@@ -946,7 +947,20 @@ def _tool_config(tool: ToolDefinition, remote: _AgentToolConfig | None = None) -
     if remote is not None:
         remote_config = remote.model_dump(exclude_none=True)
         config.update((key, remote_config[key]) for key in _ELEVENLABS_TOOL_SETTINGS if key in remote_config)
+    if _forces_pre_tool_speech(tool, remote):
+        config['pre_tool_speech'] = 'force'
     return config
+
+
+def _forces_pre_tool_speech(tool: ToolDefinition, remote: _AgentToolConfig | None) -> bool:
+    """Whether a sync sets the tool's `pre_tool_speech` to `'force'`, so the agent says something before calling it.
+
+    It does for a [`long_running`][pydantic_ai.tools.ToolAnnotations.long_running] tool whose ElevenLabs-side setting
+    is still the default (`'auto'`), so one made on the ElevenLabs side wins.
+    """
+    if tool.annotations is None or not tool.annotations.long_running:
+        return False
+    return remote is None or remote.pre_tool_speech in (None, 'auto')
 
 
 def _client_tool_configs(
@@ -1417,7 +1431,9 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
         Returns the workspace tool ids attached to the agent once the sync is done.
         """
         remote_by_name = {tool.name: tool for tool in agent.client_tools if tool.name}
-        if not _tool_mismatches(tools, agent.client_tools):
+        if not _tool_mismatches(tools, agent.client_tools) and not any(
+            _forces_pre_tool_speech(tool, remote_by_name.get(tool.name)) for tool in tools
+        ):
             return agent.tool_ids
 
         # Convert every local tool into the ElevenLabs tool config dialect before the first REST
@@ -1442,7 +1458,7 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
             if remote is None or existing_id is None:
                 target_tool_ids.append(await self._adopt_or_create_tool(tool, config, adoptable_by_name))
                 continue
-            if _tool_mismatches([tool], [remote]):
+            if _tool_mismatches([tool], [remote]) or _forces_pre_tool_speech(tool, remote):
                 if await self._tool_used_elsewhere(existing_id):
                     # Updating it would change the other agents' tool too: this agent gets one of its own.
                     target_tool_ids.append(await self._create_tool(config))
@@ -1473,8 +1489,10 @@ class ElevenLabsAgentsRealtimeModel(RealtimeModel):
     ) -> str:
         """The id of an unattached matching tool no other agent uses (left by a failed sync), or of a new one."""
         for candidate in adoptable_by_name.get(tool.name, []):
-            if not _tool_mismatches([tool], [candidate.tool_config]) and not await self._tool_used_elsewhere(
-                candidate.id
+            if (
+                not _tool_mismatches([tool], [candidate.tool_config])
+                and not _forces_pre_tool_speech(tool, candidate.tool_config)
+                and not await self._tool_used_elsewhere(candidate.id)
             ):
                 return candidate.id
         return await self._create_tool(config)

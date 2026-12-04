@@ -75,7 +75,7 @@ from pydantic_ai.realtime.lifecycle import (
     UserTurnStarted,
 )
 from pydantic_ai.settings import ToolOrOutput
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 
 from ..conftest import IsDatetime, IsStr, try_import
 from .ws_helpers import collect_codec_events
@@ -1386,6 +1386,134 @@ async def test_tool_sync_with_matching_tools_makes_no_extra_requests() -> None:
     settings = ElevenLabsAgentsRealtimeModelSettings(elevenlabs_agents_tool_sync='sync')
     with patched_connect(ws):
         async with _connect(model, tools=[WEATHER_TOOL], model_settings=settings):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+
+
+SLOW_WEATHER_TOOL = ToolDefinition(
+    name=WEATHER_TOOL.name,
+    description=WEATHER_TOOL.description,
+    parameters_json_schema=WEATHER_TOOL.parameters_json_schema,
+    annotations=ToolAnnotations(long_running=True),
+)
+
+
+def _sync_settings() -> ElevenLabsAgentsRealtimeModelSettings:
+    return ElevenLabsAgentsRealtimeModelSettings(elevenlabs_agents_tool_sync='sync')
+
+
+@pytest.mark.parametrize('remote_setting', [{}, {'pre_tool_speech': 'auto'}], ids=['unset', 'default'])
+async def test_tool_sync_forces_pre_tool_speech_for_a_long_running_tool(remote_setting: dict[str, str]) -> None:
+    # A `long_running` tool otherwise matching the agent's is updated, so the agent says something before calling it.
+    recorder = RestRecorder(
+        agent_json(tools=[dict(WEATHER_TOOL_REMOTE, **remote_setting)], tool_ids=['tool_1']),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(200, json=tools_listing(('tool_1', 'client', 'get_weather'))),
+            ('PATCH', '/v1/convai/tools/tool_1'): httpx2.Response(200, json={'id': 'tool_1'}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/tools',
+        'GET /v1/convai/tools/tool_1/dependent-agents',
+        'PATCH /v1/convai/tools/tool_1',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+    assert json.loads(recorder.requests[3].content)['tool_config']['pre_tool_speech'] == 'force'
+
+
+@pytest.mark.parametrize('pre_tool_speech', ['off', 'force'])
+async def test_tool_sync_keeps_a_pre_tool_speech_set_on_elevenlabs(pre_tool_speech: str) -> None:
+    # A value other than the default was set on the ElevenLabs side, and wins over the tool's `long_running`.
+    recorder = RestRecorder(
+        agent_json(tools=[dict(WEATHER_TOOL_REMOTE, pre_tool_speech=pre_tool_speech)], tool_ids=['tool_1'])
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+
+
+async def test_tool_sync_creates_a_long_running_tool_with_pre_tool_speech() -> None:
+    recorder = RestRecorder(
+        agent_json(),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(200, json=tools_listing()),
+            ('POST', '/v1/convai/tools'): httpx2.Response(200, json={'id': 'tool_new'}),
+            ('PATCH', f'/v1/convai/agents/{AGENT_ID}'): httpx2.Response(200, json={'agent_id': AGENT_ID}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries()[2] == 'POST /v1/convai/tools'
+    assert json.loads(recorder.requests[2].content)['tool_config']['pre_tool_speech'] == 'force'
+
+
+async def test_tool_sync_does_not_adopt_a_long_running_tool_without_pre_tool_speech() -> None:
+    # An unattached matching tool left on the default would need an update to adopt, so a new one is created.
+    recorder = RestRecorder(
+        agent_json(),
+        extra={
+            ('GET', '/v1/convai/tools'): httpx2.Response(
+                200, json={'tools': [{'id': 'tool_orphan', 'tool_config': WEATHER_TOOL_REMOTE}]}
+            ),
+            ('POST', '/v1/convai/tools'): httpx2.Response(200, json={'id': 'tool_new'}),
+            ('PATCH', f'/v1/convai/agents/{AGENT_ID}'): httpx2.Response(200, json={'agent_id': AGENT_ID}),
+        },
+    )
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/tools',
+        'POST /v1/convai/tools',
+        f'PATCH /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+
+
+@pytest.mark.parametrize('annotations', [None, ToolAnnotations(), ToolAnnotations(long_running=False)])
+async def test_tool_sync_leaves_tools_not_long_running_alone(annotations: ToolAnnotations | None) -> None:
+    # Only a tool that sets `long_running=True` gets `pre_tool_speech`: the others sync exactly as before.
+    tool = ToolDefinition(
+        name=WEATHER_TOOL.name,
+        description=WEATHER_TOOL.description,
+        parameters_json_schema=WEATHER_TOOL.parameters_json_schema,
+        annotations=annotations,
+    )
+    recorder = RestRecorder(agent_json(tools=[WEATHER_TOOL_REMOTE], tool_ids=['tool_1']))
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[tool], model_settings=_sync_settings()):
+            pass
+    assert recorder.request_summaries() == [
+        f'GET /v1/convai/agents/{AGENT_ID}',
+        'GET /v1/convai/conversation/get-signed-url',
+    ]
+    assert 'pre_tool_speech' not in rt_elevenlabs._tool_config(tool)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_tool_check_ignores_pre_tool_speech() -> None:
+    # The default `'error'` mode only checks the tools match: a `long_running` tool left on the default isn't a mismatch.
+    recorder = RestRecorder(agent_json(tools=[WEATHER_TOOL_REMOTE], tool_ids=['tool_1']))
+    model = _model(recorder)
+    with patched_connect(FakeWebSocket([HANDSHAKE_FRAME])):
+        async with _connect(model, tools=[SLOW_WEATHER_TOOL]):
             pass
     assert recorder.request_summaries() == [
         f'GET /v1/convai/agents/{AGENT_ID}',

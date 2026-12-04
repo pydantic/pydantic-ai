@@ -436,6 +436,11 @@ Key facts for building realtime agents:
   (Gemini native-audio and `gemini-3.8-live`, on only with the shared `async_tool_calls=True`
   setting, which the other models ignore), or `'never'` (other Gemini Live models, Eleven Realtime, ElevenLabs Agents). Don't use the
   deprecated `google_async_tool_calls` setting or `supports_async_tool_calls` profile flag.
+  For a slow tool, set `annotations=ToolAnnotations(long_running=True)` rather than steering it in the
+  instructions: OpenAI, Azure, xAI and Eleven Realtime get an instruction line asking for one short sentence
+  before calling it, `'optional'` Gemini models declare just that tool `NON_BLOCKING` (unless
+  `async_tool_calls=False` is set explicitly), and synced ElevenLabs Agents tools get `pre_tool_speech='force'`
+  unless the dashboard set another value.
   `gemini-3.8-live-extended-thinking` has no blocking mode and reasons in the background —
   it speaks a filler, runs the tool, and speaks again inside one exchange, so read
   `RealtimeTurnCompleteEvent` or await `session.wait_for_reply()` rather than watching each response

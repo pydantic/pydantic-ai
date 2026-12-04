@@ -12291,6 +12291,39 @@ async def test_connection_answering_each_result_keeps_a_reply_per_result() -> No
         events.cancel()
 
 
+@pytest.mark.parametrize(
+    ('alone', 'replies'),
+    [
+        # A response calling only tools answered alone gets a reply per result...
+        (frozenset({'fast', 'slow'}), 2),
+        # ...and one with any other call in it is still answered once.
+        (frozenset({'slow'}), 1),
+        (frozenset[str](), 1),
+    ],
+)
+async def test_tools_answered_alone_get_a_reply_per_result(alone: frozenset[str], replies: int) -> None:
+    """Gemini Live's `long_running` tools, declared `NON_BLOCKING` in a blocking session, answer each result alone."""
+
+    class _AnsweredAlone(_ToolBatchConnection):
+        @property
+        def _tools_answered_alone(self) -> frozenset[str]:
+            return alone
+
+    release_slow = asyncio.Event()
+    conn = _AnsweredAlone()
+    conn.close_response.set()
+    session = RealtimeSession(conn, _slow_until(release_slow))
+    async with session:
+        events = asyncio.create_task(drain_events(session))
+        await _until(lambda: bool(conn.results()))
+        release_slow.set()
+        await _until(lambda: conn.all_results_in.is_set())
+        await _until(lambda: _requests_counted(session) == 1 + replies)
+        assert session._core.result_asks_reply('c2') is (replies == 2)  # pyright: ignore[reportPrivateUsage]
+        await session.close()
+        events.cancel()
+
+
 async def test_provider_cancelled_call_leaves_no_reply_owed() -> None:
     """A call the provider cancels (a barge-in) means its batch won't be answered: no reply is owed or waited for.
 
