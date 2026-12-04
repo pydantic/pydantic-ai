@@ -22,7 +22,7 @@ from opentelemetry.context import Context
 from pydantic import ValidationError
 from pydantic_core import SchemaValidator, core_schema
 
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, ConcurrencyLimiter, ModelRetry, RunContext
 from pydantic_ai._agent_graph import resolve_conversation_id
 from pydantic_ai._enqueue import PendingMessage, PendingMessagePriority
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, NativeTool, WebFetch
@@ -142,6 +142,7 @@ from pydantic_ai.toolsets import AbstractToolset, ExternalToolset, FunctionTools
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
+from .._timeouts import READINESS_WAIT_TIMEOUT
 from ..conftest import IsDatetime, IsStr, legacy_retry_prompt_part
 from ..realtime_connections import InferredConnection
 from .conversation import assert_conversation_invariants
@@ -13333,3 +13334,53 @@ async def test_tool_rounds_the_connection_keeps_stay_in_the_replay() -> None:
             await _until(lambda: conn.attempts == 1)
         replayed = session._core.replayable_messages()  # pyright: ignore[reportPrivateUsage]
         assert any(isinstance(part, ToolCallPart) for message in replayed for part in message.parts)
+
+
+@pytest.mark.parametrize('limited', [False, True])
+async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bool) -> None:
+    """A session bounds its tool calls by the agent's `max_tool_concurrency`, as a standard run does.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    agent = Agent(max_tool_concurrency=CountingLimiter(2) if limited else None)
+
+    @agent.tool_plain
+    async def work() -> str:
+        nonlocal active, peak
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        active -= 1
+        return 'done'
+
+    connection = BlockingRealtimeConnection(
+        [ToolCall(tool_call_id=f'call-{index}', tool_name='work', args='{}') for index in range(3)]
+    )
+    async with agent.realtime(FakeRealtimeModel(connection)).session() as session:
+        events = asyncio.create_task(drain_events(session))
+        # Hold the calls until the limit is saturated: all three asked the limiter for a slot and two got one, or,
+        # without a limit, all three are running.
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with changed:
+                await changed.wait_for(lambda: (attempts == 3 and active == 2) if limited else active == 3)
+        release.set()
+        await session.close()
+        events.cancel()
+
+    assert peak == (2 if limited else 3)

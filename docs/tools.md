@@ -525,7 +525,7 @@ mapping built where you build it and emits exactly this `anyOf`-of-`const`s sche
 
 When a model returns several tool calls in one response, Pydantic AI runs them concurrently by
 default. Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound the number that execute
-at once within each agent run:
+at once within each agent run or [realtime session](realtime/overview.md):
 
 ```python
 from pydantic_ai import Agent

@@ -561,7 +561,11 @@ class ToolManager(Generic[AgentDepsT]):
         return _parallel_execution_mode_ctx_var.get()
 
     def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:
-        """Acquire capacity to execute a tool call."""
+        """Hold one of the run's `max_tool_concurrency` slots for a tool call while the returned context is open.
+
+        Every executor of the run's tool calls (the agent graph and a realtime session) enters it around each call.
+        The limiter sees the call as `tool:<tool_name>`. Without a limit, the context does nothing.
+        """
         return get_concurrency_context(self._tool_concurrency_limiter, f'tool:{tool_name}')
 
     def is_sequential(self, call: ToolCallPart) -> bool:

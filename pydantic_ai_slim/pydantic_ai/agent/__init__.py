@@ -4807,7 +4807,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     return
             await session_stack.enter_async_context(toolset)
             tool_manager = await ToolManager[AgentDepsT](
-                toolset, root_capability=run_capability, default_max_retries=max_tool_retries
+                toolset,
+                root_capability=run_capability,
+                default_max_retries=max_tool_retries,
+                _tool_concurrency_limiter=_concurrency.normalize_to_limiter(self._max_tool_concurrency),
             ).for_run_step(run_context)
             tool_defs = tool_manager.tool_defs
 
