@@ -716,7 +716,6 @@ def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) 
         'environment',
         'model',
         'session_context',
-        'remote_session_change',
     ]
     entries = [claude_entry('u1', None, 'user', 'Start')]
     parent = 'u1'
@@ -735,7 +734,6 @@ def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) 
         if is_imported_context(p)
     ]
     imported = [(kind, body) for kind, body in imported if not kind.startswith('import_')]
-    assert [kind for kind, _ in imported] == [*kinds, 'instructions']
     assert imported == (
         [
             (
@@ -765,10 +763,6 @@ def test_claude_code_import_collapses_configuration_attachments(tmp_path: Path) 
             (
                 'session_context',
                 "Claude Code's harness listed its session context here, for its own setup; none of it applies in Pax.",
-            ),
-            (
-                'remote_session_change',
-                "Claude Code's harness listed a remote session change here, for its own setup; none of it applies in Pax.",
             ),
             (
                 'instructions',

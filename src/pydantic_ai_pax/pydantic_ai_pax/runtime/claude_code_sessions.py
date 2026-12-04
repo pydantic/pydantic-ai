@@ -76,7 +76,6 @@ _CONFIGURATION = {
     'environment': 'its environment (working directory, platform)',
     'model': 'the model it ran',
     'session_context': 'its session context',
-    'remote_session_change': 'a remote session change',
 }
 """Attachments that only described Claude Code's own setup, by what they listed.
 
