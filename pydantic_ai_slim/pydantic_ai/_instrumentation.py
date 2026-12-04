@@ -696,27 +696,61 @@ def mcp_telemetry_url_ids(
     return identities
 
 
+class _AttachmentIdMask:
+    """Masks the URL-derived MCP capability IDs on the attachments in a tool's result, wherever it keeps them."""
+
+    def __init__(self, capabilities: Iterable[AbstractCapability[Any]]) -> None:
+        self._capabilities = capabilities
+        self._url_ids: set[str] | None = None
+
+    def attachments(self, attachments: Sequence[ToolResultAttachment]) -> Sequence[ToolResultAttachment]:
+        if not attachments:
+            return attachments
+        if self._url_ids is None:
+            self._url_ids = mcp_telemetry_url_ids(self._capabilities)
+        return [
+            replace(attachment, capability_id='[REDACTED]') if attachment.capability_id in self._url_ids else attachment
+            for attachment in attachments
+        ]
+
+    def walk(self, value: Any, active: frozenset[int] = frozenset()) -> Any:
+        from pydantic_ai.messages import BaseToolReturnPart, ToolReturn
+
+        if not isinstance(value, (ToolReturn, BaseToolReturnPart, dict, list, tuple)) or id(value) in active:
+            return value
+        active = active | {id(value)}
+        if isinstance(value, ToolReturn):
+            tool_return = cast(ToolReturn[Any], value)
+            return replace(
+                tool_return,
+                return_value=self.walk(tool_return.return_value, active),
+                attachments=self.attachments(tool_return.attachments),
+                metadata=self.walk(tool_return.metadata, active),
+            )
+        if isinstance(value, BaseToolReturnPart):
+            return self._part(cast(BaseToolReturnPart[Any, Any], value), active)
+        if isinstance(value, dict):
+            return {key: self.walk(item, active) for key, item in cast(dict[Any, Any], value).items()}
+        items = [self.walk(item, active) for item in cast(Sequence[Any], value)]
+        return items if isinstance(value, list) else tuple(items)
+
+    def _part(self, part: BaseToolReturnPart[Any, Any], active: frozenset[int]) -> Any:
+        from pydantic_ai.messages import ToolReturnPart
+
+        metadata = self.walk(part.metadata, active)
+        if isinstance(part, ToolReturnPart):
+            return replace(part, attachments=self.attachments(part.attachments), metadata=metadata)
+        return replace(part, metadata=metadata)
+
+
 def redact_mcp_attachment_ids(value: Any, capabilities: Iterable[AbstractCapability[Any]]) -> Any:
-    """`value` with the URL-derived MCP capability IDs on a `ToolReturn`'s attachments masked, as on tool definitions.
+    """`value` with the URL-derived MCP capability IDs on its attachments masked, as on tool definitions.
 
     A tool that runs other tools keeps their content as attachments naming the capability that contributed each
-    one, so its tool span would otherwise carry the ID that `_redact_mcp_tool_definition` masks.
+    one, on its `ToolReturn` or on the tool return parts it keeps in its metadata, so its tool span would otherwise
+    carry the ID that `_redact_mcp_tool_definition` masks.
     """
-    from pydantic_ai.messages import ToolReturn
-
-    if not isinstance(value, ToolReturn):
-        return value
-    tool_return = cast(ToolReturn[Any], value)
-    if not tool_return.attachments:
-        return tool_return
-    url_ids = mcp_telemetry_url_ids(capabilities)
-    return replace(
-        tool_return,
-        attachments=[
-            replace(attachment, capability_id='[REDACTED]') if attachment.capability_id in url_ids else attachment
-            for attachment in tool_return.attachments
-        ],
-    )
+    return _AttachmentIdMask(capabilities).walk(value)
 
 
 def mcp_telemetry_url_toolset_ids(toolset: AbstractToolset[AgentDepsT]) -> set[str]:

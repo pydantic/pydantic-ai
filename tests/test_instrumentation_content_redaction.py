@@ -670,6 +670,53 @@ async def test_url_derived_mcp_id_on_a_tool_results_attachments_is_masked(includ
     assert [attachment.capability_id for attachment in tool_return.attachments] == [capability.id, 'docs']
 
 
+@pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
+async def test_url_derived_mcp_id_on_a_tool_return_part_kept_in_metadata_is_masked() -> None:
+    """A tool that keeps the return parts of the tools it ran in its metadata masks their attachments' ids as well."""
+    server = FastMCP('test')
+    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+
+    def relay() -> ToolReturn:
+        kept = ToolReturnPart(
+            tool_name='ping',
+            content='pong',
+            tool_call_id='c1__1',
+            attachments=[
+                ToolResultAttachment(
+                    content='pong', tool_call_id='c1__1', tool_name='ping', capability_id=capability.id
+                ),
+                ToolResultAttachment(content='page', tool_call_id='c1__2', tool_name='fetch', capability_id='docs'),
+            ],
+        )
+        native = NativeToolReturnPart(tool_name='search', content='found', tool_call_id='c1__3')
+        return ToolReturn(return_value='ok', metadata={'tool_returns': [kept], 'native': (native,)})
+
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('relay', {}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    settings = InstrumentationSettings(include_content=True, tracer_provider=provider)
+    result = await Agent(
+        FunctionModel(respond), tools=[relay], capabilities=[capability, Instrumentation(settings=settings)]
+    ).run('go')
+    tool_span = next(span for span in exporter.get_finished_spans() if span.name == 'execute_tool relay')
+    assert tool_span.attributes is not None
+    recorded = tool_span.attributes['gen_ai.tool.call.result']
+    assert isinstance(recorded, str)
+    [kept] = json.loads(recorded)['metadata']['tool_returns']
+    assert [attachment['capability_id'] for attachment in kept['attachments']] == ['[REDACTED]', 'docs']
+    # Only the telemetry is masked: the history keeps what the tool returned.
+    tool_return = result.all_messages()[2].parts[0]
+    assert isinstance(tool_return, ToolReturnPart)
+    assert isinstance(tool_return.metadata, dict)
+    [held] = tool_return.metadata['tool_returns']
+    assert [attachment.capability_id for attachment in held.attachments] == [capability.id, 'docs']
+
+
 @pytest.mark.parametrize('include_content', [True, False])
 @pytest.mark.parametrize('current_mcp', [True, False])
 async def test_resumed_mcp_history_from_another_server_is_masked(include_content: bool, current_mcp: bool) -> None:
