@@ -32,7 +32,9 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     PartDeltaEvent,
+    PartStartEvent,
     RunContext,
     TextPart,
     ToolCallPart,
@@ -46,6 +48,7 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     RetryOnModelErrors,
     Toolset,
+    WrapModelRequestHandler,
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
@@ -61,6 +64,7 @@ from pydantic_ai.exceptions import (
     ModelServerError,
     RetryModelRequest,
     RunCancelled,
+    SkipModelRequest,
     UsageLimitExceeded,
     UserError,
 )
@@ -87,6 +91,7 @@ with try_import() as imports_successful:
     import grpc
     from fastmcp.client.transports import FastMCPTransport
     from hatchet_sdk import ClientConfig, DurableContext, Hatchet, Standalone, Worker, embedded
+    from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
     from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
@@ -248,6 +253,7 @@ class App:
     scenarios: dict[str, Scenario]
     streams: dict[str, StreamScenario]
     content_flags: dict[bool, ContentFlagScenario]
+    cut_short: Scenario
 
 
 def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
@@ -358,6 +364,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         content_flags={
             worker_content: _build_content_flag(hatchet, worker_content) for worker_content in (False, True)
         },
+        cut_short=_build_cut_short(hatchet),
     )
     workflows: list[Any] = [
         run_weather,
@@ -380,6 +387,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         *(workflow for scenario in app.scenarios.values() for workflow in scenario.workflows),
         *(workflow for scenario in app.streams.values() for workflow in scenario.workflows),
         *(workflow for scenario in app.content_flags.values() for workflow in scenario.workflows),
+        *app.cut_short.workflows,
     ]
     return app, workflows
 
@@ -1199,12 +1207,27 @@ async def _durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1
     return await anyio.to_thread.run_sync(list_entries)
 
 
+async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
+    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `_durable_event_log` can find it.
+
+    `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
+    through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
+    ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
+    status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
+    finalize the run, the stream ends at once on their status.
+    """
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
+            pass
+
+
 async def test_replayed_durable_task_reuses_child_results(app: App):
     """A durable task reset to after its child tasks replays their results instead of running them again.
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
     ref = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'), wait_for_result=False)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
 
@@ -1811,6 +1834,7 @@ async def test_tools_of_capability_without_id_replay(app: App):
     scenario = app.scenarios['anonymous_capability']
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
@@ -1995,3 +2019,116 @@ async def test_model_stream_outside_a_task_passes_through(app: App):
     handler = task_event_stream_handler(app.hatchet, HatchetEventStream(), 'outside', handler=record)
     await handler(RunContext[None](deps=None, model=TestModel(), usage=RunUsage()), events())
     assert received == [FinalResultEvent(tool_name=None, tool_call_id=None)]
+
+
+@dataclass
+class _CutShortState:
+    """What one execution of the cut short scenario's durable task saw."""
+
+    cut: bool
+    first_part_seen: asyncio.Event = field(default_factory=asyncio.Event)
+    stream_cut: asyncio.Event = field(default_factory=asyncio.Event)
+    rejected: list[str] = field(default_factory=list[str])
+
+
+def _build_cut_short(hatchet: Hatchet) -> Scenario:
+    """A `wrap_model_request` that cuts the model's stream short once it showed its first part, unless told to finish.
+
+    The model stream runs to completion in its child task, so the cut happens while the durable task replays the
+    completed stream. The event stream handler's child task is handed the `ModelResponseRejectedEvent` that reports it.
+    """
+    states: list[_CutShortState] = []
+    handled: list[str] = []
+
+    class CutShort(AbstractCapability[Any]):
+        async def wrap_model_request(
+            self, ctx: RunContext[Any], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            state = states[-1]
+            if not state.cut:
+                return await handler(request_context)
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await state.first_part_seen.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            state.stream_cut.set()
+            raise SkipModelRequest(ModelResponse(parts=[TextPart(content='Blocked.')]))
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[Any], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            state = states[-1]
+            async for event in stream:
+                if isinstance(event, ModelResponseRejectedEvent):
+                    state.rejected.append(repr(event.reason))
+                yield event
+                if state.cut and isinstance(event, PartStartEvent) and not state.first_part_seen.is_set():
+                    state.first_part_seen.set()
+                    # Before the next part, as the cut leaves it unsent.
+                    await state.stream_cut.wait()
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        yield 'answer.'
+
+    async def record(ctx: RunContext[Any], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:
+            if isinstance(event, ModelResponseRejectedEvent):
+                handled.append(repr(event.reason))
+
+    durability = HatchetDurability[Any](hatchet, event_stream_handler=record)
+    agent = Agent(FunctionModel(stream_function=stream), name='cut_short', capabilities=[CutShort(), durability])
+
+    @hatchet.durable_task(name='pydantic_ai_test_cut_short', input_validator=Prompt)
+    async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
+        states.append(_CutShortState(cut=input.prompt != 'finish'))
+        result = await agent.run(input.prompt)
+        return {'output': result.output, 'rejected': states[-1].rejected}
+
+    return Scenario(run=run, calls=handled, workflows=[run, *durability.workflows])
+
+
+async def _replay_cut_short(app: App, workflow_run_id: str) -> dict[str, Any]:
+    """Reset the cut short scenario's durable task to after its last child task, and return what the replay returns."""
+    await _finished_in_olap(app.hatchet, workflow_run_id)
+    details = await app.hatchet.runs.aio_get_details(workflow_run_id)
+    (task_run,) = details.task_runs.values()
+    log = await _durable_event_log(app.hatchet, task_run.external_id)
+    await app.hatchet.runs.aio_reset_durable_task(
+        task_run.external_id, node_id=max(entry.node_id for entry in log) + 1, branch_id=1
+    )
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        outputs = await app.hatchet.runs.get_run_ref(workflow_run_id).aio_result()
+    return outputs['pydantic_ai_test_cut_short']
+
+
+async def test_replay_past_cut_short_stream_rejection(app: App):
+    """A replay past a stream `wrap_model_request` cut short hands the event stream handler the same rejection.
+
+    The rejection's attempt is timed by the model stream's child task, whose recorded result the replay hands over, so
+    the event stream handler's child task gets the input Hatchet recorded for it (#15349).
+    """
+    scenario = app.cut_short
+    scenario.calls.clear()
+    ref = await scenario.run.aio_run(Prompt(prompt='cut'), wait_for_result=False)
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        first = await ref.aio_result()
+    assert first['output'] == 'Blocked.'
+    assert len(first['rejected']) == 1
+
+    assert await _replay_cut_short(app, ref.workflow_run_id) == first
+    # The handler ran once: the replay reused its child task's recorded result.
+    assert scenario.calls == first['rejected']
+
+
+async def test_replay_of_stream_recorded_without_its_timing(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A durable task whose model stream's child task returned no timing, as before #15349, replays on this release."""
+    scenario = app.cut_short
+    with monkeypatch.context() as patch:
+        patch.setattr(HatchetDurability, '_times_streamed_responses', False)
+        ref = await scenario.run.aio_run(Prompt(prompt='finish'), wait_for_result=False)
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            first = await ref.aio_result()
+    assert first == {'output': 'Leaked answer.', 'rejected': []}
+
+    assert await _replay_cut_short(app, ref.workflow_run_id) == first

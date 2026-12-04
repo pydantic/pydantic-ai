@@ -103,6 +103,42 @@ Inside a realtime tool, `await ctx.realtime_session.close()` hangs up cleanly: t
 not resume, and its call is recorded as interrupted. Use `ctx.cancel()` instead when the session
 context should raise `RunCancelled`; that route also records the call as interrupted.
 
+## Take Trusted Ids and Scope From Deps, Not Tool Parameters
+
+Every tool parameter is filled in by the model, so anything the model can be talked into writing is untrusted: a tenant, user, account or partner id, a role, or a scope or filter that limits which rows a query may touch. Don't expose these as parameters, even with a docstring saying "the current user". Put them in `deps`, set by your application from the authenticated session, and read them with `ctx.deps` in an `@agent.tool`. The model then only chooses what is its to choose, such as the status to filter by, and the tool applies the scope itself.
+
+```python
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+
+
+@dataclass
+class SupportDeps:
+    partner_id: str  # from the authenticated session
+
+
+agent = Agent('openai:gpt-5.2', name='orders_agent', deps_type=SupportDeps)
+
+
+def fetch_orders(partner_id: str, status: str) -> list[str]:
+    return []  # query your database
+
+
+# Don't: the model can pass any partner's id.
+@agent.tool_plain
+def list_orders_unsafe(partner_id: str, status: str) -> list[str]:
+    return fetch_orders(partner_id, status)
+
+
+# Do: the scope comes from deps; the model only picks the status.
+@agent.tool
+def list_orders(ctx: RunContext[SupportDeps], status: str) -> list[str]:
+    return fetch_orders(ctx.deps.partner_id, status)
+```
+
+When the model must choose among ids it may legitimately use, validate its choice against deps in the tool and raise `ModelRetry` listing the allowed ones, the same way an output validator does (see [Validate Output Against Your Domain](./AGENTS-CORE.md#validate-output-against-your-domain)). The same rule applies to dynamic instructions: a function passed to `@agent.instructions` should read the tenant or role from `ctx.deps`, not from anything the model wrote earlier in the run, such as a tool's arguments or result.
+
 ## Use MCP Servers
 
 For URL-based MCP servers, use the `MCP` capability — it runs the MCP server locally by default and lets you opt into the model provider's native MCP support with `native=True`. See the [MCP capability docs](https://pydantic.dev/docs/ai/capabilities/mcp/).
