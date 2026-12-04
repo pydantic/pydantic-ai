@@ -532,6 +532,50 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 Note that only 3 searches completed instead of all 5, because the reducer canceled the remaining tasks after finding a match.
 
+### Declaring how a reducer is called
+
+A join calls a reducer with two arguments, `(current, inputs)`, when its signature has exactly two parameters, and with a [`ReducerContext`][pydantic_graph.join.ReducerContext] first, `(ctx, current, inputs)`, when it has any other number. A plain reducer that takes extra keyword-only parameters, directly or through [`functools.partial`][functools.partial], has more than two, so pass `takes_ctx=False` to [`join()`][pydantic_graph.graph_builder.GraphBuilder.join] to call it as a plain reducer:
+
+```python {title="keyword_only_reducer.py"}
+from functools import partial
+
+from pydantic_graph import GraphBuilder, StepContext
+
+
+def reduce_weighted_sum(current: int, inputs: int, *, weight: int = 1) -> int:
+    return current + weight * inputs
+
+
+async def main():
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def generate(ctx: StepContext[None, None, None]) -> list[int]:
+        return [1, 2, 3]
+
+    @g.step
+    async def identity(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs
+
+    weighted_join = g.join(partial(reduce_weighted_sum, weight=10), initial=0, takes_ctx=False)
+
+    g.add(
+        g.edge_from(g.start_node).to(generate),
+        g.edge_from(generate).map().to(identity),
+        g.edge_from(identity).to(weighted_join),
+        g.edge_from(weighted_join).to(g.end_node),
+    )
+
+    graph = g.build()
+    result = await graph.run()
+    print(result)
+    #> 60
+```
+
+_(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
+
+`takes_ctx=True` declares a context reducer the same way. Without `takes_ctx`, the parameter count decides.
+
 ## Multiple Joins
 
 A graph can have multiple independent joins:
