@@ -355,8 +355,7 @@ async def _decide_trust(
     to ask, only its file names to say what answering No leaves untrusted.
     """
     trust = shell.session.trust
-    assert trust is not None, 'create_shell sets the trust of every session it builds'
-    if trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+    if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
         return
     target, detail = await to_thread.run_sync(
         lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))

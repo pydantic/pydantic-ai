@@ -79,7 +79,8 @@ class SessionWorkspace(Generic[DepsT, OutputT]):
             raise RuntimeError('Something is running. Switch directories once it ends.')
         project = await to_thread.run_sync(lambda: load_project_settings(directory, store=self.context.store))
         assert self.session.resolve_trust is not None, 'create_shell attaches process trust resolution to every session'
-        trust = await self.session.resolve_trust(directory)
+        # A session the agent's own workspace keeps out of folder trust stays out of it in any folder.
+        trust = None if self.session.trust is None else await self.session.resolve_trust(directory)
         settings = self.settings(project)
         self.session.workspace = self.status.workspace = str(directory)
         # The new directory gets its own decision, as if Pax had started there; it is never asked here.

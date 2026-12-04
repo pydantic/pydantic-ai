@@ -22,8 +22,9 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Self
+from typing import Any, Self, cast
 
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
@@ -45,6 +46,28 @@ _APPROVED_SEPARATELY: tuple[tuple[tuple[Path, ...], str, str | None], ...] = (
 When `prompt label` is `None`, the matched candidate's POSIX path is shown.
 """
 _PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
+
+
+def needs_folder_trust(capabilities: Sequence[object], launch_directory: Path) -> bool:
+    """Whether a run with these agent `capabilities` gets the "Trust this folder?" question for `launch_directory`.
+
+    Authority follows whoever chose the path. Pax asks only when it picked the folder: a `LocalWorkspace` whose
+    root is the launch directory (`'.'`) and that leaves its `authority` at `'operator'`, or no `LocalWorkspace`
+    at all, as with the stock agent and an agent that brings no workspace, where Pax adds one there. A
+    `LocalWorkspace` with any other root, or one whose `authority` is lower than `'operator'`, is the agent
+    code's choice, so it keeps the authority it declares, with no question and no banner. For V1, a root other
+    than the launch directory is what makes a path "explicit", as an explicit `authority='operator'` can't be
+    told from the default. With several `LocalWorkspace`s Pax asks if any of them needs it.
+    """
+    leaves: list[AbstractCapability[Any]] = []
+    for capability in capabilities:
+        if isinstance(capability, AbstractCapability):
+            cast('AbstractCapability[Any]', capability).apply(leaves.append)
+    local = [leaf for leaf in leaves if isinstance(leaf, LocalWorkspace)]
+    launch = launch_directory.resolve()
+    return not local or any(
+        leaf.authority == 'operator' and Path(leaf.working_dir).resolve() == launch for leaf in local
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
