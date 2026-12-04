@@ -238,7 +238,8 @@ class GoogleInteractionsModel(Model[Client]):
         """Add the Interactions API's profile, and `deprecation` from the schedule of the API the client reaches.
 
         `google_supports_computer_use` is turned off on Google Cloud, as `GoogleModel` turns it off there, so a
-        `ComputerTool` error names `GoogleModel` only where it sends the tool.
+        `ComputerTool` error names `GoogleModel` only where it sends the tool. On Google Cloud,
+        `supported_document_media_types` is also narrowed to PDF and CSV, the documents the API accepts there.
         """
         profile = merge_profile(profile, google_interactions_model_profile(self.model_name))
         google_cloud = bool(self.client.vertexai)
@@ -248,7 +249,7 @@ class GoogleInteractionsModel(Model[Client]):
                 profile,
                 GoogleModelProfile(
                     google_supports_computer_use=False,
-                    # On Google Cloud, a document content takes only PDF and CSV ("Only application/pdf, text/csv, and
+                    # On Google Cloud, a document `content` part takes only PDF and CSV ("Only application/pdf, text/csv, and
                     # supported Office/OpenDocument MIME types are supported"), and Office files are then rejected too
                     # (`tests/models/test_file_format_support.py`).
                     supported_document_media_types=document_media_types & _GOOGLE_CLOUD_DOCUMENT_MEDIA_TYPES,
