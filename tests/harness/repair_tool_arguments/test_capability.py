@@ -461,6 +461,27 @@ class TestRepairToolArguments:
         await agent.run('Go')
         assert received == [{'group': '{"name": "x"}'}]
 
+    async def test_boolean_property_schema_is_left_alone(self) -> None:
+        schema = {'type': 'object', 'properties': {'anything': True, 'group': {'type': 'object'}}}
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'anything': 'x', 'group': '{"name": "x"}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+        assert received == [{'anything': 'x', 'group': {'name': 'x'}}]
+
     @pytest.mark.parametrize(
         ('arguments', 'spans'),
         [('{"group": "{\\"name\\": \\"x\\"}"}', 1), ('{"group": "{\\"name\\": \\"x\\"}",}', 2)],

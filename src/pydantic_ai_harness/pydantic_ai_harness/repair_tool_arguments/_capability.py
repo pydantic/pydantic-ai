@@ -143,9 +143,12 @@ class _Schemas:
         return candidates[0] if len(candidates) == 1 else None
 
 
-def _decode(value: Any, schema: dict[str, Any], schemas: _Schemas) -> Any:
-    """Decode JSON strings where *schema* expects an object or array, returning *value* itself if nothing changed."""
-    node = schemas.effective(schema)
+def _decode(value: Any, schema: Any, schemas: _Schemas) -> Any:
+    """Decode JSON strings where *schema* expects an object or array, returning *value* itself if nothing changed.
+
+    A *schema* that isn't an object, such as the boolean `true` JSON Schema allows, constrains nothing here.
+    """
+    node = schemas.effective(schema) if is_str_dict(schema) else None
     if node is None:
         return value
     kind = node.get('type')
@@ -153,9 +156,10 @@ def _decode(value: Any, schema: dict[str, Any], schemas: _Schemas) -> Any:
         value = _load_kind(value, dict if kind == 'object' else list)
     if is_str_dict(value) and kind == 'object':
         return _decode_properties(value, node.get('properties', {}), schemas)
-    if isinstance(value, list) and kind == 'array' and isinstance(node.get('items'), dict):
-        return _decode_items(cast(list[Any], value), node['items'], schemas)
-    return value
+    items_schema = node.get('items')
+    if isinstance(value, list) and kind == 'array' and is_str_dict(items_schema):
+        return _decode_items(cast(list[Any], value), items_schema, schemas)
+    return cast(Any, value)
 
 
 def _decode_items(value: list[Any], items_schema: dict[str, Any], schemas: _Schemas) -> list[Any]:
