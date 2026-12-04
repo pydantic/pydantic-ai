@@ -170,7 +170,11 @@ async def check_orders_exist(ctx: RunContext[RefundDeps], output: list[Refund]) 
   [Checking quoted evidence against the source](https://pydantic.dev/docs/ai/core-concepts/output/#grounding-validators).
 - Don't gate side effects on a confidence or risk score the model reports: it isn't calibrated. Gate on outputs and
   arguments your code can verify and on policy (`requires_approval=True`, `ApprovalRequired`), and measure any score
-  you keep with evals. See
+  you keep with evals. If you keep a score field, define what it measures in the field description (for example
+  "probability the extracted total matches the invoice"), type it as a bounded `float`
+  (`Field(ge=0, le=1)`), and keep it only if something consumes it, such as routing or a review-queue order with a
+  threshold checked against a labelled [eval dataset](./ORCHESTRATION-AND-INTEGRATIONS.md#systematically-verify-agent-behavior-with-evals).
+  A field nothing reads is noise the model spends tokens on, so drop it. See
   [Don't gate actions on model-reported confidence](https://pydantic.dev/docs/ai/core-concepts/output/#model-reported-confidence).
 
 ## Dependency Injection
