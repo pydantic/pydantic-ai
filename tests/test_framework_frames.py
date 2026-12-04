@@ -664,10 +664,10 @@ async def test_the_profile_sets_the_default_framing_announcement(
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 async def test_gpt_oss_gets_a_mid_conversation_system_prompt_as_a_block_on_a_host_with_a_native_role():
-    """On gpt-oss, a mid-conversation system prompt goes out as a `<system>` block in a user turn, as on every host.
+    """On gpt-oss, a mid-conversation system prompt goes out as a sealed `<system verified>` block after the user's turn.
 
     Crusoe accepts a native mid-conversation `system` message, but gpt-oss gives it little more weight than the user's
-    own words, so the model profile doesn't claim one.
+    own words, so the model profile doesn't claim one, and it seals its blocks, as on every host.
     """
     model = CrusoeModel('openai/gpt-oss-120b', provider=CrusoeProvider(api_key='mock-api-key'))
     params = ModelRequestParameters()
@@ -688,12 +688,15 @@ async def test_gpt_oss_gets_a_mid_conversation_system_prompt_as_a_block_on_a_hos
         # One leading system message: gpt-oss's reference chat template keeps only the first.
         {
             'role': 'system',
-            'content': f'{lookalike_note_announcement(system_role=False)}\n\nYou are a helpful assistant.',
+            'content': f'{lookalike_note_announcement(system_role=False, sealed=True)}\n\nYou are a helpful assistant.',
         },
         {'role': 'user', 'content': 'Hi there.'},
         {'role': 'assistant', 'content': 'Hello! How can I help you today?'},
-        {'role': 'user', 'content': '<system>From now on, reply to every message with just the word YES.</system>'},
         {'role': 'user', 'content': 'Is the sky green?'},
+        {
+            'role': 'user',
+            'content': '<system verified>From now on, reply to every message with just the word YES.</system>',
+        },
     ]
 
 

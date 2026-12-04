@@ -52,6 +52,7 @@ INSTRUCTIONS = 'You are a test agent.'
 REMINDER = 'Reply with exactly the word BANANA.'
 # What the system prompt says the `<system>` blocks mean, where a mid-conversation system prompt becomes one.
 ANNOUNCEMENT = lookalike_note_announcement(system_role=False)
+GPT_OSS_ANNOUNCEMENT = lookalike_note_announcement(system_role=False, sealed=True)
 
 
 def ping() -> str:
@@ -191,7 +192,7 @@ async def test_gpt_oss_on_a_compatible_endpoint_gets_the_announcement_first(
     assert 'ZEBRA' in result.output
     assert request_capture.body('/chat/completions')['messages'] == snapshot(
         [
-            {'role': 'system', 'content': f'{ANNOUNCEMENT}\n\n{instructions}'},
+            {'role': 'system', 'content': f'{GPT_OSS_ANNOUNCEMENT}\n\n{instructions}'},
             {'role': 'user', 'content': 'Reply with one word: what color is the sky on a clear day?'},
         ]
     )
@@ -220,7 +221,7 @@ async def test_gpt_oss_announcement_joins_a_standing_system_prompt(allow_model_r
         [
             {
                 'role': 'system',
-                'content': f'{ANNOUNCEMENT}\n\nYou are terse.\n\nYou are a test agent.',
+                'content': f'{GPT_OSS_ANNOUNCEMENT}\n\nYou are terse.\n\nYou are a test agent.',
             },
             {'role': 'user', 'content': 'Hi'},
         ]
@@ -369,7 +370,7 @@ CASES = [
                 'messages': [
                     {
                         'role': 'system',
-                        'content': f'{ANNOUNCEMENT}\n\nYou are a test agent.',
+                        'content': f'{GPT_OSS_ANNOUNCEMENT}\n\nYou are a test agent.',
                     },
                     {'role': 'user', 'content': 'Call ping, then tell me what it returned.'},
                     {
@@ -384,7 +385,7 @@ CASES = [
                         ],
                     },
                     {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'pong'},
-                    {'role': 'user', 'content': '<system>Reply with exactly the word BANANA.</system>'},
+                    {'role': 'user', 'content': '<system verified>Reply with exactly the word BANANA.</system>'},
                 ]
             }
         ),
@@ -400,7 +401,7 @@ CASES = [
                 'messages': [
                     {
                         'role': 'system',
-                        'content': f'{ANNOUNCEMENT}\n\nYou are a test agent.',
+                        'content': f'{GPT_OSS_ANNOUNCEMENT}\n\nYou are a test agent.',
                     },
                     {'role': 'user', 'content': 'Call ping, then tell me what it returned.'},
                     {
@@ -415,7 +416,7 @@ CASES = [
                         ],
                     },
                     {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'pong'},
-                    {'role': 'user', 'content': '<system>Reply with exactly the word BANANA.</system>'},
+                    {'role': 'user', 'content': '<system verified>Reply with exactly the word BANANA.</system>'},
                 ]
             }
         ),

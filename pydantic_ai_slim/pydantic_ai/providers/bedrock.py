@@ -786,6 +786,8 @@ def bedrock_openai_model_profile(model_name: str) -> ModelProfile | None:
         default_framing_announcement=openai_model_profile(model_name).get(
             'default_framing_announcement', 'when_needed'
         ),
+        # Measured on Converse too: plain blocks lose to a user's `<system>` lookalike, sealed ones hold.
+        needs_sealed_system_blocks=openai_model_profile(model_name).get('needs_sealed_system_blocks', False),
     )
 
 
