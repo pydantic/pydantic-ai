@@ -958,7 +958,18 @@ class ModelSchemaTooComplexError(ModelRequestRejectedError):
     """
 
 
-ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output', 'image_output', 'tool_choice']
+ModelFeature: TypeAlias = Literal[
+    'tool_output',
+    'native_output',
+    'text_output',
+    'image_output',
+    'tool_choice',
+    'image_input',
+    'audio_input',
+    'video_input',
+    'document_input',
+    'file_url_input',
+]
 """A feature a request can ask of a model, which the model may not support; see
 [`ModelFeatureUnsupportedError.feature`][pydantic_ai.exceptions.ModelFeatureUnsupportedError.feature].
 
@@ -967,6 +978,11 @@ ModelFeature: TypeAlias = Literal['tool_output', 'native_output', 'text_output',
 - `'text_output'`: plain text output.
 - `'image_output'`: image output.
 - `'tool_choice'`: a `tool_choice` setting that forces tool use.
+- `'image_input'`: [`ImageUrl`][pydantic_ai.messages.ImageUrl] or image [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'audio_input'`: [`AudioUrl`][pydantic_ai.messages.AudioUrl] or audio [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'video_input'`: [`VideoUrl`][pydantic_ai.messages.VideoUrl] or video [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'document_input'`: [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] or document [`BinaryContent`][pydantic_ai.messages.BinaryContent] in a user prompt or tool return.
+- `'file_url_input'`: a reference to a file the API can't take, like an [`UploadedFile`][pydantic_ai.messages.UploadedFile], or a file URL it can't fetch.
 """
 
 
@@ -1324,6 +1340,13 @@ def _categorized_http_error(
 ) -> ModelHTTPError:
     """Rebuild a pickled `_CategorizedHTTPError`; its state is restored afterwards."""
     return _HTTP_CATEGORY_CLASSES[category](status_code, model_name, body)
+
+
+# Only the model adapters raise it, so nothing in this module reads it.
+class _FeatureUnsupportedNotImplementedError(  # pyright: ignore[reportUnusedClass]
+    ModelFeatureUnsupportedError, NotImplementedError
+):
+    """A `ModelFeatureUnsupportedError` that's also a `NotImplementedError`, for sites that raised one before."""
 
 
 class _HTTPModelRateLimitError(_CategorizedHTTPError, ModelRateLimitError):
