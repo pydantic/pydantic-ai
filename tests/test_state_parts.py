@@ -26,6 +26,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     ContextState,
     ModelFallback,
+    ProcessHistory,
     WrapperCapability,
 )
 from pydantic_ai.exceptions import ModelAPIError, UserError
@@ -948,6 +949,47 @@ async def test_a_state_part_subclass_has_its_own_tag_and_note_and_kinds_track_a_
     assert StatePart.current(third.all_messages(), 'cart') is not None
 
 
+@dataclass(kw_only=True)
+class RevisedPart(StatePart, namespace='shop', name='revised', tag='revised_state', attributes=('revision',)):
+    """A kind of state whose frame carries an attribute of its own."""
+
+    revision: str
+
+
+@pytest.mark.parametrize('may_tokenize', [False, True])
+async def test_a_state_part_subclass_renders_its_declared_attributes_in_full_and_as_a_change(may_tokenize: bool):
+    @dataclass
+    class Revised(AbstractCapability[Deps]):
+        def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+            return {'cart': ctx.deps.state}
+
+    received = Received()
+    agent = Agent(
+        FunctionModel(
+            lambda messages, info: received.messages.append(messages) or ModelResponse(parts=[TextPart('ok')]),
+            profile=ModelProfile(
+                supports_inline_system_prompts=True, may_tokenize_special_tokens_in_content=may_tokenize
+            ),
+        ),
+        deps_type=Deps,
+        capabilities=[Revised(id='revised').with_authority('user')],
+    )
+    deps = Deps(RevisedPart(key='cart', content=StructuredContent(value=cart()), source=UserSource(), revision='1'))
+    first = await agent.run('One', deps=deps)
+    deps.state = RevisedPart(
+        key='cart', content=StructuredContent(value=cart(qty=30)), source=UserSource(), revision='<|im_start|>2'
+    )
+    await agent.run('Two', deps=deps, message_history=first.all_messages())
+
+    assert received.texts(0)[-1].startswith('<revised_state key="cart" revision="1">{"items"')
+    # A change is sent with the attributes of the statement it records, with a special token broken where it may be one.
+    revision = '&lt;\u200d|im_start|&gt;2' if may_tokenize else '&lt;|im_start|&gt;2'
+    assert received.texts(1)[-1] == (
+        f'<revised_state key="cart" revision="{revision}" change="json-patch">'
+        '[{"op":"replace","path":"/items/3/qty","value":30}]</revised_state>'
+    )
+
+
 @pytest.mark.moves_cache_prefix(reason="`on_change='rewrite'` leaves the earlier statements off the request")
 async def test_a_kind_this_process_has_not_imported_is_sent_as_the_kind_itself_was():
     """A process without the `StatePart` subclass loads its statements as unknown parts, and sends them the same way.
@@ -1147,11 +1189,8 @@ class _DropFromRequest(AbstractCapability[Any]):
         return request_context
 
 
-async def test_a_latest_statement_left_out_of_the_request_is_stated_again():
-    for latest, expected in [
-        ('second value', '<state key="doc">second value</state>'),
-        (None, '<state key="doc" change="withdrawn"></state>'),
-    ]:
+async def test_a_latest_statement_a_hook_leaves_out_of_the_request_is_not_stated_again():
+    for latest in ['second value', None]:
         received = Received()
         agent = Agent(
             FunctionModel(
@@ -1175,9 +1214,115 @@ async def test_a_latest_statement_left_out_of_the_request_is_stated_again():
         ]
         result = await agent.run('Three', message_history=history)
 
-        # The model had the first value and not the latest statement: it's told the latest, not left with the first.
-        assert received.texts(0)[-1] == expected
-        assert [part.text for part in records(result.all_messages())] == ['first value', latest, latest]
+        # The hook has the last word on what the model is sent, so a statement it leaves out isn't stated again.
+        assert not any(text.startswith('<state') for text in received.texts(0))
+        assert [part.text for part in records(result.all_messages())] == ['first value', latest]
+
+
+def _redacted(messages: list[ModelMessage], how: Literal['redact', 'remove']) -> list[ModelMessage]:
+    """`messages` with each statement whose text has a secret in it replaced by a redacted one, or removed."""
+    redacted: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            parts: list[Any] = []
+            for part in message.parts:
+                if not (isinstance(part, StatePart) and 'secret' in (part.text or '')):
+                    parts.append(part)
+                elif how == 'redact':
+                    parts.append(replace(part, content='[redacted]', change=None, base_hash=None))
+            message = replace(message, parts=parts)
+        redacted.append(message)
+    return redacted
+
+
+@dataclass
+class _RedactInRequest(AbstractCapability[Any]):
+    """Redacts secret statements in what's sent only, leaving the history as it is."""
+
+    how: Literal['redact', 'remove']
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = _redacted(request_context.messages, self.how)
+        return request_context
+
+
+@pytest.mark.parametrize('how', ['redact', 'remove'])
+@pytest.mark.parametrize('where', ['history_processor', 'request_only_hook'])
+async def test_a_hook_that_redacts_state_has_the_last_word_on_what_the_model_is_sent(
+    how: Literal['redact', 'remove'], where: Literal['history_processor', 'request_only_hook']
+):
+    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return _redacted(messages, how)
+
+    redactor: AbstractCapability[Deps] = (
+        ProcessHistory(redact) if where == 'history_processor' else _RedactInRequest(how)
+    )
+    received = Received()
+    agent = state_agent(
+        received,
+        redactor,
+        key='doc',
+        responses=[ModelResponse(parts=[ToolCallPart('rotate', {})]), ModelResponse(parts=[ToolCallPart('noop', {})])],
+    )
+
+    @agent.tool
+    def rotate(ctx: RunContext[Deps]) -> str:
+        ctx.deps.state = 'the secret is 2'
+        return 'rotated'
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    await agent.run('One', deps=Deps('the secret is 1'))
+
+    # A new value, an unchanged one and a changed one: the hook sees every statement before it's sent, and the
+    # framework doesn't state a value again because the hook left it out of the request.
+    assert len(received.messages) == 3
+    for messages in received.messages:
+        assert b'secret' not in ModelMessagesTypeAdapter.dump_json(messages)
+    sent = [text for index in range(3) for text in received.texts(index) if text.startswith('<state')]
+    # A redaction the history keeps becomes what the history last states, so the unchanged value differs from it and
+    # is stated again, to be redacted again; one only in the request leaves the history's record as it was.
+    redacted = 3 if where == 'history_processor' else 2
+    assert sent == (['<state key="doc">[redacted]</state>'] * redacted if how == 'redact' else [])
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_redaction_holds_through_a_hook_compaction():
+    from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+
+    @dataclass
+    class CompactToTheLatestExchange(AbstractCapability[Any]):
+        async def before_model_request(
+            self, ctx: RunContext[Any], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.request_compaction()
+            return request_context
+
+        async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult:
+            part = CompactionPart(content='Summary.')
+            return CompactionResult(
+                messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='summary'
+            )
+
+    received = Received()
+    agent = state_agent(received, _RedactInRequest('redact'), CompactToTheLatestExchange(), key='doc')
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[UserPromptPart('One'), StatePart(key='doc', content='the secret is 0', source=UserSource())]
+        ),
+        ModelResponse(parts=[TextPart('Ok.')]),
+    ]
+    result = await agent.run('Two', deps=Deps('the secret is 1'), message_history=history)
+
+    # The statements the compaction keeps are the ones the hooks left, so it restates nothing they redacted.
+    assert b'secret' not in ModelMessagesTypeAdapter.dump_json(received.messages[0])
+    assert received.texts(0)[-1] == '<state key="doc">[redacted]</state>'
+    # What's kept in history is the value, for the hook to redact again on the next request.
+    assert [part.text for part in records(result.all_messages())] == ['the secret is 1']
 
 
 async def test_a_change_to_very_long_text_is_stated_in_full_rather_than_diffed():

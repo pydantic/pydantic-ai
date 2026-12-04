@@ -315,7 +315,7 @@ def _render_state_part(part: StatePart) -> RenderedCapabilityPart:
         system = UserTurnSystemPromptPart(text, timestamp=part.timestamp)
         return RenderedCapabilityPart(parts=[system], body=None, note=None, lookalikes=[], naming=LookalikeNaming())
     assert part.rendering.tag is not None
-    attrs: dict[str, str | None] = {'key': part.key}
+    attrs = part._rendered_attributes()  # pyright: ignore[reportPrivateUsage]
     content: str | StructuredContent
     if withdrawn:
         attrs['change'] = 'withdrawn'

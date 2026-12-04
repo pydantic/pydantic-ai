@@ -4,10 +4,13 @@ A capability states the current value of each of its keys every request (`get_st
 `StatePart` mid-step. The agent records what changed in history as `StatePart`s; `prepare_messages` renders them for
 the model:
 
-- [`record_state`][pydantic_ai._state_parts.record_state] runs after the `before_model_request` hooks. A key whose value
-  and authority are what the model last received gets no statement. A changed one is stated in full, with its change
-  against the earlier statement computed once and stored on the record, when that's shorter. A key a capability stopped
-  stating is withdrawn, and every live key the model can't see any more, after a compaction or a truncation, is stated again.
+- [`record_state`][pydantic_ai._state_parts.record_state] runs before the `before_model_request` hooks, so they see,
+  and can redact or remove, every statement before it's sent. A key whose value and authority are what the history last
+  states gets no statement. A changed one is stated in full, with its change against the earlier statement computed
+  once and stored on the record, when that's shorter. A key a capability stopped stating is withdrawn, and every live
+  key the model can't see any more, after a compaction, is stated again.
+- [`record_enqueued_state`][pydantic_ai._state_parts.record_enqueued_state] runs after the hooks, for the `StatePart`s
+  enqueued meanwhile, judged against what the request sends. Nothing a hook left out of the request is stated again.
 - [`project_state`][pydantic_ai._state_parts.project_state] renders the statements in the window the model sees: a
   statement's stored change when the statement it was computed against is the one the model has, its full value
   otherwise.
@@ -266,7 +269,7 @@ def record_state(
     targets: Sequence[ModelRequest],
     statements: Sequence[StateStatement],
     producers: Collection[str],
-) -> None:
+) -> list[StatePart]:
     """Record on `targets` what the model needs to be told about its state keys, for the request being sent.
 
     `statements` are the keys the capabilities state this request and `producers` every capability that states state,
@@ -277,10 +280,9 @@ def record_state(
     window, records nothing. Otherwise a statement is recorded with the change from the earlier one when that's
     shorter, unless it follows `_state.RESTATE_AFTER` changes in a row. A key a producer stated before and no longer
     does is withdrawn. A key whose latest statement in `persisted` isn't the one the window ends with, because a
-    compaction or a history processor left it out, is stated again: its value, or its withdrawal.
+    compaction left it out, is stated again: its value, or its withdrawal.
 
-    Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
-    move the position those changes are recorded from.
+    Returns the statements recorded, which are every `StatePart` `targets` hold now.
     """
     wanted = _wanted(statements, _take_enqueued(targets))
     visible = StateFold.of(messages, window=True)
@@ -293,13 +295,48 @@ def record_state(
             # A capability stated it before and doesn't now.
             wanted[key] = _fresh(last, content=None)
         elif _state.differs(visible.values.statements.get(key), last.text, effective_authority(last)):
-            # The latest statement the model has isn't history's, because a compaction or a history processor left
-            # history's out: without it, the model would take an earlier value, or one history withdrew, as current.
+            # The latest statement the model has isn't history's, because a compaction left history's out: without
+            # it, the model would take an earlier value, or one history withdrew, as current.
             wanted[key] = _fresh(last, content=None if last.withdrawn else last.content)
-    changes: list[ModelRequestPart] = [
+    changes: list[StatePart] = [
         _statement(visible.values.statements.get(key), visible, part)
         for key, part in wanted.items()
         if _needs_statement(part, visible.values.statements.get(key), visible.parts.get(key), live=key in live)
+    ]
+    for target in targets:
+        target.parts = [*target.parts, *changes]
+    return changes
+
+
+def record_enqueued_state(
+    messages: Sequence[ModelMessage],
+    targets: Sequence[ModelRequest],
+    statements: Sequence[StateStatement],
+    recorded: Collection[str],
+) -> None:
+    """Record the `StatePart`s enqueued onto `targets` during the `before_model_request` hooks.
+
+    `recorded` are the `record_id`s of the statements `record_state` recorded before the hooks, which stay as the hooks
+    left them. Any other `StatePart` in `targets` was enqueued, by a tool through the queue the hooks drain or by a
+    hook, and is judged against `messages`, the request the hooks left, alone: it's dropped when its capability states
+    the key itself, or when the model is sent the same statement already. Nothing the hooks left out of `messages` is
+    stated again, so a hook that redacts or removes a statement has the last word on what the model is sent.
+
+    Run before the instruction changes are recorded on `targets`: it takes the enqueued parts out of them, which would
+    move the position those changes are recorded from.
+    """
+    stated = {statement.state_key for statement in statements}
+    enqueued = [part for part in _take_enqueued(targets, keep=recorded) if state_key(part) not in stated]
+    if not enqueued:
+        return
+    visible = StateFold.of(messages, window=True)
+    live = StateFold.of(messages, window=False).values.live()
+    changes: list[ModelRequestPart] = [
+        _statement(visible.values.statements.get(key), visible, part)
+        for part in enqueued
+        if _needs_statement(
+            part, visible.values.statements.get(key := state_key(part)), visible.parts.get(key), live=key in live
+        )
     ]
     for target in targets:
         target.parts = [*target.parts, *changes]
@@ -307,25 +344,28 @@ def record_state(
 
 def record_state_after_compaction(
     history: Sequence[ModelMessage],
+    shown: Sequence[ModelMessage],
     sent: Sequence[ModelMessage],
     committed: Sequence[ModelMessage],
-    statements: Sequence[StateStatement],
-    producers: Collection[str],
 ) -> None:
     """Restate the live keys a `compact_history` hook removed, on the compacted request and the history it commits.
 
-    `history` is the persisted history before the compaction, which still has every key's statements, and `sent` and
-    `committed` the compacted messages: what the attempt sends and what replaces the history once it's kept. Their last
-    requests are where the restatements go, as `record_state` records them for any key out of the window. A tail
-    request that is the persisted original is changed before the compaction commits; if the attempt is dropped it keeps
-    the restatement, which the next request finds in the window and doesn't repeat.
+    `history` is the persisted history before the compaction and `shown` the same history as the request showed it, with
+    the `before_model_request` hooks' edits, which is what the compaction was made from. Both still have every key's
+    statements. `sent` and `committed` are the compacted messages: what the attempt sends and what replaces the history
+    once it's kept. Their last requests are where the restatements go, as `record_state` records them for any key out of
+    the window: on `sent`'s from `shown`, so a statement the hooks redacted or removed is restated as they left it or not
+    at all, and on `committed`'s, when that's another request, from `history`. A tail request that is the persisted
+    original is changed before the compaction commits; if the attempt is dropped it keeps the restatement, which the
+    next request finds in the window and doesn't repeat.
     """
-    targets: list[ModelRequest] = []
-    for messages in (sent, committed):
-        last = messages[-1] if messages else None
-        if isinstance(last, ModelRequest) and not any(last is target for target in targets):
-            targets.append(last)
-    record_state(sent, history, targets, statements, producers)
+    # A compacted history ends with the request being answered, and what's sent keeps it.
+    sent_tail = sent[-1]
+    assert isinstance(sent_tail, ModelRequest)
+    record_state(sent, shown, [sent_tail], (), ())
+    committed_tail = committed[-1] if committed else None
+    if isinstance(committed_tail, ModelRequest) and committed_tail is not sent_tail:
+        record_state(committed, history, [committed_tail], (), ())
 
 
 def _wanted(statements: Sequence[StateStatement], enqueued: Sequence[StatePart]) -> dict[StateKey, StatePart]:
@@ -395,13 +435,17 @@ def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> State
     )
 
 
-def _take_enqueued(targets: Sequence[ModelRequest]) -> list[StatePart]:
-    """Take the `StatePart`s out of `targets`, which they were enqueued onto, to be recorded again as they're judged."""
+def _take_enqueued(targets: Sequence[ModelRequest], *, keep: Collection[str] = ()) -> list[StatePart]:
+    """Take the `StatePart`s out of `targets`, which they were enqueued onto, to be recorded again as they're judged.
+
+    Those whose `record_id` is in `keep` were recorded already, and stay. Per key, the last part of the first target
+    holding one is taken: the first target is the request being sent, which may be a hook's redacted copy of the next.
+    """
     taken: dict[StateKey, StatePart] = {}
-    for target in targets:
+    for target in reversed(targets):
         kept: list[ModelRequestPart] = []
         for part in target.parts:
-            if isinstance(part, StatePart):
+            if isinstance(part, StatePart) and part.record_id not in keep:
                 taken[state_key(part)] = part
             else:
                 kept.append(part)

@@ -146,6 +146,7 @@ from ._state_parts import (
     StateKey,
     StateStatement,
     capability_statements,
+    record_enqueued_state,
     record_state,
     record_state_after_compaction,
 )
@@ -2259,7 +2260,7 @@ async def _get_state(
 
     A capability states its state with [`get_state`][pydantic_ai.capabilities.AbstractCapability.get_state], at its
     authority; one that defers loading, or is in a deferred group, isn't asked until it's loaded (`_collect_state`).
-    `record_state` records what changed after the hooks, naming each capability as `lowered_block_id` does, so a later
+    `record_state` records what changed before the hooks, naming each capability as `lowered_block_id` does, so a later
     run knows whose a key was.
     """
     statements: dict[StateKey, StateStatement] = {}
@@ -3376,6 +3377,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         default_factory=lambda: ([], set()), init=False, repr=False
     )
     """The state the capabilities stated this request before the hooks ran, and the ids of the capabilities that state any."""
+    _step_state_records: frozenset[str] = field(default_factory=frozenset[str], init=False, repr=False)
+    """The `record_id`s of the statements recorded on this request before the hooks ran."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
     _rejection_feedback: tuple[exceptions.ModelRetry, _messages.RetryFeedbackPart] | None = field(
@@ -4321,6 +4324,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         assert not lowered_parts.keys() & self._resolved_loaded_parts.keys()
         self._resolved_loaded_parts |= lowered_parts
         self._step_state = await _get_state(ctx, run_context)
+        # Recorded before the `before_model_request` hooks, like the content enqueued for this request, so a hook sees
+        # every statement it's sent and can redact or remove it: what a hook leaves out isn't stated again after it.
+        history = ctx.state.message_history
+        recorded = record_state(history, history, _history_recording_targets(ctx, history), *self._step_state)
+        self._step_state_records = frozenset(part.record_id for part in recorded)
         self._native_tool_factories = []
         self._step_loaded_parts = [part for parts in self._resolved_loaded_parts.values() for part in parts]
         model_request_parameters = await _prepare_request_parameters(
@@ -4697,7 +4705,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         )
         recording_targets = _history_recording_targets(ctx, messages)
         # Before the instruction changes, which are recorded from where each target's parts end now.
-        record_state(messages, ctx.state.message_history, recording_targets, *self._step_state)
+        record_enqueued_state(messages, recording_targets, self._step_state[0], self._step_state_records)
         instructions_before = {id(target): target.instructions for target in [*recording_targets, self.request]}
         starts = [len(target.parts) for target in recording_targets]
         # Compared by value, as a hook may return the parts it was given in a new list.
@@ -5084,7 +5092,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # A response that is only a compaction leaves behind just its summary, not the history it was given, so
             # its context size is the summary's: a size trigger reading it doesn't fire again straight away.
             mark_context_input_tokens(holder, 0)
-        record_state_after_compaction(history, sent, committed, *self._step_state)
+        record_state_after_compaction(history, view.messages, sent, committed)
         compaction.result = result
         compaction.committed = committed
         compaction.sent = sent

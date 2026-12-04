@@ -5737,11 +5737,11 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
     the request it's recorded in.
 
     Subclass it, with the class arguments of [`DataCapabilityPart`][pydantic_ai.messages.DataCapabilityPart]
-    (`namespace`, `name`, `tag` and `note`), for a kind of state with its own frame tag and note. Statements are tracked
-    per kind and key, so two kinds can use the same key, and the recording, changes, withdrawal and restatement work for
-    every kind the same way. A subclass's `note` is written in the application's voice and names its frame with
-    `{frame}`, as a data part's does; it's sent with a full statement, and the framework's wording describes a change
-    or a withdrawal.
+    (`namespace`, `name`, `tag`, `note` and `attributes`), for a kind of state with its own frame tag, note and
+    attributes, which go on the frame after `key`. Statements are tracked per kind and key, so two kinds can use the
+    same key, and the recording, changes, withdrawal and restatement work for every kind the same way. A subclass's
+    `note` is written in the application's voice and names its frame with `{frame}`, as a data part's does; it's sent
+    with a full statement, and the framework's wording describes a change or a withdrawal.
     """
 
     key: str
@@ -5795,7 +5795,8 @@ class StatePart(_StateContentPart, namespace='pydantic_ai', name='state', tag='s
         return None if self.withdrawn else _text_of(self.content)
 
     def _rendered_attributes(self) -> dict[str, str | None]:
-        return {'key': self.key}
+        """The key, then the attributes the kind declares."""
+        return {'key': self.key, **super()._rendered_attributes()}
 
     @classmethod
     def current(cls, messages: Sequence[ModelMessage], key: str) -> StatePart | None:
@@ -5832,6 +5833,20 @@ class _RenderedStatePart(StatePart, _register=False):
     form: Literal['full', 'diff', 'json-patch'] = 'full'
     """What the model is sent: the full value, a unified diff or a JSON Patch."""
 
+    declared_attributes: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    """The values of the attributes the statement's kind declares, which this class doesn't have the fields of."""
+
+    def _rendered_attributes(self) -> dict[str, str | None]:
+        return {'key': self.key, **self.declared_attributes}
+
+    def _with_attribute_values(self, values: dict[str, str]) -> Self:
+        declared = {name: value for name, value in values.items() if name != 'key'}
+        return replace(
+            self,
+            key=values.get('key', self.key),
+            declared_attributes={**self.declared_attributes, **declared},
+        )
+
     @classmethod
     def of(cls, part: StatePart, *, form: Literal['full', 'diff', 'json-patch']) -> Self:
         """`part` as it's rendered in `form`."""
@@ -5851,6 +5866,7 @@ class _RenderedStatePart(StatePart, _register=False):
             rendering=part.rendering,
             kind=part.kind,
             form=form,
+            declared_attributes={name: value for name, value in part._rendered_attributes().items() if name != 'key'},
         )
 
 
