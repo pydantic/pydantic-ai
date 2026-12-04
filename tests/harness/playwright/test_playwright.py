@@ -97,9 +97,10 @@ class _FakeLocator:
 
 
 class _FakeDialog:
-    def __init__(self, *, type: str = 'confirm', message: str = 'Delete this?') -> None:
+    def __init__(self, *, type: str = 'confirm', message: str = 'Delete this?', page: _FakePage | None = None) -> None:
         self.type = type
         self.message = message
+        self.page = page
         self.accepted_with: str | None = None
         self.answer: str | None = None
 
@@ -228,23 +229,48 @@ class _WaitingFrame(_NavigatingFrame):
 
 
 class _FakeConsoleMessage:
-    def __init__(self, type: str, text: str) -> None:
+    def __init__(self, type: str, text: str, *, page: _FakePage | None = None) -> None:
         self.type = type
         self.text = text
+        self.page = page
 
 
 class _FakeNetworkRequest:
-    def __init__(self, *, url: str, method: str = 'GET', failure: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        url: str,
+        method: str = 'GET',
+        failure: str | None = None,
+        frame: _FakeFrame | None = None,
+        frame_error: PlaywrightError | None = None,
+    ) -> None:
         self.url = url
         self.method = method
         self.failure = failure
+        self._frame = frame if frame is not None else _FakeRequestPage().main_frame
+        self._frame_error = frame_error
+
+    @property
+    def frame(self) -> _FakeFrame:
+        if self._frame_error is not None:
+            raise self._frame_error
+        return self._frame
 
 
 class _FakeResponse:
-    def __init__(self, *, url: str, status: int = 200, method: str = 'GET') -> None:
+    def __init__(
+        self,
+        *,
+        url: str,
+        status: int = 200,
+        method: str = 'GET',
+        frame: _FakeFrame | None = None,
+        frame_error: PlaywrightError | None = None,
+    ) -> None:
         self.url = url
         self.status = status
-        self.request = _FakeNetworkRequest(url=url, method=method)
+        self.request = _FakeNetworkRequest(url=url, method=method, frame=frame, frame_error=frame_error)
 
 
 class _FakeRoute:
@@ -265,8 +291,13 @@ class _FakeRequestPage:
 
 
 class _FakeFrame:
-    def __init__(self, page: _FakeRequestPage) -> None:
+    def __init__(self, page: _FakeRequestPage, *, url: str = 'https://example.com/') -> None:
         self.page = page
+        self.url = url
+
+    @property
+    def parent_frame(self) -> _FakeFrame | None:
+        return None if self is self.page.main_frame else self.page.main_frame
 
 
 class _FakeRequest:
@@ -623,6 +654,22 @@ class _LateFramesPage(_FakePage):
 
     async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
         self.frames.extend(self._late_frames)
+        return await super().inner_text(selector, timeout=timeout)
+
+
+class _FramedWhileReadPage(_FakePage):
+    """A page that gets a child frame while a call reads its text, and then reports an event."""
+
+    def __init__(self, frame: _FakeFrameContent, event: str, payload: Callable[[_FakePage], object]) -> None:
+        super().__init__(body='Page text')
+        self._frame = frame
+        self._event = event
+        self._payload = payload
+
+    async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
+        self.frames.append(self._frame)
+        self.emit('frameattached', self._frame)
+        self.emit(self._event, self._payload(self))
         return await super().inner_text(selector, timeout=timeout)
 
 
@@ -2440,6 +2487,29 @@ _PAGE_TEXT_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None]], Awaitable
 }
 """A call to each tool whose result carries the page's text, child frames included."""
 
+_SELECTOR_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]]] = {
+    'click': lambda tools, selector: tools.click(selector),
+    'type_text': lambda tools, selector: tools.type_text(selector, 'kiwi'),
+    'type_text_sequential': lambda tools, selector: tools.type_text(selector, 'kiwi', sequential=True),
+    'press_key': lambda tools, selector: tools.press_key('Enter', selector=selector),
+    'select_option': lambda tools, selector: tools.select_option(selector, ['m']),
+    'hover': lambda tools, selector: tools.hover(selector),
+    'get_text': lambda tools, selector: tools.get_text(selector),
+    'wait_for': lambda tools, selector: tools.wait_for(selector=selector),
+    'wait_for_gone': lambda tools, selector: tools.wait_for(selector=selector, gone=True),
+}
+"""Every tool call that takes a selector, given one."""
+
+_PAGE_REPORTS: dict[str, tuple[str, Callable[[_FakePage], object], str]] = {
+    'console': (
+        'console',
+        lambda page: _FakeConsoleMessage('log', 'Menu opened', page=page),
+        '[info] console log: Menu opened',
+    ),
+    'page_error': ('pageerror', lambda page: RuntimeError('Menu failed'), '[error] page_error Menu failed'),
+}
+"""What a page reports without naming the frame: the event Playwright emits, its payload, and the line it logs."""
+
 _POLICIES_FOR_BROWSER_PAGES = [
     pytest.param(EgressPolicy(allowed_domains=['example.com']), id='allowlist'),
     # The suite's resolver answers every name, so the default policy admits `chrome://version/` as host `version`.
@@ -2952,6 +3022,141 @@ class TestPlaywrightBrowserLifecycle:
                 result = await _toolset(page, session=session).wait_for(selector='.menu', gone=True)
         assert result == "Gone '.menu'.\n\nPage text"
         assert frame.wait_ended
+
+    @pytest.mark.parametrize(
+        'selector',
+        [
+            pytest.param('iframe >> internal:control=enter-frame >> p', id='enter_frame'),
+            pytest.param('internal:control=any-frame >> p', id='any_frame'),
+            pytest.param('iframe >> Internal:Control=enter-frame >> p', id='other_case'),
+        ],
+    )
+    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])
+    async def test_default_context_refuses_a_selector_that_switches_frames(
+        self, call: Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]], selector: str
+    ) -> None:
+        page = _FakePage(element_text='Frame text')
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        tracer, exporter = _recording_tracer()
+        session.tracer = tracer
+        async with session:
+            result = await call(_toolset(page, session=session), selector)
+        assert result == (
+            'Error: this browser does not accept selectors that switch frames (`internal:control`). '
+            'Target an element inside an iframe with its `aria-ref=` handle from `snapshot`.'
+        )
+        assert page.timeouts == {}
+        (span,) = exporter.get_finished_spans()
+        assert span.attributes is not None
+        assert span.attributes['browser.outcome'] == 'error'
+
+    @pytest.mark.parametrize('kind', list(_PAGE_REPORTS))
+    @pytest.mark.parametrize(
+        ('frame_url', 'recorded'),
+        [
+            pytest.param(_EXTENSION_FRAME, False, id='frame_outside_the_web'),
+            pytest.param('https://embed.example.org/', True, id='frame_on_the_web'),
+        ],
+    )
+    async def test_default_context_console_messages_leave_out_a_tab_holding_a_frame_outside_the_web(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: str,
+        frame_url: str,
+        recorded: bool,
+    ) -> None:
+        event, payload, line = _PAGE_REPORTS[kind]
+        page = _FramedWhileReadPage(_FakeFrameContent(url=frame_url, text=''), event, payload)
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        tracer, exporter = _recording_tracer()
+        session.tracer = tracer
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            assert await tools.get_text() == 'Page text'
+            assert await tools.console_messages() == (line if recorded else 'No console messages recorded.')
+        span = next(span for span in exporter.get_finished_spans() if span.name == 'browser get_text')
+        assert [span_event.name for span_event in span.events] == ([f'browser.{kind}'] if recorded else [])
+
+    @pytest.mark.parametrize(
+        ('event', 'url', 'frame_url', 'expected'),
+        [
+            pytest.param(
+                'response', 'https://example.com/data', _EXTENSION_FRAME, '', id='response_of_a_frame_outside_the_web'
+            ),
+            pytest.param(
+                'response', _EXTENSION_FRAME, 'about:blank', '', id='response_loading_a_frame_outside_the_web'
+            ),
+            pytest.param(
+                'requestfailed',
+                'https://example.com/data',
+                _EXTENSION_FRAME,
+                '',
+                id='failure_of_a_frame_outside_the_web',
+            ),
+            pytest.param(
+                'route', 'http://127.0.0.1/data', _EXTENSION_FRAME, '', id='refusal_of_a_frame_outside_the_web'
+            ),
+            pytest.param(
+                'response',
+                'https://example.com/data',
+                'https://embed.example.org/',
+                '[info] response GET 200 https://example.com/data',
+                id='response_of_a_frame_on_the_web',
+            ),
+            pytest.param(
+                'response',
+                _EXTENSION_FRAME,
+                None,
+                f'[info] response GET 200 {_EXTENSION_FRAME}',
+                id='response_of_the_main_frame',
+            ),
+            pytest.param(
+                'route',
+                'http://127.0.0.1/data',
+                'https://embed.example.org/',
+                '[warning] request_blocked http://127.0.0.1/data blocked private or link-local address',
+                id='refusal_of_a_frame_on_the_web',
+            ),
+        ],
+    )
+    async def test_default_context_network_requests_leave_out_a_frame_outside_the_web(
+        self, monkeypatch: pytest.MonkeyPatch, event: str, url: str, frame_url: str | None, expected: str
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            request_page = _FakeRequestPage()
+            frame = request_page.main_frame if frame_url is None else _FakeFrame(request_page, url=frame_url)
+            if event == 'route':
+                await page.context.dispatch(_FakeRequest(url, navigation=False, frame=frame))
+            elif event == 'response':
+                page.emit('response', _FakeResponse(url=url, frame=frame))
+            else:
+                page.emit(
+                    'requestfailed', _FakeNetworkRequest(url=url, failure='net::ERR_CONNECTION_RESET', frame=frame)
+                )
+            assert await tools.network_requests() == (expected or 'No network requests recorded.')
+
+    async def test_default_context_network_requests_judge_a_request_without_a_readable_frame_by_its_url(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        detached = PlaywrightError('Frame has been detached.')
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            page.emit('response', _FakeResponse(url=_EXTENSION_FRAME, frame_error=detached))
+            page.emit('response', _FakeResponse(url='https://example.com/data', frame_error=detached))
+            assert await tools.network_requests() == '[info] response GET 200 https://example.com/data'
 
     async def test_default_context_lists_and_counts_only_the_tabs_it_adopts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3949,6 +4154,105 @@ class TestEmbeddedFrames:
         assert frame.wait_states == ['hidden' if gone else 'visible']
         withholds_subframe.assert_not_called()
 
+    @pytest.mark.parametrize(
+        'selector',
+        [
+            pytest.param('aria-ref=f1e999999 >> internal:or="body"', id='union_after_ref'),
+            pytest.param('aria-ref=f1e999999 >> internal:or="#save"', id='union_with_css'),
+            pytest.param('body >> internal:or="aria-ref=f1e999999"', id='nested_in_union'),
+            pytest.param('p >> internal:and="ARIA-REF=f1e4"', id='nested_other_case'),
+            pytest.param('p >> internal:has="aria-ref=f1e4"', id='nested_in_has'),
+            pytest.param('p >> internal:chain="aria-ref=f1e4"', id='nested_in_chain'),
+            pytest.param('aria-ref=e5 >> text=Save', id='chained_after_ref'),
+            pytest.param('*aria-ref=f1e4', id='captured_ref'),
+        ],
+    )
+    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])
+    async def test_default_context_refuses_an_aria_ref_that_is_not_alone(
+        self, call: Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]], selector: str
+    ) -> None:
+        page = _FakePage(element_text='Frame text')
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await call(_toolset(page, session=session), selector)
+        assert result == (
+            'Error: this browser accepts an `aria-ref=` handle only on its own, as `snapshot` issues it. '
+            'Pass the handle alone, such as `aria-ref=e5`.'
+        )
+        assert page.timeouts == {}
+
+    @pytest.mark.parametrize('selector', ['aria-ref=e5', 'aria-ref=f1e4', 'p.menu'])
+    async def test_default_context_keeps_a_bare_aria_ref_and_a_css_selector(self, selector: str) -> None:
+        page = _FakePage(element_text='Menu text')
+        page.frames.append(_FakeFrameContent(url='https://embed.example.org/'))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            tools = _toolset(page, session=session)
+            assert await tools.get_text(selector) == 'Menu text'
+            await tools.click(selector)
+        assert page.clicked == [selector]
+
+    async def test_default_context_snapshot_issues_no_ref_in_a_tab_holding_a_frame_outside_the_web(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = _FakePage(aria_snapshot_tree='- button "Menu" [ref=f1e2]')
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            page.frames.append(_FakeFrameContent(url=_EXTENSION_FRAME))
+            result = await tools.snapshot()
+        assert result.startswith('A tab in the default CDP context is showing a page the agent cannot read')
+        assert 'ref=' not in result
+        assert 'aria_snapshot' not in page.timeouts
+
+    @pytest.mark.parametrize('event', ['frameattached', 'framenavigated', 'framedetached'])
+    async def test_default_context_rereads_the_frames_of_a_tab_when_one_changes(
+        self, monkeypatch: pytest.MonkeyPatch, event: str
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        frame = _FakeFrameContent(url='https://embed.example.org/')
+
+        def log(text: str) -> None:
+            page.emit('console', _FakeConsoleMessage('log', text, page=page))
+
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            page.frames.append(frame)
+            page.emit('frameattached', frame)
+            log('before')
+            frame.url = _EXTENSION_FRAME
+            page.emit(event, frame)
+            log('withheld')
+            frame.url = 'https://embed.example.org/'
+            page.emit(event, frame)
+            log('after')
+            assert [shown.message for shown in session.events] == ['log: before', 'log: after']
+
+    async def test_default_context_rereads_the_frames_of_a_page_it_does_not_listen_to(self) -> None:
+        page = _FakePage()
+        frame = _FakeFrameContent(url='https://embed.example.org/')
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        session._on_console(_FakeConsoleMessage('log', 'before', page=page))  # pyright: ignore[reportPrivateUsage]
+        frame.url = _EXTENSION_FRAME
+        session._on_console(_FakeConsoleMessage('log', 'withheld', page=page))  # pyright: ignore[reportPrivateUsage]
+        assert [shown.message for shown in session.events] == ['log: before']
+
+    async def test_a_new_context_keeps_a_composite_aria_ref(self) -> None:
+        page = _FakePage(element_text='Frame text')
+        assert await _toolset(page).get_text('aria-ref=f1e4 >> text=Save') == 'Frame text'
+
+    async def test_a_new_context_keeps_a_selector_that_switches_frames(self) -> None:
+        page = _FakePage(element_text='Frame text')
+        assert await _toolset(page).get_text('iframe >> internal:control=enter-frame >> p') == 'Frame text'
+
     async def test_blank_frame_is_left_out(self) -> None:
         page = _FakePage(body='Conference')
         page.frames.append(_FakeFrameContent(text='   \n '))
@@ -4078,7 +4382,7 @@ class TestBrowserEvents:
             _FakeConsoleMessage('error', 'boom'),
         ):
             session._on_console(message)  # pyright: ignore[reportPrivateUsage]
-        session._on_page_error(RuntimeError('uncaught TypeError'))  # pyright: ignore[reportPrivateUsage]
+        session._on_page_error(page, RuntimeError('uncaught TypeError'))  # pyright: ignore[reportPrivateUsage]
         assert await toolset.console_messages() == (
             '[info] console log: starting\n'
             '[warning] console warning: deprecated call\n'
@@ -5274,6 +5578,33 @@ class TestDialogs:
             await session.ensure_page()
             await self._open(session, page, dialog)
         assert dialog.answer == 'dismiss'
+
+    async def test_a_dialog_from_a_tab_holding_a_frame_outside_the_web_is_dismissed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        framed, later = _FakeDialog(page=page), _FakeDialog(page=page)
+        unload = _FakeDialog(type='beforeunload', message='Leave this page?', page=page)
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            await tools.handle_next_dialog(accept=True)
+            frame = _FakeFrameContent(url=_EXTENSION_FRAME)
+            page.frames.append(frame)
+            page.emit('frameattached', frame)
+            await self._open(session, page, framed)
+            await self._open(session, page, unload)
+            # The decision stays armed for the next dialog from a tab the agent can see.
+            page.frames.remove(frame)
+            page.emit('framedetached', frame)
+            await self._open(session, page, later)
+            assert [event.describe() for event in session.events] == ['[warning] dialog confirm accepted: Delete this?']
+        assert framed.answer == 'dismiss'
+        assert unload.answer == 'accept'
+        assert later.answer == 'accept'
 
     async def test_arming_a_dismissal_reports_it(self) -> None:
         page = _FakePage()
