@@ -722,9 +722,9 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 # A copy of the repository picks the `CI` Linux runner
 
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
-it depends on, including the jobs of `clai2-web.yml`. It also sets the label of the
+it depends on, including the jobs of `pax-web.yml`. It also sets the label of the
 `latest-versions-canary.yml` jobs that `ci.yml` runs on tags. Those two reusable workflows read
-it wherever they run, so it also moves the build that `clai2-bleeding.yml` publishes and the
+it wherever they run, so it also moves the build that `pax-bleeding.yml` publishes and the
 scheduled canary of `latest-versions-canary-nightly.yml`. A fork or other copy sets it when
 GitHub's standard runners are too small or unavailable for those jobs.
 Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback label,
@@ -736,7 +736,7 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
   for the embedded Hatchet engine, and several harness integration jobs start Docker containers.
 - GitHub passes no configuration variables to a run for a pull request from a fork. Those runs
   use the fallback labels.
-- The Linux leg of `test-clai2-clipboard` reads the variable. Its macOS and Windows legs stay on
+- The Linux leg of `test-pax-clipboard` reads the variable. Its macOS and Windows legs stay on
   GitHub's runners.
 
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy
