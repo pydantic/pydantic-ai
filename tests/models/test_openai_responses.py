@@ -7735,7 +7735,7 @@ async def test_openai_responses_encrypted_reasoning_id_only_to_same_endpoint(
     provider_url: str | None,
     part_provider: str,
     signature: str | None,
-    expected: dict[str, Any],
+    expected: dict[str, object],
 ):
     """Reasoning is sent back with the ID it was recorded under only when it's from this provider and endpoint.
 
