@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeAlias, cast
 from urllib.parse import urlparse
 
@@ -701,13 +701,15 @@ class _AttachmentIdMask:
 
     def __init__(self, capabilities: Iterable[AbstractCapability[Any]]) -> None:
         self._capabilities = capabilities
-        self._url_ids: set[str] | None = None
+
+    @cached_property
+    def _url_ids(self) -> set[str]:
+        """Worked out on the first attachment, so a result without any skips it."""
+        return mcp_telemetry_url_ids(self._capabilities)
 
     def attachments(self, attachments: Sequence[ToolResultAttachment]) -> Sequence[ToolResultAttachment]:
         if not attachments:
             return attachments
-        if self._url_ids is None:
-            self._url_ids = mcp_telemetry_url_ids(self._capabilities)
         return [
             replace(attachment, capability_id='[REDACTED]') if attachment.capability_id in self._url_ids else attachment
             for attachment in attachments
