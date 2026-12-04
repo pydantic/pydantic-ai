@@ -5,9 +5,12 @@ what is under test is which of Pax's file descriptors the opener process inherit
 """
 
 import os
+import subprocess
 import sys
 import webbrowser
 from pathlib import Path
+from types import SimpleNamespace
+from typing import NoReturn
 
 import pytest
 
@@ -70,6 +73,49 @@ def test_failing_opener_reports_not_opened(
     use_opener(monkeypatch, tmp_path, f'{NOISE}\nexit 1')
     assert open_browser(URL) is False
     assert capfd.readouterr() == ('', '')
+
+
+@pytest.mark.parametrize(
+    'browsers',
+    [
+        pytest.param(None, id='default-browser-fails'),
+        pytest.param(('missing-browser', 'firefox'), id='first-of-BROWSER-is-missing'),
+        pytest.param(('windows-default', 'firefox'), id='windows-default-listed-in-BROWSER-fails'),
+    ],
+)
+def test_no_fallback_browser_comes_from_the_working_directory_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, browsers: tuple[str, ...] | None
+) -> None:
+    """When a browser fails on Windows, `webbrowser.open` goes on to the next one, which it starts by bare name.
+
+    Simulated on POSIX: `webbrowser` registers its browsers as on Windows, the only one it finds is a file in the
+    working directory, Windows' default browser fails, and `Popen` records the program it is handed instead of
+    starting a process.
+    """
+    handed: list[str] = []
+
+    class FailingDefault(webbrowser.BaseBrowser):
+        def open(self, url: str, new: int = 0, autoraise: bool = True) -> bool:
+            return False
+
+    def which(program: str) -> str | None:
+        file = f'{program}.exe'
+        return file if Path(file).is_file() else None
+
+    def popen(argv: list[str], **kwargs: object) -> NoReturn:
+        handed.append(argv[0])
+        raise FileNotFoundError('the test starts no process')
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'firefox.exe').touch()
+    if browsers is not None:
+        monkeypatch.setenv('BROWSER', os.pathsep.join(browsers))
+    monkeypatch.setattr(webbrowser, 'sys', SimpleNamespace(platform='win32', audit=sys.audit))
+    monkeypatch.setattr(webbrowser, 'shutil', SimpleNamespace(which=which))
+    monkeypatch.setattr(webbrowser, 'WindowsDefault', FailingDefault, raising=False)
+    monkeypatch.setattr(subprocess, 'Popen', popen)
+    open_browser(URL)
+    assert 'firefox' not in handed, handed
 
 
 def test_option_like_url_is_not_passed_to_the_opener(
