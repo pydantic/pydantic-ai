@@ -196,6 +196,12 @@ To skip the model call entirely, raise [`SkipModelRequest(response)`][pydantic_a
 
 #### Which hook to use for the history {#which-hook-when}
 
+In short:
+
+- To replace older messages with a summary, or anything else that calls a model or does I/O, use compaction ([`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history]).
+- For a deterministic change that should stick in the run's history (filter, redact, trim, deduplicate), use [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history].
+- To change only what one request sends, use `before_model_request`, or `prepare_model_request` when the change depends on the model serving the attempt.
+
 Three kinds of hook change the messages a model is sent. They differ in when they run and in whether what they change stays in the run's history:
 
 | | Compacting history (summaries) | Other history changes (filter, redact, trim) | Request-only changes |
