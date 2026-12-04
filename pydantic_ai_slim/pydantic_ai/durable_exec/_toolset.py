@@ -56,7 +56,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
-from pydantic_ai.toolsets.function import FunctionToolsetTool
+from pydantic_ai.toolsets.function import FunctionToolsetTool, tool_var_positional_field
 
 from ._operation import ToolsetCallToolParams
 
@@ -377,7 +377,12 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
             f'Tool {tool.tool_def.name!r} has no `args_validator`. '
             'The dynamic toolset function may have returned a different toolset than expected.'
         )
-    await call_args_validator(args_validator_func, ctx, args)
+    await call_args_validator(
+        args_validator_func,
+        ctx,
+        args,
+        var_positional_field=tool_var_positional_field(tool),
+    )
 
 
 @dataclass(kw_only=True)

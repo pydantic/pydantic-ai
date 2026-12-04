@@ -20,7 +20,7 @@ import pytest
 from griffe import Docstring
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
-from pydantic_core import PydanticSerializationError, core_schema
+from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
 from typing_extensions import TypedDict
 
@@ -28,6 +28,7 @@ from pydantic_ai import (
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CombinedToolset,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
@@ -78,6 +79,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
@@ -5522,16 +5524,15 @@ def test_args_validator_var_positional_approval_required_keeps_validated_args():
 
 
 @pytest.mark.parametrize(
-    ('param_type', 'arg_value', 'expected_kwargs'),
+    ('param_kind', 'expected_kwargs'),
     [
-        (int, 1, {'value': 1}),
-        (str, 'abc', {'args': 'abc'}),
-        (int, 42, {'args': 42}),
+        ('value_int', {'value': 1}),
+        ('args_str', {'args': 'abc'}),
+        ('args_int', {'args': 42}),
+        ('args_list', {'args': ['-l', '-a']}),
     ],
 )
-def test_args_validator_generic_varargs_on_named_arg_tool(
-    param_type: type[Any], arg_value: Any, expected_kwargs: dict[str, Any]
-):
+def test_args_validator_generic_varargs_on_named_arg_tool(param_kind: str, expected_kwargs: dict[str, Any]):
     """A generic `def v(ctx, *args, **kwargs)` validator works on named-arg tools, even when a param is named `args`."""
     received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
@@ -5544,28 +5545,102 @@ def test_args_validator_generic_varargs_on_named_arg_tool(
         received.append((args, kwargs))
 
     agent = Agent(FunctionModel(call_model))
-    if 'args' in expected_kwargs:
-        if param_type is str:
+    if param_kind == 'args_str':
 
-            @agent.tool(args_validator=validate)
-            def my_tool(ctx: RunContext[object], args: str) -> str:
-                return args
+        @agent.tool(name='my_tool', args_validator=validate)
+        def my_tool_str(ctx: RunContext[object], args: str) -> str:
+            return args
 
-        else:
+    elif param_kind == 'args_int':
 
-            @agent.tool(args_validator=validate)
-            def my_tool(ctx: RunContext[object], args: int) -> int:
-                return args
+        @agent.tool(name='my_tool', args_validator=validate)
+        def my_tool_int(ctx: RunContext[object], args: int) -> int:
+            return args
+
+    elif param_kind == 'args_list':
+
+        @agent.tool(name='my_tool', args_validator=validate)
+        def my_tool_list(ctx: RunContext[object], args: list[str]) -> list[str]:
+            return args
 
     else:
 
-        @agent.tool(args_validator=validate)
-        def my_tool(ctx: RunContext[object], value: int) -> int:
+        @agent.tool(name='my_tool', args_validator=validate)
+        def my_tool_value(ctx: RunContext[object], value: int) -> int:
             return value
 
     result = agent.run_sync('call my_tool')
     assert result.output == 'done'
     assert received == [((), expected_kwargs)]
+
+
+def test_args_validator_combined_and_custom_toolset():
+    """`CombinedToolset` preserves `var_positional_field` and custom `AbstractToolset` falls back to sequence check."""
+    received: list[Any] = []
+
+    def validate_cmd(ctx: RunContext[object], *args: Any, **kwargs: Any) -> None:
+        received.append(('cmd', args, kwargs))
+
+    def validate_nums(ctx: RunContext[object], *nums: int) -> None:
+        received.append(('nums', nums))
+
+    fn_toolset = FunctionToolset[object]()
+
+    @fn_toolset.tool(args_validator=validate_cmd)
+    def run_cmd(ctx: RunContext[object], args: list[str]) -> list[str]:
+        return args
+
+    @fn_toolset.tool(args_validator=validate_nums)
+    def sum_nums(ctx: RunContext[object], *nums: int) -> int:
+        return sum(nums)
+
+    class CustomToolset(AbstractToolset[object]):
+        @property
+        def id(self) -> str | None:
+            return None
+
+        async def get_tools(self, ctx: RunContext[object]) -> dict[str, ToolsetTool[object]]:
+            return {
+                'custom_nums': ToolsetTool(
+                    toolset=self,
+                    tool_def=ToolDefinition(
+                        name='custom_nums',
+                        parameters_json_schema={
+                            'type': 'object',
+                            'properties': {'nums': {'type': 'array', 'items': {'type': 'integer'}}},
+                            'required': ['nums'],
+                        },
+                    ),
+                    max_retries=0,
+                    args_validator=SchemaValidator(core_schema.any_schema()),
+                    args_validator_func=validate_nums,
+                )
+            }
+
+        async def call_tool(
+            self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+        ) -> Any:
+            return sum(tool_args['nums'])
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('run_cmd', {'args': ['-l']}),
+                    ToolCallPart('sum_nums', {'nums': [1, 2]}),
+                    ToolCallPart('custom_nums', {'nums': [3, 4]}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_model), toolsets=[CombinedToolset([fn_toolset, CustomToolset()])])
+    result = agent.run_sync('run all')
+    assert result.output == 'done'
+    assert received == [
+        ('cmd', (), {'args': ['-l']}),
+        ('nums', (1, 2)),
+        ('nums', (3, 4)),
+    ]
 
 
 def test_args_validator_workaround_signatures_keep_working():

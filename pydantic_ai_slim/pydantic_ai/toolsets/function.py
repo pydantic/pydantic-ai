@@ -37,6 +37,7 @@ from ..tools import (
     ToolPrepareFunc,
 )
 from .abstract import AbstractToolset, ToolsetTool
+from .combined import _CombinedToolsetTool  # pyright: ignore[reportPrivateUsage]
 
 
 @dataclass(kw_only=True)
@@ -55,6 +56,8 @@ class FunctionToolsetTool(ToolsetTool[AgentDepsT]):
 
     `None` if it's unknown, in which case `tool_def.name` is the toolset's name for the tool as well.
     """
+    var_positional_field: str | None = None
+    """Name of the tool function's `*args` parameter from its `FunctionSchema`, or `None` if it has none."""
 
 
 class FunctionToolset(AbstractToolset[AgentDepsT]):
@@ -943,6 +946,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
             is_async=tool.function_schema.is_async,
             timeout=tool_def.timeout,
             original_name=original_name,
+            var_positional_field=tool.function_schema.var_positional_field,
         )
 
     async def call_tool(
@@ -961,6 +965,15 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
                 raise ModelRetry(f'Timed out after {timeout} seconds.') from None
         else:
             return await tool.call_func(tool_args, ctx)
+
+
+def tool_var_positional_field(tool: ToolsetTool[Any]) -> str | None | _utils.Unset:
+    """Return the tool's `*args` parameter name when known from its `FunctionSchema`, else `UNSET`."""
+    while isinstance(tool, _CombinedToolsetTool):
+        tool = tool.source_tool
+    if isinstance(tool, FunctionToolsetTool):
+        return tool.var_positional_field
+    return _utils.UNSET
 
 
 def _exposed_tool_name(original_name: str, tool_name_path: ToolNamePath) -> str:

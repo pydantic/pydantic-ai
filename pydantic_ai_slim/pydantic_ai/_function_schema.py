@@ -25,11 +25,14 @@ from typing_extensions import ParamSpec, TypeIs, TypeVar, get_type_hints
 from ._griffe import doc_descriptions
 from ._run_context import RunContext
 from ._utils import (
+    UNSET,
+    Unset,
     await_maybe,
     check_object_json_schema,
     is_async_callable,
     is_list,
     is_model_like,
+    is_set,
     is_str_dict,
     run_in_executor,
     takes_run_context,
@@ -245,9 +248,15 @@ class FunctionSchema:
         return args, args_dict
 
 
-async def call_args_validator(func: Callable[..., Any], ctx: RunContext[Any], args_dict: dict[str, Any]) -> None:
+async def call_args_validator(
+    func: Callable[..., Any],
+    ctx: RunContext[Any],
+    args_dict: dict[str, Any],
+    *,
+    var_positional_field: str | None | Unset = UNSET,
+) -> None:
     """Invoke a tool's `args_validator` using its Python call signature."""
-    args, kwargs = _args_validator_call_args(func, ctx, args_dict)
+    args, kwargs = _args_validator_call_args(func, ctx, args_dict, var_positional_field=var_positional_field)
     await await_maybe(func(*args, **kwargs))
 
 
@@ -269,8 +278,25 @@ def _partition_validator_params(sig: Signature) -> tuple[list[Parameter], list[P
     return pos_only, pos_or_kw, None
 
 
+def _var_pos_name(
+    var_pos: Parameter | None,
+    args_dict: dict[str, Any],
+    var_positional_field: str | None | Unset,
+) -> str | None:
+    """Return `var_pos.name` only when `args_dict` holds a sequence for the tool's `*args` parameter."""
+    if var_pos is None or not isinstance(args_dict.get(var_pos.name), (list, tuple)):
+        return None
+    if is_set(var_positional_field) and var_pos.name != var_positional_field:
+        return None
+    return var_pos.name
+
+
 def _args_validator_call_args(
-    func: Callable[..., Any], ctx: RunContext[Any], args_dict: dict[str, Any]
+    func: Callable[..., Any],
+    ctx: RunContext[Any],
+    args_dict: dict[str, Any],
+    *,
+    var_positional_field: str | None | Unset = UNSET,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Split validated arguments using the validator's Python call signature."""
     try:
@@ -279,9 +305,7 @@ def _args_validator_call_args(
         return [ctx], args_dict
 
     pos_only, pos_or_kw, var_pos = _partition_validator_params(sig)
-    var_pos_name = (
-        var_pos.name if var_pos is not None and isinstance(args_dict.get(var_pos.name), list | tuple) else None
-    )
+    var_pos_name = _var_pos_name(var_pos, args_dict, var_positional_field)
     if not pos_only and var_pos_name is None:
         return [ctx], args_dict
 
