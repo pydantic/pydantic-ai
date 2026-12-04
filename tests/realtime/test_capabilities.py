@@ -639,9 +639,9 @@ async def test_local_fallback_tool_is_dispatched_through_tool_manager() -> None:
 
 async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None:
     """Hooks and tools in a realtime session find the session's run, and a tool call its own context, through `get_current_run_context()`."""
-    seen: dict[str, tuple[str, str | None, str | None] | None] = {}
+    seen: dict[str, tuple[str | None, str | None, str | None] | None] = {}
 
-    def current() -> tuple[str, str | None, str | None] | None:
+    def current() -> tuple[str | None, str | None, str | None] | None:
         ctx = get_current_run_context()
         return None if ctx is None else (ctx.run_id, ctx.tool_name, ctx.tool_call_id)
 
