@@ -10,7 +10,7 @@ from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -234,6 +234,36 @@ def test_json_tool_arguments_cross_the_activity_input_as_json_strings(durable_wo
     with registered_agent(durable_worker, agent):
         assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
     assert seen == {'sum_nums': [1, 2], 'sum_batch': [3, 4]}
+
+
+def test_secret_tool_arguments_cross_the_activity_input_as_their_values(durable_worker: 'InMemoryWorker') -> None:
+    """A `SecretStr` dumps as `'**********'` in JSON mode, which the tool would get as the secret in the activity.
+
+    So it crosses as its value: at the top level, and nested in a model under an alias.
+
+    Not a VCR test: the claim is about the arguments crossing into the activity input, and no provider request is
+    involved.
+    """
+
+    class Creds(BaseModel):
+        token: SecretStr = Field(alias='apiToken')
+
+    seen: list[tuple[str, str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        args = {'token': 'hunter2', 'creds': {'apiToken': 'swordfish'}}
+        return ModelResponse(parts=[ToolCallPart('login', args)] if len(messages) == 1 else [TextPart('done')])
+
+    agent = Agent(FunctionModel(model), name='secret-args', capabilities=[AzureDurableTaskDurability()])
+
+    @agent.tool_plain
+    def login(token: SecretStr, creds: Creds) -> str:
+        seen.append((token.get_secret_value(), creds.token.get_secret_value()))
+        return 'ok'
+
+    with registered_agent(durable_worker, agent):
+        assert run_agent(durable_worker, agent, 'Hi', deps=None).output == 'done'
+    assert seen == [('hunter2', 'swordfish')]
 
 
 def test_choice_action_output_and_partial_output(durable_worker: 'InMemoryWorker') -> None:
