@@ -1421,8 +1421,10 @@ class TestWorkLogStores:
     async def test_file_store_keeps_bounded_state_across_conversations(self, tmp_path: Path) -> None:
         """A store usually lives as long as the app, and gets a new log id per conversation.
 
-        What it keeps per log in memory isn't observable through the store's API, so this checks the sizes of its
-        private lock registry and key index directly: neither may grow with every conversation the store has seen.
+        The key index is observable through the store's API: with `conv-0`'s file gone, a store that still held its
+        keys would see `k1` as already written and write nothing, while one that dropped them reads the (empty)
+        storage and writes it again. The lock registry isn't observable, so that one is checked directly: it may not
+        keep an entry per conversation the store has seen.
         """
         store = FileWorkLogStore(tmp_path)
 
@@ -1430,11 +1432,9 @@ class TestWorkLogStores:
             assert await store.append(f'conv-{index}', _record('k1')) == 1
 
         assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
-        assert len(store._seqs) < _CONVERSATIONS  # pyright: ignore[reportPrivateUsage]
-        # The first log's keys were dropped from memory, so they are read from its file again: no second entry.
+        (tmp_path / f'{_name("conv-0")}.jsonl').unlink()
         assert await store.append('conv-0', _record('k1')) == 1
-        assert await store.append('conv-0', _record('k2')) == 2
-        assert [entry['key'] for entry in await store.read('conv-0')] == ['k1', 'k2']
+        assert [entry['key'] for entry in await store.read('conv-0')] == ['k1']
 
     async def test_workspace_store_keeps_the_log_in_the_run_workspace(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()
@@ -1487,9 +1487,10 @@ class TestWorkLogStores:
     async def test_workspace_store_keeps_bounded_state_across_conversations(self, tmp_path: Path) -> None:
         """A store with a workspace of its own lives as long as the app, and gets a new log id per conversation.
 
-        What it keeps per log in memory isn't observable through the store's API, so this checks the sizes of its
-        private lock registry and directory cache directly: neither may grow with every conversation the store has
-        seen.
+        The file-name cache is observable through the store's API: with `conv-0`'s entries gone, a store that still
+        held its names would see `k1` as already written and write nothing, while one that dropped them lists the
+        (empty) directory and writes it again. The lock registry isn't observable, so that one is checked directly:
+        it may not keep an entry per conversation the store has seen.
         """
         (tmp_path / 'logs').mkdir()
         store = WorkspaceWorkLogStore(LocalWorkspaceBackend(tmp_path / 'logs'))
@@ -1499,11 +1500,11 @@ class TestWorkLogStores:
             assert await store.append(workspace, f'conv-{index}', _record('k1')) == 1
 
         assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
-        assert sum(map(len, store._directories.values())) < _CONVERSATIONS  # pyright: ignore[reportPrivateUsage]
-        # The first log's file names were dropped from memory, so its directory is listed again: no second entry.
+        directory = tmp_path / 'logs' / '.pydantic-ai-harness' / 'work-log' / _name('conv-0')
+        for entry_path in directory.iterdir():
+            entry_path.unlink()
         assert await store.append(workspace, 'conv-0', _record('k1')) == 1
-        assert await store.append(workspace, 'conv-0', _record('k2')) == 2
-        assert [entry['key'] for entry in await store.read(workspace, 'conv-0')] == ['k1', 'k2']
+        assert [entry['key'] for entry in await store.read(workspace, 'conv-0')] == ['k1']
 
     async def test_workspace_store_appends_concurrently_without_gaps(self, tmp_path: Path) -> None:
         workspace = Workspace(LocalWorkspaceBackend(tmp_path))
