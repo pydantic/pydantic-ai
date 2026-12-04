@@ -103,7 +103,10 @@ async def test_max_tool_concurrency(
     max_concurrent: int | None,
     expected_peak: int,
 ) -> None:
-    """The numeric bound caps actual concurrent tool bodies and composes with execution modes."""
+    """The numeric bound caps actual concurrent tool bodies and composes with execution modes.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
     active = 0
     peak = 0
 
@@ -131,7 +134,10 @@ async def test_max_tool_concurrency(
 
 @pytest.mark.parametrize('shared', [False, True])
 async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
-    """Config values are per-run while explicit limiter instances are shared."""
+    """Config values are per-run while explicit limiter instances are shared.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
     active = 0
     peak = 0
     attempts = 0
@@ -181,7 +187,10 @@ async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
 
 @pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
 async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
-    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them."""
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
     active = 0
     peak = 0
 
@@ -217,7 +226,11 @@ async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | No
 
 
 async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
-    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call."""
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
+
+    Not a VCR test: the queue fills only while running calls hold their slots, which a recording can't arrange.
+    """
+    hold = asyncio.Event()
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
@@ -229,15 +242,17 @@ async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
     async def work() -> None:
         nonlocal started
         started += 1
-        await asyncio.sleep(0)
+        await hold.wait()
 
     with pytest.raises(ConcurrencyLimitExceeded):
         await agent.run('run tools')
-    # Two calls ran and one waited in the queue; the fourth found the queue full and failed the run.
-    assert started == 3
+    # The two running calls hold their slots and the third waits in the queue, so the fourth finds the queue full and
+    # fails the run before any slot frees up.
+    assert started == 2
 
 
 def test_max_tool_concurrency_requires_positive_limit() -> None:
+    """A zero limit is rejected when the agent is built. Not a VCR test: no request is made."""
     with pytest.raises(UserError, match='max_running must be >= 1'):
         Agent(TestModel(), max_tool_concurrency=0)
 
