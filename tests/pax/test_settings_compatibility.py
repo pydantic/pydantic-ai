@@ -1272,7 +1272,7 @@ async def test_saved_skill_folders_load_in_builds_with_and_without_the_feature(
         store=store,
         console=Console(file=io.StringIO(), width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
     await loader.load_all()
@@ -1331,7 +1331,7 @@ async def test_saved_background_compaction_loads_in_builds_with_and_without_the_
         store=store,
         console=Console(file=io.StringIO(), width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
     await loader.load_all()
@@ -1388,7 +1388,7 @@ async def test_saved_threshold_tokens_loads_in_builds_with_and_without_the_featu
         store=store,
         console=Console(file=io.StringIO(), width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
     await loader.load_all()
@@ -1434,7 +1434,7 @@ async def test_saved_aoe_titles_load_in_builds_with_and_without_the_feature(
         store=store,
         console=Console(file=io.StringIO(), width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
     await loader.load_all()
@@ -1484,7 +1484,7 @@ async def test_saved_on_demand_mcp_servers_load_in_builds_with_and_without_the_f
             store=store,
             console=Console(file=io.StringIO(), width=200),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
         )
 
     this_build = loader()
@@ -1551,7 +1551,7 @@ async def test_saved_disabled_skills_load_in_builds_with_and_without_the_feature
         store=store,
         console=Console(file=io.StringIO(), width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
     await loader.load_all()
@@ -1605,7 +1605,7 @@ async def test_saved_task_control_loads_in_builds_with_and_without_the_feature(
         store=store,
         console=Console(file=io.StringIO(), width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
     await loader.load_all()
@@ -1651,7 +1651,7 @@ async def test_automatic_sign_in_saved_by_older_builds_means_the_browser(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(builtin,),
     )
     try:
@@ -1711,7 +1711,7 @@ async def test_saved_require_verification_loads_in_builds_with_and_without_the_f
             store=store,
             console=Console(file=io.StringIO(), width=200),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
         )
 
     first = loader()
@@ -1767,7 +1767,7 @@ async def test_saved_session_recall_loads_in_builds_with_and_without_the_feature
             store=store,
             console=Console(file=io.StringIO(), width=200),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
         )
 
     first = loader()
@@ -1819,7 +1819,7 @@ async def test_saved_cache_notices_loads_in_builds_with_and_without_the_feature(
             store=store,
             console=Console(file=io.StringIO(), width=200),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
         )
 
     first = loader()
@@ -1890,7 +1890,7 @@ async def test_delegate_models_survive_feature_downgrade_and_unrelated_edits(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await loader.load_all()
     entries = {entry.name: entry for entry in loader.entries()}

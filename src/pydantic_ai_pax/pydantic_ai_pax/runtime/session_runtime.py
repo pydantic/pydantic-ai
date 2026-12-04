@@ -638,7 +638,7 @@ def create_shell(
         process=process.plugins,
         console=console,
         commands=commands,
-        session_start=lambda: SessionStart(agent=agent, settings=context.settings, conversation_chosen=sessions.chosen),
+        session_start=lambda: SessionStart(agent=agent, conversation_chosen=sessions.chosen),
         full_screen=screen.full,
         project=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in project.plugins),
         conversation=session,

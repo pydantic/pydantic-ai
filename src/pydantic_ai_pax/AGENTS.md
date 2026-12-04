@@ -74,8 +74,9 @@ they agree in the same PR.
 - **Payloads are kw-only dataclasses.** Not `BaseModel`. Pydantic is for the
   settings JSON boundary only.
 - **No `getattr`/`hasattr` on a plugin** to discover what it supports. It
-  returned the thing from a `get_*` method or it did not; `has_configure`,
-  `has_render`, and `has_render_task` compare against the base-class default.
+  returned the thing from a `get_*` method or it did not; the loader checks
+  whether `settings_menu`, `configure`, `render`, or `render_task` was overridden
+  by comparing against the base-class default on `Plugin`.
 - **Only shell-owned moments.** `on_session_start`, `on_session_end`,
   `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`,
   `on_fork_end`, `on_install_progress`.

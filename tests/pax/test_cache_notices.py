@@ -309,7 +309,7 @@ async def test_separate_warn_on_cache_busts_plugin_is_included_while_enabled(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder.model_copy(update={'settings': {**coder.settings, 'skill_folders': []}}),),
     )
 
@@ -549,11 +549,10 @@ async def test_task_renderers_skip_part_deltas_and_emit_on_held_start(
     host = PluginHost[None](name='label', console=Console(file=io.StringIO()), settings={})
     label_plugin = Label.from_host(host)
     loaded = collect(label_plugin)
-    assert loaded.plugin.has_render_task is True
     assert loaded.summary() == '1 renderer'
 
     base = Plugin[NoSettings, None](host, NoSettings())
-    assert base.has_render_task is False
+    assert collect(base).summary() == 'nothing yet'
     task = TaskInfo(
         id='t1',
         parent_id=None,
@@ -576,11 +575,12 @@ async def test_task_renderers_skip_part_deltas_and_emit_on_held_start(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     assert loader.task_renderers() == []
     loader._loaded['a'] = collect(Silent.from_host(host))  # pyright: ignore[reportPrivateUsage]
     loader._loaded['b'] = loaded  # pyright: ignore[reportPrivateUsage]
+    loader._loaded['c'] = collect(base)  # pyright: ignore[reportPrivateUsage]
     assert len(loader.task_renderers()) == 2
 
     output = io.StringIO()

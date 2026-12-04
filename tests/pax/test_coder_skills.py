@@ -92,7 +92,7 @@ async def load_coder(
     plugin = CoderPlugin[None].from_host(host)
     await plugin.prepare()
     loaded = collect(plugin)
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings(model='test')))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel())))
     return loaded, output
 
 
@@ -198,7 +198,7 @@ class TestSkillFolders:
             store=store,
             console=Console(file=io.StringIO()),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
@@ -959,7 +959,7 @@ class TestSkillCommands:
             store=store,
             console=Console(file=io.StringIO()),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()
@@ -985,7 +985,7 @@ class TestSkillCommands:
             store=store,
             console=Console(file=output, width=200),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(PluginSettings(id='coder', factory=CODER, settings={'repo_context': False}),),
         )
         await loader.load_all()

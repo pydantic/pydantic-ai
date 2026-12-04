@@ -344,7 +344,7 @@ The Pax moments are async methods returning None:
 
 | Method | Event | Use |
 | --- | --- | --- |
-| on_session_start | SessionStart(agent, settings, conversation_chosen) | Initialize session resources |
+| on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
 | on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
@@ -564,8 +564,7 @@ Add a fragment to the status row with get_status_segments:
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.status import StatusSegment
+from pydantic_ai_pax.plugins import Plugin, StatusSegment
 
 
 class Where(Plugin):
@@ -588,8 +587,7 @@ Offer a working animation with get_spinners; the user selects it with /spinner:
 ```python
 from collections.abc import Sequence
 
-from pydantic_ai_pax.plugins import Plugin
-from pydantic_ai_pax.ui.rendering.spinners import Spinner, build_spinner
+from pydantic_ai_pax.plugins import Plugin, Spinner, build_spinner
 
 
 class Wave(Plugin):

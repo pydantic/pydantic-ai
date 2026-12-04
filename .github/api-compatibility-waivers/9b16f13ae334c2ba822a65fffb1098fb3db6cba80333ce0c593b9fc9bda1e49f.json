@@ -1,5 +1,0 @@
-{
-  "against": "v2.78.0",
-  "reason": "Pax 0.x: adds `RequireVerification` (#15051) and `WarnOnCacheBusts` (#16115) factories under `coder` in `INCLUDED` so separate plugins stay off while `coder` binds them.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/16115"
-}
