@@ -647,8 +647,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             # claim in the metadata channel is what tells a retry apart from a
             # definitive failure; without it the return reloads as `'failed'`.
             # A call the run discarded is closed with `tool-input-error`, which
-            # also lands in `output-error`, so its `'success'` stub or
-            # `'interrupted'` closeout is restored from the same claim.
+            # also lands in `output-error`, so its `'skipped'` stub or
+            # `'interrupted'` closeout is restored from the same claim (a
+            # `'success'` claim comes from streams sent before `'skipped'` existed).
             claimed_outcome = result_meta.get('outcome', provider_meta.get('outcome'))
             retried = claimed_outcome == 'retried'
             structured = provider_meta.get('content') if retried else None
