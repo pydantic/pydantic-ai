@@ -8,7 +8,6 @@ the Gateway.
 from __future__ import annotations
 
 import json
-from typing import Any
 
 import httpx2
 import pytest
@@ -29,8 +28,8 @@ GATEWAY_BASE_URL = 'https://gateway.pydantic.dev/proxy'
 
 def _openai_gateway_transport(end_user_ids: list[str | None]) -> httpx2.MockTransport:
     """A Gateway that answers chat completions, streamed or not, and records each request's end-user header."""
-    completion: dict[str, Any] = {'id': 'c', 'object': 'chat.completion', 'created': 0, 'model': 'gpt-5'}
-    chunks: list[dict[str, Any]] = [
+    completion: dict[str, object] = {'id': 'c', 'object': 'chat.completion', 'created': 0, 'model': 'gpt-5'}
+    chunks: list[dict[str, object]] = [
         {'index': 0, 'delta': {'role': 'assistant', 'content': 'hi'}, 'finish_reason': None},
         {'index': 0, 'delta': {}, 'finish_reason': 'stop'},
     ]
