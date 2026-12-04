@@ -164,8 +164,8 @@ inside `Coder()`, doesn't add a second set of tools. The two combine into one th
 states, so adding one only ever narrows:
 
 - `denied_patterns` and `read_only_patterns` add up, each instance's defaults included.
-- `tools` and the read, list and search limits count only when an instance was constructed with them: tool lists
-  intersect, and limits take the smaller value. Two `tools` lists with nothing in common raise a `UserError`.
+- `tools` and the read, media, list and search limits count only when an instance was constructed with them:
+  tool lists intersect, and limits take the smaller value. Two `tools` lists with nothing in common raise a `UserError`.
 - `read_only` applies if either sets it, and `content_hashes` only if both do.
 - `root_dir` is the innermost of `.` and `..` chains, and `/` gives way to any other root. Any other absolute
   `root_dir` beside a different root raises, since only the workspace can compare them.

@@ -3468,12 +3468,14 @@ def test_file_system_fields_conjoin() -> None:
 
 def test_file_system_limits_conjoin() -> None:
     """The smaller limit wins, whichever instance states it; a stated `None` is unbounded."""
-    first = FileSystem(max_read_lines=500, max_list_results=100, max_read_chars=None, max_image_side=512)
-    second = FileSystem(max_read_lines=100, max_find_results=7, max_read_chars=10_000)
+    first = FileSystem(
+        max_read_lines=500, max_list_results=100, max_read_chars=None, max_image_side=512, max_media_bytes=1_000_000
+    )
+    second = FileSystem(max_read_lines=100, max_find_results=7, max_read_chars=10_000, max_media_bytes=5_000_000)
     for pair in ((first, second), (second, first)):
         merged = _combined_file_system(*pair)
         assert (merged.max_read_lines, merged.max_list_results, merged.max_find_results) == (100, 100, 7)
-        assert (merged.max_read_chars, merged.max_image_side) == (10_000, 512)
+        assert (merged.max_read_chars, merged.max_image_side, merged.max_media_bytes) == (10_000, 512, 1_000_000)
     # An instance that leaves a limit unstated does not bound it: a stated `None` stays unbounded.
     assert _combined_file_system(FileSystem(max_read_chars=None), FileSystem()).max_read_chars is None
 

@@ -280,6 +280,7 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
             max_read_lines=cls._smallest(file_systems, 'max_read_lines', lambda fs: fs.max_read_lines),
             max_read_chars=cls._smallest(file_systems, 'max_read_chars', lambda fs: fs.max_read_chars),
             max_image_side=cls._smallest(file_systems, 'max_image_side', lambda fs: fs.max_image_side),
+            max_media_bytes=cls._smallest(file_systems, 'max_media_bytes', lambda fs: fs.max_media_bytes),
             max_list_results=cls._smallest(file_systems, 'max_list_results', lambda fs: fs.max_list_results),
             max_search_results=cls._smallest(file_systems, 'max_search_results', lambda fs: fs.max_search_results),
             max_find_results=cls._smallest(file_systems, 'max_find_results', lambda fs: fs.max_find_results),
