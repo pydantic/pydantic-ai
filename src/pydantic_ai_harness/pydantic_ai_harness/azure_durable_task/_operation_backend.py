@@ -30,10 +30,12 @@ from pydantic_ai.durable_exec import (
     ToolsetGetInstructionsId,
     ToolsetGetToolsId,
     durable_unit_scope,
+    is_non_retryable,
     model_error_retry_after,
 )
 from pydantic_ai.exceptions import UserError
 
+from .._non_retryable import failure_record, rebuild_failure
 from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS
 from ._bridge import current_loop
 from ._transports import INPUT, JsonTransport
@@ -77,6 +79,11 @@ class _ActivityResult:
     """
     failure: dict[str, JsonValue] | None = None
     """The `TaskFailureDetails` the model error would have failed the activity with, as JSON."""
+    non_retryable: dict[str, str] | None = None
+    """The error a retry can't fix that the activity failed with, which the orchestration raises.
+
+    The SDK's retry policy retries every activity failure, so the activity completes with the error instead.
+    """
 
 
 _RESULT = TypeAdapter(_ActivityResult)
@@ -164,6 +171,8 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
         )
         if recorded.error is not None:
             raise UserError(recorded.error)
+        if recorded.non_retryable is not None:
+            raise rebuild_failure(recorded.non_retryable)
         return self.operation.result_codec.load(recorded.value)
 
     async def _call_waiting_retry_after(self, payload: JsonValue, policy: task.RetryPolicy | None) -> _ActivityResult:
@@ -204,10 +213,14 @@ class _BoundOperation(BoundDurableOperation[ParamsT, WireT, ResultT], Generic[Pa
 async def _run_operation(
     operation: DurableOperation[ParamsT, WireT, ResultT], params: ParamsT, *, wait_retry_after: bool
 ) -> object:
-    """Run the operation in its activity, and record its result, or the wait a model error asked for."""
+    """Run the operation in its activity, and record its result, an error a retry can't fix, or a model error's wait."""
     try:
         result = await operation.handler(params)
     except Exception as exc:
+        if is_non_retryable(exc):
+            return _RESULT.dump_python(
+                _ActivityResult(format=_RESULT_FORMAT, non_retryable=failure_record(exc)), mode='json'
+            )
         if not wait_retry_after or (waiting := _retry_after_result(exc)) is None:
             raise
         return waiting
