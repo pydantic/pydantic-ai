@@ -980,6 +980,31 @@ class TestSpritesSandbox:
         assert len(deadlines) == 1
         assert deadlines[0] < anyio.current_time() + 60
 
+    async def test_a_killed_wrapper_is_looked_up_only_until_the_command_deadline(
+        self, transport: SpriteTransport, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Longer than the command's timeout, so only the command's deadline can end the lookups.
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_WAIT', 3600)
+        monkeypatch.setattr('pydantic_ai_harness.sprites_sandbox._backend._DELETION_POLL_INTERVAL', 0.01)
+        backend = SpritesSandboxBackend()
+        await backend.get_sandbox()
+        deadlines: list[float] = []
+        get = transport.get
+
+        async def observed_get(*args: Any, **kwargs: Any) -> Any:
+            deadlines.append(anyio.current_effective_deadline())
+            return await get(*args, **kwargs)
+
+        monkeypatch.setattr(transport, 'get', observed_get)
+        start = anyio.current_time()
+
+        result = await backend.run('kill -9 0', shell=True, timeout=0.2)
+
+        assert result.exit_code == -9 % 256
+        assert len(deadlines) > 1
+        # Every lookup was cancelled by the command's own deadline, not by `_DELETION_WAIT`.
+        assert max(deadlines) < start + 60
+
     async def test_sigkill_with_live_sprite_returns_exit(self, transport: SpriteTransport) -> None:
         backend = SpritesSandboxBackend()
         transport.exit_override = 137
