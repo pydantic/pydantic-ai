@@ -6154,9 +6154,11 @@ def test_tool_result_walk_does_not_visit_plain_scalars(
 
     monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting_walk)
 
-    def count_calls(width: int) -> int:
+    def count_calls(rows: int, *, width: int = 1, nested: bool = False) -> int:
         def a_tool() -> list[dict[str, Any]]:
-            return [{f'k{i}': [i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)} for _ in range(3)]
+            scalars = [[i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)]
+            row = {'values': scalars} if nested else {f'k{i}': scalar for i, scalar in enumerate(scalars)}
+            return [dict(row) for _ in range(rows)]
 
         agent = Agent(
             FunctionModel(_answer),
@@ -6168,7 +6170,10 @@ def test_tool_result_walk_does_not_visit_plain_scalars(
         agent.run_sync('call a tool')
         return calls
 
-    # The rows add scalars, not containers, so the walk is called as often for wider rows.
-    narrow = count_calls(1)
-    assert narrow > 0
-    assert count_calls(8) == narrow
+    # Wider rows add scalars, not containers, so the walk is called as often for them.
+    assert count_calls(3, width=8) == count_calls(3, width=1)
+    # Each row adds a call for each container in it, on every walk of the result: one for a flat row,
+    # two for a row holding a list.
+    per_flat_row = count_calls(4) - count_calls(3)
+    assert per_flat_row > 0
+    assert count_calls(4, nested=True) - count_calls(3, nested=True) == 2 * per_flat_row
