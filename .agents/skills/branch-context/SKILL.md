@@ -76,6 +76,7 @@ Append whenever you make a decision the issue didn't already spell out:
 ```
 
 Cite a decision that reached you in chat, with no URL, as `relay:<sender>@<YYYY-MM-DDTHH:MMZ>`: who relayed it, and when, in UTC.
+Make `<sender>` a GitHub login or a role (`maintainer`, `manager`), never an internal agent or session name: the PR body publishes it.
 Never cite a local path in any field: the PR body publishes this log.
 
 Entry shape (script writes this):
