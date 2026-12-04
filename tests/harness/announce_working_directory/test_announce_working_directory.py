@@ -1,10 +1,11 @@
 """Test that `AnnounceWorkingDirectory` names the workspace's working directory once, whoever brings it.
 
-Not VCR tests: what is checked is the instruction text each request carries, which `TestModel` exposes directly.
+Not VCR tests: what is checked is the instruction text each request carries, which `TestModel` and `FunctionModel` expose directly.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,9 +13,20 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    InstructionDeltaPart,
+    InstructionId,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+)
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import AnnounceWorkingDirectory, FileSystem, Shell
 
@@ -23,6 +35,40 @@ def _lines(model: TestModel) -> list[str]:
     assert model.last_model_request_parameters is not None
     parts = model.last_model_request_parameters.instruction_parts or []
     return [part.content for part in parts if 'working directory is' in part.content]
+
+
+_LINE = re.compile(r'The working directory is `[^`]+`\.')
+
+
+def _load_then_finish(stated: list[list[str]]) -> FunctionModel:
+    """A model that loads the `shell` capability on its first request, recording the working-directory lines it was sent.
+
+    A request with a response in its history is one after the load, so a run that continues from it doesn't load again.
+
+    It takes inline system prompts, the voice a loaded capability's block reaches a model in.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        params = info.model_request_parameters
+        texts = [
+            part.content
+            for part in params.instruction_parts or []
+            if params.instruction_visibility_of(part) == 'prefix'
+        ]
+        texts += [
+            part.content
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, SystemPromptPart)
+        ]
+        stated.append([line for text in texts for line in _LINE.findall(text)])
+        loaded = any(isinstance(message, ModelResponse) for message in messages)
+        if not loaded:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'shell'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    return FunctionModel(respond, profile=ModelProfile(supports_inline_system_prompts=True))
 
 
 class TestAnnounceWorkingDirectory:
@@ -55,18 +101,76 @@ class TestAnnounceWorkingDirectory:
         'capability',
         [
             pytest.param(lambda: Shell[None](id='shell', defer_loading=True), id='shell'),
-            pytest.param(lambda: FileSystem[None](id='file_system', defer_loading=True), id='file-system'),
+            pytest.param(lambda: FileSystem[None](id='shell', defer_loading=True), id='file-system'),
         ],
     )
-    async def test_a_deferred_capability_does_not_name_it_before_it_loads(
+    async def test_a_deferred_capability_starts_the_workspace_at_the_load(
         self, tmp_path: Path, capability: Callable[[], AbstractCapability[None]]
     ) -> None:
-        """Naming the directory starts a sandbox, which a deferred capability that's never loaded doesn't need."""
-        model = TestModel(call_tools=[])
-        await Agent(model, deps_type=type(None), capabilities=[capability()]).run(
-            'go', workspace=LocalWorkspaceBackend(tmp_path)
+        """The sandbox starts when the model loads the capability, whose own block names the directory."""
+        asked: list[int] = []
+        stated: list[list[str]] = []
+
+        class Counting(LocalWorkspaceBackend):
+            async def working_dir(self) -> str:
+                asked.append(len(stated))
+                return await super().working_dir()
+
+        agent = Agent(_load_then_finish(stated), deps_type=type(None), capabilities=[capability()])
+        result = await agent.run('go', workspace=Counting(tmp_path))
+        line = f'The working directory is `{tmp_path.resolve()}`.'
+        # The request that loads it has seen no line and the workspace hasn't started; the next one has the line.
+        assert stated == [[], [line]]
+        assert asked == [1]
+        [delta] = [
+            part
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, InstructionDeltaPart)
+        ]
+        assert delta.id == InstructionId(CapabilityInstructionSource('shell'))
+
+        # A later run with the load in its history carries the same block. The capability is active from the start, so the workspace is asked once, at the run's start.
+        stated.clear()
+        asked.clear()
+        await agent.run('again', message_history=result.all_messages(), workspace=Counting(tmp_path))
+        assert stated == [[line]]
+        assert asked == [0]
+
+    @pytest.mark.parametrize('always_on', ['announcer', 'shell', 'file-system'])
+    async def test_a_deferred_capability_leaves_the_line_out_when_an_always_on_one_states_it(
+        self, tmp_path: Path, always_on: str
+    ) -> None:
+        capabilities: dict[str, AbstractCapability[None]] = {
+            'announcer': AnnounceWorkingDirectory[None](),
+            'shell': Shell[None](id='eager_shell'),
+            'file-system': FileSystem[None](id='eager_file_system'),
+        }
+        deferred = (
+            FileSystem[None](id='shell', defer_loading=True)
+            if always_on == 'shell'
+            else Shell[None](id='shell', defer_loading=True)
         )
-        assert _lines(model) == []
+        stated: list[list[str]] = []
+        agent = Agent(
+            _load_then_finish(stated),
+            deps_type=type(None),
+            capabilities=[capabilities[always_on], deferred],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path))
+        line = f'The working directory is `{tmp_path.resolve()}`.'
+        assert stated == [[line], [line]]
+
+    async def test_a_deferred_capability_whose_workspace_is_gone_leaves_the_line_out(self, tmp_path: Path) -> None:
+        stated: list[list[str]] = []
+        agent = Agent(
+            _load_then_finish(stated),
+            deps_type=type(None),
+            capabilities=[Shell[None](id='shell', defer_loading=True)],
+        )
+        await agent.run('go', workspace=LocalWorkspaceBackend(tmp_path / 'gone'))
+        assert stated == [[], []]
 
     async def test_the_workspace_is_asked_once_per_run(self, tmp_path: Path) -> None:
         """A later request reuses the line, so a workspace that goes away mid-run can't drop it from the prefix."""

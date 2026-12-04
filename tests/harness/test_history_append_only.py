@@ -390,6 +390,25 @@ ALLOWED: dict[str, Allowed] = {
         'Compaction rewrites history by design, once per accepted `compact_context` request from the model',
         _HISTORY,
     ),
+    # Chat Completions has no deferred-tool channel, so a loaded capability's tools join `tools` (docs/tools-advanced.md).
+    # The working directory it names moves nothing: Anthropic and OpenAI Responses keep the prefix.
+    'FileSystem(defer_loading=True)': Allowed(
+        "On Chat Completions a load adds the capability's tools to `tools`, as documented",
+        tuple(
+            ('tools', f'tool:{name}')
+            for name in (
+                'read_file',
+                'write_file',
+                'edit_file',
+                'list_directory',
+                'search_files',
+                'find_files',
+                'create_directory',
+                'file_info',
+            )
+        ),
+        providers=('openai-chat',),
+    ),
     'DeduplicateFileReads': Allowed(
         'Clears superseded file reads in place, as documented, when the model reads a file again',
         (('messages', 'tool-return'),),
@@ -628,7 +647,25 @@ def _stale_files(
     return [ReportStaleFiles(), FileSystem(), LocalWorkspace(tmp_path)], scenario, notified
 
 
+def _deferred_workspace(
+    tmp_path: Path,
+) -> tuple[list[AbstractCapability[None]], Scenario, Callable[[ConversationResult], None]]:
+    """A deferred `FileSystem` names the working directory in its loaded block; the second run restates it unchanged."""
+    (tmp_path / 'notes.md').write_text('Sunny.\n')
+    line = f'The working directory is `{tmp_path.resolve()}`.'
+
+    def stated_once(result: ConversationResult) -> None:
+        # The load's block holds it, so the history the second run continues from carries it.
+        assert any(line in str(part) for message in result.history for part in getattr(message, 'parts', ())), (
+            'expected the working directory in history'
+        )
+
+    scenario = Scenario(state_calls=(('load_capability', {'id': 'file_system'}), ('read_file', {'path': 'notes.md'})))
+    return [FileSystem(id='file_system', defer_loading=True), LocalWorkspace(tmp_path)], scenario, stated_once
+
+
 CONVERSATIONS = {
+    'FileSystem(defer_loading=True)': _deferred_workspace,
     'Peers': _peer_message,
     'ReportStaleFiles': _stale_files,
     'DelegationReports': _delegation_reports,
