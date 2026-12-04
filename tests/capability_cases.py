@@ -228,9 +228,7 @@ class CapabilityCase:
     launches_python: str | None = None
     """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
     the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
-
-    Every contract the case runs under gets the same conditional mark, the non-durable ones included, so the
-    stale-marker check doesn't judge any of them."""
+    A contract whose test only builds the case launches nothing, so its test isn't marked."""
 
     @property
     def reason(self) -> str:
