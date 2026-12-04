@@ -24,23 +24,26 @@ PUBLIC = {**discover_capabilities(CORE_CAPABILITY_PACKAGES), **discover_capabili
 """The public capabilities, which the suites build; a private class only has to say what two of it mean."""
 
 
-def contract_cases(contract: Contract) -> list[ParameterSet]:
-    """The cases `contract` applies to, each whose calls rewrite history marked `moves_cache_prefix`, and each whose
-    calls launch a Python interpreter marked `subprocess`."""
+def contract_cases(contract: Contract, *, runs_calls: bool = False) -> list[ParameterSet]:
+    """The cases `contract` applies to, each whose calls rewrite history marked `moves_cache_prefix`.
+
+    With `runs_calls`, for a contract whose test runs the case's calls, each whose calls launch a Python interpreter is
+    also marked `subprocess`; a test that only builds the case launches none.
+    """
     return [
-        pytest.param(name, marks=_marks(case))
+        pytest.param(name, marks=_marks(case, runs_calls=runs_calls))
         for name, case in sorted(CASES.items())
         if name in PUBLIC and contract.applies(name, case)
     ]
 
 
-def _marks(case: CapabilityCase) -> list[pytest.MarkDecorator]:
+def _marks(case: CapabilityCase, *, runs_calls: bool) -> list[pytest.MarkDecorator]:
     if case.calls is None:
         return []
     marks: list[pytest.MarkDecorator] = []
     if reason := case.moves_cache_prefix:
         marks.append(pytest.mark.moves_cache_prefix(reason=reason))
-    if reason := case.launches_python:
+    if runs_calls and (reason := case.launches_python):
         marks.append(pytest.mark.subprocess(reason=reason, conditional=True))
     return marks
 
