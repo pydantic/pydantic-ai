@@ -305,6 +305,8 @@ print(result.output)
 #> The capital of France is Paris.
 ```
 
+[`NativeOutput`][pydantic_ai.output.NativeOutput] is supported on a best-effort basis: Pydantic AI sends the output schema as a `json_schema` response format without `strict`, as SambaNova's `strict` option currently has no behavioral effect, so the model is guided by the schema but not guaranteed to follow it. The output is still validated, and the model is asked to retry if it doesn't match. [`PromptedOutput`][pydantic_ai.output.PromptedOutput] uses SambaNova's `json_object` response format.
+
 For a complete list of available models, see the [SambaNova supported models documentation](https://docs.sambanova.ai/docs/en/models/sambacloud-models).
 
 ## Stav
@@ -478,6 +480,8 @@ agent = Agent(model)
 The name is recorded as the [`provider_name`][pydantic_ai.messages.ModelResponse.provider_name] of every response and in OpenTelemetry attributes, and it decides which data from earlier responses is sent back to the service: response and item IDs only go back to a provider with the same name, and encrypted reasoning only to one with the same [canonical system](../message-history.md#sending-history-to-another-provider), which defaults to the name. So choose a name that stays the same for the service.
 
 Compatibility with one API does not imply support for the other or for every OpenAI feature. The provider picks a profile from the model name: a `vendor/model` name, as many gateways and Hugging Face repo ids use, gets the profile of the model family that vendor or organization makes, whatever its case, so `Qwen/Qwen3.8-27B` and `qwen/qwen3.8-27b` get the same profile and `openai/gpt-oss-120b` gets the gpt-oss one. Any other name gets the profile OpenAI-compatible APIs share, without the features only OpenAI's own API supports. If features such as `thinking` or structured output are ignored or rejected, configure the [model profile](#model-profile). A family profile can also leave out a feature the shared profile has: MiniMax documents no `response_format` on its [OpenAI-compatible API](https://platform.minimax.io/docs/api-reference/text-openai-api), so [`NativeOutput`](../output.md#native-output) raises a `UserError` for the MiniMax models the family profile describes, under `minimax/` and `MiniMaxAI/` names, here and on [LiteLLM](#litellm). Use [tool output](../output.md#tool-output) or [prompted output](../output.md#prompted-output) instead.
+
+If the service returns responses that don't match the OpenAI API, such as tool call arguments as a JSON object instead of a string, subclass the model to [repair them](openai.md#repairing-responses) before Pydantic AI reads them.
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 

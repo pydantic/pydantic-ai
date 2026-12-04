@@ -573,9 +573,9 @@ class DeepSeekChatModel(OpenAIChatModel):
         return mapped_defs, tool_choice
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
         if not self.profile.get('deepseek_supports_web_tools', False):
-            return super()._validate_completion(response)
+            return super().validate_completion(response)
         return _ChatCompletion.model_validate(response.model_dump(warnings=False))
 
     @override
@@ -601,10 +601,10 @@ class DeepSeekChatModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         if self.profile.get('deepseek_supports_web_tools', False):
             return DeepSeekChatStreamedResponse
-        return super()._streamed_response_cls
+        return super().streamed_response_cls
 
     @dataclass
     class _MapModelResponseContext(OpenAIChatModel._MapModelResponseContext):  # pyright: ignore[reportPrivateUsage]
@@ -673,7 +673,7 @@ class DeepSeekChatStreamedResponse(OpenAIStreamedResponse):
     """Implementation of `StreamedResponse` for DeepSeek's Chat Completions API with its web tools."""
 
     @override
-    async def _validate_response(self) -> AsyncIterator[chat.ChatCompletionChunk]:
+    async def validate_chunks(self) -> AsyncIterator[chat.ChatCompletionChunk]:
         async for chunk in self._response:
             yield _ChatChunk.model_validate(chunk.model_dump(warnings=False))
 
