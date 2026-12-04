@@ -48,6 +48,7 @@ from pydantic_ai.messages import (
     UserContent,
     _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai.tool_manager import _args_validator_call_args  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
@@ -377,7 +378,8 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
             f'Tool {tool.tool_def.name!r} has no `args_validator`. '
             'The dynamic toolset function may have returned a different toolset than expected.'
         )
-    result = args_validator_func(ctx, **args)
+    call_args, call_kwargs = _args_validator_call_args(args_validator_func, args, ctx)
+    result = args_validator_func(*call_args, **call_kwargs)
     if inspect.isawaitable(result):
         await result
 

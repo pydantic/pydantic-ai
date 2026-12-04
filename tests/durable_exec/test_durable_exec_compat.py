@@ -1345,6 +1345,26 @@ async def test_validation_error_crosses_call_tool_result_boundary() -> None:
         unwrap_tool_call_result(payload)
 
 
+async def test_args_validator_signature_matched_args_across_boundary() -> None:
+    received_args: list[tuple[int, tuple[int, ...]]] = []
+
+    def typed(ctx: RunContext[None], first: int, /, *rest: int) -> int:
+        return first + sum(rest)
+
+    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received_args.append((first, rest))
+
+    toolset = FunctionToolset(tools=[Tool(typed, args_validator=validate)])
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['typed']
+    args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'first': 1, 'rest': [2, 3]}))
+
+    await run_args_validator(tool, args, ctx)
+
+    assert received_args == [(1, (2, 3))]
+    assert args == {'first': 1, 'rest': [2, 3]}
+
+
 @pytest.mark.parametrize('exc_type', [RunCancelled, RunTimedOut])
 async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[RunCancelled]) -> None:
     """A sub-agent's `RunCancelled` raised in a durable unit is raised again, with its type, on the other side.

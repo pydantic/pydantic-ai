@@ -67,6 +67,34 @@ ToolValidationHandler = Callable[[bool], Awaitable[None]]
 """Internal callback for observing a tool call's argument-validation result."""
 
 
+def _args_validator_call_args(
+    args_validator_func: Callable[..., Any], args_dict: dict[str, Any], ctx: RunContext[Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    """Split validated arguments using the validator's Python call signature."""
+    parameters = list(inspect.signature(args_validator_func).parameters.values())[1:]
+    has_var_positional = any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters)
+    positional_fields = [
+        parameter.name
+        for parameter in parameters
+        if parameter.kind is inspect.Parameter.POSITIONAL_ONLY
+        or (has_var_positional and parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    var_positional_field = next(
+        (parameter.name for parameter in parameters if parameter.kind is inspect.Parameter.VAR_POSITIONAL), None
+    )
+
+    call_args: list[Any] = [ctx]
+    if positional_fields or var_positional_field:
+        # Match FunctionSchema._call_args without mutating the validated args later used by hooks.
+        args_dict = dict(args_dict)
+    for positional_field in positional_fields:
+        call_args.append(args_dict.pop(positional_field))
+    if var_positional_field:
+        call_args.extend(args_dict.pop(var_positional_field))
+
+    return call_args, args_dict
+
+
 def _check_tool_kinds(tools: Mapping[str, ToolsetTool[Any]]) -> None:
     """Refuse a tool whose `tool_kind` isn't defined, or whose parameters or return type don't fit its kind's shapes.
 
@@ -694,7 +722,8 @@ class ToolManager(Generic[AgentDepsT]):
 
         if tool.args_validator_func is not None:
             try:
-                result = tool.args_validator_func(ctx, **args_dict)
+                call_args, call_kwargs = _args_validator_call_args(tool.args_validator_func, args_dict, ctx)
+                result = tool.args_validator_func(*call_args, **call_kwargs)
                 if inspect.isawaitable(result):
                     await result
             except (CallDeferred, ApprovalRequired) as e:
