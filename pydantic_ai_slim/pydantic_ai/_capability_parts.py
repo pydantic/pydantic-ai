@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal
+from typing import Literal, assert_never
 
 from typing_extensions import TypedDict
 
@@ -349,6 +349,8 @@ def _state_statement(key: str, form: Literal['full', 'diff', 'json-patch', 'with
             return f'a withdrawal of the `{key}` state: its earlier values no longer apply'
         case 'full':
             return f'the latest value of the `{key}` state, which replaces any earlier one'
+        case _:
+            assert_never(form)
 
 
 def _state_note(part: StatePart, authority: Authority, frame: str, what: str, *, custom: str | None = None) -> str:
