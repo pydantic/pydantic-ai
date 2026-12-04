@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai_pax.runtime.processes import git_executable, kill_process_tree
+from pydantic_ai_pax.runtime.processes import git_executable, kill_process_tree, program_executable
 
 
 class StubProcess(asyncio.subprocess.Process):
@@ -80,6 +80,27 @@ async def test_windows_process_tree(
     monkeypatch.setattr('pydantic_ai_pax.runtime.processes.asyncio.create_subprocess_exec', taskkill)
     await kill_process_tree(StubTransport(process) if as_transport else process)
     assert process.killed is (outcome != 'success')
+
+
+def test_windows_lookup_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each `PATH` directory in turn, and within one, `PATHEXT` in order when asked for, else only `NAME.exe`."""
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    for directory, names in ((first, ('tool.cmd', 'both.cmd', 'both.exe')), (second, ('tool.exe',))):
+        directory.mkdir()
+        for name in names:
+            (directory / name).touch()
+    monkeypatch.setenv('PATH', os.pathsep.join((str(first), str(second))))
+    monkeypatch.setenv('PATHEXT', '.COM;.EXE;.BAT;.CMD')
+    assert program_executable('tool', pathext=True, windows=True) == str(first.resolve() / 'tool.cmd')
+    assert program_executable('both', pathext=True, windows=True) == str(first.resolve() / 'both.exe')
+    assert program_executable('tool.exe', pathext=True, windows=True) == str(second.resolve() / 'tool.exe')
+    assert program_executable('tool', windows=True) == str(second.resolve() / 'tool.exe'), (
+        'Windows itself appends only .exe'
+    )
+    assert program_executable('tool.cmd', windows=True) == str(first.resolve() / 'tool.cmd')
+    monkeypatch.delenv('PATHEXT')
+    assert program_executable('tool', pathext=True, windows=True) == str(first.resolve() / 'tool.cmd')
+    assert program_executable('tool', pathext=True, windows=False) == 'tool'
 
 
 def test_windows_git_ignores_working_directory_and_relative_path_entries(
