@@ -518,7 +518,7 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
 
 
 @dataclass
-class _ToolReturnWithRawContent(_RecordsContentFiles):
+class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
     # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
     # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
     # part into that part; this keeps such items as the tool returned them, so the run sees the same
