@@ -333,7 +333,7 @@ Pax does not launch a browser, so a text browser cannot block login or take over
 an SSH terminal. Ctrl+C stops polling; GitHub controls expiry. There is no localhost callback.
 GitHub authorization does not establish Copilot access: login and the menu query
 your account's catalog and keep only picker-enabled `/chat/completions` models.
-The shared model menu includes details and `Ctrl+S` settings. Subscription and
+The shared model menu includes details and `Tab` settings. Subscription and
 organization policy still control inference access. A known ID also works with
 `/model github-copilot:claude-haiku-4.5`.
 
@@ -4742,7 +4742,7 @@ requests, hooks, or telemetry.
 model without changing the active model. Esc returns from settings to this list;
 Esc again closes it. `/model settings PROVIDER:NAME` opens that model directly.
 Tab completes added models.
-`Ctrl+S` in `/model add` opens the same editor. Edits save immediately and apply
+`Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with
 multiple declared choices in order and wraps to the first; an unset or unlisted
 value starts at the first choice. Action and submenu rows, free-text fields, and
