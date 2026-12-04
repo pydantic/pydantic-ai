@@ -391,10 +391,9 @@ class ParameterTransports:
     # arguments whose schema takes a `Json` value or a secret before `function_call`'s transport
     # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
     # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
-    # defaults, `TypeAdapter.dump_python`'s: a model nested in such an argument dumps by field name,
-    # unless its config sets `serialize_by_alias`, and `revalidate_function_call` reads an aliased
-    # field back only when the model also sets `validate_by_name`.
-    _function_args_by_alias: ClassVar[bool | None] = None
+    # defaults: a model nested in such an argument dumps by alias, which `revalidate_function_call`
+    # always reads back, as Pydantic validates by alias.
+    _function_args_by_alias: ClassVar[bool | None] = True
     _function_args_round_trip: ClassVar[bool] = False
 
     def model_request(self, result_type: object) -> ParameterTransport[ModelRequestParams, Any]:
@@ -434,9 +433,11 @@ class ParameterTransports:
 
         The default returns `params` unchanged. Engines whose arguments crossed the boundary as
         JSON return [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s
-        result, so the tool gets schema-validated Python values. When a subclass overrides this, the
-        arguments `function_call`'s transport dumps carry each `Json` value as a JSON string and each
-        `SecretStr`, `SecretBytes` or `Secret[T]` as its value, so revalidation accepts them.
+        result, so the tool gets schema-validated Python values. Override it only to do that: when a
+        subclass overrides it, the arguments `function_call`'s transport dumps carry each `Json` value
+        as a JSON string and each `SecretStr`, `SecretBytes` or `Secret[T]` as its value, which only
+        revalidation turns back into the values the tool takes. So an override returns
+        `revalidate_function_call`'s result, or calls it first.
         """
         return params
 
