@@ -78,6 +78,19 @@ class ScenarioWorkflow:
         return await observe_run(AGENTS[scenario])
 
 
+@workflow.defn(name='ScenarioWorkflow')
+class ReplayedScenarioWorkflow:
+    """`ScenarioWorkflow` for a `Replayer`, without its `failure_exception_types`, as `ReplayedCaseWorkflow` is.
+
+    A `Replayer` (temporalio 1.31) hangs on a workflow that lists `Exception` as a failure type when the code raises
+    where the replayed history goes on, and reports the nondeterminism error on one that doesn't.
+    """
+
+    @workflow.run
+    async def run(self, scenario: str) -> list[str]:
+        return await observe_run(AGENTS[scenario])
+
+
 @dataclass
 class _Temporal:
     client: Client
@@ -182,28 +195,23 @@ async def test_a_case_replays_equal_under_temporal(
 async def test_a_scenario_observes_the_same_on_temporal_replay(scenario: Scenario, temporal: _Temporal) -> None:
     """The events and enqueued messages a run observes come back the same, each once, when a `Replayer` replays it."""
     workflow_id = f'{scenario}-{uuid.uuid4()}'
-    try:
-        first = await temporal.client.execute_workflow(
-            ScenarioWorkflow.run,
-            scenario,
-            id=workflow_id,
-            task_queue=TASK_QUEUE,
-            execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-        )
-    # Only a scenario Temporal refuses or breaks fails its workflow, and none does since #15404.
-    except WorkflowFailureError as error:  # pragma: lax no cover
-        breaks = [f'the workflow fails: {_causes(error)}']
-    else:
-        history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
-        agent = AGENTS[scenario]
-        assert agent.name is not None
-        OBSERVED.pop(agent.name, None)
-        replayer = Replayer(
-            workflows=[ScenarioWorkflow],
-            plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
-            workflow_runner=RUNNER,
-        )
-        replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
-        breaks = [] if replay.replay_failure is None else [f'the history does not replay: {replay.replay_failure!r}']
-        breaks += scenario_breaks(scenario, first, OBSERVED.get(agent.name, []))
+    first = await temporal.client.execute_workflow(
+        ScenarioWorkflow.run,
+        scenario,
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+        execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
+    )
+    history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
+    agent = AGENTS[scenario]
+    assert agent.name is not None
+    OBSERVED.pop(agent.name, None)
+    replayer = Replayer(
+        workflows=[ReplayedScenarioWorkflow],
+        plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
+        workflow_runner=RUNNER,
+    )
+    replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+    breaks = [] if replay.replay_failure is None else [f'the history does not replay: {replay.replay_failure!r}']
+    breaks += scenario_breaks(scenario, first, OBSERVED.get(agent.name, []))
     assert_scenario_cell('temporal', scenario, breaks)
