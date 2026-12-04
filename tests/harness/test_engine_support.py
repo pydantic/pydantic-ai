@@ -18,7 +18,16 @@ import pytest
 from .. import capability_cases
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
-from ..capability_cases import ENGINE_CAPABILITIES, ENGINE_SUPPORT, ENGINES, Contract, Support, engine_support
+from ..capability_cases import (
+    ENGINE_CAPABILITIES,
+    ENGINE_SUPPORT,
+    ENGINES,
+    SCENARIO_SUPPORT,
+    SCENARIOS,
+    Contract,
+    Support,
+    engine_support,
+)
 from ._contracts import CASES, PUBLIC, assert_cell_holds
 from .capability_cases import HARNESS_CAPABILITY_PACKAGES
 
@@ -39,8 +48,36 @@ def _is_durability(name: str, module: str) -> bool:
     """Whether the class `name` in `module` subclasses `BaseDurabilityCapability` directly, as every engine's does."""
     tree = ast.parse(_module_file(module).read_text())
     [cls] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name]
+    return _subclasses_durability(cls)
+
+
+def _subclasses_durability(cls: ast.ClassDef) -> bool:
+    """Whether `cls` lists `BaseDurabilityCapability` as a base, by name or through a module, subscripted or not."""
     bases = [base.value if isinstance(base, ast.Subscript) else base for base in cls.bases]
-    return any(isinstance(base, ast.Name) and base.id == 'BaseDurabilityCapability' for base in bases)
+    return any(
+        (isinstance(base, ast.Name) and base.id == 'BaseDurabilityCapability')
+        or (isinstance(base, ast.Attribute) and base.attr == 'BaseDurabilityCapability')
+        for base in bases
+    )
+
+
+def test_a_durability_capability_is_found_however_its_base_is_written() -> None:
+    """A new engine's durability capability is found whether it names its base directly or through a module.
+
+    It parses source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for base in (
+        'BaseDurabilityCapability',
+        'BaseDurabilityCapability[None]',
+        'durable_exec.BaseDurabilityCapability[None]',
+        'pydantic_ai.durable_exec.BaseDurabilityCapability',
+    ):
+        [cls] = ast.parse(f'class FooDurability({base}): ...').body
+        assert isinstance(cls, ast.ClassDef)
+        assert _subclasses_durability(cls), base
+    [other] = ast.parse('class FooCapability(capabilities.AbstractCapability[None]): ...').body
+    assert isinstance(other, ast.ClassDef)
+    assert not _subclasses_durability(other)
 
 
 def test_every_durability_capability_is_an_engine() -> None:
@@ -108,6 +145,31 @@ def test_an_exempt_cell_links_its_issue() -> None:
     assert Support('broken', 'wrong order', issue=1).exempt.reason == (
         'wrong order: https://github.com/pydantic/pydantic-ai/issues/1'
     )
+
+
+def test_every_scenario_has_a_cell_for_every_engine() -> None:
+    """Every scenario says what every engine does with it, at a level its tests can check.
+
+    A scenario's tests check what a `supported`, `limited` or `refused` cell says, but nothing reproduces the bug a
+    `broken` cell names, so no scenario cell is `broken`. It reads test tables, with no provider exchange to record,
+    so it isn't a VCR test.
+    """
+    assert set(SCENARIO_SUPPORT) == set(SCENARIOS)
+    for scenario, cells in SCENARIO_SUPPORT.items():
+        assert set(cells) == set(ENGINES), scenario
+        broken = [engine for engine, cell in cells.items() if cell.level == 'broken']
+        assert not broken, f'{scenario} is `broken` under {broken}: a scenario cell is never `broken`'
+
+
+def test_every_scenario_names_a_public_capability() -> None:
+    """A scenario is `<capability>.<scenario>`, and it is no case: D1's exemptions and `calls` never see it.
+
+    It reads test tables, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for scenario in SCENARIOS:
+        capability, _, name = scenario.partition('.')
+        assert capability in PUBLIC and name, scenario
+        assert scenario not in CASES and scenario not in ENGINE_SUPPORT, scenario
 
 
 def test_a_refused_cell_must_still_raise_what_it_names(monkeypatch: pytest.MonkeyPatch) -> None:
