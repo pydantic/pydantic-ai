@@ -1430,6 +1430,7 @@ async def test_openai_responses_cache_instructions_not_relocated_after_compactio
     assert request['input'] == snapshot(
         [
             {'id': None, 'encrypted_content': 'encrypted', 'type': 'compaction'},
+            {'role': 'system', 'content': 'Support policies.'},
             {'role': 'user', 'content': 'And order 5678?'},
         ]
     )
