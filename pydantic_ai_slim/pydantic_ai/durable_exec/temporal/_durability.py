@@ -632,6 +632,10 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def in_durable_context(self) -> bool:
         return workflow.in_workflow()
 
+    @property
+    def _batch_event_stream_dispatch(self) -> bool:
+        return workflow.patched('pydantic-ai-batched-event-dispatch')
+
     def get_default_run_id(self) -> str | None:
         if not self.in_durable_context:
             return None
@@ -725,15 +729,24 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         # workflow there is nothing to publish to, so it isn't a reason to stream there.
         return super().has_wrap_run_event_stream or (self._event_stream_topic is not None and self.in_durable_context)
 
-    async def _dispatch_event_stream_event(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
-        """Skip an event `_deliver_buffered_events` already sent to the handler, for a run that didn't continue as new."""
-        if self._handled_ahead.pop(id(event), None) is None:
-            await self._dispatch_to_event_stream_handler(ctx, event)
+    async def _dispatch_event_stream_events(self, ctx: RunContext[AgentDepsT], events: list[AgentStreamEvent]) -> None:
+        """Skip events `_deliver_buffered_events` already sent to the handler, for a run that didn't continue as new."""
+        if undelivered := [event for event in events if self._handled_ahead.pop(id(event), None) is None]:
+            await self._dispatch_to_event_stream_handler(ctx, undelivered)
 
-    async def _dispatch_to_event_stream_handler(self, ctx: RunContext[AgentDepsT], event: AgentStreamEvent) -> None:
-        if isinstance(event, ModelResponseRejectedEvent) and not workflow.patched(REJECTED_EVENT_DISPATCH_PATCH):
+    async def _dispatch_to_event_stream_handler(
+        self, ctx: RunContext[AgentDepsT], events: list[AgentStreamEvent]
+    ) -> None:
+        # Both the per-event and the batched dispatch land here, so a history recorded before the rejected event
+        # was handed to the handler replays without its activity either way. Only call events share a unit, so a
+        # rejected event is always alone.
+        if (
+            len(events) == 1
+            and isinstance(events[0], ModelResponseRejectedEvent)
+            and not workflow.patched(REJECTED_EVENT_DISPATCH_PATCH)
+        ):
             return
-        await super()._dispatch_event_stream_event(ctx, event)
+        await super()._dispatch_event_stream_events(ctx, events)
 
     def _model_stream_event_handler(self) -> EventStreamHandler[AgentDepsT] | None:
         """Publish the live model stream to the topic from inside the model-request activity.
@@ -916,7 +929,7 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         if handler is not None and not isinstance(dispatched, MODEL_RESPONSE_STREAM_EVENT_TYPES):
             # Recorded before awaiting, so a stream consumer that reaches the event meanwhile skips it too.
             self._handled_ahead[id(dispatched)] = dispatched
-            await self._dispatch_to_event_stream_handler(ctx, dispatched)
+            await self._dispatch_to_event_stream_handler(ctx, [dispatched])
 
     async def _cancel_suspended_response_without_run_context(
         self, model_id: str | None, response: ModelResponse
