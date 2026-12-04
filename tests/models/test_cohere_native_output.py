@@ -233,6 +233,32 @@ async def test_tool_output_omits_response_format(allow_model_requests: None):
     assert [t.function.name for t in chat_kwargs['tools']] == ['final_result']
 
 
+def test_native_output_transformer_inlines_single_all_of():
+    """A single-member `allOf` is inlined and its description merges with the outer one.
+
+    Unit test: current Pydantic versions emit `$ref` with sibling keys rather than `allOf`, so no `output_type`
+    produces these schemas (older Pydantic versions and hand-written schemas do).
+    """
+    schema = {
+        'type': 'object',
+        'properties': {
+            'a': {'type': 'string', 'description': 'Outer.', 'allOf': [{'description': 'Inner.', 'minLength': 2}]},
+            'b': {'type': 'string', 'allOf': [{'description': 'Only inner.'}]},
+            'c': {'type': 'string', 'allOf': [{'enum': ['x', 'y']}]},
+        },
+    }
+    assert _CohereJsonSchemaTransformer(schema).walk()['properties'] == snapshot(
+        {
+            'a': {
+                'type': 'string',
+                'description': 'Outer. Inner. (enforced client-side, not by the API: `minLength`: 2)',
+            },
+            'b': {'type': 'string', 'description': 'Only inner.'},
+            'c': {'type': 'string', 'enum': ['x', 'y']},
+        }
+    )
+
+
 def test_native_output_transformer_keeps_unsafe_all_of():
     """`allOf` is kept when inlining would drop or overwrite constraints.
 
