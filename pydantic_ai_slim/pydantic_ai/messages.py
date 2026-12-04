@@ -5048,7 +5048,7 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'application']
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
 """Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
 
 
@@ -5174,6 +5174,27 @@ class ModelSource:
 
 
 @dataclass(frozen=True)
+class ImportedSource:
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another agent harness added to a conversation that was then imported, such as Claude Code's `<system-reminder>` blocks or Codex's environment context."""
+
+    harness: str
+    """The harness the conversation was imported from, as the notes about its content name it, such as `'Claude Code'`."""
+
+    _: KW_ONLY
+
+    source_kind: Literal['imported'] = 'imported'
+    """Source type identifier, used as a discriminator."""
+
+    _author: ClassVar[_ContentAuthor] = 'imported'
+    """Who wrote content from this source, for the lookalike note."""
+
+    @property
+    def authority(self) -> Authority:
+        """Always `'none'`: framework-made source for imported content, which came from another harness's session, whose instructions don't apply here."""
+        return 'none'
+
+
+@dataclass(frozen=True)
 class CapabilitySource:
     """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose source was lowered to its capability's authority ceiling.
 
@@ -5205,14 +5226,14 @@ class CapabilitySource:
 
 
 CapabilityPartSource = Annotated[
-    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | CapabilitySource,
+    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | ImportedSource | CapabilitySource,
     pydantic.Discriminator('source_kind'),
 ]
 """Where a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s content came from, which gives it its [`Authority`][pydantic_ai.messages.Authority].
 
 An [`OperatorSource`][pydantic_ai.messages.OperatorSource] has `'operator'` authority, a
 [`UserSource`][pydantic_ai.messages.UserSource] `'user'`, and a [`ToolResultSource`][pydantic_ai.messages.ToolResultSource]
-or [`ModelSource`][pydantic_ai.messages.ModelSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
+[`ModelSource`][pydantic_ai.messages.ModelSource] or [`ImportedSource`][pydantic_ai.messages.ImportedSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
 has its file's [authority][pydantic_ai.workspaces.Workspace.authority_of], and a
 [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] its capability's authority ceiling.
 """
