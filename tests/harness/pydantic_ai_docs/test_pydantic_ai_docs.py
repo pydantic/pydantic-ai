@@ -24,13 +24,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs, PydanticAIDocsToolset, PydanticAIDocsTopic
 from tests.docs_model_aliases import ALIAS_RE, resolve_model_aliases
-from tests.harness._recording_durability import RecordingDurability
-
-
-class _FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability
 
 
 def _docs_returns(messages: list[ModelMessage]) -> list[str]:
@@ -353,12 +347,13 @@ class TestPydanticAIDocsCapability:
         assert PydanticAIDocs[object]()._resolved_local_path() is None  # pyright: ignore[reportPrivateUsage]
 
     async def test_run_copy_shares_the_registered_toolset(self) -> None:
+        """`for_run` builds the toolset before it copies, so the copy shares it even when nothing built it first."""
         capability = PydanticAIDocs[None]()
-        registered = capability.get_toolset()
+        run_copy = await capability.for_run(_run_context())
 
-        assert isinstance(registered, PydanticAIDocsToolset)
-        assert capability.get_toolset() is registered
-        assert (await capability.for_run(_run_context())).get_toolset() is registered
+        shared = run_copy.get_toolset()
+        assert isinstance(shared, PydanticAIDocsToolset)
+        assert capability.get_toolset() is shared
 
     @pytest.mark.parametrize('tree', ['none', 'construction_time', 'construction_time_copy'])
     async def test_toolset_outside_a_run_copy_caches_nothing(
@@ -367,8 +362,8 @@ class TestPydanticAIDocsCapability:
         """Without a run's copy, as when used directly or in a durable worker's tree, no run owns a cache."""
         (tmp_path / 'hooks.md').write_text('# Before', encoding='utf-8')
         capability = PydanticAIDocs[None](local_docs_path=tmp_path)
-        toolset = capability.get_toolset()
-        assert isinstance(toolset, PydanticAIDocsToolset)
+        toolset = capability._docs_toolset  # pyright: ignore[reportPrivateUsage]
+        assert capability.get_toolset() is toolset
         # A copy made outside `for_run`, such as by `with_authority()`, shares the toolset but is no run's copy.
         root = {
             'none': None,
@@ -499,7 +494,7 @@ class TestThroughAgent:
             capabilities=[
                 LocalWorkspace(tmp_path),
                 PydanticAIDocs(local_docs_path=Path('docs'), cache=cache),
-                _FunctionToolsetRejectingDurability(),
+                FunctionToolsetRejectingDurability(),
             ],
         )
 
