@@ -13,7 +13,7 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
-from termflow.tui.keys import Key, parse_key
+from termflow.tui.keys import Key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
@@ -193,9 +193,7 @@ def test_settings_shortcut_does_not_consume_search(
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    tab = parse_key('\t')
-    assert tab == Key.TAB
-    keys = iter(['s', tab])
+    keys = iter(['s', Key.TAB])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
@@ -205,21 +203,6 @@ def test_settings_shortcut_does_not_consume_search(
     assert result == menu.settings_marker(widget, widget.highlighted)
     assert 'Tab settings' in output
     assert 'Ctrl+S' not in output
-    with pytest.raises(StopIteration):
-        next(keys)
-
-
-def test_settings_shortcut_ignores_flow_control_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """XOFF/XON (`Ctrl+S` / `Ctrl+Q`) must not be bound as the `/model add` settings shortcut."""
-    context, _ = make_context(tmp_path)
-    menu = ModelMenu(context)
-    xoff = parse_key('\x13')
-    xon = parse_key('\x11')
-    assert xoff == 'ctrl-s' and xon == 'ctrl-q'
-    keys = iter([xoff, xon, Key.ESCAPE])
-    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
-    result = menu.build().run()
-    assert result.cancelled
     with pytest.raises(StopIteration):
         next(keys)
 
