@@ -34,8 +34,9 @@ Usage:
   append-pr-decision.sh <title> <decision> <why> <source> [iteration] [supersedes]
 
 SOURCE is a URL, or relay:<sender>@<YYYY-MM-DDTHH:MMZ> for a decision relayed in chat.
-<sender> is a GitHub login or a role (maintainer, manager), never an internal agent or
-session name: the PR body publishes it.
+<sender> is the GitHub login of the person who made the decision, or the role
+maintainer when no login is available. Never use an internal agent or session
+name: the PR body publishes it.
 
 Named flags are preferred. Positional order is title, decision, why, source
 (NOT title, iter, decision, ...).
