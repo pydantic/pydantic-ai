@@ -252,7 +252,8 @@ Besides these, every `openai/*` route keeps one except the open-weight `gpt-oss-
 other hosts' chat templates. Measured live on Chat Completions (2026-10-30), by whether the prompt cache still hits past
 the message and whether a withdrawal it carries is followed where the same text as a user message is not:
 
-- OpenAI routes keep it where it was sent, from GPT-4o through GPT-6.1, `-pro` variants and o3 included.
+- OpenAI routes keep it where it was sent, from GPT-4o through GPT-6.1, `-pro` variants and o3 included. One `gpt-oss`
+  host dropped it from the prompt altogether.
 - Anthropic routes take it as a native entry where Anthropic's own API does, right before an assistant turn or at the
   end of the request (see `openrouter_system_messages_precede_generation`), and only on the models Anthropic
   serves the role on, which is the same list as `AnthropicProvider`'s. On Claude Sonnet 4.6, Opus 4.7 and Haiku 4.5,
