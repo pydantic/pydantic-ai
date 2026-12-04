@@ -25,8 +25,11 @@ approval first. A change to an existing default stays Stage 2.
 Handle these without asking: every blocking finding; test placement within an existing file;
 commit, lint and push after agreed fixes; tearing down closed work; posting GitHub text other than
 the text Stage 2 lists; closing, with a reply that links the evidence, an issue that main already
-fixes or that does not reproduce; routing a verified follow-up issue on the maintainer's immediate
-route (`file-followup-issue` → "Maintainer routing mechanics").
+fixes (link the commit or PR) or one whose reported repro you ran on main without the reported
+failure (step 4 of `pushing-commits-to-the-repo` → "After you push — the loop" says what a repro you
+could not run proves); routing a verified follow-up issue on the maintainer's immediate route
+(`file-followup-issue` → "Maintainer routing mechanics"). When a blocking finding needs a call that
+Stage 2 lists, Stage 2 wins.
 
 ## Stage 2: ask the maintainer
 
@@ -77,16 +80,17 @@ its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-co
   stays its own PR, because it merges on its own path ("Who merges"). Do not offer the maintainer a
   split this rule does not require.
 - Own fix. The root `AGENTS.md` rule on shared code paths bounds the PR's own fix. A fix that
-  changes requests which succeed on main is a regression under the stop rule below, even when a
-  recording shows the provider accepts them.
+  changes requests outside the reported case, which succeed on main, is a regression under the stop
+  rule below, even when a recording shows the provider accepts them.
 - Topic rules first. Before you rule on a fix's shape, grep `agent_docs/` and the touched
   directory's `AGENTS.md` for the concern. When a topic rule and the generic narrowest-fix rule point
   different ways, follow the topic rule: it is the repo's decision for that surface.
 - Stop on the second regression. A regression is an input that works on main and fails, or changes
-  meaning, on the PR head. Fix the first regression any review finds: the pre-push review, a bot,
-  or a human. The second time any review finds one, stop fixing and bring the PR to the maintainer
-  with what it now changes against its issue, the regressions, and three options: narrow it to the
-  reported case, split it, or close it. Two rounds of regressions mean the approach is wrong.
+  meaning, on the PR head. The inputs the issue reports as broken do not count as working on main.
+  Fix the first regression any review finds: the pre-push review, a bot, or a human. The second time
+  any review finds one, stop fixing and bring the PR to the maintainer with what it now changes
+  against its issue, the regressions, and three options: narrow it to the reported case, split it,
+  or close it. Two rounds of regressions mean the approach is wrong.
 - Documented non-fix. When the maintainer decides a reproduced defect is not worth fixing, land the
   reason in the repo: a docstring or comment at the decision point, and a test that pins the current
   behavior and states the reason. Close the issue through that PR. An issue comment alone does not

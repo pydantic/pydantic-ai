@@ -31,15 +31,8 @@ channel.
 
 - Do the task the manager gives: a review, a fix, an implementation or a recording. Commit and push
   verified work through `pushing-commits-to-the-repo` without asking.
-- Read the merge bar from main's copy of that skill, not your branch's: main's workflows enforce
-  main's bar. Run `git fetch upstream main || git fetch origin main`, then
-  `git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/SKILL.md`.
-- Make every title, body and label edit before you report the PR mergeable. A body edit re-runs the
-  PR gates.
-- While https://github.com/pydantic/pydantic-ai/issues/13322 is open, resolving the last review
-  thread does not re-run `PR Review Gates`. Make a real PR body edit to re-run it.
-- When a person requests changes, fix what the review asks, then request that person's review of
-  the current head.
+- Before you report the PR mergeable, check it against that skill's "Merge bar". Handle a person's
+  change request as step 4 of "After you push — the loop" says.
 - When anything blocks you, such as a permission prompt, a rejected push or an ambiguous call,
   report it to the manager. Do not work around it.
 
@@ -61,8 +54,8 @@ Report each of these to the manager:
   "Maintainer routing mechanics"), and report its number to the manager.
 - Stop on the second regression, as [decisions.md](decisions.md) defines it. Report the regressions
   and what the PR now changes against its issue to the manager.
-- `TestModel` generated values follow `pydantic_ai_slim/pydantic_ai/models/AGENTS.md` →
-  "`TestModel`". Fold such a gap without reporting it first.
+- `TestModel` generated values follow the `TestModel` rule in [decisions.md](decisions.md) →
+  "Scope: fold, split or stop". Fold such a gap without reporting it first.
 - A decisions-log entry that grants an exception until a time stops applying at that time. Then
   follow the skill's default, and ask the manager before you extend the exception.
 

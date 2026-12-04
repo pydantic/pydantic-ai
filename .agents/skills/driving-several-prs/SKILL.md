@@ -52,9 +52,8 @@ label, files changed and rubric rung, then pick by the first row that matches:
 Additive public API is not a public API break. A wire fix that touches only requests that fail on
 main is not a different request. Skip the pick wherever that section skips the choice.
 
-Apply a `pydanty:*` label only after douwebot approved the head. A second-opinion run is closed
-once its findings are triaged: rerun nothing, except a pydanty pass that ended with no verdict, as
-"Triggering a hosted surface" says.
+A second-opinion run is closed once its findings are triaged: rerun nothing, except a pydanty pass
+that ended with no verdict, as "Triggering a hosted surface" says.
 
 ## Review depth
 
