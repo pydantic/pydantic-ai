@@ -414,22 +414,11 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets."""
+    the same id-less toolsets; the cases Temporal refuses are left out."""
     skip_unless_installed(name, CASES[name].requires)
-    capabilities = build_case(name, tmp_path)
-    prefect = PrefectDurability[None]()
-    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
-        with pytest.raises(UserError, match='does not support durable execution'):
-            Agent(
-                _call_tools(),
-                name=f'wrapped_{uuid.uuid4().hex}',
-                deps_type=type(None),
-                capabilities=[*capabilities, prefect],
-            )
-        return
     Agent(
         _call_tools(),
         name=f'wrapped_{uuid.uuid4().hex}',
         deps_type=type(None),
-        capabilities=[*capabilities, prefect],
+        capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
     )
