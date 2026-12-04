@@ -785,31 +785,35 @@ def test_agent_from_spec_model_with_provider_without_secret(monkeypatch: pytest.
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 @pytest.mark.parametrize(
-    'provider, name, provider_class, model_class',
+    'provider, name, provider_class, model_class, base_url',
     [
         (
             {'OpenAI': {'base_url': 'https://proxy.example.com/v1'}},
             'openai:gpt-5.2',
             lambda: OpenAIProvider,
             lambda: OpenAIResponsesModel,
+            'https://proxy.example.com/v1/',
         ),
         (
             {'openai-chat': {'base_url': 'https://proxy.example.com/v1'}},
             'openai-chat:gpt-5.2',
             lambda: OpenAIProvider,
             lambda: OpenAIChatModel,
+            'https://proxy.example.com/v1/',
         ),
         (
             {'Azure': {'azure_endpoint': 'https://my.openai.azure.com'}},
             'azure:gpt-5.2',
             lambda: AzureProvider,
             lambda: OpenAIChatModel,
+            'https://my.openai.azure.com/openai/',
         ),
         (
             {'azure': {'azure_endpoint': 'https://my.openai.azure.com'}},
             'openai-responses:gpt-5.2',
             lambda: AzureProvider,
             lambda: OpenAIResponsesModel,
+            'https://my.openai.azure.com/openai/',
         ),
     ],
     ids=['OpenAI-responses', 'openai-chat', 'Azure-chat', 'azure-responses'],
@@ -820,8 +824,9 @@ def test_agent_from_spec_model_with_provider_name(
     name: str,
     provider_class: Callable[[], type[Provider[Any]]],
     model_class: Callable[[], type[Model]],
+    base_url: str,
 ) -> None:
-    """Class-style and provider names both build the provider class, with the provider's own defaults."""
+    """Class-style and provider names both build the provider class, with the spec's arguments."""
     # Unit (not VCR): this only builds the model, which sends no request.
     monkeypatch.setenv('OPENAI_API_KEY', 'openai-key')
     monkeypatch.setenv('AZURE_OPENAI_API_KEY', 'azure-key')
@@ -833,6 +838,7 @@ def test_agent_from_spec_model_with_provider_name(
     assert isinstance(model, OpenAIChatModel | OpenAIResponsesModel)
     assert isinstance(model, model_class())
     assert isinstance(model._provider, provider_class())  # pyright: ignore[reportPrivateUsage]
+    assert model._provider.base_url == base_url  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
@@ -935,6 +941,7 @@ def test_agent_from_spec_model_with_provider_for_another_model_class() -> None:
     )
 
 
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_agent_from_spec_model_with_unknown_provider() -> None:
     # Unit (not VCR): the provider name is rejected while the spec is loaded.
     with pytest.raises(UserError) as exc_info:
