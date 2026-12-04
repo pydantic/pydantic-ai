@@ -377,10 +377,8 @@ class _WrapRunHandoff:
         # The run body executes in the caller's task. Bring its latest ContextVar values back
         # into this wrapper task before running the post-body lifecycle, so error/after hooks and
         # the post-handler half of `wrap_run` observe state produced while the run was active.
-        body_context = self.body_context
-        if body_context is not None:
-            for var in body_context:
-                var.set(body_context[var])
+        if self.body_context is not None:
+            _restore_body_context(self.body_context)
         if self.run_error is not None:
             error = self.extract(self.run_error)
             # The `finally` in `_run_lifecycle_hooks` cancels this task before it resumes on these, so this only
@@ -445,6 +443,17 @@ class _WrapRunHandoff:
             elif not isinstance(wrap_exc, asyncio.CancelledError) and wrap_exc is not run_error:
                 # Reached when `wrap_run` raises its own error, e.g. one that translates the handler's.
                 run_error.__context__ = wrap_exc  # pragma: lax no cover
+
+
+def _restore_body_context(body_context: contextvars.Context) -> None:
+    """Set the run body's latest context variable values in the post-body lifecycle task.
+
+    Except the `user_id` binding: that task was started with this run's, and a run a post-body hook starts is for this
+    run's user, not whichever the caller's task had bound.
+    """
+    for var in body_context:
+        if var is not _run_user.USER_ID_VAR:
+            var.set(body_context[var])
 
 
 @asynccontextmanager
@@ -4653,14 +4662,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Realtime keeps its own surroundings: no `InstrumentedModel` unwrap, once-only model settings
         # (below), and the `_keep_native` drop plus the shared native ↔ local-tool swap (below). Keep
         # this in sync with the `iter` call site.
-        resolved_caps = await self._resolve_run_capabilities(
-            run_context,
-            base_capability=base_capability,
-            extra_capabilities=extra_capabilities,
-            instrumentation_cap=instrumentation_cap,
-            inject_deferred_loader=True,
-            base_is_override=base_is_override,
-        )
+        # `for_run` hooks a session's setup runs start nested runs as the session's user, as for a classic run.
+        with _run_user.bind_user_id(user_id):
+            resolved_caps = await self._resolve_run_capabilities(
+                run_context,
+                base_capability=base_capability,
+                extra_capabilities=extra_capabilities,
+                instrumentation_cap=instrumentation_cap,
+                inject_deferred_loader=True,
+                base_is_override=base_is_override,
+            )
         run_capability = resolved_caps.run_capability
         if run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
             # Realtime does not select a workspace yet; don't suggest attaching a capability that is already here.
@@ -4714,7 +4725,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cap_toolsets=resolved_caps.toolsets,
             run_capability=run_capability,
         )
-        toolset = await toolset.for_run(run_context)
+        with _run_user.bind_user_id(user_id):
+            toolset = await toolset.for_run(run_context)
 
         # The hooks run before the session exists — and a `wrap_run` that short-circuits means it never
         # will — so the session and the result standing in for it are handed back through this holder.

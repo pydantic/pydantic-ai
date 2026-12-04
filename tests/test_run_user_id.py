@@ -12,13 +12,14 @@ from typing import Any
 import httpx2
 import pytest
 
-from pydantic_ai import Agent, RunContext, _run_user
+from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 
 from .conftest import RequestCapture, try_import
@@ -381,13 +382,11 @@ async def test_interleaved_runs_start_nested_runs_as_their_own_user(advance_firs
         for name in order:
             async for _ in runs[name]:
                 pass
-            seen.append((name, runs[name].ctx.state.user_id))
+            seen.append(('finished', name))
 
-    inner_users = [user for kind, user in seen if kind == 'inner']
-    assert sorted(inner_users, key=str) == ['alice', 'bob']
     # Each nested run belongs to the run being advanced, not the one opened last.
-    assert [user for kind, user in seen if kind == advance_first][:1] == [advance_first]
-    assert seen.index(('inner', advance_first)) < seen.index((advance_first, advance_first))
+    other = order[1]
+    assert seen == [('inner', advance_first), ('finished', advance_first), ('inner', other), ('finished', other)]
     # Nothing stays bound once both runs are done.
     after: list[str | None] = []
     await _recording_agent(after).run('hi')
@@ -412,6 +411,7 @@ async def test_for_run_hook_starting_a_run_inherits_user_id():
 @pytest.mark.parametrize('order', [('alice', 'bob'), ('bob', 'alice')])
 async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_runs_user(order: tuple[str, str]):
     seen: list[str | None] = []
+    pairs: list[tuple[str | None, str | None]] = []
     inner = _recording_agent(seen)
 
     @dataclass
@@ -420,6 +420,7 @@ async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_ru
             self, ctx: RunContext[object], request_context: ModelRequestContext
         ) -> ModelRequestContext:
             await inner.run('from the hook')
+            pairs.append((ctx.user_id, seen[-1]))
             return request_context
 
     agent = Agent(TestModel(custom_output_text='streamed'), capabilities=[StartsRun()])
@@ -432,31 +433,71 @@ async def test_streamed_model_request_hook_starts_nested_runs_as_the_streamed_ru
         for name in order:
             await results[name].get_output()
 
-    # The hook fires once per run, as the run's own user whichever opened last or finished first.
-    assert sorted(seen, key=str) == ['alice', 'bob']
+    # Each run's hook starts its nested run as that run's user, whichever opened last or finished first.
+    assert sorted(pairs, key=str) == [('alice', 'alice'), ('bob', 'bob')]
 
 
 async def test_a_tool_step_stream_runs_tools_as_the_runs_user_and_leaves_its_consumer_unbound():
     seen: list[str | None] = []
     agent = _recording_agent(seen)
+    consumer_seen: list[str | None] = []
+    from_consumer = _recording_agent(consumer_seen)
 
     async with agent.iter('hi', user_id='u-close') as run:
         async for node in run:
             if Agent.is_call_tools_node(node):
                 async with node.stream(run.ctx) as events:
                     async for _ in events:
-                        assert _run_user.resolve_user_id(None) is None
-                assert _run_user.resolve_user_id(None) is None
+                        # A run the consumer starts between events isn't for the streamed run's user.
+                        await from_consumer.run('between events')
 
     assert seen == ['u-close']
+    assert consumer_seen and set(consumer_seen) == {None}
+
+
+@pytest.mark.parametrize('fail', [False, True])
+async def test_post_run_hooks_start_nested_runs_as_the_runs_user_not_the_callers(fail: bool):
+    """`after_run` and `on_run_error` run after the run's body, which the caller drives; they still act for the run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunAfter(AbstractCapability[object]):
+        async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            await recorder.run('from after_run')
+            return result
+
+        async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[Any]:
+            await recorder.run('from on_run_error')
+            raise error
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if fail:
+            raise RuntimeError('model failed')
+        return ModelResponse(parts=[TextPart('done')])
+
+    bobs = Agent(FunctionModel(respond), capabilities=[StartsRunAfter()])
+    caller = Agent(TestModel(call_tools=['run_for_bob']))
+
+    @caller.tool_plain
+    async def run_for_bob() -> str:
+        try:
+            await bobs.run('hi', user_id='bob')
+        except RuntimeError:
+            pass
+        return 'ok'
+
+    await caller.run('go', user_id='alice')
+    assert seen == ['bob']
 
 
 class _UserRecordingContinuationModel(ScriptedContinuationModel):
-    """Records the `user_id` a run started while each streamed segment opens would inherit."""
+    """Starts a run as each streamed segment opens, recording the `user_id` it inherits."""
 
     def __init__(self, segments: list[StreamSegment]) -> None:
         super().__init__(segments=segments)
         self.seen: list[str | None] = []
+        self._recorder = _recording_agent(self.seen)
 
     @asynccontextmanager
     async def request_stream(
@@ -466,7 +507,7 @@ class _UserRecordingContinuationModel(ScriptedContinuationModel):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
-        self.seen.append(_run_user.resolve_user_id(None))
+        await self._recorder.run('a segment opens')
         async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as sr:
             yield sr
 
@@ -485,4 +526,6 @@ async def test_streamed_continuation_segments_open_as_the_runs_user():
         await result.get_output()
 
     assert model.seen == ['u-1', 'u-1']
-    assert _run_user.resolve_user_id(None) is None
+    after: list[str | None] = []
+    await _recording_agent(after).run('after the stream')
+    assert after == [None]

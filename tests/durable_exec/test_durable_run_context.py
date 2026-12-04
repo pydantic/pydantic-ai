@@ -114,6 +114,8 @@ async def test_restore_carries_user_id():
     await agent.run('hello', user_id='u-42')
     await agent.run('hello')
     with_user, without_user = payloads
+    # Carried only when set, so the payload of a run without one is unchanged.
+    assert 'user_id' not in without_user
 
     assert DurableRunContext.restore(with_user, deps=None, agent=agent, engine_spec=SPEC).user_id == 'u-42'
     assert DurableRunContext.restore(without_user, deps=None, agent=agent, engine_spec=SPEC).user_id is None
