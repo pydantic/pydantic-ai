@@ -62,6 +62,7 @@ from .. import _utils
 from .._canonical_system import accepts_stateless_artifact
 from .._capability_parts import (
     LookalikeNaming,
+    UserTurnSystemPromptPart,
     is_downgraded_request_scoped,
     lowered_instruction_statement,
     lowered_text_in_system_voice,
@@ -120,6 +121,7 @@ from .._special_tokens import (
     restore_special_tokens_in_response,
     restore_special_tokens_in_stream,
 )
+from .._state_parts import project_state
 from .._tool_status import TOOL_STATUS_TEXTS
 from .._unsupported_settings import (
     DEPRECATED_MODEL_WARNING_SUPPRESSED,
@@ -2237,6 +2239,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 inline_system=inline_system,
                 prefix=model_request_parameters.instruction_parts if model_request_parameters is not None else None,
             )
+        messages = project_state(messages)
         messages = _drop_capability_load_deltas(messages)
 
         messages = _render_system_prompt_contexts(
@@ -2384,6 +2387,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 standing_prompt_count=standing_prompt_count,
                 model_request_parameters=model_request_parameters or ModelRequestParameters(),
             )
+        # State at `'operator'` is a `<system>` block in the user turn on a model with a system role too, so the system
+        # channel holds instructions only. Without one, the wrap above has already made it one.
+        messages = _wrap_user_turn_system_blocks(messages, announce=framing_announcement != 'never')
 
         messages = _order_tool_results_by_call(messages)
         # After the reorder above, so the returns land where an agent run's repair after this method puts them.
@@ -5135,6 +5141,43 @@ def _wrap_non_leading_system_prompts(
         else:
             new_messages.append(msg)
 
+    return new_messages if changed else messages
+
+
+def _wrap_user_turn_system_blocks(messages: list[ModelMessage], *, announce: bool) -> list[ModelMessage]:
+    """Wrap each `UserTurnSystemPromptPart` as a `<system>`-tagged `UserPromptPart`, on a profile with a system role.
+
+    Without one, `_wrap_non_leading_system_prompts` has already wrapped them with every other mid-conversation system
+    prompt, and the system prompt announces them, so there's none left. Here, when `announce` is set, a native system
+    message ahead of the first block says what they are (`lookalike_note_announcement`): it's found from the history
+    alone, so it's in the same place on every later request, and the requests before it are repeated exactly. Returns
+    `messages` itself when there's none.
+    """
+    new_messages: list[ModelMessage] = []
+    pending_announcement = announce
+    changed = False
+    for message in messages:
+        if not isinstance(message, ModelRequest) or not any(
+            isinstance(part, UserTurnSystemPromptPart) for part in message.parts
+        ):
+            new_messages.append(message)
+            continue
+        parts: list[ModelRequestPart] = []
+        for part in message.parts:
+            if not isinstance(part, UserTurnSystemPromptPart):
+                parts.append(part)
+                continue
+            if pending_announcement:
+                pending_announcement = False
+                parts.append(
+                    _FrameworkNote(
+                        content=lookalike_note_announcement(system_role=True, user_turn_blocks=True),
+                        timestamp=part.timestamp,
+                    )
+                )
+            parts.append(UserPromptPart(system_frame(part.content, sealed=False), timestamp=part.timestamp))
+        new_messages.append(replace(message, parts=parts))
+        changed = True
     return new_messages if changed else messages
 
 

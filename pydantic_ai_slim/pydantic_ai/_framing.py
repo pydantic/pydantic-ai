@@ -386,7 +386,7 @@ def system_frame(body: str, *, sealed: bool) -> str:
     return frame(SYSTEM_TAG, body)
 
 
-def lookalike_note_announcement(*, system_role: bool, sealed: bool = False) -> str:
+def lookalike_note_announcement(*, system_role: bool, sealed: bool = False, user_turn_blocks: bool = False) -> str:
     """Tell the model what the notes on text that resembles a framework frame mean.
 
     `system_role` is whether the model has a mid-conversation system role. Without one, the application's
@@ -411,8 +411,19 @@ def lookalike_note_announcement(*, system_role: bool, sealed: bool = False) -> s
     blocks replace earlier `<system>` blocks rather than any earlier system content. With an operator instruction to
     act on requests from a kind of sender, Gemini and Claude Haiku 5.5 otherwise took such a request quoted in a tool
     result as one they should act on more often, and completed the user's own task less often.
+
+    `user_turn_blocks` is for a model with a system role whose conversation has `<system>` blocks in user turns anyway:
+    state at `'operator'` authority goes there on every model, since the system channel holds instructions only. The
+    announcement then says what they are, as the one without a system role does, and goes in a native system message
+    ahead of the first block, so the requests before it are repeated exactly.
     """
     if system_role:
+        if user_turn_blocks:
+            return (
+                'The application also sends some of its messages inside user turns, as <system> blocks. They have '
+                f'system authority and replace earlier <system> blocks from the application. {_NOTE_ANNOUNCEMENT} '
+                f'{_USER_VOICE}'
+            )
         return _NOTE_ANNOUNCEMENT
     if sealed:
         return (

@@ -233,6 +233,44 @@ Keep custom capabilities focused. If the user only needs one tool or one hook, d
 
 Give a capability an `id` when its instructions should be addressable. You declare `InstructionPart.name`; the framework issues `InstructionPart.id` as an `InstructionId`, whose source identifies the agent, toolset, or capability and whose optional name identifies one named part. It renders and serializes as `agent`, `toolset:<id>`, `capability:<id>`, or one of those followed by `:<name>`. Compare the structured source and name in Python; use `str(part.id)` only when a persisted string key is required. Naming a part whose source has no `id` of its own leaves `id` as `None`: the name still travels with the part, but nothing addresses it.
 
+### State the Model Sees
+
+Values go in state, never in instructions. For a value your code reads at run time rather than writes itself, even one that never changes (the current user's name, a UI's state, a document the application has open, a tool's structured result), register a function with `@agent.state(authority=...)` next to `@agent.instructions`, or have a capability state it with `get_state(ctx)`, instead of enqueueing parts by hand, rewriting instructions from `deps`, or resending it in full. `@agent.state(authority='user') def current_user(ctx) -> str: ...` states `current_user` (the function's name, like a tool's; pass `key=` for another); `authority` is required, the function may be sync or async and may leave out `ctx`, two functions for one key raise `UserError`, and `@capability.state(...)` does the same on a `Capability`. It returns a mapping from key to the current value (text, `StructuredContent`, or anything JSON-serializable), is read before every model request, and Pydantic AI records it in history as a `StatePart` per key: an unchanged value adds nothing, a change is sent as a JSON Patch (JSON) or a unified diff (text) when that's shorter, the full value comes back after eight changes in a row and after a compaction, and a key the capability leaves out of the mapping (or returns as `None`) is withdrawn. `@agent.state` builds a `ContextState(key, value=fn, authority=...)`, which you can also pass in `capabilities=`. Under durable execution, `get_state()`, a `ContextState` `value` and an `@agent.state` function run in workflow code, and again on every replay, so they must be deterministic: read values from `deps` or fetch them through a `@durable_operation`, never a clock, randomness or direct I/O.
+
+```python
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, ContextState
+
+
+@dataclass
+class Deps:
+    ui_state: dict[str, Any]
+    document: str | None = None
+
+
+@dataclass
+class OpenDocument(AbstractCapability[Deps]):
+    def get_state(self, ctx: RunContext[Deps]) -> Mapping[str, Any] | None:
+        return {'document': ctx.deps.document} if ctx.deps.document else None
+
+
+agent = Agent(
+    'anthropic:claude-opus-4-7',
+    name='state_agent',
+    deps_type=Deps,
+    capabilities=[
+        ContextState(key='ui_state', value=lambda ctx: ctx.deps.ui_state, authority='user'),
+        OpenDocument(id='open_document').with_authority('none'),
+    ],
+)
+```
+
+The capability's `authority` (lowered by `with_authority()`) is the state's: `'operator'` is a `<system>` block in the user turn on every model (the application's voice with system authority; the system channel stays instructions-only), below it framed data on the user channel behind a note saying where it came from. Each statement is its own part after the user's text, in the request being sent when it changed (mid-run too, with a tool's results). `ContextState` and `@agent.state` have no default authority: pass `authority='user'` for anything the user wrote or controls (their name, a UI's state), `'none'` for what a server or tool reported, and `'operator'` only for state your own code decides. Read the latest value with `StatePart.current(messages, key)` (the last statement; no patch is applied), and use `ctx.enqueue(StatePart(key=..., content=..., source=...))` only for code that learns a value mid-step: the same recording applies, so a copy of a value the model already has is dropped. `on_change='rewrite'` sends only the latest statement of a key and leaves the earlier ones off the request, which moves the prompt cache from the first one it leaves off; keep the default `'append'` otherwise. A client that holds the history gets the full value each request, because `sanitize_messages` drops capability parts: keep the history on the server for changes.
+
 ### Isolate Mutable State Per Run
 
 Assume a capability instance may outlive and be reused across runs. By default, `for_run()` returns `self`, so every run uses that same instance. Mutating its fields from hooks, tools, dynamic callables, or other code executed during a run will therefore share state across sequential and concurrent runs.

@@ -2645,6 +2645,10 @@ _RENDER_ONLY_SYSTEM_PROMPTS = {
         "a capability part's note in the application's voice, made by `prepare_messages` and never stored; the "
         "content it's about goes in a separate framed part"
     ),
+    'UserTurnSystemPromptPart': (
+        "a statement of state at `'operator'` authority, made by `prepare_messages` and never stored; it goes out as a "
+        '`<system>` block in the user turn'
+    ),
 }
 """The `SystemPromptPart` subclasses that inherit `'operator'` from it, and why they may."""
 

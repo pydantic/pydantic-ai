@@ -33,6 +33,7 @@ from pydantic_ai.capabilities import (
     Caching,
     Citations,
     CombinedCapability,
+    ContextState,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -619,6 +620,10 @@ CASES: dict[str, CapabilityCase] = {
                 temporal=('mcp_server__extra__get_tools', 'mcp_server__extra__call_tool'),
             ),
         ),
+    ),
+    'ContextState': CapabilityCase(
+        Anonymous('one per key; two with different keys state two streams, and with the same key the later one wins'),
+        build=lambda _: ContextState(key='ui_state', value=lambda ctx: {'items': ['milk']}, authority='user'),
     ),
     'Toolset': CapabilityCase(
         Anonymous('one per toolset'),

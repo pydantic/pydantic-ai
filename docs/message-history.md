@@ -480,6 +480,14 @@ Rendering reads only the part's content, the declared attributes and the [render
 
 The instructions of a capability below `'operator'` [authority][pydantic_ai.messages.Authority] are [rendered the same way](capabilities/custom.md#lowered-instructions), from an [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] whose [`authority`][pydantic_ai.messages.InstructionDeltaPart.authority] field stores that authority. The field is `'operator'` for every other instruction change, which reaches the model in the application's voice, and for one stored before the field existed. Like the other instruction records, `sanitize_messages(strip_system_prompts=True)` strips these parts from a client's history whatever their authority, and the next request states the capability's current instructions again.
 
+### State the model sees {#state}
+
+A [`StatePart`][pydantic_ai.messages.StatePart] is the current value of one piece of state outside the agent, such as the state of a UI or a document your application has open. You state it with a function registered with [`@agent.state`][pydantic_ai.agent.Agent.state], or a capability states it with [`get_state()`][pydantic_ai.capabilities.AbstractCapability.get_state], and Pydantic AI keeps the history's record of it: each key is a stream whose latest statement is in effect, a value that didn't change adds nothing, and a change is sent as a JSON Patch or a diff when that's shorter than the full value. See [State the model sees](capabilities/custom.md#state) for how to state it.
+
+Every statement stores the full value, so [`StatePart.current(messages, key)`][pydantic_ai.messages.StatePart.current] reads the latest one without applying anything, and a history processor that drops statements can't corrupt it. A change is stored on the statement with the digest of the statement it's against, and the model is sent it only when that's the statement it has; otherwise it's sent the full value. After a compaction, or a history processor that leaves a key's statement out, every live key is stated again in full.
+
+State is rendered by its authority like any [capability part](#capability-parts), and is never in the instruction prefix, so changing it doesn't move the cached prefix. A client that holds the history gets the full value on every request, since [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] drops the parts it sends back: keep the history on the server to send changes.
+
 ### Identifying system prompts
 
 Code that adds a system prompt sometimes needs to find it again: to add a note only once, to count the reminders it has sent, to replace a note it wrote earlier, or to tell its own records apart from prompts that came from somewhere else. Give the [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] a [`metadata`][pydantic_ai.messages.SystemPromptPart.metadata] dictionary and identify it by that, never by its visible text:
