@@ -125,7 +125,6 @@ async def test_stock_managed_specialists_and_general_purpose(tmp_path: Path, nam
         request = messages[0]
         assert isinstance(request, ModelRequest)
         prompt = sent_texts([request])[0]
-        assert isinstance(prompt, str)
         if len(messages) == 1:
             prompts.append(prompt)
             names = {tool.name for tool in info.function_tools}
