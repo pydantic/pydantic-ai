@@ -55,7 +55,7 @@ When the approver answers minutes or days later (a background job, a queue worke
 ```python
 from collections.abc import Mapping
 
-from myapp.approvals import claim_paused, notify_approver, save_paused  # your storage and notifications
+from myapp.approvals import claim_paused, notify_approver, save_paused, save_resumed  # your storage and notifications
 
 from pydantic_ai import Agent, ConversationTypeAdapter, DeferredToolRequests, ToolDenied
 
@@ -82,6 +82,7 @@ async def on_decision(conversation_id: str, decisions: Mapping[str, bool | ToolD
     )
     result = await agent.run(conversation=conversation, deferred_tool_results=results)
     # Persist result.conversation (or store a new paused record if it paused again), or release the claim on failure.
+    save_resumed(conversation_id, result)
 ```
 
 - Resume with the same agent (same tools) and `conversation=`; no new prompt is needed. `build_results` raises `ValueError` for a tool call ID that isn't pending in the snapshot it was given, which catches unknown IDs but not a decision that was already applied: claiming the paused record before the run is what makes a decision single-use. Deny with `ToolDenied('reason')` instead of `False` to tell the model why. The resumed run can pause again, so handle `DeferredToolRequests` there too.
