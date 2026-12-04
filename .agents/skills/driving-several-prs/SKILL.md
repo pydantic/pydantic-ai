@@ -1,6 +1,6 @@
 ---
 name: driving-several-prs
-description: Repo policy for a manager agent that drives several pydantic-ai PRs at once, each through its own PR agent session. Covers the delegated second-opinion pick, review depth, which comments to weigh, the fold, split and stop rules, the PR agent's lifecycle, and target claims. Load it at the start of a session that drives more than one PR through PR agents, and when a manager starts you as a PR agent. Skip it when you drive a single PR yourself; pushing-commits-to-the-repo covers that.
+description: Repo policy for a manager agent that drives several pydantic-ai PRs at once, each through its own PR agent session. Covers the delegated second-opinion pick, review depth, the fold, split and stop rules, the PR agent's lifecycle, and target claims. Load it at the start of a session that drives more than one PR through PR agents, and when a manager starts you as a PR agent. Skip it when you drive a single PR yourself; pushing-commits-to-the-repo covers that.
 ---
 
 # Driving several PRs
@@ -69,7 +69,7 @@ This rule sizes a review the maintainer requests on a PR. A review the push loop
 - An obviously trivial S PR, as the merge bar's trivial-S exception defines it, with no comments:
   no review.
 
-## Comments to weigh
+## Comments
 
 Triage every comment as step 4 of `pushing-commits-to-the-repo` → "After you push — the loop" says.
 Devin runs on demand only: name a PR that would benefit to the maintainer, and do not trigger Devin
