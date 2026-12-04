@@ -92,7 +92,11 @@ class DeleteAgent:
             else:
                 yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='del-1')}
 
-        self.agent = Agent(FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
+        self.agent = Agent(
+            FunctionModel(stream_function=stream_function),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+        )
 
         @self.agent.tool(requires_approval=True)
         def delete_file(ctx: RunContext[None], path: str) -> str:
