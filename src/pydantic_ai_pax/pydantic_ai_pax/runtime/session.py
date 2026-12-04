@@ -66,7 +66,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
-from pydantic_ai_pax.runtime.agent_voice import AgentPrompt, agent_request
+from pydantic_ai_pax.runtime.agent_voice import AgentPrompt, agent_request, voiced_history
 from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage,
     AuxiliaryUsageStore,
@@ -1447,6 +1447,13 @@ class Session(Generic[DepsT, OutputT]):
             try:
                 previous = self._messages
                 run_id = str(uuid4())
+
+                def voiced(history: list[ModelMessage]) -> list[ModelMessage]:
+                    # A run that stops before its model request leaves an agent's prompt a plain user prompt.
+                    return (
+                        voiced_history(history, source, run_id) if text is not None and source is not None else history
+                    )
+
                 candidate = replace(self.summary, run_id=run_id, owner_pid=os.getpid(), model=self.model)
                 if self.conversations is not None:
                     if self.summary.revision == 0:
@@ -1486,14 +1493,14 @@ class Session(Generic[DepsT, OutputT]):
                             event_stream_handler=self._stream,
                         )
                         self._accepting_steering = False
-                        self._messages = result.all_messages()
+                        self._messages = voiced(result.all_messages())
                         await self._save_completed_turn()
                         return result
                     except get_cancelled_exc_class() as cancelled:
                         self._accepting_steering = False
                         # Core captures partial responses and tool results during cleanup.
                         # If cancellation precedes graph startup, retain at least the prompt.
-                        self._messages = messages or [*previous, *submitted]
+                        self._messages = voiced(messages) or [*previous, *submitted]
                         self._mark_interrupted()
                         try:
                             with move_on_after(5, shield=True):
@@ -1506,7 +1513,7 @@ class Session(Generic[DepsT, OutputT]):
                         self._accepting_steering = False
                         self._report_setup_errors(exc)
                         if self.conversations is not None:
-                            self._messages = messages or self._messages
+                            self._messages = voiced(messages) or self._messages
                             self._mark_interrupted()
                             await self._save_turn(outcome='failed')
                         raise

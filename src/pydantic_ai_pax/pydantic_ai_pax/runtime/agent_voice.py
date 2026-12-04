@@ -82,6 +82,20 @@ class AgentPrompt(AbstractCapability[object]):
         return request_context
 
 
+def voiced_history(messages: list[ModelMessage], source: str, run_id: str) -> list[ModelMessage]:
+    """`messages` with the prompt of run `run_id` read as `source`'s message, as it is once its run reaches the model.
+
+    A run that stops before that, as one whose input guardrail blocks the prompt does, leaves it a plain
+    `UserPromptPart`, which a later turn would send as the user's own words.
+    """
+    for index, message in enumerate(messages):
+        if isinstance(message, ModelRequest) and message.run_id == run_id:
+            prompt = next((part for part in message.parts if isinstance(part, UserPromptPart)), None)
+            if prompt is not None and isinstance(prompt.content, str):
+                _replace_part(prompt, agent_request(prompt.content, source, messages[:index]).parts, [message])
+    return messages
+
+
 def _replace_part(old: ModelRequestPart, new: Sequence[ModelRequestPart], messages: Sequence[ModelMessage]) -> None:
     """Put `new` in place of `old`, or a copy of it an earlier hook made, in every request of `messages` holding it."""
 
