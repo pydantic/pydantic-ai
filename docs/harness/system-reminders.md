@@ -202,7 +202,7 @@ Use `LLMReminder` for a regular, model-written refresher of the goal, and `Traje
 
 ## Authority by kind of text
 
-Each kind of text a capability sends the model has a default authority, set by who wrote it. The defaults today, on a best-effort basis:
+Each kind of text a capability sends the model has a fixed authority, set by who wrote it:
 
 | Text | Written by | Reaches the model as |
 |---|---|---|
@@ -211,7 +211,7 @@ Each kind of text a capability sends the model has a default authority, set by w
 | A [`TrajectoryJudge`](trajectory-judge.md)'s feedback | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
 | The note that a judge steered | The library's fixed wording | In the application's voice, as operator text |
 
-These are defaults, not settings: this release has no option to raise or lower the authority of a kind of text. See [Trajectory Judge](trajectory-judge.md#authority-by-kind-of-text) for the model-judging capabilities as a whole.
+This release has no option to change the authority of a kind of text. See [Trajectory Judge](trajectory-judge.md#authority-by-kind-of-text) for the model-judging capabilities as a whole.
 
 ## Observing reminders
 
