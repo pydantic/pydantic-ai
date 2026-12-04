@@ -218,7 +218,8 @@ class Calls:
     """What the calls record under each durable engine, run one per response."""
     follow_ups: int = 0
     """How many extra model requests the calls cause in all, one per result that arrives as a follow-up message
-    (`BackgroundTools` delivers each backgrounded call's result in a later request). `journal_breaks` adds it once."""
+    (`BackgroundTools` delivers each backgrounded call's result in a later request). `DurableEngineSuite` adds it once to
+    the model requests it expects."""
     moves_cache_prefix: str | None = None
     """Why running the calls rewrites earlier history by design, which moves the prompt-cache prefix: a suite
     that runs them one per response marks the run `moves_cache_prefix` with it."""
