@@ -18,7 +18,7 @@ from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Never, TypeVar
+from typing import Any, Literal, Never, ParamSpec, TypeVar
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -121,6 +121,8 @@ async def _close_direct_toolsets(anyio_backend: str) -> AsyncIterator[None]:
 
 
 T = TypeVar('T')
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
 
 
 def build_run_context(deps: T, run_step: int = 0) -> RunContext[T]:
@@ -509,8 +511,8 @@ class TestCodeMode:
         """
         calls = 0
 
-        def counting(original: Callable[..., Any]) -> Callable[..., Any]:
-            def count(*args: Any, **kwargs: Any) -> Any:
+        def counting(original: Callable[_P, _R]) -> Callable[_P, _R]:
+            def count(*args: _P.args, **kwargs: _P.kwargs) -> _R:
                 nonlocal calls
                 calls += 1
                 return original(*args, **kwargs)
@@ -537,7 +539,9 @@ class TestCodeMode:
             assert result.return_value == get_rows()
             return calls
 
-        assert await count_calls(1) == await count_calls(8)
+        narrow = await count_calls(1)
+        assert narrow > 0
+        assert await count_calls(8) == narrow
 
     async def test_binary_survives_inside_a_set(self) -> None:
         """A `set` recurses like the other array containers, so its binary leaves stay `bytes`.
