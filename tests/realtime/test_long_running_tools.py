@@ -3,6 +3,10 @@
 OpenAI, Azure OpenAI (both session shapes), xAI and Eleven Realtime have no native way to mark a slow tool, so their
 shared session config adds a line after the instructions naming the long-running tools. Gemini and ElevenLabs
 Agents act on the annotation natively, and are tested in their own files.
+
+These are unit tests rather than recorded sessions: what they pin is the exact text Pydantic AI renders into the
+session config, which doesn't depend on the provider's reply, so a cassette would only add a connection around the
+same `session.update` frame. Whether a model follows the line is model behavior, documented per provider.
 """
 
 from __future__ import annotations as _annotations
@@ -12,7 +16,6 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.settings import ToolOrOutput
 from pydantic_ai.tools import ToolAnnotations, ToolDefinition
 
@@ -24,8 +27,8 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.xai import XaiProvider
     from pydantic_ai.realtime.azure import AzureRealtimeModel, AzureRealtimeModelSettings
     from pydantic_ai.realtime.elevenlabs import ElevenLabsRealtimeModel
-    from pydantic_ai.realtime.openai import OpenAIRealtimeModel
-    from pydantic_ai.realtime.xai import XaiRealtimeModel
+    from pydantic_ai.realtime.openai import OpenAIRealtimeModel, OpenAIRealtimeModelSettings
+    from pydantic_ai.realtime.xai import XaiRealtimeModel, XaiRealtimeModelSettings
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider SDKs not installed')
 
@@ -34,23 +37,25 @@ _LONG_RUNNING_NOTE = (
     "sentence what you're doing. Call the other tools without announcing them."
 )
 
-SessionConfig = Callable[[str, list[ToolDefinition] | None, RealtimeModelSettings | None], dict[str, Any]]
+SessionConfig = Callable[[str, list[ToolDefinition] | None, ToolOrOutput | None], dict[str, Any]]
+"""Renders a session config from instructions, tools and an optional tool choice."""
 
 
-def _openai(
-    instructions: str, tools: list[ToolDefinition] | None, settings: RealtimeModelSettings | None
-) -> dict[str, Any]:
+def _openai(instructions: str, tools: list[ToolDefinition] | None, tool_choice: ToolOrOutput | None) -> dict[str, Any]:
+    settings = OpenAIRealtimeModelSettings(tool_choice=tool_choice) if tool_choice else None
     return OpenAIRealtimeModel('gpt-realtime')._session_config(instructions, tools, model_settings=settings)  # pyright: ignore[reportPrivateUsage]
 
 
 def _azure(voice_live: bool) -> SessionConfig:
     def config(
-        instructions: str, tools: list[ToolDefinition] | None, settings: RealtimeModelSettings | None
+        instructions: str, tools: list[ToolDefinition] | None, tool_choice: ToolOrOutput | None
     ) -> dict[str, Any]:
         provider = AzureProvider(
             azure_endpoint='https://resource.services.ai.azure.com', api_version='2026-04-10', api_key='azure-key'
         )
-        model_settings = AzureRealtimeModelSettings(azure_voice_live=voice_live, **(settings or {}))
+        model_settings = AzureRealtimeModelSettings(azure_voice_live=voice_live)
+        if tool_choice:
+            model_settings['tool_choice'] = tool_choice
         return AzureRealtimeModel('gpt-realtime', provider=provider)._session_config(  # pyright: ignore[reportPrivateUsage]
             instructions, tools, model_settings=model_settings
         )
@@ -58,17 +63,15 @@ def _azure(voice_live: bool) -> SessionConfig:
     return config
 
 
-def _xai(
-    instructions: str, tools: list[ToolDefinition] | None, settings: RealtimeModelSettings | None
-) -> dict[str, Any]:
+def _xai(instructions: str, tools: list[ToolDefinition] | None, tool_choice: ToolOrOutput | None) -> dict[str, Any]:
     model = XaiRealtimeModel('grok-voice-latest', provider=XaiProvider(api_key='k'))
+    settings = XaiRealtimeModelSettings(tool_choice=tool_choice) if tool_choice else None
     return model._session_config(instructions, tools, model_settings=settings)  # pyright: ignore[reportPrivateUsage]
 
 
-def _eleven(
-    instructions: str, tools: list[ToolDefinition] | None, settings: RealtimeModelSettings | None
-) -> dict[str, Any]:
+def _eleven(instructions: str, tools: list[ToolDefinition] | None, tool_choice: ToolOrOutput | None) -> dict[str, Any]:
     model = ElevenLabsRealtimeModel('eleven_realtime_v1_mini', provider=ElevenLabsProvider(api_key='k'))
+    settings = OpenAIRealtimeModelSettings(tool_choice=tool_choice) if tool_choice else None
     return model._session_config(instructions, tools, model_settings=settings)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -109,5 +112,5 @@ def test_instructions_name_the_long_running_tools(session_config: SessionConfig)
     # With no instructions of the session's own, the note stands alone.
     assert session_config('', tools, None)['instructions'] == _LONG_RUNNING_NOTE
     # A tool the session doesn't advertise isn't named.
-    settings = RealtimeModelSettings(tool_choice=ToolOrOutput(function_tools=['get_time']))
-    assert session_config('Be nice', tools, settings)['instructions'] == 'Be nice'
+    unadvertised = ToolOrOutput(function_tools=['get_time'])
+    assert session_config('Be nice', tools, unadvertised)['instructions'] == 'Be nice'
