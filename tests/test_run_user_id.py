@@ -199,15 +199,20 @@ async def test_user_id_never_reaches_the_model_request():
     `run_context.user_id` while building its own request, which the two tests below check on the wire.
     """
     seen: list[str] = []
+    settings: list[ModelSettings | None] = []
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         seen.append(repr((messages, info.model_settings, info.model_request_parameters)))
+        settings.append(info.model_settings)
         return ModelResponse(parts=[TextPart('done')])
 
     await Agent(FunctionModel(model)).run('hi', user_id='user-42')
 
     assert seen
+    # Not the ID, nor anything derived from it, such as a hash.
     assert all('user-42' not in request for request in seen)
+    end_user_settings = {'openai_safety_identifier', 'openai_user', 'anthropic_metadata'}
+    assert all(not (end_user_settings & (s or {}).keys()) for s in settings)
 
 
 def _sse(events: list[tuple[str, dict[str, object]]]) -> httpx2.Response:
@@ -216,7 +221,7 @@ def _sse(events: list[tuple[str, dict[str, object]]]) -> httpx2.Response:
 
 
 def _anthropic_stream(request: httpx2.Request) -> httpx2.Response:
-    message = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': 'claude-sonnet-4-5', 'content': []}
+    message = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': 'claude-sonnet-5-5', 'content': []}
     start = {**message, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
     return _sse(
         [
@@ -318,13 +323,13 @@ def _assert_user_id_not_sent(capture: RequestCapture, path_suffix: str) -> None:
 async def test_user_id_never_reaches_the_anthropic_request(allow_model_requests: None, request_capture: RequestCapture):
     """`AnthropicModel` receives the run context when streaming, so check the request it sends, headers included.
 
-    Not a VCR test: the claim is that a value is absent from the outbound request, and a recording
-    can't show an absence the live code might stop honoring. `request_capture` reads the request as
-    built, and a mock transport answers it in-process.
+    Not a VCR test: the claim is about the request Pydantic AI builds, which is built locally, and the
+    response plays no part, so a recording would add a live call and nothing it checks. `request_capture`
+    reads the request as sent, and a mock transport answers it in-process.
     """
     provider = AnthropicProvider(api_key='x', http_client=_captured_client(request_capture, _anthropic_stream))
 
-    async with Agent(AnthropicModel('claude-sonnet-4-5', provider=provider)).run_stream(
+    async with Agent(AnthropicModel('claude-sonnet-5-5', provider=provider)).run_stream(
         'hi', user_id='user-42'
     ) as result:
         assert await result.get_output() == 'done'
