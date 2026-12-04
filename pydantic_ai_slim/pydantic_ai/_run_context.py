@@ -1651,10 +1651,18 @@ _CURRENT_RUN_CONTEXT: ContextVar[RunContext[Any] | None] = ContextVar(
 
 
 def get_current_run_context() -> RunContext[Any] | None:
-    """Get the current run context, if one is set.
+    """Get the current run context, so code without a `RunContext` argument can find the run it belongs to.
+
+    It is set for the whole agent run once `wrap_run` calls its handler: the run's other hooks, tools, output
+    validators, history processors and event stream handlers see it, and so does any task they start, which
+    inherits it. `wrap_run` gets `ctx` as an argument, and before it calls its handler there is no current run
+    context, so a durable operation it calls there without a `RunContext` runs inline. Where a step has a context of its
+    own (a model request, a tool call), that step's context is current for its duration. A run started inside
+    another, such as a sub-agent run from a tool, sees its own context and restores the outer run's when it ends.
+    Inside a durable execution unit (a Temporal activity, a DBOS step, ...) it's the context the unit was given.
 
     Returns:
-        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` if not in an agent run.
+        The current [`RunContext`][pydantic_ai.tools.RunContext], or `None` outside an agent run.
     """
     return _CURRENT_RUN_CONTEXT.get()
 
@@ -1674,6 +1682,18 @@ def set_current_run_context(run_context: RunContext[Any] | None) -> Generator[No
         yield
     finally:
         _CURRENT_RUN_CONTEXT.reset(token)
+
+
+def swap_current_run_context(run_context: RunContext[Any] | None) -> RunContext[Any] | None:
+    """Make `run_context` the current run context and return the one it replaced.
+
+    For a scope that can be closed in a different `Context` than it was entered in, where
+    `set_current_run_context`'s `reset` raises:
+    restore by swapping the returned context back in.
+    """
+    previous = _CURRENT_RUN_CONTEXT.get()
+    _CURRENT_RUN_CONTEXT.set(run_context)
+    return previous
 
 
 _CURRENT_REQUEST_ATTEMPT: ContextVar[int] = ContextVar('pydantic_ai.current_request_attempt', default=1)
