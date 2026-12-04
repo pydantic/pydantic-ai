@@ -19,11 +19,13 @@ from rich.console import Console
 from pydantic_ai.exceptions import UserError
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.plugins.menus import Dialogs
+from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.rendering import theme
 
 __all__ = (
+    'SIGNING_IN',
     'SUBCOMMANDS',
     'SignInMethod',
     'SignInRequiredError',
@@ -37,6 +39,10 @@ __all__ = (
     'wait_for_sign_in',
     'warn_if_signed_out',
 )
+
+
+SIGNING_IN = 'a sign-in'
+"""The user wait a sign-in reports on its session while its waiting screen is open."""
 
 
 class SignInRequiredError(UserError):
@@ -175,18 +181,23 @@ async def wait_for_sign_in(method: Signing, dialogs: Dialogs | None = None) -> b
     """Run `method.sign_in` behind `dialogs`' waiting screen; whether it finished. Esc cancels it; its errors propagate.
 
     The screen closes by itself when the sign-in returns, and shows the latest text the sign-in passed to `show`.
-    `None` shows it in the terminal.
+    `None` shows it in the terminal. Meanwhile the session being handled reports `SIGNING_IN` as a user wait.
     """
     if dialogs is None:
         dialogs = TerminalDialogs(RUNNERS)
-    return await dialogs.wait(
-        title=f'Signing in to {method.service}',
-        description=(
-            f'Finish signing in to {method.service} in your browser.\n\n'
-            f'Esc cancels; Pax keeps working without {method.service}.'
-        ),
-        task=lambda show: method.sign_in(show=show),
-    )
+    session = handled_session()
+    finished = (lambda: None) if session is None else session.wait_for_user(SIGNING_IN)
+    try:
+        return await dialogs.wait(
+            title=f'Signing in to {method.service}',
+            description=(
+                f'Finish signing in to {method.service} in your browser.\n\n'
+                f'Esc cancels; Pax keeps working without {method.service}.'
+            ),
+            task=lambda show: method.sign_in(show=show),
+        )
+    finally:
+        finished()
 
 
 # TODO(v3): remove the `SignInRequired` alias and this `__getattr__`.

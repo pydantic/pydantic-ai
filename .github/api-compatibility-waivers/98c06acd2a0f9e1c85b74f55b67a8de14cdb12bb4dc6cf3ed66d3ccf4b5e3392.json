@@ -1,5 +1,0 @@
-{
-  "against": "v2.78.0",
-  "reason": "Pax 0.x: adds the built-in `detect_loops` (#15043, enabled by default) and `planning` (#15037, off by default, binding harness `Planning` only after `/plugins enable planning`) plugins. Saved declarations are preserved, and every other declaration is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15037"
-}

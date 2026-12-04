@@ -2,7 +2,7 @@
 
 `ToolCallJudge` and `ApprovalReviewer` build the same prompt, read the same provider confidence, and
 claim their request on the run's usage the same way. They differ only in what an answer does.
-`TrajectoryJudge` shares the transcript line rendering and the claim-offset limits.
+`TrajectoryJudge` shares the claim-offset limits.
 """
 
 from __future__ import annotations
@@ -104,9 +104,6 @@ def _neutralize_tags(text: str) -> str:
     return _BLOCK_TAG_OPENER.sub('&lt;', neutralize_tags(text))
 
 
-# Same transcript renderer as `pydantic_ai_harness.trajectory_judge`. Not shared with it because
-# that renderer also tags the run id and splits the transcript; fold them together if a shared
-# transcript helper lands.
 def _render_transcript(messages: Sequence[ModelMessage]) -> str:
     """Render the conversation as model-readable lines.
 
@@ -120,16 +117,13 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
                 text = user_prompt_text(part)
                 if text:
                     lines.append(f'user: {text}')
-            elif (line := render_part(part)) is not None:
+            elif (line := _render_part(part)) is not None:
                 lines.append(line)
     return '\n'.join(lines)
 
 
-def render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
-    """Render a part other than a user prompt as one transcript line, or `None` for a part the judge doesn't see.
-
-    User prompts are left to the caller, which decides where their lines go.
-    """
+def _render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
+    """Render a part other than a user prompt as one transcript line, or `None` for a part the judge doesn't see."""
     match part:
         case ToolReturnPart(outcome='retried'):
             return f'retry ({part.tool_name}): {part.model_response_str(wrap_if_error=False)}'

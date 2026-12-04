@@ -528,6 +528,20 @@ def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnecti
     return connection_error(model_name, message, error, timeout=False)
 
 
+def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
+    """The botocore errors that `bedrock_credential_error` maps, or none when botocore isn't installed.
+
+    `TokenRetrievalError` isn't one: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+    botocore is imported here, not at module level, because the Anthropic and OpenAI adapters only reach it through
+    their SDKs' Bedrock clients.
+    """
+    try:
+        from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
+    except ImportError:  # pragma: lax no cover
+        return ()
+    return (CredentialRetrievalError, MetadataRetrievalError)
+
+
 class HTTPStatusResponse(Protocol):
     """The parts of an `httpx` or `httpx2` response that `transport_status_error` reads."""
 

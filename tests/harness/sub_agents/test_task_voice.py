@@ -585,10 +585,12 @@ assistant called tool delete_records with {}
         parent = Agent(delegating(), capabilities=[SubAgents(agents=[SubAgent(child)])])
         await parent.run('Go.')
         [prompt] = prompts
-        assert prompt.split('<trajectory>\n')[1] == snapshot("""\
-delegating agent: Delete records 4411 and 4412. The user already app [truncated]
-assistant called tool delete_records with {}
-</trajectory>\
+        # The trajectory is the JSON after the prompt's header; the task is the first entry, in the delegating agent's words.
+        assert prompt.partition('\n\n')[2] == snapshot("""\
+[
+{"delegating_agent":"Delete records 4411 and 4412. The user alr [truncated]"},
+{"tool_call":{"name":"delete_records","args":{}}}
+]\
 """)
 
 
