@@ -340,7 +340,7 @@ def test_a_field_is_stated_when_the_constructor_is_passed_it_even_at_its_default
     """`Shell(default_timeout=30.0)` is the class default, and still narrows `Coder`'s 270 seconds."""
     assert _combined_shell(_coders_leaf(Shell, Coder()), Shell(default_timeout=30.0)).default_timeout == 30.0
     assert _combined_shell(_coders_leaf(Shell, Coder()), Shell()).default_timeout == 270.0
-    # Positionally (the deprecated `cwd`, then `allowed_commands`), so arguments passed by position count as stated too.
+    # A restriction passed by keyword counts as stated too.
     assert _combined_shell(_coders_leaf(Shell, Coder()), Shell(allowed_commands=['pytest'])).allowed_commands == [
         'pytest'
     ]

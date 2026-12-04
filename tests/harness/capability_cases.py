@@ -17,7 +17,8 @@ taken once, here, as the case's `combine`. The answers, and what picks between t
 - `Collides` -- no default `id`, and two never coexist anyway, because the toolset registers fixed
   tool names. A fact rather than a preference, recorded so it cannot drift back into an `Anonymous`
   reason describing a configuration ("one per rooted directory") that is unreachable;
-  `test_capability_combine_policy_holds` checks the class still declares no default `id`.
+  the `default_id_matches_combine` contract (`test_capability_contracts.py`) checks the class still declares
+  no default `id`.
 - `Rejected` -- no default `id`, and something else rejects a second one, as a durable engine does.
 
 Declaring a default `id` is the whole policy for `Combines`: there is no `combine` method to override unless
