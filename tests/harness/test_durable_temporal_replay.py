@@ -2,9 +2,8 @@
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
 construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
-doesn't replay the way it ran. Every case's toolsets now carry an `id`, so an id-less toolset, which Temporal
-refuses when the agent is built, would fail the module-scoped fixture and so every case in this module, not just
-its own. Each case in
+doesn't replay the way it ran. A capability that declares `durable_unsupported_reason` for Temporal is verified
+to raise `UserError` at construction and checked against `DURABLE_TEMPORAL.exempt` via `assert_holds`. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
@@ -25,13 +24,14 @@ from pathlib import Path
 
 import pytest
 
+from pydantic_ai import UserError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from ..append_only import skip_unless_installed
 from ..capability_cases import DURABLE_TEMPORAL
 from ._contracts import CASES, assert_holds, contract_cases
-from ._durable_cases import counting_requests, installed, journal_breaks
+from ._durable_cases import build_case, counting_requests, installed, journal_breaks
 
 pytest.importorskip('temporalio')
 
@@ -41,10 +41,21 @@ from temporalio.worker import Replayer, Worker
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
 
-from ._temporal_cases import AGENTS, RUNNER, TASK_QUEUE, CaseWorkflow, ReplayedCaseWorkflow, case_agent
+from ._temporal_cases import (
+    AGENTS,
+    RUNNER,
+    TASK_QUEUE,
+    CaseWorkflow,
+    ReplayedCaseWorkflow,
+    build_case_agent,
+    temporal_durability,
+)
 
 # No 3.14 skip, unlike the sandboxed Temporal suites: the sandbox is what fails there, and this module runs unsandboxed.
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+
+_BUILD_ERRORS: dict[str, str] = {}
+"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_TEMPORAL.exempt`."""
 
 
 @dataclass
@@ -58,7 +69,14 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
     for name, case in CASES.items():
         if not (DURABLE_TEMPORAL.applies(name, case) and installed(name)):
             continue
-        AGENTS[name] = case_agent(name, tmp_path_factory.mktemp(name))
+        capabilities = build_case(name, tmp_path_factory.mktemp(name))
+        durability = temporal_durability()
+        if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
+            with pytest.raises(UserError, match='does not support durable execution') as exc_info:
+                build_case_agent(name, capabilities, durability)
+            _BUILD_ERRORS[name] = str(exc_info.value)
+            continue
+        AGENTS[name] = build_case_agent(name, capabilities, durability)
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
         async with Worker(
@@ -70,10 +88,13 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
         ):
             yield _Temporal(client)
     AGENTS.clear()
+    _BUILD_ERRORS.clear()
 
 
 async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], Counter[str]]) -> list[str]:
     """How the case of `name` breaks `DURABLE_TEMPORAL`."""
+    if name in _BUILD_ERRORS:
+        return [f'agent construction refused: {_BUILD_ERRORS[name]}']
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = f'{name}-{uuid.uuid4()}'

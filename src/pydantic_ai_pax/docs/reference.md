@@ -53,6 +53,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/fork [[@MODEL] PROMPT]` | No arguments opens a picker to fork this session from a chosen turn into a new saved session; with a prompt, runs a copy in the background; `/fork cancel N` stops one |
 | `/forks` | Show this session's background forks |
 | `/tasks` | Inspect and control delegated tasks |
+| `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
 | `/sandbox [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/sandbox local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-sandbox) |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
@@ -910,7 +911,9 @@ and smudge `filter.*` drivers remain enabled for Git LFS. Diffs for `/commit`,
 repositories with textconv drivers (such as `git-crypt` or `nbdime`) show
 unconverted diffs in those views. A plugin's own
 `/commit`, `/push`, or `/pr` replaces these; a skill of the same name is hidden
-by them, and Pax says so.
+by them, and Pax says so. On Windows, Pax's own Git and GitHub CLI calls look for
+`git.exe` and `gh.exe` only in absolute `PATH` directories other than its working
+directory, and never for a batch file such as `gh.cmd`.
 
 First select `openai-codex:gpt-6-astra` with `/model`, then open `/model settings openai-codex:gpt-6-astra`
 (or your saved Codex model), then **Speed**. GPT-6.2 Astra, GPT-6.2 Sol,

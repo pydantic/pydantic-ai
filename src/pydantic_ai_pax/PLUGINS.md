@@ -502,6 +502,21 @@ the next title. AoE renames the tmux session to match.
 All file and process work runs off the event loop, and failures are logged at debug
 level, never raised into a turn. `/plugins disable aoe` stops reporting.
 
+## Scheduled wake-ups
+
+The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) binds harness
+`Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
+`list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
+timers survive between turns within the active conversation, the status row shows the pending timer
+count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
+to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
+`/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
+timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
+use their own conversation IDs and receive no foreground timer tools. In headless `-p` runs or non-TTY line-mode sessions
+(`host.can_wake` is `False`), the plugin exposes no timer tools so prompts that cannot be woken never
+promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurring_fires`
+(default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`).
+
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
@@ -2146,7 +2161,9 @@ GitHub Enterprise Cloud.
 `GITHUB_TOKEN`, and their enterprise variants are removed from the environment
 `gh` sees. Without that, `gh` would hand back the variable's token instead of
 your login, and it refuses to sign in while one is set. If `gh` is not installed,
-the menu says so; install it from <https://cli.github.com> or use `/keys`.
+the menu says so; install it from <https://cli.github.com> or use `/keys`. On
+Windows, Pax looks for `gh.exe` only in absolute `PATH` directories other than its
+working directory.
 
 #### Using a token saved in `/keys`
 
@@ -3147,7 +3164,7 @@ class Standup(Plugin):
 `submit_prompt` raises `RuntimeError` on a host built without a shell, such as
 in a test, unless you pass `submit_prompt=` to `PluginHost`.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3169,6 +3186,13 @@ prompt the keyboard does:
   prompt to type at: one built without `send_input=`, or a Pax whose output is not a terminal,
   which reads its prompts line by line. A `PluginHost` you build yourself calls its `send_input=`
   callback with two arguments, the text and the images, `(text, images)`.
+- `self.host.wake()` wakes an idle interactive prompt to start an automated turn
+  (`agent.run(None, ...)`) with no user prompt, for a plugin whose capability delivers a
+  `DataCapabilityPart` asynchronously (such as a scheduled timer firing between turns). Unlike
+  `submit_prompt`, it adds no user prompt text to the conversation history. It returns `True` when
+  a wake was signalled, and `False` when the host cannot wake an idle prompt: a headless `-p` run,
+  a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
+  before exposing tools or instructions that depend on waking an idle prompt.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without
@@ -4393,7 +4417,7 @@ What changes for a process-scoped plugin:
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
-  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and
+  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
   `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps

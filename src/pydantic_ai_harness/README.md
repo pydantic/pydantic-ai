@@ -312,6 +312,7 @@ How the agent thinks and divides the work.
 | [Dynamic Workflow](pydantic_ai_harness/dynamic_workflow/) | Harness | The model orchestrates sub-agents from one Python script: fan-out, chain, vote in a single tool call, with hard `max_agent_calls` budgets |
 | [Advisor](pydantic_ai_harness/advisor/) | Harness | Let an executor consult a stronger model mid-run |
 | [Background Tools](pydantic_ai_harness/background_tools/) | Harness | Run selected tools concurrently; results arrive as follow-up messages |
+| [Timers](pydantic_ai_harness/timers/) | Harness | Schedule one-shot or recurring wake-up timers instead of polling or sleeping |
 
 ### Context management
 
@@ -379,6 +380,7 @@ Bounding what the agent may do, and keeping it on-instructions.
 | Capability | Package | What it does |
 |---|---|---|
 | [Capability Creation](pydantic_ai_harness/capability_creation/) | Harness | The agent writes, validates, and persists *new capabilities* during a run; the host loads them into a later run via `load_active(workspace)` and `capabilities=` |
+| [Dynamic Output](pydantic_ai_harness/dynamic_output/) | Harness | The agent authors, versions, and immediately activates its own Pydantic output model during a run via `author_output_schema` and `prepare_output_tools` |
 
 ### Execution runtime
 
