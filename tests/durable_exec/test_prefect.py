@@ -2771,21 +2771,18 @@ def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
 
-    def key_for(authority: Authority | None = None) -> str | None:
-        instruction_id = InstructionId(CapabilityInstructionSource('notes'))
-        change = (
-            InstructionDeltaPart(id=instruction_id, content='Keep notes short.')
-            if authority is None
-            else InstructionDeltaPart(id=instruction_id, content='Keep notes short.', authority=authority)
+    def key_for(authority: Authority) -> str | None:
+        change = InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
         )
         return cache_policy.compute_key(
             task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
         )
 
-    assert key_for() == snapshot('b490880dd502839ab7a05e30c97de020')
-    assert key_for(authority='operator') == key_for()
-    assert key_for(authority='none') != key_for()
-    assert key_for(authority='user') not in {key_for(), key_for(authority='none')}
+    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
+    assert key_for('none') != key_for('operator')
+    assert key_for('user') not in {key_for('operator'), key_for('none')}
 
 
 def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
