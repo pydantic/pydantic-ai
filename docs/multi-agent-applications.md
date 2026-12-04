@@ -16,7 +16,7 @@ Of course, you can combine multiple strategies in a single application.
 
 ## Which one do you need? {#choosing}
 
-Each level costs more than the one above it, in code to write and in model requests to pay for. Start at the top and
+Each level adds more code to write and more moving parts to understand than the one above it. Start at the top and
 stop at the first row that fits.
 
 | Approach | Use it when | Do not use it when |
@@ -29,7 +29,7 @@ stop at the first row that fits.
 
 **None of these is durable on its own.** A run in flight dies with the process at every level above. If starting a run
 over would repeat expensive work or re-fire side effects, you have two options, and neither is a sixth shape:
-[`StepPersistence`](harness/step-persistence.md) continues from the last settled step in the same process or
+[`StepPersistence`](harness/step-persistence.md) (Harness) continues from the last settled step in the same process or
 another one, and a [durable execution](durable_execution/overview.md) engine takes over the scheduling as well.
 Durability is a property you add to whichever shape you chose.
 [Going to Production](production.md#crash) covers what a crash costs and when that trade is worth it.
