@@ -55,6 +55,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
@@ -1058,21 +1059,16 @@ class TestDurabilityRejection:
 
         Agent(TestModel(), capabilities=[CDPBrowser(), _Innermost()])
 
-    def test_rejects_temporal_durability_at_construction(self):
-        pytest.importorskip('temporalio')
-        from pydantic_ai.durable_exec.temporal import TemporalDurability
-
-        with pytest.raises(UserError, match='CDPBrowser does not support durable execution'):
-            Agent(TestModel(), capabilities=[CDPBrowser(), TemporalDurability()])
-
     @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
     def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper):
         agent = Agent(TestModel(), name='cdp_legacy', capabilities=[CDPBrowser()])
+        engine, unit, container = LEGACY_WRAPPER_NOUNS[wrapper]
         with pytest.raises(
             UserError,
             match=(
-                f'`CDPBrowser` does not support durable execution, so the deprecated `{wrapper}` cannot wrap an agent '
-                'that uses it: a live Chrome cannot survive activity replay or worker restart'
+                f'`CDPBrowser` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
+                f'wrap an agent that uses it: a live Chrome cannot survive {unit} replay or worker restart. Use it on '
+                f'an agent that runs outside the {container}.'
             ),
         ):
             wrap_in_legacy_durable_agent(wrapper, agent)
