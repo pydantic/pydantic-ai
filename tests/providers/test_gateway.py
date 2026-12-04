@@ -608,8 +608,13 @@ def test_gateway_logfire_api_key_with_its_own_region_base_url(monkeypatch: pytes
     assert provider.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
 
 
-async def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize('key_from', ['env', 'api_key'])
+async def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(
+    monkeypatch: pytest.MonkeyPatch, key_from: Literal['env', 'api_key']
+):
     """With a Gateway key set, a custom base URL is fine: the Gateway key is sent there, never `LOGFIRE_API_KEY`.
+
+    The key can come from `PYDANTIC_AI_GATEWAY_API_KEY` or from an explicit `api_key=`.
 
     Unit (not VCR): the claim is the `Authorization` header the request hook adds, which the hooks show without a
     request, and a recording of a custom proxy wouldn't show it.
@@ -617,10 +622,16 @@ async def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(monkeyp
     for name in _GATEWAY_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
-    monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
+    api_key: str | None = None
+    if key_from == 'env':
+        monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
+    else:
+        api_key = 'gateway-key'
 
     async with httpx2.AsyncClient() as http_client:
-        provider = gateway_provider('openai', http_client=http_client, base_url='https://proxy.example.com')
+        provider = gateway_provider(
+            'openai', api_key=api_key, http_client=http_client, base_url='https://proxy.example.com'
+        )
         request = httpx2.Request('GET', f'{provider.base_url}models')
         for hook in http_client.event_hooks['request']:
             await hook(request)
