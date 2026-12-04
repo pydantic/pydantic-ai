@@ -193,6 +193,10 @@ dbos = ["dbos>=3.4.0"]
 # keyword FastAPI 0.155 rejects (PrefectHQ/prefect#23476); earlier ones fail to import their server on
 # a current FastAPI.
 prefect = ["prefect>=3.9.0"]
+# Hatchet
+# 2.0.0 is the first stable release with the 2.0 API, and the 2.0 line allows protobuf 7, which other extras need.
+# `<3` as the backend builds on the 2.0 durable task and stream APIs, which a new major may change.
+hatchet = ["hatchet-sdk>=2.0.0,<3"]
 # Spec (YAML agent specs)
 spec = ["pyyaml>=6.0.2", "pydantic-handlebars>=0.1.0"]
 # JSON Schema validation for `StructuredDict(validate=True)`

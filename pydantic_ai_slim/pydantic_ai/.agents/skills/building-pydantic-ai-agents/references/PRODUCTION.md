@@ -35,7 +35,7 @@ Then there are two levels, and they are not the same:
 
 Both, and they answer different questions:
 
-- `UsageLimits` per run: this run cannot exceed N requests or tokens.
+- `UsageLimits` per run: this run cannot exceed N requests or tokens. A run given `conversation=` or `usage=` counts on from that usage, so the limit covers the whole conversation; to cap each turn, add the carried counts to each limit. See [Limiting each turn of a conversation](https://pydantic.dev/docs/ai/core-concepts/agent/#limiting-each-turn-of-a-conversation).
 - `SpendLimits` (Harness) per day, tenant or month: this tenant cannot exceed a budget. Two caveats that only matter in production: its default store is in memory, so a budget resets on every restart and is not shared between worker processes, and it is a brake rather than a reservation, so concurrent runs can overshoot. See [Spend](https://pydantic.dev/docs/ai/harness/spend/). Where neither caveat is acceptable, the Gateway enforces daily, weekly and monthly caps per project, user and key before the request reaches the provider.
 
 A loop that never terminates is a cost incident, so set the per-run limit on every agent that runs
@@ -87,6 +87,14 @@ use a sandbox provider. See [Workspaces](./WORKSPACES.md).
 OpenTelemetry traces of every run, model request and tool call, in Logfire or any OTel backend. Set
 this up by default, before shipping rather than after the first incident; `SKILL.md` has the setup
 and the credential handling.
+
+Under DBOS, don't call `logfire.instrument_sqlalchemy()` with no arguments: it instruments every SQLAlchemy
+engine in the process, including the engine DBOS creates for its system database, and that database's queue
+polling and transaction setup then produce most of your spans. Pass the app's own engine instead
+(`logfire.instrument_sqlalchemy(engine=app_engine)`), so the system database engine, which DBOS creates unless
+you give it one with `system_database_engine`, stays uninstrumented.
+
+To use Logfire for local development without a deployment exporting to it, see the **Local development** bullet in `SKILL.md`.
 
 ## Test and evaluate changes
 

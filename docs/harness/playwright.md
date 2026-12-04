@@ -107,6 +107,14 @@ manages the Chromium lifecycle for the run.
 | `handle_next_dialog` | `(accept, prompt_text=None)` | a confirmation of how the next `alert`/`confirm`/`prompt` will be answered |
 | `network_requests` | `(url_contains=None, errors_only=False)` | requests the page made with their status, including ones the egress policy refused |
 
+Tools that change page or session state (`navigate`, `click`, `type_text`,
+`press_key`, `select_option`, `hover`, `scroll`, `go_back`, `go_forward`,
+`execute_js`, `tabs`, `handle_next_dialog`) are registered as
+[sequential tools](../tools-advanced.md#parallel-tool-calls-concurrency), so
+batched calls in one response run in the order the model emitted them, while
+read-only tools (`snapshot`, `get_text`, `screenshot`, `wait_for`,
+`console_messages`, `network_requests`) stay concurrent.
+
 Every page action accepts an optional `timeout_ms` to override both defaults for
 that one call. An override has to be greater than 0: `0` disables the deadline
 entirely, which stays available as a capability default but not as an argument
@@ -304,8 +312,9 @@ ignored and do not count toward the eight-tab limit; if an adopted tab moves to
 one while attached, the session stops using it and returns a tool error. Extensions such as password managers inject
 their UI as a non-web frame, so use a profile whose extensions do not. A frame
 injected during a call (such as an extension's autofill menu) can still be
-captured by that call's `snapshot` or `screenshot_on_navigate` before the next
-call drops the tab.
+captured by that call's `snapshot` or `screenshot_on_navigate`, but in the
+default CDP context is left out of the page text a tool returns; the next call
+drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
 the browser's download and emulation settings unchanged. Playwright routes
@@ -418,6 +427,10 @@ three places:
   from (`f1e4` rather than `e4`). Passing such a ref to `click`, `type_text`,
   `hover` or `get_text` resolves inside that frame, which is the one handle that
   reaches embedded content.
+
+With `cdp_context='default'`, page text and the child-frame waits of `wait_for`
+leave out a frame outside the web, as
+[Reusing the default context](#reusing-the-default-context) describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.
@@ -627,19 +640,18 @@ has every host looked up as before. If your override refuses some hosts by name,
 also override `needs_resolution` to return `False` for them, so they are not
 looked up.
 
-Neither policy is a general security boundary. Microsoft's own playwright-mcp
-disclaims its origin filter the same way. A page can still signal outward through
-the request kinds the allowlist leaves alone (an image or script URL carries
-whatever the page puts in it). A hostname is classified on the answer this
-process gets, while Chromium resolves it again before connecting, so a record
-that changes in between (DNS rebinding) still wins. That, and the proxy-based
-enforcement mode which is what closes it, are tracked in
-[#415](https://github.com/pydantic/pydantic-ai-harness/issues/415).
+A policy blocks what this page says it blocks, and nothing more. A page can
+still signal outward through the request kinds the allowlist leaves alone (an
+image or script URL carries whatever the page puts in it). A hostname is
+classified on the answer this process gets, while Chromium resolves it again
+before connecting, so a record that changes in between (DNS rebinding) still
+wins. That, and the proxy-based enforcement mode which is what closes it, are
+tracked in [#9204](https://github.com/pydantic/pydantic-ai/issues/9204).
 
-For untrusted-input scenarios, run the browser in a container or VM with an
-egress firewall, or front it with a proxy, and pair it with the harness's
-tool-approval hooks for consequential actions. Treat these as defense in depth,
-not a guarantee.
+For untrusted-input scenarios, also run the browser in a container or VM with
+an egress firewall, or front it with a proxy, and pair it with the harness's
+tool-approval hooks for consequential actions, to cover what the policy
+doesn't.
 
 ## Further reading
 
