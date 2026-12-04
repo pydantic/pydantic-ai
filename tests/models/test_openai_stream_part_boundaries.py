@@ -343,6 +343,42 @@ RESUMED_CONTENT_CASES = [
         ),
     ),
     ResumedContentCase(
+        id='reasoning-held-text-reasoning',
+        stream=lambda: [
+            _reasoning_chunk('A'),
+            text_chunk('<'),
+            _reasoning_chunk('B'),
+            text_chunk('done'),
+            chunk([ChoiceDelta()], finish_reason='stop'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='A', id='reasoning_content', provider_name='openai'),
+                TextPart(content='<'),
+                ThinkingPart(content='B', id='reasoning_content', provider_name='openai'),
+                TextPart(content='done'),
+            ]
+        ),
+    ),
+    ResumedContentCase(
+        id='reasoning-held-text-tool',
+        stream=lambda: [
+            _reasoning_chunk('A'),
+            text_chunk('<'),
+            struc_chunk('lookup', '{}'),
+            _reasoning_chunk('B'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='A', id='reasoning_content', provider_name='openai'),
+                TextPart(content='<'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+                ThinkingPart(content='B', id='reasoning_content', provider_name='openai'),
+            ]
+        ),
+    ),
+    ResumedContentCase(
         id='text-reasoning-text',
         stream=lambda: [
             text_chunk('Answer.'),

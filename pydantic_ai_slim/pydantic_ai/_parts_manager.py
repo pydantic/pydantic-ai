@@ -302,7 +302,7 @@ class ModelResponsePartsManager:
             UnexpectedModelBehavior: If attempting to apply text content to a part that is not a TextPart.
         """
         # Text held back for another vendor ID came first, so it's released before this delta's text is added.
-        yield from self._release_held_text(keep=(vendor_part_id,))
+        yield from self.release_held_text(keep=(vendor_part_id,))
         if thinking_tags is None:
             yield from self._handle_plain_text_delta(
                 vendor_part_id, content, id, provider_name, provider_details, citations, ignore_leading_whitespace
@@ -354,8 +354,11 @@ class ModelResponsePartsManager:
         for vendor_part_id, state in tuple(self._embedded_thinking.items()):
             yield from self._flush_embedded_thinking(vendor_part_id, state, end_tag=True)
 
-    def _release_held_text(self, *, keep: tuple[VendorId | None, ...] = ()) -> Iterator[ModelResponseStreamEvent]:
+    def release_held_text(self, *, keep: tuple[VendorId | None, ...] = ()) -> Iterator[ModelResponseStreamEvent]:
         """Release held-back text, as it can't be the start of a tag once another part has started.
+
+        The handlers for other parts call this themselves; call it first when the vendor ID you pass them depends on
+        the parts the released text starts.
 
         Args:
             keep: The vendor IDs whose text stays held back, as the part that started is theirs.
@@ -517,7 +520,7 @@ class ModelResponsePartsManager:
         Raises:
             UnexpectedModelBehavior: If attempting to apply a thinking delta to a part that is not a ThinkingPart.
         """
-        yield from self._release_held_text()
+        yield from self.release_held_text()
         existing_thinking_part_and_index: tuple[ThinkingPart, int] | None = None
 
         if vendor_part_id is None:
@@ -737,7 +740,7 @@ class ModelResponsePartsManager:
             UnexpectedModelBehavior: If attempting to apply a tool call delta to a part that is not
                 a ToolCallPart, NativeToolCallPart, or ToolCallPartDelta.
         """
-        yield from self._release_held_text()
+        yield from self.release_held_text()
         event = self.handle_tool_call_delta(
             vendor_part_id=vendor_part_id,
             tool_name=tool_name,
