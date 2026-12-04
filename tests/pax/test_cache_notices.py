@@ -96,6 +96,8 @@ async def _shell(
     store = SettingsStore(tmp_path / 'config.db')
     store.set('model', None)
     store.set('run.code_mode', False)
+    if sub_agents:
+        store.set('run.permissions', 'full')
     if footer_fields is not None:
         store.set('display.footer_fields', footer_fields)
     coder = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'coder')

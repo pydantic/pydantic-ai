@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal, Self
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -409,12 +409,12 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     the strategies never read them, so the plugin works with any agent.
     """
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        # Tags the settings, so a build without a feature uses the defaults instead of failing to load.
-        requires = {key: [BACKGROUND_COMPACTION_FEATURE] for key in ('background_compaction', 'background_start')}
-        requires['threshold_tokens'] = [THRESHOLD_TOKENS_FEATURE]
-        return cls(host, host.settings(CompactionSettings, requires=requires))
+    # Tags the settings, so a build without a feature uses the defaults instead of failing to load.
+    requires = {
+        'background_compaction': [BACKGROUND_COMPACTION_FEATURE],
+        'background_start': [BACKGROUND_COMPACTION_FEATURE],
+        'threshold_tokens': [THRESHOLD_TOKENS_FEATURE],
+    }
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)

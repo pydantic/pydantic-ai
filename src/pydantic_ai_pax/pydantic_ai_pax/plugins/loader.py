@@ -1241,7 +1241,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
-    settings = loaded.plugin.host.settings(model) if loaded is not None and model is not NoSettings else None
+    settings = loaded.plugin.current_settings() if loaded is not None and model is not NoSettings else None
     return PluginInfo(
         name=entry.name,
         description=describe(entry.declaration.factory, entry.path),
