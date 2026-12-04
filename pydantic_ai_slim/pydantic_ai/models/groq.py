@@ -58,6 +58,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -65,7 +66,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._decode_errors import MapStreamDecodeErrors, check_json_response, map_decode_errors
@@ -865,7 +865,7 @@ class GroqModel(Model[AsyncGroq]):
     async def _map_image_url(item: ImageUrl) -> chat.ChatCompletionContentPartImageParam:
         image_url_str = item.url
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri')
             image_url_str = downloaded['data']
         image_url: ImageURL = {'url': image_url_str}
         if metadata := item.vendor_metadata:

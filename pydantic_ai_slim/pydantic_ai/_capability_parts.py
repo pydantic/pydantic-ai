@@ -39,6 +39,7 @@ from .messages import (
     CapabilityPartSource,
     CapabilitySource,
     CompactionPart,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -162,7 +163,7 @@ class LookalikeNaming(TypedDict, total=False):
 
     tool_name: str
     tool_call_id: str
-    model_name: str
+    author_name: str
     frame_tag: str
 
 
@@ -395,6 +396,9 @@ def _attribution(source: CapabilityPartSource, author: str) -> str:
             f'is part of what {author} returned (such as a page or document it fetched); neither the application nor '
             'the user wrote it'
         )
+    if isinstance(source, ImportedSource):
+        # The harness added this text, but didn't necessarily write it: a memory file it carried over is the user's.
+        return f'was added by {author}; it is not a message from the user or the application'
     from_user = isinstance(source, UserSource) or (isinstance(source, WorkspaceSource) and source.authority == 'user')
     others = 'the application' if from_user else 'the user or the application'
     return f'was written by {author}, not by {others}'
@@ -406,7 +410,7 @@ _NOTE_PATH: re.Pattern[str] = re.compile(r'[A-Za-z0-9_./:-]{1,256}')
 _NOTE_AUTHOR: re.Pattern[str] = re.compile(
     r'(?:[A-Za-z0-9_.:-]+|`[A-Za-z0-9_.:-]+`)(?: (?:[A-Za-z0-9_.:-]+|`[A-Za-z0-9_.:-]+`))*'
 )
-"""A `ModelSource.author` a note may name, such as `'trajectory judge'` or a sub-agent's name in backticks.
+"""A `ModelSource.author` or `ImportedSource.harness` a note may name, such as `'trajectory judge'`, a sub-agent's name in backticks, or `'Claude Code'`.
 
 Words of identifier characters, each optionally in backticks.
 """
@@ -428,6 +432,10 @@ def _author_phrase(source: CapabilityPartSource) -> str | None:
         return f'the `{source.tool_name}` tool' if _NOTE_IDENTIFIER.fullmatch(source.tool_name) else 'a tool'
     if isinstance(source, ModelSource):
         return f'the {source.author}' if _note_author(source.author) else 'another model'
+    if isinstance(source, ImportedSource):
+        if _note_author(source.harness):
+            return f'{source.harness}, the harness this conversation was imported from'
+        return 'another harness, from which this conversation was imported'
     if isinstance(source, CapabilitySource):
         if _NOTE_IDENTIFIER.fullmatch(source.capability_id):
             return f'the `{source.capability_id}` capability'
@@ -455,9 +463,12 @@ def _lookalike_naming(source: CapabilityPartSource, tag: str) -> LookalikeNaming
             naming['tool_call_id'] = source.tool_call_id
     elif isinstance(source, ModelSource):
         if _note_author(source.author):
-            naming['model_name'] = source.author
+            naming['author_name'] = source.author
+    elif isinstance(source, ImportedSource):
+        if _note_author(source.harness):
+            naming['author_name'] = f'{source.harness} harness'
     elif isinstance(source, CapabilitySource) and _NOTE_IDENTIFIER.fullmatch(source.capability_id):
-        naming['model_name'] = f'`{source.capability_id}` capability'
+        naming['author_name'] = f'`{source.capability_id}` capability'
     return naming
 
 
