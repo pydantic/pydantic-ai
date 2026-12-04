@@ -34,6 +34,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.capability_creation import CapabilityStore
 from pydantic_ai_harness.conversation_search import SnapshotHistorySource
+from pydantic_ai_harness.dynamic_output import OutputModelStore
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLogEntry
@@ -148,6 +149,11 @@ def counting_requests(monkeypatch: pytest.MonkeyPatch, directory: Path) -> Calla
     monkeypatch.setattr(CapabilityStore, 'write', _counted('store.write', CapabilityStore.write))
     monkeypatch.setattr(CapabilityStore, 'list_all', _counted('store.list_all', CapabilityStore.list_all))
     monkeypatch.setattr(CapabilityStore, 'disable', _counted('store.disable', CapabilityStore.disable))
+    monkeypatch.setattr(OutputModelStore, 'author', _counted('output_store.author', OutputModelStore.author))
+    monkeypatch.setattr(OutputModelStore, 'list_all', _counted('output_store.list_all', OutputModelStore.list_all))
+    monkeypatch.setattr(
+        OutputModelStore, 'deactivate', _counted('output_store.deactivate', OutputModelStore.deactivate)
+    )
     # A memory write first looks up its idempotency key; the write is what recovery must not repeat.
     monkeypatch.setattr(InMemoryMemoryStore, 'write', _counted('memory.write', InMemoryMemoryStore.write))
     # The plan tools read the store many times; a write is what recovery must not repeat.
