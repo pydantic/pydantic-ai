@@ -28,20 +28,25 @@ from typing import Self
 
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
-from pydantic_ai_pax.config.project_settings import PROJECT_FILE, repository_directories
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 """What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
-_APPROVED_SEPARATELY = (
-    (PROJECT_FILE, '/project approve, /plugins enable', PROJECT_FILE.as_posix()),
-    (Path('.clai') / 'mcp_servers.json', '/mcp trust', 'MCP servers'),
-    (Path('.mcp.json'), '/mcp trust', 'MCP servers'),
+_APPROVED_SEPARATELY: tuple[tuple[tuple[Path, ...], str, str | None], ...] = (
+    (PROJECT_FILES, '/project approve, /plugins enable', None),
+    (PAX_MCP_FILES, '/mcp trust', 'MCP servers'),
+    ((CLAUDE_MCP_FILE,), '/mcp trust', 'MCP servers'),
 )
-"""Repository files that wait for their own approval, trusted or not: `(path, command, prompt label)`."""
+"""Repository files that wait for their own approval, trusted or not: `(candidates, command, prompt label)`.
+
+When `prompt label` is `None`, the matched candidate's POSIX path is shown.
+"""
+_PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -314,10 +319,9 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
         found_agents = _folders(folder, _AGENT_FOLDERS, start)
         trusted += [*skills, *found_agents]
         agents += found_agents
-        for sub, how, label in _APPROVED_SEPARATELY:
-            if os.path.isfile(folder / sub):
-                approved.append((_label(folder / sub, start), how))
-                prompt_separate.append(label)
+        for entry, prompt_label in _approved_in_folder(folder, start):
+            approved.append(entry)
+            prompt_separate.append(prompt_label)
     return (
         RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents)),
         tuple(dict.fromkeys(prompt_found)),
@@ -331,6 +335,15 @@ def repository_files(directory: Path) -> RepositoryFiles:
     Only names are checked, never contents.
     """
     return _scan_repository_files(directory)[0]
+
+
+def _approved_in_folder(folder: Path, start: Path) -> list[tuple[tuple[str, str], str]]:
+    found: list[tuple[tuple[str, str], str]] = []
+    for candidates, how, label in _APPROVED_SEPARATELY:
+        match = next((sub for sub in candidates if os.path.isfile(folder / sub)), None)
+        if match is not None:
+            found.append(((_label(folder / match, start), how), match.as_posix() if label is None else label))
+    return found
 
 
 def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
@@ -360,7 +373,7 @@ def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
     _, found, separately = _scan_repository_files(directory)
     parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
     if separately:
-        verb = 'needs' if separately == (PROJECT_FILE.as_posix(),) else 'need'
+        verb = 'needs' if len(separately) == 1 and separately[0] in _PROJECT_FILE_LABELS else 'need'
         parts.append(f'{_join_list(separately)} still {verb} approval')
     if not trust.scope.remembered:
         parts.append('asked again next session')

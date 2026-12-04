@@ -218,7 +218,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   user's Pax configuration directory. Hosts rely on a configuration that the user's
   saved settings cannot change.
 - **Project declarations rank just above built-ins and start off.**
-  `.clai/settings.json` (`project_settings.py`) may declare plugins; the loader
+  `.pax/settings.json` (with `.clai/settings.json` fallback; `project_settings.py`) may declare plugins; the loader
   takes them as `project=`, every one `enabled=False`, because a repository
   must not run code as the user on launch. `/plugins enable` is the approval
   and persists the approved declaration in the store. Precedence is store,
@@ -238,7 +238,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   contents (read through `host.settings_database`), stopping a `before_tool`
   call on a mismatch. `approve` refuses a file it cannot read, so an empty
   digest never matches.
-- **Project settings beyond display wait for approval.** `.clai/settings.json`
+- **Project settings beyond display wait for approval.** `.pax/settings.json` (or `.clai/settings.json`)
   keys in `SAFE_PROJECT_KEYS` (`display.*`) apply at once; every other key is
   `pending` until `/project approve` stores that exact value for the project
   root in the store's `approved_project_settings` table, so a changed value
@@ -368,8 +368,10 @@ one that is not.
   `PLUGINS.md` for the repository layout, trust boundary, and checkout management.
 - Anything that is "edit named, validated fields" uses `field_menu.py`: a
   `FieldSource` supplies rows, current values, validation, apply, and reset;
-  `FieldMenu` builds the widgets; `run_flow` is the loop. `/set` and per-model
-  settings are two sources, not two editors. Do not write a third editor.
+  `FieldMenu` builds the widgets; `run_flow` is the loop. For Pydantic-backed
+  plugin settings, use or subclass `ModelFieldSource` in `plugins/menus.py`
+  rather than writing a `FieldSource` by hand. `/set` and per-model settings
+  are two sources, not two editors. Do not write a third editor.
 - `/set` edits go through `CommandContext.set_setting` / `reset_setting`, the
   same path as the typed command, so validation lives in one place.
 - Multi-line text goes through `text_editor.edit_text`: `$VISUAL` or `$EDITOR`
@@ -519,8 +521,10 @@ switches. Different versions can share the same settings database.
   If a change introduces a migration, test failure rollback as well as success.
 - When a plugin setting's valid values or meaning depend on code other builds may
   lack, add a feature name to `SUPPORTED_FEATURES` in `config/features.py` and tag
-  the setting (`host.settings(Model, requires=...)`, or `CAPABILITY_REQUIREMENTS`
-  for a `module:Class` capability). Tags live in the `plugin_requirements` table;
+  the setting with class-level `Plugin.requires`, or `CAPABILITY_REQUIREMENTS` for
+  a `module:Class` capability. Call `host.settings(Model, requires=...)` from an
+  overridden `from_host` only when tags depend on the saved values themselves, as
+  `MCPPlugin` does. Tags live in the `plugin_requirements` table;
   never add a field to `PluginSettings`, a key to its `settings`, or bump
   `user_version`, since older builds reject all three. A build lacking a feature
   drops only that setting and uses the default. Run setup `UserError`s are caught
