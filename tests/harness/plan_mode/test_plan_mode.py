@@ -9,6 +9,7 @@ import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import BaseModel
 from pydantic_monty import MountDir
 
 import pydantic_ai_harness
@@ -21,6 +22,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     PrefixTools,
 )
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -36,7 +38,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     CodeMode,
@@ -1102,3 +1104,85 @@ def test_plan_mode_serialization_names_and_custom_id() -> None:
     cap = PlanMode[None](planning=False, id='custom')
     [guard] = plan_mode_guards([cap])
     assert guard.id == 'custom'
+
+
+async def test_approval_marker_flushes_when_run_ends_without_next_request(tmp_path: Path) -> None:
+    class PlanOutput(BaseModel):
+        note: str
+
+    async def approve_plan(request: PlanApprovalRequest) -> PlanApprovalDecision:
+        del request
+        return PlanApprovalDecision(approved=True)
+
+    # 1. Sibling tool submits the final output right after `exit_plan_mode` is approved in the same turn, so
+    # `CallToolsNode` returns `End` with no subsequent `before_model_request`.
+    model_calls = 0
+
+    def exhaustive_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        nonlocal model_calls
+        model_calls += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'ready'}, tool_call_id='exit-1'),
+                ToolCallPart('finish', {}, tool_call_id='finish-1'),
+            ]
+        )
+
+    exhaustive_agent = Agent(
+        FunctionModel(exhaustive_model),
+        deps_type=type(None),
+        output_type=[PlanOutput, DeferredToolRequests],
+        end_strategy='exhaustive',
+        capabilities=[PlanMode(planning=False)],
+    )
+
+    @exhaustive_agent.tool(requires_approval=True)
+    async def finish(ctx: RunContext[None]) -> str:
+        await ctx.submit_output('final_result', {'note': 'done'})
+        return 'ok'
+
+    paused = await exhaustive_agent.run('plan and return')
+    assert isinstance(paused.output, DeferredToolRequests)
+    assert len(plan_approval_requests(paused.output)) == 1
+
+    result = await exhaustive_agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'exit-1': ToolApproved(), 'finish-1': ToolApproved()}),
+    )
+    assert model_calls == 1
+    assert result.output == PlanOutput(note='done')
+    assert _approval_markers(result.all_messages()) == [{'run_id': result.run_id}]
+
+    # A follow-up static `PlanMode()` run on that history stays unlocked.
+    followup = Agent(
+        _calls(('write_file', {'path': 'after_output.txt', 'content': 'ok'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False)],
+    )
+    followup_result = await followup.run('implement', message_history=result.all_messages())
+    assert [part.outcome for part in _returns(followup_result.new_messages())] == ['success']
+    assert (tmp_path / 'after_output.txt').read_text() == 'ok'
+
+    # 2. Request limit fails before the next `before_model_request` runs: `after_node_run` already stamped the request.
+    limit_agent = Agent(
+        _calls((EXIT_PLAN_MODE_TOOL_NAME, {'summary': 'ready'})),
+        deps_type=type(None),
+        capabilities=[
+            PlanMode(planning=False),
+            HandleDeferredToolCalls(plan_approval_ask(approve_plan)),
+        ],
+    )
+    with pytest.raises(UsageLimitExceeded) as exc_info:
+        await limit_agent.run('plan', usage_limits=UsageLimits(request_limit=1))
+    assert exc_info.value.conversation is not None
+    assert len(_approval_markers(exc_info.value.conversation.messages)) == 1
+
+    followup2 = Agent(
+        _calls(('write_file', {'path': 'after_limit.txt', 'content': 'ok'})),
+        deps_type=type(None),
+        capabilities=[LocalWorkspace(tmp_path), FileSystem(), PlanMode(planning=False)],
+    )
+    followup2_result = await followup2.run('implement', message_history=exc_info.value.conversation.messages)
+    assert [part.outcome for part in _returns(followup2_result.new_messages())] == ['success']
+    assert (tmp_path / 'after_limit.txt').read_text() == 'ok'

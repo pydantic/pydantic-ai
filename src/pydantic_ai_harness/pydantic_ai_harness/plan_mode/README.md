@@ -11,7 +11,8 @@ Explore and plan with read-only tools and bundled `Planning` until a person appr
 
 `PlanMode` is a combined capability pairing a planning tool filter (`PlanModeGuard`) with [`Planning`](https://pydantic.dev/docs/ai/harness/planning/). While active:
 
-- **Denies while active**: checks and denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Downgrades `CodeMode` `'read-write'` mounts to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and keeps `exit_plan_mode` native outside `run_code`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
+- **Denies while active**: checks and denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory` by tool kind), shell commands (tools with `code_arg_language='shell'` and `code_arg_name`), `IPythonCodeMode` cells, and `SubAgents` delegations (plus `message_task` and `answer_task` calls) targeting delegates not marked `read_only=True`. Custom tools, MCP tools, and custom `CodeMode` `os_access` or `external_modules` handlers are not classified automatically (see below).
+- **Code Mode mounts**: downgrades `CodeMode` `'read-write'` mounts to `'read-only'` on every feed while active (`'overlay'` mounts stay writable for ephemeral scratch), and keeps `exit_plan_mode` native outside `run_code`.
 - **Planning**: bundles `Planning()` by default (or accepts a configured `Planning(...)`, or `planning=False`).
 - **Cache-safe instructions**: states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only dynamic `InstructionPart` (`on_change='append'`) and withdraws them cleanly when plan mode exits, leaving the earlier prompt-cache prefix intact.
 - **In-run approval**: registers `exit_plan_mode(summary='')` (`sequential=True`), which raises `ApprovalRequired`. Approving it leaves plan mode, so the same run continues immediately under normal permissions. For static `PlanMode()`, approval holds for the rest of the conversation and is recorded in history metadata for follow-up turns and durable replay (see [Dynamic toggling and `Permissions`](#dynamic-toggling-and-permissions) for dynamic `active=` callbacks). Declining stays in plan mode and forwards optional feedback so the model can revise.
@@ -46,7 +47,7 @@ agent = Agent(
 )
 ```
 
-Without a `HandleDeferredToolCalls` handler, the run pauses and returns the `exit_plan_mode` call in `DeferredToolRequests` (extractable with `plan_approval_requests(requests)`). In durable engines without external event support (such as DBOS or Prefect; see [Engines](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#engines)), use the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approve))`.
+Without a `HandleDeferredToolCalls` handler, the run pauses and returns the `exit_plan_mode` call as a `DeferredToolRequests` output, which requires `DeferredToolRequests` in `output_type` (extractable with `plan_approval_requests(requests)`; see [deferred tools](https://pydantic.dev/docs/ai/deferred-tools/)). In durable engines without external event support (such as DBOS or Prefect; see [Engines](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#engines)), use the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approve))`.
 
 ## Dynamic toggling and `Permissions`
 
@@ -90,3 +91,21 @@ On the open `execute_tool` span, `PlanMode` records:
 |---|---|
 | `plan_mode.decision` | `'deny'` or `'approve'` |
 | `plan_mode.action` | `'write'`, `'command'`, `'delegate'`, or `'exit'` |
+
+## Agent spec (YAML/JSON)
+
+`PlanMode` works with Pydantic AI's [agent spec](https://pydantic.dev/docs/ai/agent-spec/):
+
+```yaml
+# agent.yaml
+model: anthropic:claude-sonnet-4-6
+capabilities:
+  - PlanMode: {}
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import PlanMode
+
+agent = Agent.from_file('agent.yaml', custom_capability_types=[PlanMode])
+```

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from opentelemetry.trace import NoOpTracer, get_current_span
 from pydantic import BaseModel, ValidationError
 
+from pydantic_ai import ModelRequestNode
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
@@ -50,7 +51,7 @@ from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, DelegationTasks, Sub
 from pydantic_ai_harness.sub_agents._toolset import ANSWER_TASK_TOOL_NAME, MESSAGE_TASK_TOOL_NAME
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import ModelRequestContext
+    from pydantic_ai.capabilities import AgentNode, NodeResult
 
 DEFAULT_PLAN_MODE_INSTRUCTIONS = (
     'Plan mode is active. Explore the codebase with read-only tools, clarify requirements when a choice '
@@ -244,16 +245,23 @@ class PlanModeGuard(AbstractCapability[AgentDepsT]):
             self._approved = True
             self._pending_approval_record = True
 
-    async def before_model_request(
+    async def after_node_run(
         self,
         ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
+        *,
+        node: AgentNode[AgentDepsT],
+        result: NodeResult[AgentDepsT],
+    ) -> NodeResult[AgentDepsT]:
         """Record the approval marker under `ModelRequest.metadata['__pydantic_ai__']` for history and durable replay."""
-        if self._pending_approval_record:
-            self._pending_approval_record = False
+        del node
+        if not self._pending_approval_record:
+            return result
+        self._pending_approval_record = False
+        if isinstance(result, ModelRequestNode):
+            result.request = _with_approval(result.request, ctx.run_id)
+        else:
             _record_approval(ctx.messages, ctx.run_id)
-        return request_context
+        return result
 
     async def before_tool_execute(
         self,
@@ -444,17 +452,22 @@ def _denied_action(
     return None
 
 
+def _with_approval(message: ModelRequest, run_id: str | None) -> ModelRequest:
+    """Return `message` with `plan_mode_approved` stamped under `metadata['__pydantic_ai__']`."""
+    metadata = message.metadata or {}
+    existing: Any = metadata.get(_PYDANTIC_AI_METADATA_KEY)
+    framework: dict[str, Any] = dict(existing) if is_str_dict(existing) else {}
+    framework[_APPROVED_KEY] = _PlanApproved(run_id=run_id).model_dump()
+    return replace(message, metadata={**metadata, _PYDANTIC_AI_METADATA_KEY: framework})
+
+
 def _record_approval(history: list[ModelMessage], run_id: str | None) -> None:
     """Stamp `plan_mode_approved` into `__pydantic_ai__` on the latest `ModelRequest` in `history`."""
     requests = [i for i, message in enumerate(history) if isinstance(message, ModelRequest)]
     index = requests[-1]
     message = history[index]
     assert isinstance(message, ModelRequest)
-    metadata = message.metadata or {}
-    existing: Any = metadata.get(_PYDANTIC_AI_METADATA_KEY)
-    framework: dict[str, Any] = dict(existing) if is_str_dict(existing) else {}
-    framework[_APPROVED_KEY] = _PlanApproved(run_id=run_id).model_dump()
-    history[index] = replace(message, metadata={**metadata, _PYDANTIC_AI_METADATA_KEY: framework})
+    history[index] = _with_approval(message, run_id)
 
 
 def _approval_from(message: ModelMessage) -> _PlanApproved | None:

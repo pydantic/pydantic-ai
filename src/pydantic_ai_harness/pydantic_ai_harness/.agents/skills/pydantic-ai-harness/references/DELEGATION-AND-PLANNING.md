@@ -140,8 +140,10 @@ agent = Agent(
 Key parameters: `active=True` (`bool | Callable[[RunContext], bool]`), `planning=True` (`bool | Planning`),
 `instructions=DEFAULT_PLAN_MODE_INSTRUCTIONS`, `on_approve=None` (sync or async callback), `id='plan_mode'`.
 Approving `exit_plan_mode` turns plan mode off and continues the same run under normal `Permissions`;
-declining keeps plan mode active and sends `feedback` to the model. On durable engines without external events
-(DBOS, Prefect), pass `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approver))`.
+declining keeps plan mode active and sends `feedback` to the model. Without `HandleDeferredToolCalls`, include
+`DeferredToolRequests` in `output_type` so the run pauses and returns the held `exit_plan_mode` call instead of
+raising. On durable engines without external events (DBOS, Prefect), pass
+`HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approver))`.
 
 ## SubAgents
 
