@@ -34,7 +34,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, user_prompt_text
+from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message, user_prompt_text
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -124,28 +124,33 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
 
 def _render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
     """Render a part other than a user prompt as one transcript line, or `None` for a part the judge doesn't see."""
-    if isinstance(part, ToolReturnPart):
-        if part.outcome == 'retried':
+    match part:
+        case ToolReturnPart(outcome='retried'):
             return f'retry ({part.tool_name}): {part.model_response_str(wrap_if_error=False)}'
-        return f'tool {part.tool_name} returned: {part.model_response_str()}'
-    if isinstance(part, NativeToolReturnPart):
-        return f'native tool {part.tool_name} returned: {part.model_response_str()}'
-    if isinstance(part, RetryFeedbackPart):
-        return f'retry (output): {part.model_response()}'
-    # TODO(v3): remove RetryPromptPart
-    if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
-        # A hand-built history passed as `message_history` can still hold one; the model
-        # translates it only when the request goes out.
-        return f'retry ({part.tool_name or "output"}): {part.model_response()}'
-    if isinstance(part, TextPart):
-        return f'assistant: {part.content}' if part.content else None
-    if isinstance(part, ToolCallPart):
-        return f'assistant called tool {part.tool_name} with {part.args_as_json_str()}'
-    if isinstance(part, NativeToolCallPart):
-        return f'assistant called native tool {part.tool_name} with {part.args_as_json_str()}'
-    if isinstance(part, SpeechPart) and part.transcript:
-        return f'{part.speaker}: {part.transcript}'
-    return None
+        case ToolReturnPart():
+            return f'tool {part.tool_name} returned: {part.model_response_str()}'
+        case NativeToolReturnPart():
+            return f'native tool {part.tool_name} returned: {part.model_response_str()}'
+        case RetryFeedbackPart():
+            return f'retry (output): {part.model_response()}'
+        # TODO(v3): remove RetryPromptPart
+        case RetryPromptPart():  # pyright: ignore[reportDeprecated]
+            # A hand-built history passed as `message_history` can still hold one; the model
+            # translates it only when the request goes out.
+            return f'retry ({part.tool_name or "output"}): {part.model_response()}'
+        case TextPart():
+            return f'assistant: {part.content}' if part.content else None
+        case ToolCallPart():
+            return f'assistant called tool {part.tool_name} with {part.args_as_json_str()}'
+        case NativeToolCallPart():
+            return f'assistant called native tool {part.tool_name} with {part.args_as_json_str()}'
+        case SpeechPart() if part.transcript:
+            return f'{part.speaker}: {part.transcript}'
+        case _ if is_parent_message(part):
+            # Labeled as the delegating agent's, so the judge never reads a sub-agent's task as its user's words.
+            return f'delegating agent: {part.content}' if part.content else None
+        case _:
+            return None
 
 
 def claim_request(ctx: RunContext[Any]) -> None:

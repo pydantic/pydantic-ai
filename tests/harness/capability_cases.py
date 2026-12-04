@@ -130,7 +130,7 @@ from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
-from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_harness.sub_agents import DelegatedTask, DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
@@ -897,6 +897,13 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(ECHO, with_echo(RepairToolArguments), durable_steps=ECHO_STEPS),
     ),
     'ServingModelRecorder': CapabilityCase(Anonymous('one per sub-agent run, added by the delegating toolset')),
+    'DelegatedTask': CapabilityCase(
+        Rejected(
+            "one per sub-agent run, added by the delegating toolset with that run's task; its `delegated_task` id "
+            'is set in `__init__`, so a second copy raises rather than coexisting'
+        ),
+        build=lambda _: DelegatedTask('Summarize the report.', task_authority='none'),
+    ),
     '_Skill': CapabilityCase(
         Anonymous('one per skill, with the skill name as its id; `Skills` rejects two with one name')
     ),
