@@ -64,6 +64,7 @@ _HARNESS_DOCS = (
     'opensandbox_sandbox',
     'ordinal',
     'permissions',
+    'plan_mode',
     'planning',
     'posthog',
     'pylon',
