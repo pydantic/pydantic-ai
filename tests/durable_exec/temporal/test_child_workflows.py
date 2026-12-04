@@ -9,7 +9,17 @@ from typing import Protocol
 import anyio
 import pytest
 
-from pydantic_ai import Agent, DeferredToolRequests, FunctionToolset, ToolCallPart, ToolDefinition, ToolReturnPart
+from pydantic_ai import (
+    Agent,
+    DeferredToolRequests,
+    FunctionToolset,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolDefinition,
+    ToolReturnPart,
+)
 from pydantic_ai.capabilities import Hooks, ValidatedToolArgs
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
 from pydantic_ai.exceptions import (
@@ -20,11 +30,13 @@ from pydantic_ai.exceptions import (
     ModelRateLimitError,
     ModelRetry,
     ToolFailed,
+    UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
 from ..._inline_snapshot import snapshot
 
@@ -1102,3 +1114,101 @@ async def test_parent_cancellation_reaches_child_without_livelock(
         assert isinstance(child_error.value.__cause__, TemporalCancelledError)
     else:
         assert isinstance(child_error.value.__cause__, TemporalCancelledError | TerminatedError)
+
+
+def _usage_delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('delegated')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+
+
+def _usage_lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    called = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+    part = TextPart('done') if called else ToolCallPart('delegate_usage', {})
+    return ModelResponse(parts=[part], usage=RequestUsage(input_tokens=5, output_tokens=1))
+
+
+usage_delegate_agent = Agent(
+    FunctionModel(_usage_delegate_model), name='usage_delegate_agent', capabilities=[TemporalDurability()]
+)
+usage_toolset = FunctionToolset[None](id='usage_tools')
+
+
+@usage_toolset.tool(metadata={'temporal': {'child_workflow': ChildWorkflowConfig()}})
+async def delegate_usage(ctx: RunContext[None]) -> str:
+    return (await usage_delegate_agent.run('delegate this', usage=ctx.usage)).output
+
+
+usage_lead_agent = Agent(
+    FunctionModel(_usage_lead_model),
+    name='usage_lead_agent',
+    deps_type=type(None),
+    toolsets=[usage_toolset],
+    capabilities=[TemporalDurability()],
+)
+
+
+@workflow.defn
+class ChildUsageWorkflow:
+    __pydantic_ai_agents__ = [usage_lead_agent, usage_delegate_agent]
+
+    @workflow.run
+    async def run(self, total_tokens_limit: int | None) -> str:
+        try:
+            result = await usage_lead_agent.run(
+                'delegate this', usage_limits=UsageLimits(total_tokens_limit=total_tokens_limit)
+            )
+        except UsageLimitExceeded as e:
+            return str(e)
+        usage = result.usage
+        return f'{usage.requests=} {usage.input_tokens=} {usage.output_tokens=} {usage.tool_calls=}'
+
+
+@pytest.mark.parametrize(
+    ('total_tokens_limit', 'expected'),
+    [
+        (None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
+        # Raised as soon as the child's usage is added, before the parent's next request.
+        (
+            50,
+            'Exceeded the total_tokens_limit of 50 (total_tokens=116). Consider raising the limit, or see the docs on '
+            'usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+        ),
+    ],
+)
+async def test_child_workflow_usage_rolls_up_into_the_parent(
+    client: Client, total_tokens_limit: int | None, expected: str
+) -> None:
+    workflow_id = f'test_child_workflow_usage_rolls_up_{total_tokens_limit}'
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow]):
+        result = await client.execute_workflow(
+            ChildUsageWorkflow.run, total_tokens_limit, id=workflow_id, task_queue=TASK_QUEUE
+        )
+
+    assert result == expected
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
+async def test_child_workflow_usage_history_recorded_before_the_roll_up_replays(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history without the patch marker replays without the roll-up, even where adding it would trip a limit."""
+    workflow_id = 'test_child_workflow_usage_history_before_roll_up'
+    patched = workflow.patched
+
+    def before_the_roll_up(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:child_workflow_usage' and patched(patch_id)
+
+    with monkeypatch.context() as before:
+        before.setattr(workflow, 'patched', before_the_roll_up)
+        async with Worker(
+            client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+        ):
+            result = await client.execute_workflow(ChildUsageWorkflow.run, 50, id=workflow_id, task_queue=TASK_QUEUE)
+
+    assert result == snapshot('usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1')
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay = await Replayer(
+        workflows=[ChildUsageWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

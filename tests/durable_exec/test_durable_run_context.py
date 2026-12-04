@@ -38,7 +38,12 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolParams,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args
+from pydantic_ai.durable_exec._toolset import (
+    dump_json_function_args,
+    record_child_workflow_usage,
+    tool_call_usage_delta,
+    wrap_tool_call_result,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models.test import TestModel
@@ -913,3 +918,17 @@ async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_
 
     assert shallow.validation_context == {'tenant': 'acme'}
     assert original.validation_context == {'tenant': 'acme'}
+
+
+async def test_child_workflow_without_a_carried_usage_records_none() -> None:
+    """A custom run context may leave `usage` out, and its child workflow tools still run.
+
+    Not a workflow test: it pins what the child records, which no engine behavior changes.
+    """
+
+    async def tool() -> str:
+        return 'done'
+
+    result = await record_child_workflow_usage(DurableRunContext(deps=None), wrap_tool_call_result(tool()))
+
+    assert tool_call_usage_delta(result) is None

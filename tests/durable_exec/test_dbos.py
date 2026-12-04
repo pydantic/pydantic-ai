@@ -7896,7 +7896,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         else nullcontext(),
     ):
         await child_workflow_lead_workflow()
-    child_suffix = '-4' if positional_child_id else f'-{workflow_id}:1-2-0-research'
+    child_suffix = '-5' if positional_child_id else f'-{workflow_id}:1-2-0-research'
 
     # Recovery resumes every pending workflow, the child as well as its parent.
     workflows = await DBOS.list_workflows_async(workflow_id_prefix=workflow_id)
@@ -7926,6 +7926,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
     assert steps == {
         '': [
             'child_wf_lead.run_start_time',
+            'DBOS.patch-pydantic_ai:child_workflow_usage',
             'child_wf_lead__model.request',
             'child_wf_lead__model.request',
             child_name,
@@ -7934,6 +7935,107 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         ],
         child_suffix: ['child_wf_researcher__model.request'],
     }
+
+
+def _usage_delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('delegated')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+
+
+def _usage_lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    called = any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+    part = TextPart('done') if called else ToolCallPart('delegate_usage', {})
+    return ModelResponse(parts=[part], usage=RequestUsage(input_tokens=5, output_tokens=1))
+
+
+usage_delegate_agent = Agent(
+    FunctionModel(_usage_delegate_model), name='child_usage_delegate', capabilities=[DBOSDurability()]
+)
+
+
+async def delegate_usage(ctx: RunContext[object]) -> str:
+    return (await usage_delegate_agent.run('delegate this', usage=ctx.usage)).output
+
+
+usage_lead_agent = Agent(
+    FunctionModel(_usage_lead_model),
+    name='child_usage_lead',
+    tools=[Tool(delegate_usage, metadata={'dbos': {'child_workflow': {}}})],
+    capabilities=[DBOSDurability()],
+)
+
+_child_usage_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def child_usage_workflow(total_tokens_limit: int | None) -> str:
+    try:
+        result = await usage_lead_agent.run(
+            'delegate this', usage_limits=UsageLimits(total_tokens_limit=total_tokens_limit)
+        )
+    except UsageLimitExceeded as e:
+        outcome = str(e)
+    else:
+        usage = result.usage
+        outcome = f'{usage.requests=} {usage.input_tokens=} {usage.output_tokens=} {usage.tool_calls=}'
+    if _child_usage_crash_armed.is_set():
+        _child_usage_crash_armed.clear()
+        raise _ProcessCrash
+    return outcome
+
+
+@pytest.mark.parametrize(
+    ('total_tokens_limit', 'expected'),
+    [
+        (None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
+        # Raised as soon as the child's usage is added, before the parent's next request.
+        (
+            50,
+            'Exceeded the total_tokens_limit of 50 (total_tokens=116). Consider raising the limit, or see the docs on '
+            'usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+        ),
+    ],
+)
+async def test_dbos_child_workflow_usage_rolls_up_into_the_parent(
+    dbos: DBOS, total_tokens_limit: int | None, expected: str
+) -> None:
+    """The recovered parent adds the same usage from the child's recorded result, without running the child again."""
+    workflow_id = str(uuid.uuid4())
+    _child_usage_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await child_usage_workflow(total_tokens_limit)
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == expected
+
+
+@pytest.mark.parametrize('probe', ['recorded before the patch', 'probe interrupted'])
+async def test_dbos_child_workflow_usage_is_not_rolled_up_without_the_patch(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    """A workflow recorded before the roll-up recovers without it, through the steps it recorded.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
+    another step interrupted, which records nothing.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def unpatched(patch_name: str) -> bool:
+        if probe == 'probe interrupted':
+            raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+        return False
+
+    _child_usage_crash_armed.set()
+    with monkeypatch.context() as before:
+        before.setattr(DBOS, 'patch_async', unpatched)
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await child_usage_workflow(None)
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == snapshot(
+        'usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1'
+    )
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == steps
 
 
 async def test_dbos_child_workflow_via_set_tool_metadata(dbos: DBOS) -> None:
