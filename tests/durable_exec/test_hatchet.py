@@ -13,14 +13,15 @@ import signal
 import threading
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from uuid import uuid4
 
 import anyio
 import pytest
-from pydantic import BaseModel, Json
+from pydantic import BaseModel, Field, Json
 
 from pydantic_ai import (
     Agent,
@@ -85,14 +86,25 @@ from ..continuation_utils import ScriptedContinuationModel, scripted_response
 
 with try_import() as imports_successful:
     import grpc
+    import tenacity
     from fastmcp.client.transports import FastMCPTransport
-    from hatchet_sdk import ClientConfig, DurableContext, Hatchet, Standalone, Worker, embedded
+    from hatchet_sdk import (
+        ClientConfig,
+        DurableContext,
+        Hatchet,
+        Standalone,
+        TTLBasedIdempotencyConfig,
+        Worker,
+        embedded,
+    )
     from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
     from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
-    from hatchet_sdk.exceptions import NonDeterminismError, TaskRunError
+    from hatchet_sdk.contracts import workflows_pb2
+    from hatchet_sdk.exceptions import IdempotencyCollisionError, NonDeterminismError, TaskRunError
     from hatchet_sdk.features.streams import StreamEvent
+    from hatchet_sdk.runnables.workflow import TaskRunRef
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -141,6 +153,8 @@ Pinning also skips the SDK's lookup of the latest release, which leaks the redir
 
 class Prompt(BaseModel):
     prompt: str
+    trigger_id: str = Field(default_factory=lambda: uuid4().hex)
+    """Different for every `Prompt` a test creates, and the same when the client sends one trigger again."""
 
 
 class RunOutput(BaseModel):
@@ -611,11 +625,16 @@ def _build_parallel(hatchet: Hatchet) -> StreamScenario:
 
 
 def _durable_run(
-    hatchet: Hatchet, name: str, agent: Agent[Any, Any], **run_kwargs: Any
+    hatchet: Hatchet,
+    name: str,
+    agent: Agent[Any, Any],
+    *,
+    idempotency: TTLBasedIdempotencyConfig | None = None,
+    **run_kwargs: Any,
 ) -> Standalone[Prompt, dict[str, Any]]:
     """A durable task running `agent`, reporting its output or the error it failed with."""
 
-    @hatchet.durable_task(name=f'pydantic_ai_test_{name}', input_validator=Prompt)
+    @hatchet.durable_task(name=f'pydantic_ai_test_{name}', input_validator=Prompt, idempotency=idempotency)
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             result = await agent.run(input.prompt, **run_kwargs)
@@ -654,7 +673,9 @@ def _scenario(
     **run_kwargs: Any,
 ) -> Scenario:
     assert agent.name is not None
-    run = _durable_run(hatchet, agent.name, agent, **run_kwargs)
+    # One run per trigger, whatever the run's state when the client sends the trigger again: see `_trigger`.
+    idempotency = TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
+    run = _durable_run(hatchet, agent.name, agent, idempotency=idempotency, **run_kwargs)
     return Scenario(run=run, calls=[] if calls is None else calls, workflows=[run, *durability.workflows])
 
 
@@ -1461,11 +1482,23 @@ def test_stream_agent_events_needs_event_stream(app: App):
         app.durability.stream_agent_events('run-id')
 
 
-async def _run(app: App, name: str) -> dict[str, Any]:
-    scenario = app.scenarios[name]
+async def _trigger(scenario: Scenario) -> TaskRunRef[Prompt, dict[str, Any]]:
+    """Forget what `scenario` saw and start one run of its durable task.
+
+    The client sends a trigger again when it can't read the engine's reply, although the engine may have started the
+    run. The engine rejects the second trigger and names that run, so only one run adds to `scenario.calls`.
+    """
     scenario.calls.clear()
+    try:
+        return await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    except IdempotencyCollisionError as collision:
+        return scenario.run.get_run_ref(collision.existing_run_external_id)
+
+
+async def _run(app: App, name: str) -> dict[str, Any]:
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        return await scenario.run.aio_run(Prompt(prompt='hi'))
+        ref = await _trigger(app.scenarios[name])
+        return await ref.aio_result()
 
 
 async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
@@ -1476,6 +1509,24 @@ async def test_mcp_and_dynamic_toolset_tools_run_in_tasks(app: App):
 async def test_json_tool_argument_crosses_into_its_task(app: App):
     """A `Json` argument crosses as JSON text again, so the tool's task validates it back to the parsed value."""
     assert await _run(app, 'json_argument') == {'output': 'total=3'}
+    assert app.scenarios['json_argument'].calls == ['dict']
+
+
+async def test_lost_trigger_reply_starts_one_run(app: App, monkeypatch: pytest.MonkeyPatch):
+    """A scenario's task runs once even when the client can't read the reply to its trigger and sends it again."""
+    deserialize: Callable[[bytes, Any], object] = grpc._common.deserialize  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+    lost: list[bytes] = []
+
+    def lose_first_trigger_reply(serialized: bytes, deserializer: Any) -> Any:
+        if not lost and getattr(deserializer, '__self__', None) is workflows_pb2.TriggerWorkflowResponse:
+            lost.append(serialized)
+            serialized = b'\xff'
+        return deserialize(serialized, deserializer)  # pyright: ignore[reportUnknownVariableType]
+
+    monkeypatch.setattr('grpc._common.deserialize', lose_first_trigger_reply)
+    monkeypatch.setattr(app.hatchet.config.tenacity, 'wait', tenacity.wait_none)
+    assert await _run(app, 'json_argument') == {'output': 'total=3'}
+    assert len(lost) == 1
     assert app.scenarios['json_argument'].calls == ['dict']
 
 
@@ -1825,8 +1876,7 @@ async def test_retry_on_model_errors_waits_on_a_durable_sleep(app: App):
 async def test_tools_of_capability_without_id_replay(app: App):
     """A tool from a capability without an `id` crosses under a key a replay reproduces, so its result is replayed."""
     scenario = app.scenarios['anonymous_capability']
-    scenario.calls.clear()
-    ref = await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    ref = await _trigger(scenario)
     await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
