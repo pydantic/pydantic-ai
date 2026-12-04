@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from dotenv import dotenv_values
 from rich.console import Console
+from rich.text import Text
 
 import pydantic_ai_pax.__main__ as entry_point
 import pydantic_ai_pax.cli.cli as cli
@@ -19,7 +20,7 @@ from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUs
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables, untrusted_notice
 from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -399,7 +400,43 @@ async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
     finally:
         await shell.close('exit')
     assert 'CLAI_DOTENV_TEST' not in os.environ
-    assert 'as its folder is not trusted' in output.getvalue()
+    assert 'as its folder is not trusted. Run `/trust` to trust it; the `.env` loads from the next start.' in (
+        Text.from_ansi(output.getvalue()).plain
+    )
+
+
+async def test_dotenv_stays_unloaded_with_a_notice_after_the_trust_prompt_is_dismissed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    async def dismiss(target: str, details: str) -> None:
+        return None
+
+    output = io.StringIO()
+    shell = shell_in(folder, store)
+    try:
+        await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=dismiss)
+    finally:
+        await shell.close('exit')
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Run `/trust` to trust it' in Text.from_ansi(output.getvalue()).plain
+
+
+def test_untrusted_notice_names_only_a_dotenv_that_trust_would_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    (tmp_path / '.env').write_text('ONE=1\n')
+    monkeypatch.chdir(checkout)
+    assert untrusted_notice() is None, 'a `.env` above the repository is not covered by trusting the folder'
+    (checkout / '.env').write_text('ONE=1\n')
+    assert untrusted_notice() is not None
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
+    assert untrusted_notice() is None, 'trusting the folder would not load it'
 
 
 @pytest.mark.parametrize(

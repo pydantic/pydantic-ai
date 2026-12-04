@@ -457,9 +457,13 @@ saves nothing; in the terminal, the menu shows the reason and stays open.
 
 Pax loads the nearest `.env` file with `python-dotenv` once you trust its folder, before it
 reads settings, imports agents and plugins, or starts a model. It searches the launch directory
-first, then its parents, and loads only the first file found. The search is not limited to Git
-repository boundaries. With `--worktree`, loading happens before switching directories.
-Missing files and named pipes are ignored. Unreadable or non-UTF-8 files are skipped with a
+first, then its parents, and loads only the first file found, provided it lies within the same
+repository as the launch directory: a `.env` above the repository is skipped with a notice, as
+trusting the folder does not cover it. For a folder already saved as trusted, loading happens at
+startup, before `--worktree` switches directories. For a folder you first trust at the prompt, it
+happens right after your Yes, which with `--worktree` is after entering the worktree, so the search
+starts there and finds the repository's `.env` above it. Missing files, named pipes and
+`PYTHON_DOTENV_DISABLED` leave it unloaded. Unreadable or non-UTF-8 files are skipped with a
 diagnostic on stderr.
 
 A folder counts as trusted when you saved that decision (see `/trust`), or when you answer

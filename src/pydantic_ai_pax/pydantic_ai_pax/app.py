@@ -371,6 +371,8 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
+        if (notice := await to_thread.run_sync(lambda: untrusted_notice(asked=True))) is not None:
+            console.print(notice, style=theme.color(theme.INFO), markup=False)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -381,7 +383,7 @@ async def _decide_trust(
     if trusted:
         await to_thread.run_sync(load_project_dotenv)
     else:
-        if (notice := await to_thread.run_sync(untrusted_notice)) is not None:
+        if (notice := await to_thread.run_sync(lambda: untrusted_notice(asked=True))) is not None:
             console.print(notice, style=theme.color(theme.INFO), markup=False)
         held = '' if trust.scope.remembered else ' for this session'
         console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
