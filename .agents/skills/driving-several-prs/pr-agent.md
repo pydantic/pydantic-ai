@@ -8,7 +8,7 @@ manager. It holds this lifecycle for its whole life, not only for its first task
 - Start each PR agent in its PR's worktree, with its first task and this file. Do the same when you
   clear and re-task one.
 - Tear down a PR agent that reported its PR merged or closed. Re-instruct an idle PR agent that is
-  not watching.
+  not watching and has no report waiting for you.
 - When you hand a PR's task to a subagent of your own instead of a PR agent, the subagent inherits
   your instructions, not the PR worktree's, and its `branch-context` writes land in your worktree.
   Record its decisions in the PR worktree's `branch-context` yourself.
