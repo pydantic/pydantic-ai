@@ -71,6 +71,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponseEndEvent,
+    ModelResponseStartEvent,
+    PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
@@ -1040,6 +1042,12 @@ async def test_durable_stream_unit_outside_an_agent_run_streams_without_boundary
     agent = Agent(model, name='durability_no_run_id', capabilities=[RecordingDurability()])
     durability = RecordingDurability.from_agent(agent)
     assert durability is not None
+    events: list[AgentStreamEvent] = []
+
+    async def record_events(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        events.extend([event async for event in stream])
+
+    durability._event_stream_handler = record_events  # pyright: ignore[reportPrivateUsage]
     operations = durability._bind_model_operations(  # pyright: ignore[reportPrivateUsage]
         durability.get_durable_operation_backend(), model_id=None, model_name=model.model_name
     )
@@ -1055,6 +1063,9 @@ async def test_durable_stream_unit_outside_an_agent_run_streams_without_boundary
 
     assert isinstance(result, ModelResponse)
     assert result.parts == [TextPart('hello')]
+    assert events
+    assert not any(isinstance(event, (ModelResponseStartEvent, ModelResponseEndEvent)) for event in events)
+    assert any(isinstance(event, PartStartEvent) for event in events)
 
 
 async def test_durable_model_scope_manages_inferred_models(monkeypatch: pytest.MonkeyPatch) -> None:
