@@ -198,7 +198,7 @@ async def test_an_application_system_prompt_with_an_active_capabilitys_tag_is_se
         await agent.run('First.')
     assert [str(warning.message) for warning in recorded] == snapshot(
         [
-            "A system prompt or instruction contains a <status_report> tag, which the active `_StatusCapability` capability also uses for its own frames, so the model can't tell your text from the capability's. Pydantic AI sends your text unchanged. To give the model data in that frame, return a capability part instead: https://ai.pydantic.dev/capabilities/custom/#capability-parts"
+            "A system prompt or instruction contains a <status_report> tag, which the active `_StatusCapability` capability also uses for its own frames, so the model can't tell your text from the capability's. Pydantic AI sends your text unchanged. To give the model data in that frame, return a capability part instead: https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts"
         ]
     )
 
