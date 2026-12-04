@@ -66,7 +66,8 @@ async def start(prompt: str) -> None:
     result = await agent.run(prompt)
     if isinstance(result.output, DeferredToolRequests):
         save_paused(result.conversation_id, ConversationTypeAdapter.dump_json(result.conversation))  # your storage, with a created-at time
-        notify_approver(result.conversation_id, result.output.approvals)  # Slack, email, a review queue
+        # Slack, email, a review queue: show each call's `validated_args`, which is what the tool will receive
+        notify_approver(result.conversation_id, result.output)
 
 
 async def on_decision(conversation_id: str, decisions: Mapping[str, bool | ToolDenied], approver: str) -> None:  # tool_call_id -> decision
