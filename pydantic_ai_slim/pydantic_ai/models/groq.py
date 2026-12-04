@@ -12,6 +12,7 @@ from pydantic import BaseModel, ValidationError
 from pydantic_core import from_json
 
 from .. import ModelHTTPError, _model_errors, _utils, usage
+from .._file_input import file_input_feature
 from .._gateway_cost import gateway_reported_cost
 from .._run_context import RunContext
 from .._thinking_part import split_content_into_text_and_thinking
@@ -78,7 +79,6 @@ from ._decode_errors import MapStreamDecodeErrors, check_json_response, map_deco
 from ._sdk_retries import with_max_retries
 from ._tool_choice import resolve_tool_choice
 from ._transport_errors import transport_error_message
-from ._unsupported_input import file_input_feature
 
 try:
     from groq import (

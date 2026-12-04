@@ -17,6 +17,7 @@ from pydantic_ai.exceptions import (
 )
 
 from .. import _model_errors, usage
+from .._file_input import file_input_feature
 from .._run_context import RunContext
 from .._utils import (
     PeekableAsyncStream as _PeekableAsyncStream,
@@ -66,7 +67,6 @@ from . import (
 )
 from ._tool_choice import resolve_tool_choice
 from ._transport_errors import transport_error_message
-from ._unsupported_input import file_input_feature
 
 try:
     from cohere import (

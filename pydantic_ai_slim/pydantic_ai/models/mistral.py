@@ -13,7 +13,7 @@ import pydantic_core
 from typing_extensions import deprecated
 
 from .. import _model_errors, _utils
-from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES
+from .._file_input import TEXT_DOCUMENT_MEDIA_TYPES, file_input_feature
 from .._http import HTTPTimeout, legacy_httpx
 from .._run_context import RunContext
 from .._utils import (
@@ -83,7 +83,6 @@ from . import (
 )
 from ._tool_choice import resolve_tool_choice
 from ._transport_errors import transport_error_message
-from ._unsupported_input import file_input_feature
 
 try:
     from mistralai.client import VERSION as MISTRAL_SDK_VERSION, Mistral

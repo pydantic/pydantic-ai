@@ -81,6 +81,7 @@ def _chat_model() -> OpenAIChatModel:
 
 
 async def test_unsupported_file_raises_feature_error(allow_model_requests: None):
+    """Not a VCR test: the adapter rejects the `VideoUrl` while mapping, before any request is sent, so there is nothing to record."""
     with pytest.raises(NotImplementedError, match='VideoUrl is not supported in OpenAI Chat Completions') as exc_info:
         await Agent(_chat_model()).run(['Describe', VideoUrl(url=VIDEO_URL)])
     error = exc_info.value
@@ -100,6 +101,7 @@ async def test_unsupported_file_raises_feature_error(allow_model_requests: None)
 
 
 async def test_fallback_model_moves_past_an_unsupported_file(allow_model_requests: None):
+    """Not a VCR test: the first model rejects the `VideoUrl` while mapping, before any request is sent, and the backup is a `FunctionModel`."""
     seen: list[ModelMessage] = []
     model = FallbackModel(_chat_model(), FunctionModel(_answer_after(seen), model_name='backup'))
     result = await Agent(model).run(['Describe', VideoUrl(url=VIDEO_URL)])
@@ -107,6 +109,7 @@ async def test_fallback_model_moves_past_an_unsupported_file(allow_model_request
 
 
 async def test_model_fallback_moves_past_an_unsupported_file(allow_model_requests: None):
+    """Not a VCR test: the primary model rejects the `VideoUrl` while mapping, before any request is sent, and the backup is a `FunctionModel`."""
     seen: list[ModelMessage] = []
     agent = Agent(_chat_model(), capabilities=[ModelFallback(FunctionModel(_answer_after(seen), model_name='backup'))])
     result = await agent.run(['Describe', VideoUrl(url=VIDEO_URL)])
