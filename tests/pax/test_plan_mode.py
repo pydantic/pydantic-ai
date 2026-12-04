@@ -563,7 +563,7 @@ async def test_unsaved_session_plan_mode_uses_memory_store_and_renders_panel(tmp
 
 async def test_mid_turn_toggle_drops_permissions_to_read_only(tmp_path: Path) -> None:
     shell, _ = _shell(tmp_path)
-    assert shell.context.settings.permissions == 'full'
+    assert shell.context.settings.permissions == 'auto'
     # Before PlanMode is bound for a turn, toggling `/plan on` mid-turn engages `pending_on`.
     with shell.plan_mode.turn(bound=False):
         notice = shell.plan_mode.set_active(True)
