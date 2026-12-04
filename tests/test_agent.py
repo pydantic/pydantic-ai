@@ -3715,6 +3715,115 @@ def test_output_type_union_text_fallback_invalid_kind_exhausts_retries():
         agent.run_sync('What fruit is it?')
 
 
+TEXT_TOOL_CALLS = '[{"name": "get_weather", "parameters": {"city": "Paris"}}]'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_output_retries_error_says_when_the_model_wrote_tool_calls_as_text(stream: bool):
+    """A host that doesn't parse a model's tool-call format can return the calls as JSON text, which uses up the
+    output retries. The error says so, and points at `supports_forced_tool_choice` as text output isn't allowed.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+
+    def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])
+
+    async def stream_text(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        # A fenced block whose calls carry `arguments` reads the same as a bare list with `parameters`.
+        yield '```json\n' + TEXT_TOOL_CALLS.replace('parameters', 'arguments') + '\n```'
+
+    agent = Agent(
+        FunctionModel(return_text, stream_function=stream_text), output_type=ToolOutput(int), retries={'output': 1}
+    )
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        if stream:
+            async with agent.run_stream('What is the weather in Paris?'):
+                pass
+        else:
+            await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format. Text output isn't allowed, so the request forced a tool call. Some hosts only parse tool calls when none is forced: setting `supports_forced_tool_choice=False` on the model profile stops forcing it."
+    )
+
+
+@pytest.mark.parametrize(
+    'profile',
+    [
+        pytest.param(ModelProfile(supports_forced_tool_choice=False), id='no-forcing'),
+        pytest.param(ModelProfile(supports_forced_tool_choice_with_thinking=False), id='no-forcing-while-thinking'),
+        pytest.param(ModelProfile(forced_tool_choice_disables_thinking=True), id='forcing-disables-thinking'),
+    ],
+)
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profile_stops_forcing(
+    profile: ModelProfile,
+):
+    """When the profile keeps an output tool's forced choice from being sent, the request wasn't forced, so the hint
+    doesn't tell the user to set the flag that stops forcing.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    model = FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)]), profile=profile)
+    agent = Agent(model, output_type=ToolOutput(int), retries={'output': 1})
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_output_is_allowed():
+    """With text output allowed, the tool choice isn't forced, so the hint doesn't point at
+    `supports_forced_tool_choice`.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)])), retries={'output': 1})
+
+    @agent.output_validator
+    def reject(output: str) -> str:
+        raise ModelRetry('Call the tool instead.')
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        'It is sunny in Paris.',
+        '[]',
+        '{"name": "get_weather", "parameters": {"city": "Paris"}}',
+        '[{"name": "get_weather"}]',
+        '[{"name": "get_weather", "parameters": {}}, "get_time"]',
+        '[{"name": "get_weather", "parameters": {"city": "Paris"}',
+        pytest.param('[' * 100_000 + ']' * 100_000, id='nested-deeper-than-the-json-parser-allows'),
+    ],
+)
+async def test_output_retries_error_is_unchanged_for_text_that_is_not_tool_calls(text: str):
+    """Text that isn't a JSON list of tool calls leaves the error as it was.
+
+    No provider can be made to return such text on demand, so this is a unit test, not a VCR test.
+    """
+    agent = Agent(
+        FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(text)])),
+        output_type=ToolOutput(int),
+        retries={'output': 1},
+    )
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == 'Exceeded maximum output retries (1)'
+
+
 def test_output_type_structured_dict_validates_against_schema():
     """Output that doesn't match the `StructuredDict` schema is sent back to the model, which can then fix it.
 
