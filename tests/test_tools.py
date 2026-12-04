@@ -6959,6 +6959,11 @@ _JSON_TOO_DEEP = '[[[1]]]'
 async def test_json_string_for_object_or_array_gets_a_retry_hint(
     field: str, first: str | list[int], expected_hint: str | None, monkeypatch: pytest.MonkeyPatch
 ):
+    """A `FunctionModel` sends each invalid argument shape directly.
+
+    A recorded model turn produces one argument shape at a time and can't be steered into these twelve, so the test
+    pins the retry message for each without a cassette.
+    """
     real_loads = json.loads
 
     def loads(s: Any, **kwargs: Any) -> Any:
@@ -7013,3 +7018,40 @@ async def test_json_string_for_object_or_array_gets_a_retry_hint(
     else:
         assert detail['msg'].endswith(f'. {expected_hint}')
         assert detail['loc'] == [field]
+
+
+async def test_json_string_for_the_whole_arguments_gets_a_retry_hint():
+    """Arguments sent as a JSON string that itself holds the arguments object fail at the root, with an empty `loc`.
+
+    A `FunctionModel` sends the double-encoded arguments, which a recorded model turn can't be steered into.
+    """
+    state = {'calls': 0}
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        state['calls'] += 1
+        if state['calls'] > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('save', json.dumps(json.dumps({'name': 'x'})))])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool_plain
+    def save(name: str) -> str:
+        return 'ok'  # pragma: no cover - the arguments never validate
+
+    result = await agent.run('go')
+    (retry,) = [
+        part
+        for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
+        if part.outcome == 'retried'
+    ]
+    assert retry.content == snapshot(
+        [
+            {
+                'type': 'dict_type',
+                'loc': [],
+                'msg': 'Input should be an object. The value must be an object; you sent a string containing JSON. Send the object itself, not a string.',
+                'input': '{"name": "x"}',
+            }
+        ]
+    )
