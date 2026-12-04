@@ -575,6 +575,9 @@ Gotchas:
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
+- Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
+  as soon as it prepares a tool that would run in the background (usually before the first model request, later if
+  the tool appears mid-run): suspending ends the run, which would cancel background tasks and lose their results.
 
 ## Timers
 

@@ -25,6 +25,7 @@ from pydantic_ai.capabilities import (
     RawToolArgs,
     SetToolMetadata,
 )
+from pydantic_ai.durable_exec import BaseDurabilityCapability
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -77,6 +78,20 @@ _backgrounded_call: ContextVar[ToolCallPart | None] = ContextVar(
 def _runs_tools_sequentially(ctx: RunContext[Any]) -> bool:
     """Whether the run executes its tool calls one at a time, so no tool can run in the background."""
     return ctx.tool_manager is not None and ctx.tool_manager.get_parallel_execution_mode() == 'sequential'
+
+
+def _engine_suspending_by_ending_run(ctx: RunContext[Any]) -> str | None:
+    """The name of the durable engine running this code, if it suspends a run by ending it, which cancels its tasks."""
+    return next(
+        (
+            capability.engine_name
+            for capability in ctx.capabilities.values()
+            if isinstance(capability, BaseDurabilityCapability)
+            and capability.in_durable_context
+            and capability.engine_spec.control_flow_error_types
+        ),
+        None,
+    )
 
 
 def _instructions(ctx: RunContext[Any]) -> str | None:
@@ -357,6 +372,14 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 mode = None
             self._prepared_modes[tool_def.name] = mode
             prepared.append(_with_run_in_background(tool_def) if mode == 'optional' else tool_def)
+        background = [name for name, mode in self._prepared_modes.items() if mode is not None]
+        if background and (engine := _engine_suspending_by_ending_run(ctx)):
+            raise UserError(
+                f'`BackgroundTools` cannot run {", ".join(map(repr, background))} in the background under {engine} '
+                'with tools running concurrently: suspending the run ends it, which would cancel background tasks '
+                "and lose their results. Use the engine's default `parallel_execution_mode='sequential'`, where "
+                'background tools run in the foreground.'
+            )
         if foreground and not self._warned_foreground:
             self._warned_foreground = True
             warnings.warn(

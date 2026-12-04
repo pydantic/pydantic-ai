@@ -194,6 +194,9 @@ run them concurrently; plain `'parallel'` is not supported. Stay sequential if a
 such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
 reorder concurrent calls of the same tool on replay.
 
+Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
+suspension ends the run, which would cancel background tasks and lose their results.
+
 ## Code Mode
 
 `AbsurdDurability` composes with [Code Mode](code-mode.md): each tool call made from `run_code` is

@@ -237,6 +237,12 @@ A run that executes tools sequentially runs background tools in the foreground. 
 in every durable run, and Absurd and pgtask do it by default. The model is not told about background
 calls, and a warning names the tools that run in the foreground.
 
+Absurd and pgtask suspend a run by ending it, which would cancel any background task still running
+and lose its result. So inside an Absurd or pgtask task with
+`parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError` when it prepares its
+tools and one would run in the background: usually before its first model request, or later if a
+background tool only becomes available mid-run, for example through `defer_loading` or a dynamic toolset.
+
 With DBOS, put durable work in an explicit DBOS step and call that step from the background tool.
 DBOS runs tools sequentially when a workspace is attached and no toolset runs in a child workflow, so
 background tools run in the foreground there too. With child-workflow toolsets, DBOS instead marks every
