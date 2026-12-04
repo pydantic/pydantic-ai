@@ -1569,26 +1569,7 @@ print(result.output)
 
 If you've been putting a user ID in [run metadata](#run-metadata), pass `user_id` instead.
 
-Pydantic AI never sends `user_id` to a model provider, because that would disclose your user's identity to a third party. Some providers accept an end-user identifier per request to detect abuse, such as OpenAI's [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] (see [Safety identifier](models/openai.md#safety-identifier)) or the `user_id` key of Anthropic's [`anthropic_metadata`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_metadata]. To send one, opt in with [dynamic model settings](#dynamic-model-settings), and send a keyed hash rather than the ID itself: a plain hash of a guessable ID, such as an email address or a sequential number, can be reversed by hashing likely values.
-
-```python {title="run_user_id_provider.py"}
-import hmac
-
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.openai import OpenAIChatModelSettings
-
-USER_ID_HASH_KEY = b'load-this-from-your-secrets'
-
-
-def end_user_settings(ctx: RunContext) -> OpenAIChatModelSettings:
-    if ctx.user_id is None:
-        return {}
-    digest = hmac.new(USER_ID_HASH_KEY, ctx.user_id.encode(), 'sha256').hexdigest()
-    return {'openai_safety_identifier': digest}
-
-
-agent = Agent('{{ openai:medium }}', model_settings=end_user_settings)
-```
+Pydantic AI never sends `user_id` to a model provider, because that would disclose your user's identity to a third party. Some providers accept an end-user identifier per request to detect abuse, such as OpenAI's [`openai_safety_identifier`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_safety_identifier] or the `user_id` key of Anthropic's [`anthropic_metadata`][pydantic_ai.models.anthropic.AnthropicModelSettings.anthropic_metadata]. To send one, opt in with [dynamic model settings](#dynamic-model-settings) built from `ctx.user_id`, and send a keyed hash rather than the ID itself: a plain hash of a guessable ID, such as an email address or a sequential number, can be reversed by hashing likely values. OpenAI's [Safety identifier](models/openai.md#safety-identifier) section has an example.
 
 #### Concurrency Limiting
 
