@@ -1361,6 +1361,10 @@ async def test_args_validator_signature_matched_args_across_boundary() -> None:
 
     await run_args_validator(tool, args, ctx)
 
+    # The durable-shaped payload also has to execute the real tool: `call_tool` re-splits the
+    # arguments by the tool's signature, as the in-process path does.
+    assert await toolset.call_tool('typed', args, ctx, tool) == 6
+
     assert received_args == [(1, (2, 3))]
     assert args == {'first': 1, 'rest': [2, 3]}
 
