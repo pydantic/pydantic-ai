@@ -200,6 +200,9 @@ prompts are re-evaluated, so they see and can redact the current content. As in 
 `before_run` hooks change in [`ctx.messages`][pydantic_ai.tools.RunContext.messages] is what the processors get, and
 a [deferred](#deferred-capability-loading) processor runs once the seeded history has loaded it. With no history to
 seed, they don't run. If one raises, the session doesn't connect, and the error goes through `on_run_error`.
+Each processor gets the previous one's result as its `messages` argument, but `ctx.messages` is only updated once
+they've all run. A processor that reads `ctx.messages` instead of its argument sees the seed before any processor
+changed it, where in a standard run it would see the processors' changes so far.
 
 What they return is the session's seed: what the provider is seeded with, the start of
 [`all_messages()`][pydantic_ai.realtime.RealtimeSession.all_messages], and what a

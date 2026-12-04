@@ -4679,7 +4679,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                     lifecycle_state,
                     result_state,
                     run_context,
-                    message_history=message_history,
                     run_id=run_id,
                     conversation_id=conversation_id,
                 )
@@ -5684,7 +5683,6 @@ class _RealtimeRunEdge:
     lifecycle_state: _RealtimeSessionLifecycle
     result_state: _agent_graph.GraphAgentState
     run_context: RunContext[Any]
-    message_history: Sequence[_messages.ModelMessage] | None
     run_id: str
     conversation_id: str
 
@@ -5702,7 +5700,9 @@ class _RealtimeRunEdge:
 
     def _run_cancelled(self, message: str) -> exceptions.RunCancelled:
         session = self.lifecycle_state.session
-        messages = session.all_messages() if session is not None else list(self.message_history or ())
+        # Before the session opens, the run's history is the seed, which the history processors change in place
+        # before `connect()`: a cancellation during the handshake hands back the processed seed, as a run would.
+        messages = session.all_messages() if session is not None else list(self.run_context.messages)
         return exceptions.RunCancelled(
             message,
             messages=messages,

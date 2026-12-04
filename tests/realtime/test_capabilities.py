@@ -767,6 +767,66 @@ async def test_cancelled_session_new_messages_follow_processed_history() -> None
     assert new_messages == sessions[0].new_messages() != []
 
 
+async def test_session_cancelled_while_connecting_hands_back_the_processed_seed() -> None:
+    """A cancellation during the connect handshake, before the session exists, carries the processed seed.
+
+    A unit test because the cancellation happens before any provider exchange there would be to record.
+    """
+    contexts: list[RunContext[None]] = []
+
+    class RetainContext(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            contexts.append(ctx)
+
+    class CancelWhileConnecting(_RecordingModel):
+        @asynccontextmanager
+        async def connect(
+            self,
+            *,
+            messages: Sequence[ModelMessage],
+            model_settings: RealtimeModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> AsyncGenerator[RealtimeConnection]:
+            contexts[0].cancel()
+            await asyncio.sleep(0)
+            raise AssertionError('unreachable')  # pragma: no cover
+            yield  # pragma: no cover
+
+    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[1:]
+
+    agent = Agent(capabilities=[ProcessHistory(drop_first), RetainContext()], deps_type=type(None))
+    model = CancelWhileConnecting()
+    with pytest.raises(RunCancelled) as exc_info:
+        async with agent.realtime(model, message_history=_SECRET_HISTORY).session():
+            pass  # pragma: no cover
+
+    assert exc_info.value.all_messages() == _SECRET_HISTORY[1:]
+    assert exc_info.value.new_messages() == []
+
+
+async def test_processors_get_the_previous_result_but_ctx_messages_only_after_all_ran() -> None:
+    """Each seed processor gets the previous one's result; `ctx.messages` is written back once, after the last.
+
+    A deliberate difference from a standard run, which writes back after each capability's processor (documented in
+    the realtime capabilities guide).
+    """
+    seen: list[tuple[int, int]] = []
+
+    def drop_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[1:]
+
+    def record(ctx: RunContext[None], messages: list[ModelMessage]) -> list[ModelMessage]:
+        seen.append((len(messages), len(ctx.messages)))
+        return messages
+
+    agent = Agent(capabilities=[ProcessHistory(drop_first), ProcessHistory(record)], deps_type=type(None))
+    async with agent.realtime(_RecordingModel(), message_history=_SECRET_HISTORY).session() as session:
+        assert session.all_messages()[: len(_SECRET_HISTORY) - 1] == _SECRET_HISTORY[1:]
+
+    assert seen == [(len(_SECRET_HISTORY) - 1, len(_SECRET_HISTORY))]
+
+
 _CONNECT_AMBIENT: contextvars.ContextVar[str] = contextvars.ContextVar('process_history_ambient', default='unset')
 
 
