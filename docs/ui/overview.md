@@ -116,7 +116,7 @@ async def chat(request: Request) -> Response:
 
 When the client disconnects, by closing the tab, losing its connection, or aborting the request as `useChat`'s `stop()` does, the server cancels the request and the run inside it. That's an external cancellation (see [the two kinds of cancellation](../agent.md#cancelling-a-run)), so neither `on_complete` nor `on_cancel` runs, and the partial turn the user saw is lost.
 
-To have `on_cancel` receive that partial run, as a server that stores each turn needs, detach the run from the request: run the adapter's event stream on a task of its own, relay its events to the response through a queue, and fire a [`CancellationToken`][pydantic_ai.CancellationToken] when the response's generator is closed. The disconnect then no longer reaches the run, and the token ends it as a first-party cancellation (handling the `ValidationError` of a malformed body, as in the example above, is elided here):
+To have `on_cancel` receive that partial run, as a server that stores each turn needs, detach the run from the request: run the adapter's event stream on a task of its own, relay its events to the response through a queue, and fire a [`CancellationToken`][pydantic_ai.CancellationToken] when the response's generator is closed or finalized. The disconnect then no longer reaches the run, and the token ends it as a first-party cancellation (handling the `ValidationError` of a malformed body, as in the example above, is elided here):
 
 ```py {title="detached_run.py"}
 import asyncio
@@ -180,8 +180,8 @@ async def chat(request: Request) -> Response:
 ```
 
 1. The queue is unbounded, so the run never waits for the client. After a disconnect, the events it still emits, including any that `on_cancel` yields, are never read.
-2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again.
-3. This runs however the response ends: cancelling the token does nothing after a run that completed, and cancels the run after a disconnect.
+2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again. Because these tasks outlive the request, cancel active tokens and await `runs` in your app's lifespan shutdown if you also want `on_cancel` to persist in-flight turns when the server stops.
+3. This runs when `relay` is closed or finalized (cancelling the token does nothing after a completed run). On a disconnect while `relay` is waiting on `queue.get()`, cancellation interrupts it immediately; if the disconnect hits while Starlette is sending a chunk, neither Starlette's `StreamingResponse` nor [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] ([#7115](https://github.com/pydantic/pydantic-ai/issues/7115)) forwards `aclose()`, so `finally` runs only once the generators are garbage-collected and finalized.
 
 `on_cancel` sees a disconnect the same way as any other cancellation through the token, such as a [cancel endpoint](./vercel-ai.md#cancellation) firing it.
 
