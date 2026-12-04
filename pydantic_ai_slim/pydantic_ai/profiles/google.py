@@ -428,10 +428,21 @@ def google_model_profile(model_name: str) -> ModelProfile | None:
 
 
 def _with_google_cloud_media_types(profile: ModelProfile) -> ModelProfile:
-    """`profile` with the image media types Vertex AI reads beyond the Gemini API: TIFF (checked live, 2026-11-04)."""
+    """`profile` with the media types Vertex AI reads where they differ from the Gemini API.
+
+    Vertex AI reads TIFF (checked live, 2026-11-04), and answers Word, Excel and PowerPoint files with a 400 that the
+    Gemini API reads (`tests/models/test_file_format_support.py`).
+    """
     if (image_media_types := profile.get('supported_image_media_types')) is None:
         return profile
-    return merge_profile(profile, ModelProfile(supported_image_media_types=image_media_types | {'image/tiff'}))
+    document_media_types = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+    return merge_profile(
+        profile,
+        ModelProfile(
+            supported_image_media_types=image_media_types | {'image/tiff'},
+            supported_document_media_types=document_media_types - _OFFICE_DOCUMENT_MEDIA_TYPES,
+        ),
+    )
 
 
 def google_cloud_model_profile(model_name: str) -> ModelProfile | None:

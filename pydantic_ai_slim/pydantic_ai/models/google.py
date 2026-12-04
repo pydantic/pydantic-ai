@@ -744,8 +744,9 @@ class GoogleModel(Model[Client]):
         user who has checked it there can turn it back on with `profile=`.
 
         The Gemini API rejects `presence_penalty` and `frequency_penalty` for every model (verified live 2026-11-04),
-        while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads more
-        image and document media types than the Gemini API.
+        while Google Cloud accepts them for the models `google_model_profile` says do. Google Cloud also reads TIFF
+        images, which the Gemini API rejected for Gemini 2.5, but rejects the Word and Excel documents the Gemini API
+        reads.
         On the Gemini API, `gemini-2.5-flash-lite` also gets `google_minimal_thinking_budget=512`, and `gemini-2.5-flash`
         gets `thinking_always_enabled`, so `thinking=False` sends the minimum `thinking_budget` that its reroute target
         accepts instead of 0.

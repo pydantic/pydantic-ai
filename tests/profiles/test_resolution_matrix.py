@@ -4619,6 +4619,9 @@ def test_vercel_vertex_gemini():
                     'image/webp',
                 }
             ),
+            'supported_document_media_types': frozenset(
+                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
+            ),
             'may_tokenize_special_tokens_in_content': False,
         }
     )
