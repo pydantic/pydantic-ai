@@ -8,7 +8,7 @@ import operator
 import warnings
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 from unittest.mock import MagicMock
 
 import pytest
@@ -2190,8 +2190,8 @@ class TestRestateChangedInstructions:
                 return {}
 
             async def call_tool(
-                self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
-            ) -> Any:
+                self, name: str, tool_args: dict[str, object], ctx: RunContext[None], tool: ToolsetTool[None]
+            ) -> NoReturn:
                 raise NotImplementedError
 
         seen: list[list[ModelMessage]] = []
