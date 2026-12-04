@@ -204,6 +204,7 @@ async def chat(
         async with agent:
             while True:
                 reason: SessionEndReason = 'error'
+                completed = False
                 # The terminal shows this session, live again after a failed reload.
                 shell.join()
                 shell.process.live.focused = shell.live_session.id
@@ -249,6 +250,7 @@ async def chat(
                                 reason = await shell.run()
                             finally:
                                 workers.cancel_scope.cancel()
+                        completed = True
                     except BaseExceptionGroup as exc:
                         if len(exc.exceptions) == 1:
                             raise exc.exceptions[0] from None
@@ -259,6 +261,7 @@ async def chat(
                             shell,
                             terminal,
                             reason=reason,
+                            completed=completed,
                             transcript=transcript,
                             console=console,
                             on_resumable_exit=on_resumable_exit,
@@ -436,6 +439,7 @@ async def _close_home_shell(
     terminal: Terminal[DepsT, OutputT],
     *,
     reason: SessionEndReason,
+    completed: bool,
     transcript: TranscriptBuffer,
     console: Console,
     on_resumable_exit: Callable[[str, str], None] | None,
@@ -451,7 +455,8 @@ async def _close_home_shell(
                 await shell.close(reason if last is shell else 'exit')
             closed = True
     finally:
-        if reason == 'error' or not closed:  # An exception is ending Pax, so `chat` gets no further.
+        # An exception is ending Pax, so `chat` gets no further. A session can end with reason `'error'` without one.
+        if not (completed and closed):
             _report_resumable(last, on_resumable_exit)
     return last
 

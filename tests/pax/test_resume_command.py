@@ -6,19 +6,27 @@ The runs use `TestModel` rather than a cassette: nothing printed depends on a pr
 import asyncio
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from io import StringIO
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
+from rich.console import Console
 
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
-from pydantic_ai_pax import app
+from pydantic_ai_pax import app, chat
 from pydantic_ai_pax.cli import cli
 from pydantic_ai_pax.cli.self_update import Relaunch
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin
 
 from .test_app_edges import inputs
+from .test_live_runtimes import until
 
 agent = Agent(TestModel())
 AGENT = 'tests.pax.test_resume_command:agent'
@@ -99,6 +107,45 @@ def test_a_headless_run_prints_no_resume_command(
     assert exited.value.code == 0
     assert saved_ids(tmp_path)
     assert 'pax --resume' not in capsys.readouterr().out
+
+
+class Spawn(Plugin):
+    """`/spawn` saves a session beside the home one, then has the terminal `/resume` it."""
+
+    scope = 'process'  # Only such a plugin gets `host.live`.
+    entered: ClassVar[list[str | BaseException]]
+
+    def get_commands(self) -> Sequence[Command]:
+        return (Command(name='spawn', description='Open another session', handler=self.spawn),)
+
+    async def spawn(self, args: list[str]) -> str:
+        live = self.host.live
+        assert live is not None
+        session = await live.new()
+        session.send_input('go')
+        await until(live, lambda: bool(session.conversation.messages) and not session.running)
+        self.entered.insert(0, f'/resume {session.conversation.conversation_id}')
+        return ''
+
+
+async def test_a_shown_session_that_fails_alone_is_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing session shown beside the home one ends Pax with reason `'error'`, but no exception leaves `chat`."""
+    values: list[str | BaseException] = ['/spawn', RuntimeError('the shown session broke')]
+    Spawn.entered = values
+    inputs(monkeypatch, values)
+    resumable: list[str] = []
+    await chat(
+        Agent(TestModel()),
+        deps=None,
+        console=Console(file=StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='spawn', factory='tests.pax.test_resume_command:Spawn')],
+        on_resumable_exit=lambda session_id, folder: resumable.append(session_id),
+    )
+    assert values == []
+    assert len(resumable) == 1
 
 
 def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
