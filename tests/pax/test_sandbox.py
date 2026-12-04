@@ -3094,7 +3094,9 @@ async def test_a_shell_line_s_sandbox_takes_the_launch_folder_s_trust(
         seen.append(await Workspace(place.workspace).authority_of('AGENTS.md'))
 
     monkeypatch.setattr(session_runtime, 'run_workspace_command', run)
-    await shell._shell_line('pwd')  # pyright: ignore[reportPrivateUsage]
+    for line in ('!pwd', '/exit'):
+        shell.send_input(line)
+    assert await shell.run() == 'exit'
 
     assert seen == [authority]
 
