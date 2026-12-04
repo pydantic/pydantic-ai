@@ -74,7 +74,7 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.durable_exec._utils import unwrap_model
 from pydantic_ai.durable_exec._workspace import WORKSPACE_OPERATION_ID
-from pydantic_ai.exceptions import RunCancelled, RunTimedOut
+from pydantic_ai.exceptions import RunCancelled, RunTimedOut, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     CapabilityEvent,
@@ -901,6 +901,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                 'kind': 'response',
                 'provider_name': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_details': None,
                 'provider_response_id': None,
@@ -1366,6 +1367,78 @@ async def test_run_cancelled_crosses_call_tool_result_boundary(exc_type: type[Ru
     assert type(exc_info.value) is exc_type
 
 
+class _StartOrderJournalDurability(JournalDurability):
+    engine_spec = DurabilityEngineSpec(
+        engine_name='Start-order journal stub',
+        durable_unit_noun='unit',
+        durable_container_noun='journal',
+        codec=JSON_CODEC,
+        _steps_identified_by_start_order=True,
+    )
+
+
+@pytest.mark.parametrize('start_order', [False, True])
+async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(start_order: bool) -> None:
+    """Choosing sequential tool execution yourself doesn't refuse `ctx.in_flight`; only the engine's start order does.
+
+    Not a VCR test: the outcome comes from a stub engine's spec flag, decided in a run hook before any model request,
+    so no provider exchange takes part.
+    """
+    outcomes: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            try:
+                outcomes.append(f'live work: {len(ctx.in_flight.live())}')
+            except UserError as error:
+                outcomes.append(str(error))
+
+    durability = _StartOrderJournalDurability() if start_order else JournalDurability()
+    agent = Agent(
+        TestModel(), name='in_flight_sequential', deps_type=type(None), capabilities=[StartsWork(), durability]
+    )
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        await agent.run('go')
+
+    assert outcomes == [
+        '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
+        'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
+        'units in a different order and read the recorded result of another unit '
+        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        if start_order
+        else 'live work: 0'
+    ]
+
+
+async def test_in_flight_follows_an_engine_passed_per_run() -> None:
+    """An engine passed to `run(capabilities=...)` refuses `ctx.in_flight` as one on the agent does.
+
+    Not a VCR test: the outcome comes from a stub engine's spec flag, decided in a run hook before any model request,
+    so no provider exchange takes part.
+    """
+    outcomes: list[str] = []
+
+    class StartsWork(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            try:
+                outcomes.append(f'live work: {len(ctx.in_flight.live())}')
+            except UserError as error:
+                outcomes.append(str(error))
+
+    agent = Agent(TestModel(), name='in_flight_per_run', deps_type=type(None), capabilities=[StartsWork()])
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        await agent.run('go', capabilities=[_StartOrderJournalDurability()])
+
+    assert outcomes == [
+        '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
+        'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
+        'units in a different order and read the recorded result of another unit '
+        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+    ]
+
+
 _NON_USER_CONTENT_ITEMS = [
     pytest.param({'kind': 'image-url', 'url': 'https://example.com/a.png'}, id='image-url'),
     pytest.param(
@@ -1618,6 +1691,8 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         'kind': 'tool_return_with_raw_content',
         'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
     }
+    # A payload recorded without side effects loads as carrying none.
+    assert JSON_CODEC.load(CallToolResult, payload).side_effects is None
     for codec in (JSON_CODEC, IDENTITY_CODEC):
         recorded = codec.load(
             CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))

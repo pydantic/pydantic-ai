@@ -279,6 +279,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 model_name=self.response.model_name,
                 provider_api_url=self.response.provider_url,
                 provider_name=self.response.provider_name,
+                pricing_provider=self.response.pricing_provider,
                 genai_request_timestamp=self.response.timestamp,
                 price_context=self.response.provider_details,
             )
