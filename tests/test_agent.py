@@ -6400,11 +6400,7 @@ def test_output_retries_exceeded(output_type: Any, part: ModelResponsePart, tool
     error = exc_info.value
     assert isinstance(error, UnexpectedModelBehavior)
     assert not isinstance(error, ToolRetriesExceeded)
-    if tool_name is None:
-        assert error.message == 'Exceeded maximum output retries (1)'
-    else:
-        # An output tool keeps the tool manager's message, which names the tool.
-        assert error.message == 'Exceeded maximum output retries (1)'
+    assert error.message == 'Exceeded maximum output retries (1)'
     assert (error.tool_name, error.max_retries, error.last_cause) == (tool_name, 1, last_cause)
 
 
