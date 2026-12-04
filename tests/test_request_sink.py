@@ -8,9 +8,10 @@ developer field (`instructions`, `system`, `system_instruction`, a `system` or `
 `'operator'` ones show up there.
 
 Not VCR tests: a cassette's matcher doesn't read the request body, and nothing is sent. Every provider is built the
-same way: `Model.request` runs against its SDK's client (the real one, or for Anthropic and xAI a stub standing in for it),
-whose sending method raises its arguments instead of sending them (Bedrock's `request` reads `converse_stream`). The body is the one the SDK would get, with the system placement, roles and
-tool definitions in the provider's own wire shape, so the tool-definition check below covers all eleven providers.
+same way: `Model.request` runs against its SDK's client (the real one, or for Anthropic and xAI a stub standing in
+for it), whose sending method raises its arguments instead of sending them (Bedrock's `request` reads
+`converse_stream`). The body is the one the SDK would get, with the system placement, roles and tool definitions in
+the provider's own wire shape, so the tool-definition check below covers all eleven providers.
 """
 
 from __future__ import annotations
@@ -48,8 +49,9 @@ from pydantic_ai.profiles import ModelProfile
 from .conftest import try_import
 from .function_model_prefix import (
     INSTRUCTIONS_CHANGE_MID_RUN,
-    _Captured,  # pyright: ignore[reportPrivateUsage]
-    _CapturingAnthropicClient,  # pyright: ignore[reportPrivateUsage]
+    Captured,
+    CapturingAnthropicClient,
+    CapturingClient,
 )
 
 pytestmark = pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
@@ -103,6 +105,7 @@ with try_import() as huggingface_imports_successful:
 
 with try_import() as xai_imports_successful:
     from google.protobuf.json_format import MessageToDict
+    from xai_sdk import AsyncClient
     from xai_sdk.proto import chat_pb2
 
     from pydantic_ai.models.xai import XaiModel
@@ -252,7 +255,7 @@ def _prepare(model: Model, history: list[ModelMessage], parameters: ModelRequest
 
 async def _through_request(model: Model, history: list[ModelMessage], parameters: ModelRequestParameters) -> Any:
     """The keyword arguments `model.request` hands its SDK client, which raises them instead of sending."""
-    with override_allow_model_requests(True), pytest.raises(_Captured) as captured:
+    with override_allow_model_requests(True), pytest.raises(Captured) as captured:
         await model.request(_prepare(model, history, parameters), None, parameters)
     return captured.value.body
 
@@ -261,16 +264,20 @@ def _profile(inline: bool) -> ModelProfile:
     return ModelProfile(supports_inline_system_prompts=inline)
 
 
-class _Client:
-    """Stands in for an SDK client at the one method that sends: it raises its keyword arguments."""
+class _CapturingXaiChat:
+    def create(self, *_args: Any, **kwargs: Any) -> Any:
+        raise Captured(kwargs)
 
-    async def create(self, *_args: Any, **kwargs: Any) -> Any:
-        raise _Captured(kwargs)
+
+class _CapturingXaiClient:
+    """Stands in for xAI's `AsyncClient`: its `chat.create` raises its keyword arguments."""
+
+    chat = _CapturingXaiChat()
 
 
 async def _openai_chat(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncOpenAI(api_key='test-key')
-    client.chat.completions.create = _Client().create
+    client.chat.completions.create = CapturingClient().create
     model = OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(openai_client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     return _sent(body, body.get('tools'))
@@ -278,14 +285,14 @@ async def _openai_chat(history: list[ModelMessage], parameters: ModelRequestPara
 
 async def _openai_responses(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncOpenAI(api_key='test-key')
-    client.responses.create = _Client().create
+    client.responses.create = CapturingClient().create
     model = OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     return _sent(body, body.get('tools'))
 
 
 async def _anthropic(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
-    client = cast(AsyncAnthropic, _CapturingAnthropicClient())
+    client = cast(AsyncAnthropic, CapturingAnthropicClient())
     model = AnthropicModel(
         'claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client), profile=_profile(inline)
     )
@@ -295,11 +302,7 @@ async def _anthropic(history: list[ModelMessage], parameters: ModelRequestParame
 
 async def _google(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = Client(api_key='test-key')
-
-    async def generate_content(**kwargs: Any) -> Any:
-        raise _Captured(kwargs)
-
-    client.aio.models.generate_content = generate_content
+    client.aio.models.generate_content = CapturingClient().create
     model = GoogleModel('gemini-3.5-flash', provider=GoogleProvider(client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     config = pydantic_core.to_jsonable_python(body['config'], fallback=str)
@@ -309,11 +312,7 @@ async def _google(history: list[ModelMessage], parameters: ModelRequestParameter
 async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     """xAI's messages are protobuf, so the system voice is read off each message's `role`, not off a key."""
 
-    def create(*_args: object, **kwargs: object) -> object:
-        raise _Captured(cast('dict[str, Any]', kwargs))
-
-    client = type('Chat', (), {'create': create})
-    provider = XaiProvider(xai_client=cast(Any, type('Client', (), {'chat': client()})()))
+    provider = XaiProvider(xai_client=cast(AsyncClient, _CapturingXaiClient()))
     model = XaiModel('grok-5', provider=provider, profile=_profile(inline))
     kwargs = await _through_request(model, history, parameters)
     messages = cast('list[chat_pb2.Message]', kwargs['messages'])
@@ -333,7 +332,7 @@ async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, 
 
 async def _google_interactions(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = Client(api_key='test-key')
-    setattr(client.aio.interactions, 'create', _Client().create)
+    setattr(client.aio.interactions, 'create', CapturingClient().create)
     model = GoogleInteractionsModel(
         'gemini-3.8-flash', provider=GoogleProvider(client=client), profile=_profile(inline)
     )
@@ -347,7 +346,7 @@ async def _bedrock(history: list[ModelMessage], parameters: ModelRequestParamete
     provider = BedrockProvider(api_key='test-key', region_name='us-east-1')
 
     def converse(**kwargs: Any) -> Any:
-        raise _Captured(kwargs)
+        raise Captured(kwargs)
 
     # `BedrockConverseModel.request` opens a `converse_stream` response and reads it, so both methods are replaced.
     setattr(provider.client, 'converse', converse)
@@ -359,7 +358,7 @@ async def _bedrock(history: list[ModelMessage], parameters: ModelRequestParamete
 
 async def _groq(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncGroq(api_key='test-key')
-    setattr(client.chat.completions, 'create', _Client().create)
+    setattr(client.chat.completions, 'create', CapturingClient().create)
     model = GroqModel('openai/gpt-oss-120b', provider=GroqProvider(groq_client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     return _sent(body, body.get('tools'))
@@ -367,7 +366,7 @@ async def _groq(history: list[ModelMessage], parameters: ModelRequestParameters,
 
 async def _mistral(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = Mistral(api_key='test-key')
-    setattr(client.chat, 'complete_async', _Client().create)
+    setattr(client.chat, 'complete_async', CapturingClient().create)
     model = MistralModel(
         'mistral-large-latest', provider=MistralProvider(mistral_client=client), profile=_profile(inline)
     )
@@ -377,7 +376,7 @@ async def _mistral(history: list[ModelMessage], parameters: ModelRequestParamete
 
 async def _cohere(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncClientV2(api_key='test-key')
-    setattr(client, 'chat', _Client().create)
+    setattr(client, 'chat', CapturingClient().create)
     model = CohereModel('command-r7b-12-2024', provider=CohereProvider(cohere_client=client), profile=_profile(inline))
     body = await _through_request(model, history, parameters)
     return _sent(body, body.get('tools'))
@@ -385,7 +384,7 @@ async def _cohere(history: list[ModelMessage], parameters: ModelRequestParameter
 
 async def _huggingface(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncInferenceClient(api_key='test-key')
-    setattr(client, 'chat_completion', _Client().create)
+    setattr(client, 'chat_completion', CapturingClient().create)
     model = HuggingFaceModel(
         'Qwen/Qwen3-235B-A22B',
         provider=HuggingFaceProvider(hf_client=client, api_key='test-key'),
@@ -465,25 +464,16 @@ async def test_no_system_field_holds_text_below_operator(
     assert [marker for marker in lowered if marker in json.dumps(sent.body)] == lowered
 
 
+TOOLS_XFAIL = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason='#15747 / #14985: a lowered capability keeps its tool definitions, which reach the model as written',
+)
+
+
 @pytest.mark.parametrize(
     ('capture', 'inline'),
-    [
-        pytest.param(
-            capture,
-            inline,
-            id=f'{name}-{label}',
-            marks=(
-                *capture.marks,
-                pytest.mark.xfail(
-                    strict=True,
-                    raises=AssertionError,
-                    reason='#15747 / #14985: a lowered capability keeps its tool definitions, which reach the model as written',
-                ),
-            ),
-        )
-        for name, capture in PROVIDERS.items()
-        for inline, label in ((True, 'inline'), (False, 'tagged'))
-    ],
+    [pytest.param(*case.values, id=case.id, marks=(*case.marks, TOOLS_XFAIL)) for case in CASES],
 )
 async def test_no_tool_definition_holds_text_below_operator(
     capture: Capture, inline: bool, conversation: tuple[list[ModelMessage], ModelRequestParameters]
