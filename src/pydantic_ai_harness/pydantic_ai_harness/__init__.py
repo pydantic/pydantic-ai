@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
     from .temporal import TemporalDurability
+    from .timers import Timers
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
@@ -229,6 +230,7 @@ __all__ = [
     'RequireVerification',
     'Researcher',
     'ResetCompaction',
+    'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -369,6 +371,7 @@ _LAZY_EXPORTS = {
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
     'ResetCompaction': 'compaction',
+    'Timers': 'timers',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
