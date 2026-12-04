@@ -607,9 +607,9 @@ def test_thinking_tags_split_across_deltas_or_sharing_a_delta(deltas: list[str],
     """Thinking tags are found however the stream is chunked (https://github.com/pydantic/pydantic-ai/issues/3007)."""
     manager, events = _feed_thinking_deltas(deltas, vendor_part_id=vendor_part_id)
     assert manager.get_parts() == [ThinkingPart('reasoning'), TextPart('answer')]
-    assert [type(event).__name__ for event in events if isinstance(event, PartStartEvent)] == [
-        'PartStartEvent',
-        'PartStartEvent',
+    assert [(event.index, event.part.part_kind) for event in events if isinstance(event, PartStartEvent)] == [
+        (0, 'thinking'),
+        (1, 'text'),
     ]
 
 

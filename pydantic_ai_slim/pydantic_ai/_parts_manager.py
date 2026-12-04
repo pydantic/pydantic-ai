@@ -170,6 +170,11 @@ class ModelResponsePartsManager:
     )
     """The thinking-tag scanners of the vendor IDs that have text with `thinking_tags`, which hold back text that may
     be the start of a tag."""
+    _holding_thinking: dict[VendorId | None, _EmbeddedThinkingState] = field(
+        default_factory=dict[VendorId | None, _EmbeddedThinkingState], init=False, repr=False, compare=False
+    )
+    """The entries of `_embedded_thinking` whose scanner holds text back, so releasing it on every delta doesn't
+    walk the scanners of all the response's text parts."""
 
     def __post_init__(self) -> None:
         self._tool_kind_by_name = tool_part_kinds(self.model_request_parameters)
@@ -322,6 +327,10 @@ class ModelResponsePartsManager:
         state.id = id
         state.provider_details = provider_details
         segments: list[Segment] = state.scanner.feed(content)
+        if state.scanner.holding:
+            self._holding_thinking[vendor_part_id] = state
+        else:
+            self._holding_thinking.pop(vendor_part_id, None)
         if not content:
             # A delta without text still carries metadata, which goes to the part the text would have been part of.
             segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]
@@ -351,17 +360,19 @@ class ModelResponsePartsManager:
         Args:
             keep: The vendor IDs whose text stays held back, as the part that started is theirs.
         """
-        for vendor_part_id, state in tuple(self._embedded_thinking.items()):
-            if state.scanner.holding and vendor_part_id not in keep:
+        for vendor_part_id, state in tuple(self._holding_thinking.items()):
+            if vendor_part_id not in keep:
                 yield from self._flush_embedded_thinking(vendor_part_id, state, end_tag=False)
 
     def _flush_embedded_thinking(
         self, vendor_part_id: VendorId | None, state: _EmbeddedThinkingState, *, end_tag: bool
     ) -> Iterator[ModelResponseStreamEvent]:
+        segments = state.scanner.flush(end_tag=end_tag)
+        self._holding_thinking.pop(vendor_part_id, None)
         yield from self._handle_embedded_thinking_segments(
             vendor_part_id,
             state,
-            state.scanner.flush(end_tag=end_tag),
+            segments,
             id=state.id,
             provider_name=state.provider_name,
             provider_details=state.provider_details,
