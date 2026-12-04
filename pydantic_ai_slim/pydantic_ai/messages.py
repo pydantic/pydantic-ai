@@ -5,8 +5,6 @@ import dataclasses
 import difflib
 import hashlib
 import json
-import mimetypes
-import os
 import re
 import sys
 import warnings
@@ -17,7 +15,6 @@ from copy import deepcopy
 from dataclasses import KW_ONLY, InitVar, dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import cached_property
-from mimetypes import MimeTypes
 from os import PathLike
 from pathlib import Path
 from typing import (
@@ -80,6 +77,7 @@ from ._framing import (
     model_visible_name_error,
 )
 from ._instrumentation import serialize_any, tool_result_otel_value
+from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
 from ._warnings import PydanticAIDeprecationWarning
@@ -97,52 +95,6 @@ if TYPE_CHECKING:
 # value recommended by the Anthropic docs for this situation:
 # https://docs.anthropic.com/en/docs/build-with-claude/tool-use/overview#handling-tool-use-errors
 INVALID_JSON_KEY = 'INVALID_JSON'
-
-_mime_types = MimeTypes()
-# Replicate what is being done in `mimetypes.init()`
-_mime_types.read_windows_registry()
-for file in mimetypes.knownfiles:
-    if os.path.isfile(file):
-        _mime_types.read(file)  # pragma: lax no cover
-# Document types
-_mime_types.add_type('application/rtf', '.rtf')
-# Office and OpenDocument types that Python's `mimetypes` only knows by default from 3.14
-_mime_types.add_type('application/vnd.oasis.opendocument.presentation', '.odp')
-_mime_types.add_type('application/vnd.oasis.opendocument.spreadsheet', '.ods')
-_mime_types.add_type('application/vnd.oasis.opendocument.text', '.odt')
-_mime_types.add_type('application/vnd.openxmlformats-officedocument.presentationml.presentation', '.pptx')
-_mime_types.add_type('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.xlsx')
-_mime_types.add_type('application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.docx')
-_mime_types.add_type('text/markdown', '.mdx')
-_mime_types.add_type('text/markdown', '.md')
-_mime_types.add_type('text/x-asciidoc', '.asciidoc')
-
-# Image types
-_mime_types.add_type('image/webp', '.webp')
-
-# Video types
-_mime_types.add_type('video/3gpp', '.three_gp')
-_mime_types.add_type('video/x-matroska', '.mkv')
-_mime_types.add_type('video/x-ms-wmv', '.wmv')
-_mime_types.add_type('video/x-flv', '.flv')
-
-# Audio types
-# NOTE: aac is platform specific (linux: audio/x-aac, macos: audio/aac) but x-aac is deprecated https://mimetype.io/audio/aac
-_mime_types.add_type('audio/aac', '.aac')
-_mime_types.add_type('audio/aiff', '.aiff')
-_mime_types.add_type('audio/flac', '.flac')
-_mime_types.add_type('audio/ogg', '.oga')
-_mime_types.add_type('audio/wav', '.wav')
-
-# Text/data file types not recognized by default mimetypes
-# YAML: RFC 9512 (https://www.rfc-editor.org/rfc/rfc9512.html)
-_mime_types.add_type('application/yaml', '.yaml')
-_mime_types.add_type('application/yaml', '.yml')
-# TOML: RFC 9519 (https://www.rfc-editor.org/rfc/rfc9519.html)
-_mime_types.add_type('application/toml', '.toml')
-
-# XML is recognized as `text/xml` on some systems, but it needs to be `application/xml` per RFC 7303 (https://www.rfc-editor.org/rfc/rfc7303.html)
-_mime_types.add_type('application/xml', '.xml')
 
 
 AudioMediaType: TypeAlias = Literal['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/flac', 'audio/aiff', 'audio/aac']
@@ -475,7 +427,7 @@ class VideoUrl(FileUrl):
         if self.is_youtube:
             return 'video/mp4'
 
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from video URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -541,7 +493,7 @@ class AudioUrl(FileUrl):
         References:
         - Gemini: https://ai.google.dev/gemini-api/docs/audio#supported-formats
         """
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from audio URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -586,7 +538,7 @@ class ImageUrl(FileUrl):
 
     def _infer_media_type(self) -> str:
         """Return the media type of the image, based on the url."""
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from image URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -634,7 +586,7 @@ class DocumentUrl(FileUrl):
 
     def _infer_media_type(self) -> str:
         """Return the media type of the document, based on the url."""
-        mime_type, _ = _mime_types.guess_type(self.url)
+        mime_type = guess_media_type(self.url)
         if mime_type is None:
             raise ValueError(
                 f'Could not infer media type from document URL: {self.url}. Explicitly provide a `media_type` instead.'
@@ -901,7 +853,7 @@ class BinaryContent:
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f'File not found: {path}')
-        media_type, _ = _mime_types.guess_type(path)
+        media_type = guess_media_type(path)
         if media_type is None:
             media_type = 'application/octet-stream'
 
@@ -953,10 +905,10 @@ class BinaryContent:
     def is_document(self) -> bool:
         """Return `True` if the media type is a document type.
 
-        A known document type is one, and so is any other media type that `mimetypes` knows a file extension for
-        and that isn't audio, image, video or text-like. Text-like content outside the known types (JSON, YAML,
-        XML, ...) is left to the model adapter, which inlines it as text where the API has no file part, and so is
-        a media type no extension is known for.
+        A known document type is one, and so is any other media type that Pydantic AI's media type table has a file
+        extension for and that isn't audio, image, video or text-like. Text-like content outside the known types
+        (JSON, YAML, XML, ...) is left to the model adapter, which inlines it as text where the API has no file part,
+        and so is a media type no extension is known for.
         """
         if self.media_type in _document_format_lookup:
             return True
@@ -1177,14 +1129,15 @@ class UploadedFile:
 
         Note: Inference relies on the file extension in `file_id`.
         For opaque file IDs (e.g., `'file-abc123'`), the media type will default to `'application/octet-stream'`.
-        Inference relies on Python's `mimetypes` module, whose results may vary across platforms.
+        Inference uses a fixed table of extensions that ships with Pydantic AI, so the result doesn't depend on the
+        platform or Python version. Pass `media_type` explicitly for an extension the table doesn't have.
 
         Required by some providers (e.g., Bedrock) for certain file types.
         """
         if self._media_type is not None:
             return self._media_type
         parsed = urlparse(self.file_id)
-        mime_type, _ = _mime_types.guess_type(parsed.path)
+        mime_type = guess_media_type(parsed.path)
         return mime_type or 'application/octet-stream'
 
     @pydantic.computed_field
@@ -1590,18 +1543,14 @@ def _document_format(media_type: str) -> str | None:
     """The file format of a document with `media_type`: the extension it's known by, without the dot, or `None`.
 
     `_document_format_lookup` holds the formats model APIs expect for the types they name (Bedrock's `format`, the
-    `filename` OpenAI reads the type from); any other media type is looked up in `mimetypes`, so a document of any
-    type can be sent, and a model that doesn't read it rejects it. Where `mimetypes` knows several extensions, the
-    one spelling the subtype wins (`application/xml` is `xml`, not the `xsl` the stdlib lists first), then the first
-    known: `_mime_types` registers the stdlib's own table before the OS mime files and the Windows registry.
+    `filename` OpenAI reads the type from); any other media type is looked up in Pydantic AI's fixed media type table
+    (`MEDIA_TYPE_EXTENSIONS`), so a document of any type in it can be sent, and a model that doesn't read it rejects
+    it. The table holds one canonical extension per media type.
     """
     if format := _document_format_lookup.get(media_type):
         return format
-    extensions = [extension.removeprefix('.') for extension in _mime_types.guess_all_extensions(media_type)]
-    if not extensions:
-        return None
-    subtype = media_type.partition('/')[2]
-    return subtype if subtype in extensions else extensions[0]
+    extension = MEDIA_TYPE_EXTENSIONS.get(media_type)
+    return extension.removeprefix('.') if extension else None
 
 
 _audio_format_lookup: dict[str, AudioFormat] = {
