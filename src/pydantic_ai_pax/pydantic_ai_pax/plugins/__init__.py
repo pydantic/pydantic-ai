@@ -36,7 +36,7 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
-from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.menus import ModelFieldSource as ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage as AuxiliaryUsage,
     has_recorded_usage,
