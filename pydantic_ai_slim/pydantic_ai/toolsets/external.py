@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from typing import Any
 
 from pydantic_core import SchemaValidator, core_schema
 
-from .._json_schema_validation import json_schema_args_validator, require_jsonschema
+from .._json_schema_validation import cached_json_schema_args_validator, require_jsonschema
 from .._run_context import AgentDepsT, RunContext
 from ..tools import ToolDefinition
 from .abstract import AbstractToolset, SchemaValidatorProt, ToolsetTool
@@ -62,16 +61,9 @@ class ExternalToolset(AbstractToolset[AgentDepsT]):
     def _args_validator(self, tool_def: ToolDefinition) -> SchemaValidator | SchemaValidatorProt:
         if not self.validate_args:
             return TOOL_SCHEMA_VALIDATOR
-        # Built once per schema, not at every step, as `get_tools` runs for each model request.
-        key = f'{tool_def.name}:{json.dumps(tool_def.parameters_json_schema, sort_keys=True)}'
-        if (validator := self._args_validators.get(key)) is None:
-            validator = self._args_validators[key] = json_schema_args_validator(
-                TOOL_SCHEMA_VALIDATOR,
-                tool_def.parameters_json_schema,
-                tool_name=tool_def.name,
-                what='`ExternalToolset(validate_args=True)`',
-            )
-        return validator
+        return cached_json_schema_args_validator(
+            self._args_validators, TOOL_SCHEMA_VALIDATOR, tool_def, what='`ExternalToolset(validate_args=True)`'
+        )
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

@@ -6,6 +6,7 @@ model output can't stall the event loop.
 
 from __future__ import annotations
 
+import json
 import math
 import warnings
 from collections.abc import Callable, Iterable, Iterator
@@ -25,9 +26,16 @@ from pydantic_core import (
 from . import exceptions
 
 if TYPE_CHECKING:
+    from .tools import ToolDefinition
     from .toolsets.abstract import SchemaValidatorProt
 
-__all__ = ('VALIDATING_PARTIAL_OUTPUT', 'json_schema_args_validator', 'json_schema_validator', 'require_jsonschema')
+__all__ = (
+    'VALIDATING_PARTIAL_OUTPUT',
+    'cached_json_schema_args_validator',
+    'json_schema_args_validator',
+    'json_schema_validator',
+    'require_jsonschema',
+)
 
 _STRUCTURED_DICT = '`StructuredDict(validate=True)`'
 _OUTPUT_MISMATCH = 'Output does not match the JSON schema'
@@ -135,6 +143,31 @@ def json_schema_args_validator(
         _warn_unchecked(tool_name, e)
         return base
     return _JsonSchemaArgsValidator(base, check, tool_name, warn_on_unresolvable=on_unusable_schema == 'warn')
+
+
+def cached_json_schema_args_validator(
+    cache: dict[str, SchemaValidator | SchemaValidatorProt],
+    base: SchemaValidator | SchemaValidatorProt,
+    tool_def: ToolDefinition,
+    *,
+    what: str,
+    on_unusable_schema: Literal['raise', 'warn'] = 'raise',
+) -> SchemaValidator | SchemaValidatorProt:
+    """`json_schema_args_validator` for `tool_def`, built once per tool name and schema and kept in `cache`.
+
+    A toolset lists its tools for every model request, so the validator, and the warning for a schema that can't be
+    checked, come once per schema rather than at every step.
+    """
+    key = f'{tool_def.name}:{json.dumps(tool_def.parameters_json_schema, sort_keys=True)}'
+    if (validator := cache.get(key)) is None:
+        validator = cache[key] = json_schema_args_validator(
+            base,
+            tool_def.parameters_json_schema,
+            tool_name=tool_def.name,
+            what=what,
+            on_unusable_schema=on_unusable_schema,
+        )
+    return validator
 
 
 def _warn_unchecked(tool_name: str, error: Exception) -> None:

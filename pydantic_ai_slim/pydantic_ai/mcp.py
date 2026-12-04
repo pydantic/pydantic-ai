@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import copy
 import functools
-import json
 import os
 import re
 import ssl
@@ -40,7 +39,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 # extra admits both. We only use their shared interfaces, so these unions type them without
 # importing a family that the other generation's installs don't ship.
 from ._http import AsyncHTTPClient, HTTPAuth, HTTPTimeout
-from ._json_schema_validation import json_schema_args_validator, require_jsonschema
+from ._json_schema_validation import cached_json_schema_args_validator, require_jsonschema
 from ._run_context import get_current_run_context, set_current_run_context
 from .direct import model_request
 from .toolsets.abstract import AbstractToolset, SchemaValidatorProt, ToolsetTool
@@ -1597,17 +1596,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     def _args_validator(self, tool_def: ToolDefinition) -> pydantic_core.SchemaValidator | SchemaValidatorProt:
         if not self.validate_args:
             return TOOL_SCHEMA_VALIDATOR
-        # Built once per schema, not on every listing, and the warning for a schema that can't be checked with it.
-        key = f'{tool_def.name}:{json.dumps(tool_def.parameters_json_schema, sort_keys=True)}'
-        if (validator := self._args_validators.get(key)) is None:
-            validator = self._args_validators[key] = json_schema_args_validator(
-                TOOL_SCHEMA_VALIDATOR,
-                tool_def.parameters_json_schema,
-                tool_name=tool_def.name,
-                what='`MCPToolset(validate_args=True)`',
-                on_unusable_schema='warn',
-            )
-        return validator
+        return cached_json_schema_args_validator(
+            self._args_validators,
+            TOOL_SCHEMA_VALIDATOR,
+            tool_def,
+            what='`MCPToolset(validate_args=True)`',
+            on_unusable_schema='warn',
+        )
 
     async def _call_tool_as_task(
         self, name: str, args: dict[str, Any], metadata: dict[str, Any] | None
