@@ -492,7 +492,7 @@ Load only the most relevant reference first. Read additional references only if 
 | Test or debug agent behavior, or recover a failed run's messages | [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md) |
 | Set up observability with Logfire, or reach every model with one Gateway key | [Set Up Observability and Model Access](#set-up-observability-and-model-access), then [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md#debug-and-validate-agent-behavior) |
 | Coordinate multiple agents or build graph workflows | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md#coordinate-multiple-agents) |
-| Call the model directly, expose A2A, use durable execution, embeddings, image generation, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
+| Call the model directly, expose A2A, use durable execution, embeddings, image generation, transcription, evals, or third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
 | Compare abstractions, output modes, decorators, or model-string patterns | [Architecture and Decision Guide](./references/ARCHITECTURE.md) |
 | Serve an agent to a chat frontend (Vercel AI SDK, AG-UI), including `sdk_version`, tool approval, server-side history and the client trust model | [Going to Production](./references/PRODUCTION.md#serve-it-to-a-frontend) |
 | Ship an agent: decide what a crash costs, bound cost and loops, keep conversation state, survive a provider outage, place API keys, or answer a platform team | [Going to Production](./references/PRODUCTION.md) |
@@ -556,7 +556,7 @@ Load exactly one of these unless the task clearly spans multiple families:
 | Approval, retries, failed tool results, validators, timeouts, rich tool returns, tool search, tool-level deferred loading, mid-run tool additions, and submitting the final output from a tool (`ctx.submit_output()`) | [Tools Advanced](./references/TOOLS-ADVANCED.md) |
 | Multimodal or structured input (`StructuredContent`, `FileUnderstanding`), message history, `run_id` / `conversation_id`, history processors | [Input and History](./references/INPUT-AND-HISTORY.md) |
 | Testing, request inspection, failed-run recovery, and Logfire debugging | [Testing and Debugging](./references/TESTING-AND-DEBUGGING.md) |
-| Multi-agent patterns, graphs, direct API, A2A, durable execution, embeddings, image generation, evals, third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
+| Multi-agent patterns, graphs, direct API, A2A, durable execution, embeddings, image generation, transcription, evals, third-party integrations | [Orchestration and Integrations](./references/ORCHESTRATION-AND-INTEGRATIONS.md) |
 | Taking an agent to production: crash semantics, cost and loop limits, conversation state, provider outages, key placement, deployment shape, enterprise questions | [Going to Production](./references/PRODUCTION.md) |
 
 Use [Task Reference Map](./references/COMMON-TASKS.md) only for compatibility with older links or when you need a pointer from an old section name to the new file.
