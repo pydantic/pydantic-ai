@@ -654,10 +654,15 @@ subdirectory you start Pax in. Each command gets a JSON object on stdin:
 Exit code `0` means go on. A `before_tool` command that exits with `2` stops the
 call: the tool does not run, and the model gets the command's stderr as the
 tool's result, so it can adjust. Any other non-zero exit, a command that cannot
-start, and a timeout are printed as a warning, and the run goes on. The one
+start, and a timeout are printed as a warning, and the run goes on. One
 exception is a tool argument the OS cannot pass to a command, such as one with a
 NUL byte or one past the OS's length limit: it stops a `before_tool` call too,
-so the model cannot skip a guard that way. Stdout is
+so the model cannot skip a guard that way. On Windows, a list command whose
+program is a `.bat` or `.cmd` file, or `cmd` itself, takes a filled value only
+when it holds ASCII letters, digits, spaces and `_-.:/\@+`; it refuses any other
+value the same way. `cmd.exe` reads all of such a command's arguments as one
+command line, so pass any other value through the JSON payload on stdin, whose
+`args` carries the tool's arguments unchanged. Stdout is
 discarded. Each command runs in a process group of its own: a timeout or an
 interrupted turn stops the whole group, while anything a command that exits on
 its own leaves running in the background carries on. Every run is a
