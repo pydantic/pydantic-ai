@@ -6,10 +6,10 @@ The request tests capture what the mock client receives, as the claim is the req
 from __future__ import annotations as _annotations
 
 import json
-from typing import cast
+from typing import Annotated, cast
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput
 from pydantic_ai.exceptions import UserError
@@ -18,7 +18,12 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from cohere import AssistantMessageResponse, TextAssistantMessageResponseContentItem
+    from cohere import (
+        AssistantMessageResponse,
+        TextAssistantMessageResponseContentItem,
+        ToolCallV2,
+        ToolCallV2Function,
+    )
 
     from pydantic_ai.models.cohere import (
         CohereModel,
@@ -92,36 +97,92 @@ async def test_native_output_with_tools_sends_response_format(allow_model_reques
     assert len(chat_kwargs['tools']) == 1
 
 
-def test_native_output_transformer_rewrites_rejected_keywords():
-    """`oneOf` becomes `anyOf`, `allOf` with one branch is inlined, and rejected keywords become descriptions.
+def _text_model(text: str, model_name: str = 'command-a-03-2025') -> tuple[CohereModel, MockAsyncClientV2]:
+    c = completion_message(
+        AssistantMessageResponse(content=[TextAssistantMessageResponseContentItem(text=text)], role='assistant')
+    )
+    mock_client = MockAsyncClientV2.create_mock(c)
+    return CohereModel(model_name, provider=CohereProvider(cohere_client=mock_client)), cast(
+        MockAsyncClientV2, mock_client
+    )
 
-    Unit (not VCR): a schema with these keywords gets a 400 from Cohere, so a recording can only show the rewritten
-    schema, which `test_native_output_sends_response_format` already pins on the wire.
+
+class RewrittenKeywords(BaseModel):
+    """Every keyword family the transformer rewrites, produced by real Pydantic models."""
+
+    value: int | str = Field(json_schema_extra={'oneOf': [{'type': 'string'}, {'type': 'integer', 'minimum': 0}]})
+    count: int = Field(ge=1, description='Count.')
+    tags: list[str] = Field(min_length=1, max_length=3)
+    slug: Annotated[str, StringConstraints(pattern='^[a-z]+$')]
+    code: Annotated[str, StringConstraints(pattern='[a-z]+')]
+    ahead: str = Field(json_schema_extra={'pattern': 'a(?=b)'})
+    unique: str = Field(json_schema_extra={'pattern': 'x(?!y)'})
+
+
+async def test_native_output_rewrites_rejected_keywords_on_the_wire(allow_model_requests: None):
+    """`oneOf` becomes `anyOf` and rejected keywords become descriptions; accepted ones (`pattern` without anchors) stay.
+
+    Mocked rather than recorded: Cohere answers a schema with these keywords with a 400, so the request the mock
+    captures is the only thing a recording could show.
     """
-    schema = {
-        'type': 'object',
-        'properties': {
-            'value': {'oneOf': [{'type': 'string'}, {'type': 'integer', 'minimum': 0}]},
-            'nested': {'allOf': [{'type': 'object', 'properties': {'x': {'type': 'string'}}}]},
-        },
-        'required': ['value', 'nested'],
-    }
-    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
-    assert result == snapshot(
+    m, client = _text_model(
+        '{"value": 1, "count": 1, "tags": ["a"], "slug": "a", "code": "a", "ahead": "ab", "unique": "x"}'
+    )
+    await Agent(m, output_type=NativeOutput(RewrittenKeywords)).run('Hello')
+    properties = client.chat_kwargs[0]['response_format']['json_schema']['properties']
+    assert properties == snapshot(
         {
-            'type': 'object',
-            'properties': {
-                'value': {
-                    'anyOf': [
-                        {'type': 'string'},
-                        {'type': 'integer', 'description': 'Enforced client-side, not by the API: `minimum`: 0'},
-                    ]
-                },
-                'nested': {'type': 'object', 'properties': {'x': {'type': 'string'}}},
+            'value': {
+                'anyOf': [
+                    {'type': 'string'},
+                    {'type': 'integer', 'description': 'Enforced client-side, not by the API: `minimum`: 0'},
+                ],
             },
-            'required': ['value', 'nested'],
+            'count': {
+                'description': 'Count. (enforced client-side, not by the API: `minimum`: 1)',
+                'type': 'integer',
+            },
+            'tags': {
+                'items': {'type': 'string'},
+                'type': 'array',
+                'description': 'Enforced client-side, not by the API: `maxItems`: 3, `minItems`: 1',
+            },
+            'slug': {
+                'type': 'string',
+                'description': "Enforced client-side, not by the API: `pattern`: '^[a-z]+$'",
+            },
+            'code': {'pattern': '[a-z]+', 'type': 'string'},
+            'ahead': {
+                'type': 'string',
+                'description': "Enforced client-side, not by the API: `pattern`: 'a(?=b)'",
+            },
+            'unique': {
+                'type': 'string',
+                'description': "Enforced client-side, not by the API: `pattern`: 'x(?!y)'",
+            },
         }
     )
+
+
+class Inner(BaseModel):
+    x: str = Field(min_length=2)
+
+
+class Outer(BaseModel):
+    nested: Inner = Field(description='Outer.')
+    other: Inner
+
+
+async def test_native_output_keeps_defs_and_merges_descriptions(allow_model_requests: None):
+    """Shared models stay in `$defs`, which Cohere accepts, and the transformer rewrites them there. Mocked: see above."""
+    m, client = _text_model('{"nested": {"x": "ab"}, "other": {"x": "cd"}}')
+    result = await Agent(m, output_type=NativeOutput(Outer)).run('Hello')
+    assert result.output == Outer(nested=Inner(x='ab'), other=Inner(x='cd'))
+    schema = client.chat_kwargs[0]['response_format']['json_schema']
+    assert schema['$defs']['Inner']['properties']['x']['description'] == snapshot(
+        'Enforced client-side, not by the API: `minLength`: 2'
+    )
+    assert schema['properties']['other'] == {'$ref': '#/$defs/Inner'}
 
 
 async def test_prompted_output_sends_json_object_response_format(allow_model_requests: None):
@@ -140,60 +201,43 @@ async def test_prompted_output_sends_json_object_response_format(allow_model_req
     assert cast(MockAsyncClientV2, mock_client).chat_kwargs[0]['response_format'] == {'type': 'json_object'}
 
 
+async def test_prompted_output_on_unmarked_model_omits_response_format(allow_model_requests: None):
+    """`PromptedOutput` sends `response_format` only on models whose profile marks `supports_json_object_output`."""
+    m, client = _text_model('{"name": "Sam"}', 'command-r-08-2024')
+    result = await Agent(m, output_type=PromptedOutput(SimpleOutput)).run('Hello')
+    assert result.output == SimpleOutput(name='Sam')
+    assert 'response_format' not in client.chat_kwargs[0]
+
+
 async def test_tool_output_omits_response_format(allow_model_requests: None):
-    """Without `NativeOutput` or `PromptedOutput`, no `response_format` is sent. Mocked: see the tests above."""
+    """A structured `output_type` stays on the output tool, even on a model that supports native output."""
     c = completion_message(
         AssistantMessageResponse(
-            content=[TextAssistantMessageResponseContentItem(text='hi')],
+            content=None,
             role='assistant',
+            tool_calls=[
+                ToolCallV2(
+                    id='1',
+                    type='function',
+                    function=ToolCallV2Function(arguments='{"name": "Sam"}', name='final_result'),
+                )
+            ],
         )
     )
     mock_client = MockAsyncClientV2.create_mock(c)
     m = CohereModel('command-a-03-2025', provider=CohereProvider(cohere_client=mock_client))
-    await Agent(m).run('Hello')
-    assert 'response_format' not in cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
-
-
-def test_native_output_transformer_merges_descriptions():
-    """An inlined `allOf` branch's description and the rejected keywords merge into the outer description.
-
-    Unit (not VCR): a schema with these keywords gets a 400 from Cohere, so a recording can only show the rewritten
-    schema, which `test_native_output_sends_response_format` already pins on the wire.
-    """
-    schema = {
-        'type': 'object',
-        'properties': {
-            'a': {'type': 'string', 'description': 'Outer.', 'allOf': [{'description': 'Inner.', 'minLength': 2}]},
-            'b': {'type': 'string', 'allOf': [{'description': 'Only inner.'}]},
-            'c': {'type': 'integer', 'description': 'Count.', 'minimum': 1},
-            'd': {'type': 'string', 'allOf': [{'enum': ['x', 'y']}]},
-        },
-    }
-    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
-    assert result == snapshot(
-        {
-            'type': 'object',
-            'properties': {
-                'a': {
-                    'description': 'Outer. Inner. (enforced client-side, not by the API: `minLength`: 2)',
-                    'type': 'string',
-                },
-                'b': {'description': 'Only inner.', 'type': 'string'},
-                'c': {
-                    'type': 'integer',
-                    'description': 'Count. (enforced client-side, not by the API: `minimum`: 1)',
-                },
-                'd': {'type': 'string', 'enum': ['x', 'y']},
-            },
-        }
-    )
+    result = await Agent(m, output_type=SimpleOutput).run('Hello')
+    assert result.output == SimpleOutput(name='Sam')
+    chat_kwargs = cast(MockAsyncClientV2, mock_client).chat_kwargs[0]
+    assert 'response_format' not in chat_kwargs
+    assert [t.function.name for t in chat_kwargs['tools']] == ['final_result']
 
 
 def test_native_output_transformer_keeps_unsafe_all_of():
     """`allOf` is kept when inlining would drop or overwrite constraints.
 
-    Unit (not VCR): a schema with these keywords gets a 400 from Cohere, so a recording can only show the rewritten
-    schema, which `test_native_output_sends_response_format` already pins on the wire.
+    Unit test: no Pydantic model produces these schemas (`allOf: [False]`, an `allOf` branch clashing with sibling
+    keys), so there is no `output_type` to drive them through `Agent`.
     """
     schema = {
         'type': 'object',
@@ -202,7 +246,7 @@ def test_native_output_transformer_keeps_unsafe_all_of():
             'conflict': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'allOf': [{'type': 'object'}]},
         },
     }
-    result = _CohereJsonSchemaTransformer(schema, prefer_inlined_defs=True).walk()
+    result = _CohereJsonSchemaTransformer(schema).walk()
     assert result['properties']['never'] == {'allOf': [False]}
     assert result['properties']['conflict']['allOf'] == [{'type': 'object'}]
 

@@ -64,8 +64,9 @@ class CohereProvider(Provider[AsyncClientV2]):
                 profile, ModelProfile(thinking_always_enabled=False, thinking_enabled_by_default=True)
             )
         if model_name.startswith(_NATIVE_OUTPUT_MODEL_PREFIXES):
-            profile['supports_json_schema_output'] = True
-            profile['supports_json_object_output'] = True
+            profile = merge_profile(
+                profile, ModelProfile(supports_json_schema_output=True, supports_json_object_output=True)
+            )
         return profile
 
     def __init__(

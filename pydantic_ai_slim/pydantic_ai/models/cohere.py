@@ -48,7 +48,7 @@ from ..messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from ..profiles import ModelProfileSpec
+from ..profiles import ModelProfile, ModelProfileSpec
 from ..providers import Provider, infer_provider
 from ..settings import ModelSettings, ThinkingEffort
 from ..tools import ToolDefinition
@@ -188,6 +188,32 @@ class CohereModelSettings(ModelSettings, total=False):
     # This class is a placeholder for any future cohere-specific settings
 
 
+_REJECTED_PATTERN_TOKENS = ('^', '$', '?=', '?!')
+
+
+def _has_rejected_pattern(schema: JsonSchema) -> bool:
+    pattern = schema.get('pattern')
+    return isinstance(pattern, str) and any(token in pattern for token in _REJECTED_PATTERN_TOKENS)
+
+
+def _inline_single_all_of(schema: JsonSchema) -> None:
+    """Inline a single-member `allOf` into `schema` in place, unless that would drop or overwrite keys."""
+    all_of: list[Any] | None = schema.get('allOf')
+    if (
+        isinstance(all_of, list)
+        and len(all_of) == 1
+        and _is_str_dict(only := all_of[0])
+        and schema.keys().isdisjoint(only.keys() - {'description'})
+    ):
+        inlined: JsonSchema = dict(only)
+        schema.pop('allOf')
+        desc = inlined.pop('description', None)
+        schema.update(inlined)
+        if desc:
+            existing = schema.get('description')
+            schema['description'] = f'{existing} {desc}'.strip() if existing else desc
+
+
 class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
     """Adapt an output JSON schema to the subset Cohere's `response_format` accepts.
 
@@ -204,7 +230,6 @@ class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
         'exclusiveMinimum',
         'maxLength',
         'minLength',
-        'pattern',
         'maxItems',
         'minItems',
         'uniqueItems',
@@ -216,21 +241,11 @@ class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
         schema = dict(schema)
         if 'oneOf' in schema:
             schema['anyOf'] = schema.pop('oneOf')
-        all_of: list[Any] | None = schema.get('allOf')
-        if (
-            isinstance(all_of, list)
-            and len(all_of) == 1
-            and _is_str_dict(only := all_of[0])
-            and schema.keys().isdisjoint(only.keys() - {'description'})
-        ):
-            inlined: JsonSchema = dict(only)
-            schema.pop('allOf')
-            desc = inlined.pop('description', None)
-            schema.update(inlined)
-            if desc:
-                existing = schema.get('description')
-                schema['description'] = f'{existing} {desc}'.strip() if existing else desc
+        _inline_single_all_of(schema)
         constraints = [(k, schema.pop(k)) for k in self._UNSUPPORTED_KEYWORDS if k in schema]
+        # Cohere accepts `pattern` unless it contains an anchor or a lookahead.
+        if _has_rejected_pattern(schema):
+            constraints.append(('pattern', schema.pop('pattern')))
         if constraints:
             note = ', '.join(f'`{k}`: {v!r}' for k, v in constraints)
             existing = schema.get('description')
@@ -242,14 +257,16 @@ class _CohereJsonSchemaTransformer(JsonSchemaTransformer):
         return schema
 
 
-def _cohere_response_format(model_request_parameters: ModelRequestParameters) -> dict[str, Any] | None:
+def _cohere_response_format(
+    model_request_parameters: ModelRequestParameters, profile: ModelProfile
+) -> dict[str, Any] | None:
     """Map the requested output mode to Cohere's `response_format`, or None for tool output."""
     if model_request_parameters.output_mode == 'native':
         output_object = model_request_parameters.output_object
         assert output_object is not None
-        schema = _CohereJsonSchemaTransformer(output_object.json_schema, prefer_inlined_defs=True).walk()
+        schema = _CohereJsonSchemaTransformer(output_object.json_schema).walk()
         return {'type': 'json_object', 'json_schema': schema}
-    elif model_request_parameters.output_mode == 'prompted':
+    elif model_request_parameters.output_mode == 'prompted' and profile.get('supports_json_object_output', False):
         return {'type': 'json_object'}
     else:
         return None
@@ -403,7 +420,7 @@ class CohereModel(Model[AsyncClientV2]):
         cohere_messages = self._map_messages(messages, model_request_parameters)
         with _map_api_errors(self.model_name):
             chat = self.client.chat_stream if stream else self.client.chat
-            response_format = _cohere_response_format(model_request_parameters)
+            response_format = _cohere_response_format(model_request_parameters, self.profile)
             # Only pass `response_format` when set: the SDK's experimental-kwarg check can't handle an explicit `OMIT`.
             optional_kwargs: dict[str, Any] = {'response_format': response_format} if response_format else {}
             response = chat(
