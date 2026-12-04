@@ -202,17 +202,22 @@ async def test_consumer_receives_the_whole_run(client: Client) -> None:
     assert output == 'Streamed response'
 
     # The run in full: the tool call streamed from the first model request, the workflow-side call
-    # and result events, the text streamed from the second, and the terminal event.
+    # and result events, the text streamed from the second, and the terminal event, with each model
+    # response between its start and end events.
     assert _kinds(received) == [
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'FunctionToolCallEvent',
         'FunctionToolResultEvent',
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartDeltaEvent',
         'PartDeltaEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'AgentRunResultEvent',
     ]
 
@@ -256,7 +261,7 @@ async def test_a_late_consumer_still_gets_the_whole_run(client: Client) -> None:
             # Bounded: a workflow that fails never reaches this offset, and an unbounded wait would
             # hang the run rather than report it.
             with anyio.fail_after(30):
-                while await stream_client.get_offset() < 10:
+                while await stream_client.get_offset() < 14:
                     await anyio.sleep(0.05)
         except TimeoutError:  # pragma: no cover
             await handle.result()  # surfaces the workflow's own failure, if that's why we waited
@@ -268,7 +273,7 @@ async def test_a_late_consumer_still_gets_the_whole_run(client: Client) -> None:
         output = await handle.result()
 
     assert output == 'Streamed response'
-    assert len(received) == 10
+    assert len(received) == 14
     assert isinstance(received[-1], AgentRunResultEvent)
 
 
@@ -338,22 +343,42 @@ async def test_a_retried_activity_streams_a_later_execution_of_the_same_response
     run_id = cast(AgentRunResultEvent[str], received.pop()).result.run_id
     first = ModelResponseOrigin(run_id=run_id, run_step=1)
     second = ModelResponseOrigin(run_id=run_id, run_step=1, execution_attempt=2)
-    assert received == [
+    assert _kinds(received) == [
+        'ModelResponseStartEvent',
+        'PartStartEvent',
+        'FinalResultEvent',
+        'ModelResponseEndEvent',
+        'ModelResponseEndEvent',
+        'ModelResponseStartEvent',
+        'PartStartEvent',
+        'FinalResultEvent',
+        'PartEndEvent',
+        'ModelResponseEndEvent',
+    ]
+    assert received[1:3] == [
         PartStartEvent(index=0, part=TextPart(content='Hel')),
         FinalResultEvent(tool_name=None, tool_call_id=None),
+    ]
+    assert received[6:9] == [
         PartStartEvent(index=0, part=TextPart(content='Hello')),
         FinalResultEvent(tool_name=None, tool_call_id=None),
         PartEndEvent(index=0, part=TextPart(content='Hello')),
     ]
+    # The first execution's response ends as it failed, then the second execution closes it as superseded.
+    assert [(event.status, event.error) for event in received if isinstance(event, ModelResponseEndEvent)] == [
+        ('failed', 'RuntimeError: connection lost'),
+        ('superseded', None),
+        ('complete', None),
+    ]
     origins: list[ModelResponseOrigin] = [event.origin for event in received]
-    assert origins == [first, first, second, second, second]
+    assert origins == [first] * 5 + [second] * 5
     assert second.supersedes(first)
     assert second.response_id == first.response_id
 
     # Dropping the events of every origin a later one supersedes leaves the response the run ended with.
     assert [
         event for event, origin in zip(received, origins) if not any(later.supersedes(origin) for later in origins)
-    ] == received[2:]
+    ] == received[5:]
 
 
 async def _stream_failing_before_output(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -411,7 +436,13 @@ async def test_a_fallback_streams_the_next_attempt_from_its_own_activity(client:
         assert await handle.result() == 'Hello'
 
     run_id = cast(AgentRunResultEvent[str], received.pop()).result.run_id
-    assert _kinds(received) == ['PartStartEvent', 'FinalResultEvent', 'PartEndEvent']
+    assert _kinds(received) == [
+        'ModelResponseStartEvent',
+        'PartStartEvent',
+        'FinalResultEvent',
+        'PartEndEvent',
+        'ModelResponseEndEvent',
+    ]
     assert {event.origin for event in received} == {ModelResponseOrigin(run_id=run_id, run_step=1, attempt=2)}
 
 
@@ -719,13 +750,17 @@ async def test_rejection_is_published_with_or_without_the_dispatch_patch(
         assert await handle.result() == ANSWER
 
     assert _kinds(received) == [
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'ModelResponseRejectedEvent',
+        'ModelResponseStartEvent',
         'PartStartEvent',
         'FinalResultEvent',
         'PartEndEvent',
+        'ModelResponseEndEvent',
         'AgentRunResultEvent',
     ]
     assert ('ModelResponseRejectedEvent' in _kinds(_rejection_handler_events)) is patched
@@ -923,7 +958,7 @@ async def test_a_consumer_can_resume_at_the_next_offset(client: Client) -> None:
         async with _topic_only_durability.stream_agent_events(
             client, handle, poll_cooldown=timedelta(milliseconds=50)
         ) as first:
-            await anext(first)
+            first_event = await anext(first)
 
         rest = _topic_only_durability.stream_agent_events(
             client, handle, from_offset=first.offset + 1, poll_cooldown=timedelta(milliseconds=50)
@@ -936,7 +971,8 @@ async def test_a_consumer_can_resume_at_the_next_offset(client: Client) -> None:
     assert first.offset == 3
     assert rest.offset > first.offset
     assert isinstance(received[-1], AgentRunResultEvent)
-    assert 'PartStartEvent' not in _kinds(received[:1])  # the first event was consumed above
+    assert isinstance(first_event, ModelResponseStartEvent)
+    assert 'ModelResponseStartEvent' not in _kinds(received[:1])  # the first event was consumed above
 
 
 # --- Event kinds from a newer worker --------------------------------------------------------------
@@ -997,15 +1033,19 @@ async def test_unknown_event_kinds_are_skipped(client: Client) -> None:
     assert _kinds(received) == snapshot(
         [
             'PartStartEvent',
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'FunctionToolCallEvent',
             'FunctionToolResultEvent',
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'FinalResultEvent',
             'PartDeltaEvent',
             'PartDeltaEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'AgentRunResultEvent',
         ]
     )
@@ -1309,16 +1349,20 @@ def _enqueued_prompts(received: list[Any]) -> list[list[Any]]:
 
 
 _CONTINUE_AS_NEW_ENQUEUE_KINDS = [
+    'ModelResponseStartEvent',
     'PartStartEvent',
     'PartEndEvent',
+    'ModelResponseEndEvent',
     'FunctionToolCallEvent',
     'FunctionToolResultEvent',
     'EnqueuedMessagesEvent',
+    'ModelResponseStartEvent',
     'PartStartEvent',
     'FinalResultEvent',
     'PartDeltaEvent',
     'PartDeltaEvent',
     'PartEndEvent',
+    'ModelResponseEndEvent',
     'AgentRunResultEvent',
 ]
 

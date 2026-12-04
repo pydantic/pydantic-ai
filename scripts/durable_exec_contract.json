@@ -5286,8 +5286,7 @@
     "ModelResponseEndEvent": {
       "engines": [
         "durable_exec",
-        "hatchet",
-        "temporal"
+        "hatchet"
       ],
       "kinds": [
         "import"
@@ -5295,8 +5294,7 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>"
       ]
     },
     "ModelResponseEndEvent.event_kind": {
@@ -5453,16 +5451,14 @@
     "ModelResponseStartEvent": {
       "engines": [
         "durable_exec",
-        "hatchet",
-        "temporal"
+        "hatchet"
       ],
       "kinds": [
         "import"
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_event_stream.py::<module>"
+        "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>"
       ]
     },
     "ModelResponseStartEvent.event_kind": {
