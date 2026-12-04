@@ -12,7 +12,14 @@ import anyio
 
 from pydantic_ai import AbstractToolset, RunContext
 from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.messages import AgentStreamEvent, PartDeltaEvent, PartStartEvent, ToolCallPart, ToolCallPartDelta
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    LoadCapabilityCallPart,
+    PartDeltaEvent,
+    PartStartEvent,
+    ToolCallPart,
+    ToolCallPartDelta,
+)
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
@@ -25,6 +32,11 @@ from ._streaming import (
     decode_partial_args,
 )
 from ._toolset import CodeModeToolset, RunCodeExecution
+
+
+def _is_run_code_call(part: ToolCallPart[Any]) -> bool:
+    """Whether `part` calls `run_code`: the capability-load tool is renamable, but never to a name `CodeMode` owns."""
+    return part.tool_name == RUN_CODE_TOOL_NAME and not isinstance(part, LoadCapabilityCallPart)
 
 
 @dataclass(kw_only=True)
@@ -82,7 +94,7 @@ class EagerCoordinator(Generic[AgentDepsT]):
             case PartStartEvent(part=ToolCallPart() as part):
                 if self.first_tool_part_index is None:
                     self.first_tool_part_index = event.index
-                if part.tool_name != RUN_CODE_TOOL_NAME:
+                if not _is_run_code_call(part):
                     return
                 call = self.calls.get(part.tool_call_id)
                 if call is None:

@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import copy
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
 
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
+    DEFAULT_CAPABILITY_NOUN,
+    CapabilityNoun,
     LoadCapabilityArgs,
     LoadCapabilityCallPart,
     LoadCapabilityReturn,
+    render_loader_text,
 )
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
@@ -39,24 +43,37 @@ if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
 LOAD_CAPABILITY_TOOL_NAME = 'load_capability'
+# The model-facing text, written for the default noun: `{singular}`, `{plural}`, `{Singular}` and `{A_singular}` stand in
+# for the noun a `CapabilityLoader` is given, and render to the original wording for the default.
 LOAD_CAPABILITY_TOOL_DESCRIPTION = (
-    'Load a listed capability whenever it is plausibly relevant to the task.'
-    ' Loading makes the capability instructions and any tools it provides available.'
+    'Load a listed {singular} whenever it is plausibly relevant to the task.'
+    ' Loading makes the {singular} instructions and any tools it provides available.'
 )
+LOAD_CAPABILITY_ID_DESCRIPTION = 'The id of the {singular} to load.'
 LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE = (
-    'Capability {capability_id!r} is already active. '
-    f'Use its existing instructions and any tools it provides; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
+    '{Singular} {capability_id!r} is already active. '
+    'Use its existing instructions and any tools it provides; do not call `{tool_name}` for it again.'
 )
 LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE = (
-    'No capability found with id {capability_id!r}. Available capability ids: {available_ids}.'
+    'No {singular} found with id {capability_id!r}. Available {singular} ids: {available_ids}.'
 )
 # Resolving the instructions here as well would run dynamic instructions twice for one request, so the
 # message doesn't depend on whether there are any.
-LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = 'Capability {capability_id!r} loaded. Its instructions, if any, follow.'
+LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = '{Singular} {capability_id!r} loaded. Its instructions, if any, follow.'
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
-    f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
-    f'response; do not call `{LOAD_CAPABILITY_TOOL_NAME}` for it again.'
+    '{Singular} {capability_id!r} is already being loaded by an earlier `{tool_name}` call in this '
+    'response; do not call `{tool_name}` for it again.'
 )
+LOAD_CAPABILITY_PART_OF_GROUP_MESSAGE_TEMPLATE = (
+    '{Singular} {capability_id!r} is part of deferred {singular} {names} and loads with it. Load {names} instead.'
+)
+
+
+def _load_capability_schema(noun: CapabilityNoun) -> dict[str, Any]:
+    schema = copy.deepcopy(_LOAD_CAPABILITY_SCHEMA)
+    schema['properties']['id']['description'] = render_loader_text(LOAD_CAPABILITY_ID_DESCRIPTION, noun)
+    return schema
+
 
 _load_capability_args_ta = TypeAdapter(LoadCapabilityArgs)
 _LOAD_CAPABILITY_SCHEMA = _load_capability_args_ta.json_schema()
@@ -67,21 +84,37 @@ _LOAD_CAPABILITY_SCHEMA.pop('additionalProperties', None)
 
 @dataclass
 class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
-    """Adds the framework-managed `load_capability` tool."""
+    """Adds the framework-managed capability-loading tool, `load_capability` by default."""
+
+    tool_name: str = LOAD_CAPABILITY_TOOL_NAME
+    noun: CapabilityNoun = field(default_factory=lambda: DEFAULT_CAPABILITY_NOUN)
+    """What the model-facing text calls a capability."""
+    name_from_noun: bool = False
+    """Whether `tool_name` was derived from `noun`, which changes what a name clash tells the user to do."""
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         all_tools = await self.wrapped.get_tools(ctx)
 
-        if LOAD_CAPABILITY_TOOL_NAME in all_tools:
+        if not any(capability.defer_loading is True for capability in ctx.capabilities.values()):
+            # Nothing to load, so the tool (and its name) isn't there either.
+            return all_tools
+
+        if self.tool_name in all_tools:
+            if self.name_from_noun:
+                raise UserError(
+                    f"`CapabilityLoader(noun={self.noun['singular']!r})` names its tool '{self.tool_name}', "
+                    "which another tool already uses (such as the `Skills` capability's). "
+                    'Pass `tool_name=` to choose another name.'
+                )
             raise UserError(
-                f"Tool name '{LOAD_CAPABILITY_TOOL_NAME}' is reserved for deferred capability loading. "
+                f"Tool name '{self.tool_name}' is reserved for deferred capability loading. "
                 'Rename your tool to avoid conflicts.'
             )
 
         load_tool_def = ToolDefinition(
-            name=LOAD_CAPABILITY_TOOL_NAME,
-            description=LOAD_CAPABILITY_TOOL_DESCRIPTION,
-            parameters_json_schema=_LOAD_CAPABILITY_SCHEMA,
+            name=self.tool_name,
+            description=render_loader_text(LOAD_CAPABILITY_TOOL_DESCRIPTION, self.noun),
+            parameters_json_schema=_load_capability_schema(self.noun),
             tool_kind=CAPABILITY_LOAD_KIND,
         )
 
@@ -92,7 +125,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             args_validator=_load_capability_args_ta.validator,  # pyright: ignore[reportArgumentType]
         )
 
-        result: dict[str, ToolsetTool[AgentDepsT]] = {LOAD_CAPABILITY_TOOL_NAME: load_tool}
+        result: dict[str, ToolsetTool[AgentDepsT]] = {self.tool_name: load_tool}
         result.update(all_tools)
         return result
 
@@ -118,8 +151,11 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 or 'none'
             )
             raise ModelRetry(
-                LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE.format(
-                    capability_id=capability_id, available_ids=available_ids
+                render_loader_text(
+                    LOAD_CAPABILITY_UNKNOWN_ID_MESSAGE_TEMPLATE,
+                    self.noun,
+                    capability_id=capability_id,
+                    available_ids=available_ids,
                 )
             )
         if capability_id in ctx.active_capability_ids:
@@ -131,21 +167,33 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             # load uses. No `tools` delta: the capability's tools are already available.
             return ToolReturn(
                 return_value={
-                    'message': LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE.format(capability_id=capability_id)
+                    'message': render_loader_text(
+                        LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
+                        self.noun,
+                        capability_id=capability_id,
+                        tool_name=self.tool_name,
+                    )
                 }
             )
         if capability.defer_loading is not True:
             # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
-            raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id))
+            raise ModelRetry(_part_of_unloaded_group_message(ctx, capability_id, self.noun))
         if _is_duplicate_load_in_response(ctx, capability_id):
-            raise ModelRetry(LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE.format(capability_id=capability_id))
+            raise ModelRetry(
+                render_loader_text(
+                    LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE,
+                    self.noun,
+                    capability_id=capability_id,
+                    tool_name=self.tool_name,
+                )
+            )
 
         # The return only confirms the load: the next request records the capability's instructions as an
         # `InstructionDeltaPart` for `capability:<id>`, which models receive in the system voice, the voice
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
-        message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
+        message = render_loader_text(LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE, self.noun, capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
@@ -261,7 +309,9 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         return False
     if ctx.capabilities[capability_id].defer_loading is not True:
         # Inactive without being deferred itself, so it sits inside a deferred capability that isn't loaded yet.
-        raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
+        from pydantic_ai._capability_loads import capability_load_noun
+
+        raise UserError(_part_of_unloaded_group_message(ctx, capability_id, capability_load_noun(ctx)))
 
     # Recorded without a `load_capability` call, which the request may have no tool for: a
     # `CapabilityLoadDeltaPart` naming the capability, then the same `ToolAvailabilityDeltaPart` a
@@ -327,7 +377,7 @@ def _registered_capability_id(capability: str | AbstractCapability[AgentDepsT], 
     return capability_id
 
 
-def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) -> str:
+def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str, noun: CapabilityNoun) -> str:
     """Say which unloaded deferred capability the inactive, non-deferred `capability_id` loads with."""
     capability = ctx.capabilities[capability_id]
     groups = [
@@ -338,8 +388,8 @@ def _part_of_unloaded_group_message(ctx: RunContext[Any], capability_id: str) ->
         and any(inner is capability for inner in _beneath(group))
     ]
     names = ' or '.join(repr(group_id) for group_id in groups)
-    return (
-        f'Capability {capability_id!r} is part of deferred capability {names} and loads with it. Load {names} instead.'
+    return render_loader_text(
+        LOAD_CAPABILITY_PART_OF_GROUP_MESSAGE_TEMPLATE, noun, capability_id=capability_id, names=names
     )
 
 

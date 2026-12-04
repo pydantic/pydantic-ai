@@ -22,7 +22,12 @@ import anyio
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
-from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
+from pydantic_ai._capability_loads import (
+    capability_load_noun,
+    capability_load_tool_name,
+    deferred_capability_ids,
+    keep_loaded_state,
+)
 from pydantic_ai._framing import neutralize_tags, second_model_prompt
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -523,6 +528,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             compacted,
             kept_from=len(compacted) - len(tail),
             deferred_ids=deferred_capability_ids(ctx),
+            load_tool_name=capability_load_tool_name(ctx),
+            noun=capability_load_noun(ctx),
             preserve=self.preserve_loaded_capabilities,
         )
 
