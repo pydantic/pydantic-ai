@@ -116,7 +116,7 @@ async def review_workspace(ctx: RunContext[object], request: DelegationWorkspace
     except (OSError, WorkspaceError) as exc:
         raise ModelRetry(f'Cannot use Review directory {directory!r}: {exc}') from exc
     authority = ctx.workspace.authority
-    return workspace if authority == 'operator' else AuthorityWorkspace(workspace, authority=authority)
+    return workspace if authority == 'operator' else AuthorityWorkspace(workspace, lower_all=authority)
 
 
 def task_tree(records: Sequence[DelegationTask]) -> list[tuple[int, DelegationTask]]:

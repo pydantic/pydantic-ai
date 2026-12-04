@@ -30,7 +30,7 @@ from pydantic_ai.capabilities import (
     WindowsWorkspace,
     WrapperCapability,
 )
-from pydantic_ai.exceptions import ApprovalRequired
+from pydantic_ai.exceptions import ApprovalRequired, PydanticAIDeprecationWarning
 from pydantic_ai.messages import (
     Authority,
     FunctionToolResultEvent,
@@ -71,6 +71,7 @@ from pydantic_ai.workspaces import (
     _host as host_module,
     lowest_authority_under,
 )
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .workspace_fakes import (
@@ -877,17 +878,17 @@ def test_a_plain_workspace_around_a_wrapper_keeps_its_policy() -> None:
 def test_authority_is_the_lowest_through_the_wrappers() -> None:
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     plain = Workspace(FakeWorkspace('plain'))
-    users = AuthorityWorkspace(plain, authority='user')
+    users = AuthorityWorkspace(plain, lower_all='user')
 
     assert ctx.workspace.authority == 'operator'
     assert plain.authority == 'operator'
     assert ReadOnlyWorkspace(plain).authority == 'operator'
-    assert AuthorityWorkspace(plain, authority='operator').authority == 'operator'
+    assert AuthorityWorkspace(plain, lower_all='operator').authority == 'operator'
     assert users.authority == 'user'
-    assert Workspace(ReadOnlyWorkspace(AuthorityWorkspace(users, authority='none'))).authority == 'none'
+    assert Workspace(ReadOnlyWorkspace(AuthorityWorkspace(users, lower_all='none'))).authority == 'none'
     # An outer wrapper can't raise what an inner one capped.
-    assert AuthorityWorkspace(AuthorityWorkspace(plain, authority='none'), authority='operator').authority == 'none'
-    assert users.durable_policy() == ('user', {})
+    assert AuthorityWorkspace(AuthorityWorkspace(plain, lower_all='none'), lower_all='operator').authority == 'none'
+    assert users.durable_policy() == ('lower', 'user', {})
 
 
 @pytest.fixture
@@ -901,9 +902,7 @@ def authority_root(tmp_path: Path) -> Path:
 def _authority_workspace(
     root: Path, authority: Authority = 'operator', path_authority: dict[str, Authority] | None = None
 ) -> Workspace:
-    return AuthorityWorkspace(
-        Workspace(LocalWorkspaceBackend(root)), authority=authority, path_authority=path_authority
-    )
+    return layered_authority_workspace(Workspace(LocalWorkspaceBackend(root)), authority, path_authority)
 
 
 @posix_only
@@ -916,7 +915,7 @@ async def test_without_path_authority_files_in_the_working_directory_have_the_wo
     assert await plain.authority_of(str(root / 'vendor' / 'AGENTS.md')) == 'operator'
     assert await plain.authority_of(str(root)) == 'operator'
 
-    users = AuthorityWorkspace(plain, authority='user')
+    users = AuthorityWorkspace(plain, lower_all='user')
     assert await users.authority_of('AGENTS.md') == 'user'
     assert await users.authority_of('vendor/ours/AGENTS.md') == 'user'
 
@@ -1160,21 +1159,84 @@ async def test_wrappers_only_lower_the_level(authority_root: Path) -> None:
     root = authority_root
     inner = _authority_workspace(root, path_authority={'vendor': 'none', 'trusted': 'user'})
 
-    capped = AuthorityWorkspace(inner, authority='user')
+    capped = AuthorityWorkspace(inner, lower_all='user')
     assert await capped.authority_of('AGENTS.md') == 'user'
     assert await capped.authority_of('vendor/AGENTS.md') == 'none'
     assert await capped.authority_of('trusted/AGENTS.md') == 'user'
 
     # An outer wrapper's path can't raise what an inner wrapper set.
-    raising = AuthorityWorkspace(
-        _authority_workspace(root, 'none'), authority='operator', path_authority={'trusted': 'operator'}
-    )
+    raising = AuthorityWorkspace(_authority_workspace(root, 'none'), lower={'trusted': 'operator'})
     assert await raising.authority_of('trusted/AGENTS.md') == 'none'
     assert raising.authority == 'none'
 
     # Wrappers that don't set authority pass it through.
     assert await ReadOnlyWorkspace(inner).authority_of('vendor/AGENTS.md') == 'none'
     assert await Workspace(ReadOnlyWorkspace(capped)).authority_of('AGENTS.md') == 'user'
+
+
+@posix_only
+async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) -> None:
+    root = authority_root
+    plain = Workspace(LocalWorkspaceBackend(root))
+
+    lowered = AuthorityWorkspace(plain, lower={'vendor': 'none', 'trusted': 'user'})
+    assert lowered.authority == 'operator'
+    assert await lowered.authority_of('AGENTS.md') == 'operator'
+    assert await lowered.authority_of('vendor/AGENTS.md') == 'none'
+    assert await lowered.authority_of('trusted/AGENTS.md') == 'user'
+
+    everything = AuthorityWorkspace(plain, lower_all='user')
+    assert everything.authority == 'user'
+    assert await everything.authority_of('vendor/AGENTS.md') == 'user'
+
+    # A path never raises the whole workspace's level, nor the wrapped workspace's.
+    both = AuthorityWorkspace(plain, lower_all='none', lower={'trusted': 'operator', 'ours': 'user'})
+    assert await both.authority_of('trusted/AGENTS.md') == 'none'
+    assert await both.authority_of('ours/AGENTS.md') == 'none'
+    inner = AuthorityWorkspace(plain, lower_all='user')
+    assert await AuthorityWorkspace(inner, lower={'trusted': 'operator'}).authority_of('trusted/AGENTS.md') == 'user'
+
+    # A path inside a lowered directory can't raise it back.
+    nested = AuthorityWorkspace(plain, lower={'vendor': 'none', 'vendor/trusted': 'operator'})
+    assert await nested.authority_of('vendor/trusted/AGENTS.md') == 'none'
+
+    # A path outside the working directory is not the workspace's, and `lower` can't bring it in.
+    outside = str(root.parent / 'elsewhere' / 'AGENTS.md')
+    assert await lowered.authority_of(outside) == 'none'
+    named = AuthorityWorkspace(plain, lower={str(root.parent / 'elsewhere'): 'none'})
+    with pytest.raises(UserError, match=r'outside the workspace.*`LocalWorkspace\(path_authority=\.\.\.\)`'):
+        await named.authority_of(outside)
+    # Unless the wrapped workspace covers it, as the operator's own `path_authority` does.
+    covered = _authority_workspace(root, path_authority={str(root.parent / 'elsewhere'): 'operator'})
+    assert (
+        await AuthorityWorkspace(covered, lower={str(root.parent / 'elsewhere'): 'user'}).authority_of(outside)
+        == 'user'
+    )
+
+    with pytest.raises(UserError, match=r"`~` is not expanded: got '~/.config/app'"):
+        AuthorityWorkspace(plain, lower={'~/.config/app': 'none'})
+
+
+@posix_only
+async def test_authority_and_path_authority_are_deprecated(authority_root: Path) -> None:
+    plain = Workspace(LocalWorkspaceBackend(authority_root))
+
+    with pytest.warns(PydanticAIDeprecationWarning, match=r'use `lower_all` and `lower`'):
+        old = AuthorityWorkspace(plain, authority='user', path_authority={'vendor': 'none'})
+    assert old.authority == 'user'
+    assert await old.authority_of('vendor/AGENTS.md') == 'none'
+    assert old.durable_policy() == ('user', {'vendor': 'none'})
+    # The deprecated form still raises a path within its own level.
+    with pytest.warns(PydanticAIDeprecationWarning):
+        raising = AuthorityWorkspace(plain, authority='none', path_authority={'ours': 'operator'})
+    assert await raising.authority_of('ours/AGENTS.md') == 'operator'
+    with pytest.warns(PydanticAIDeprecationWarning):
+        assert AuthorityWorkspace(plain, path_authority={'vendor': 'none'}).authority == 'operator'
+
+    with pytest.raises(UserError, match=r'not both'):
+        AuthorityWorkspace(plain, authority='user', lower={'vendor': 'none'})
+    with pytest.raises(UserError, match=r'not both'):
+        AuthorityWorkspace(plain, path_authority={'vendor': 'none'}, lower_all='none')
 
 
 @posix_only
