@@ -107,6 +107,7 @@ from pydantic_ai_harness.linear import Linear
 from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
 from pydantic_ai_harness.step_persistence import InMemoryStepStore
@@ -392,6 +393,10 @@ def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[N
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
     assert (merged.id, merged.notice) == ('label_cross_model_history', 'second')
+
+
+def _check_plan_mode_guard(merged: PlanModeGuard[None]) -> None:
+    assert (merged.id, merged.instructions) == ('plan_mode', 'second')
 
 
 def _check_sub_agents(merged: SubAgents[None]) -> None:
@@ -921,6 +926,20 @@ CASES: dict[str, CapabilityCase] = {
             dbos=_workspace_steps(9), temporal=(*('capability__workspace__call',) * 8, 'toolset__shell__call_tool')
         ),
     ),
+    'PlanModeGuard': CapabilityCase(
+        Combines(
+            'one plan-mode guard and `exit_plan_mode` tool per agent; the later configuration wins',
+            lambda: (PlanModeGuard[None](instructions='first'), PlanModeGuard[None](instructions='second')),
+            _check_plan_mode_guard,
+        ),
+        calls=CALLS['PlanModeGuard'],
+        durable_steps=DurableSteps(dbos=(), temporal=('toolset__plan_mode__call_tool',)),
+    ),
+    'PlanMode': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        calls=CALLS['PlanMode'],
+        durable_steps=DurableSteps(dbos=(), temporal=('toolset__plan_mode__call_tool',)),
+    ),
     'ManagedPrompt': CapabilityCase(
         Anonymous(
             'one per prompt name; the name derives its `id`, so two of one prompt are rejected when the agent is built'
@@ -1085,6 +1104,14 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: Peers(network=InMemoryPeerNetwork().join(handle='a')),
     ),
+    'Timers': CapabilityCase(
+        Narrows(
+            'one timer registry and limit policy per id; two that disagree need their own ids and PrefixTools',
+            lambda cls: (cls(max_timers=5), cls(max_timers=10)),
+        ),
+        build=_capabilities_of(CALLS['Timers'].build),
+        calls=CALLS['Timers'],
+    ),
     'Shell': CapabilityCase(
         Collides(
             'its toolset registers `run_command` and friends under fixed names',
@@ -1142,6 +1169,57 @@ CASES: dict[str, CapabilityCase] = {
                 'capability__workspace__call',
                 'toolset__capability_creation__call_tool',
             ),
+        ),
+    ),
+    'DynamicOutput': CapabilityCase(
+        Narrows(
+            'one store directory and output slot per id; two that differ need their own ids and PrefixTools',
+            lambda cls: (cls(COMBINE_ROOT_A), cls(COMBINE_ROOT_B)),
+        ),
+        requires='datamodel_code_generator',
+        build=_capabilities_of(CALLS['DynamicOutput'].build),
+        calls=CALLS['DynamicOutput'],
+        durable_steps=DurableSteps(
+            dbos=(
+                'capability__workspace.call',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.active_record',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.author',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.list_all',
+                'capability__dynamic_output.absolute_directory',
+                'capability__workspace.call',
+                'capability__workspace.call',
+                'capability__dynamic_output.deactivate',
+            ),
+            temporal=(
+                'capability__workspace__call',
+                'capability__dynamic_output__absolute_directory',
+                'capability__workspace__call',
+                'capability__workspace__call',
+                'capability__dynamic_output__active_record',
+                'capability__dynamic_output__absolute_directory',
+                'capability__workspace__call',
+                'capability__workspace__call',
+                'toolset__dynamic_output__call_tool',
+                'capability__dynamic_output__absolute_directory',
+                'capability__workspace__call',
+                'capability__workspace__call',
+                'toolset__dynamic_output__call_tool',
+                'capability__dynamic_output__absolute_directory',
+                'capability__workspace__call',
+                'capability__workspace__call',
+                'toolset__dynamic_output__call_tool',
+                'capability__dynamic_output__deactivate',
+            ),
+            requests=('output_store.author', 'output_store.list_all', 'output_store.deactivate'),
         ),
     ),
     'PydanticAIDocs': CapabilityCase(
