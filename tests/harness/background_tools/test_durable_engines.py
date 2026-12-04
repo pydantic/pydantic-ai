@@ -27,7 +27,7 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai_harness import BackgroundTools
-from tests.capability_cases import BROKEN_SIGNATURES, SCENARIO_SUPPORT, SCENARIOS, Engine, Scenario, Support
+from tests.capability_cases import SCENARIO_SUPPORT, SCENARIOS, Engine, Scenario, Support
 from tests.harness._temporal import ignore_source_reads_left_open
 
 from ...conftest import try_import
@@ -228,14 +228,9 @@ def _assert_cell(scenario: Scenario, engine: Engine, cell: Support, observed: st
         assert observed == BACKGROUND
     elif cell.level == 'limited':
         assert observed == FOREGROUND
-    elif cell.level == 'refused':
-        assert cell.raises is not None and re.search(cell.raises, observed), observed
     else:
-        assert cell.issue is not None
-        assert re.search(BROKEN_SIGNATURES[cell.issue], observed), (
-            f'{scenario} no longer breaks the way #{cell.issue} describes under {engine}: update its '
-            f'`SCENARIO_SUPPORT` cell ({observed})'
-        )
+        assert cell.level == 'refused' and cell.raises is not None, f'{scenario} is {cell.level} under {engine}'
+        assert re.search(cell.raises, observed), observed
 
 
 Run = Callable[[Agent[None, str], _Gate], Awaitable[str]]
