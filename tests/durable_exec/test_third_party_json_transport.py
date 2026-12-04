@@ -77,19 +77,15 @@ class _JsonParameterTransports(ParameterTransports):
         return await revalidate_function_call(toolset, params, engine_spec=SPEC)
 
 
-@dataclass
-class _Bound(BoundDurableOperation[Any, Any, Any]):
-    _operation: DurableOperation[Any, Any, Any]
-
-    @property
-    def operation(self) -> DurableOperation[Any, Any, Any]:
-        return self._operation
+class _Bound:
+    def __init__(self, operation: DurableOperation[Any, Any, Any]) -> None:
+        self.operation = operation
 
     async def __call__(self, params: Any, *, config: object | None = None) -> Any:
-        transport = self._operation.parameter_transport
+        transport = self.operation.parameter_transport
         loaded = transport.load(transport.dump(params), runtime=None)
         with durable_unit_scope():
-            return await self._operation.handler(loaded)
+            return await self.operation.handler(loaded)
 
 
 class _JsonBackend(RegisteredOperationBackend[None]):
