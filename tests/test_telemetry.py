@@ -21,7 +21,9 @@ from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    DynamicCapability,
     Instrumentation,
+    PrefixTools,
     RawToolArgs,
     ValidatedToolArgs,
     WrapRunHandler,
@@ -950,6 +952,57 @@ def test_a_for_run_capability_without_an_id_is_checked_and_stamped_with_its_name
         'acme.no_deletes.kind': 'x',
         'pydantic_ai.capability.namespace': 'acme.no_deletes',
     }
+
+
+@dataclass
+class GuardsDeletes(AbstractCapability[object]):
+    """Records from a hook and from a tool body it contributes, under its own namespace."""
+
+    capability_namespace = 'acme.no_deletes'
+
+    def get_toolset(self) -> FunctionToolset[object]:
+        toolset = FunctionToolset[object]()
+
+        @toolset.tool
+        def delete_file(ctx: RunContext[object]) -> str:
+            ctx.instrumentation.record_decision('no_deletes tool body', attributes={'acme.no_deletes.where': 'tool'})
+            return 'deleted'
+
+        return toolset
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[object],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        ctx.instrumentation.record_decision('no_deletes hook', attributes={'acme.no_deletes.where': 'hook'})
+        return await handler(args)
+
+
+@pytest.mark.parametrize('wrapper', ['prefix', 'dynamic'])
+async def test_a_wrapped_capability_records_under_its_own_namespace(instrumented: Instrumented, wrapper: str):
+    """A wrapper hands the wrapped capability its own context, so the namespace is looked up through the wrapper."""
+    wrapped = (
+        PrefixTools(wrapped=GuardsDeletes(), prefix='x')
+        if wrapper == 'prefix'
+        else DynamicCapability[object](lambda _: GuardsDeletes())
+    )
+    instrumentation, exporter = instrumented(True)
+    await Agent(TestModel(), capabilities=[wrapped, instrumentation]).run('go')
+
+    decisions = {
+        span.name: dict(span.attributes or {})
+        for span in exporter.get_finished_spans()
+        if span.name.startswith('no_deletes')
+    }
+    assert sorted(decisions) == ['no_deletes hook', 'no_deletes tool body']
+    for name, attributes in decisions.items():
+        assert attributes['acme.no_deletes.where'] == ('hook' if name == 'no_deletes hook' else 'tool')
+        assert attributes['pydantic_ai.capability.namespace'] == 'acme.no_deletes'
 
 
 def test_a_durable_unit_without_a_capability_skips_the_check_and_the_stamp():

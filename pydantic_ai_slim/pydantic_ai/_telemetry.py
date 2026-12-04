@@ -164,6 +164,20 @@ def _allowed_prefixes(capability_type: type[AbstractCapability[Any]]) -> tuple[s
     return (own, *_STANDARD_PREFIXES)
 
 
+def _recording_capability(capability: AbstractCapability[Any]) -> AbstractCapability[Any]:
+    """The capability whose telemetry namespace applies, looking through wrappers.
+
+    A wrapper such as `PrefixTools` or a resolved `DynamicCapability` hands its own context to the capability it
+    wraps, so a hook of the wrapped capability records with the wrapper as the context's capability. Follow
+    `wrapped` to the first capability that declares a namespace, or to the innermost one if none does.
+    """
+    from .capabilities.wrapper import WrapperCapability
+
+    while capability.capability_namespace is None and isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
+
+
 def _check_keys(
     capability: AbstractCapability[Any],
     attributes: Mapping[str, AttributeValue] | None,
@@ -240,6 +254,7 @@ class RunInstrumentation:
                     'capability contributes, or its `for_run`. Application code should use `logfire.span` or its own '
                     'tracer.'
                 )
+        capability = _recording_capability(capability)
         _check_keys(capability, attributes, content)
         stamped: dict[str, AttributeValue] = {}
         if capability_id is not None:
@@ -263,9 +278,10 @@ class RunInstrumentation:
         console and pending spans show them. An uncaught `Exception` marks the span ERROR, sets `error.type` to the
         exception's type, and is recorded by its type only, unless the run captures content, as its message can quote
         content. A cancellation is not an error, as in OpenTelemetry's own spans, and neither is a deferral, an
-        approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`,
+        approval request, a skip or a retried model request (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`,
         `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the status unset and set
-        `pydantic_ai.control_flow` to the exception's class name. `links` relate the span to spans that caused it
+        `pydantic_ai.control_flow` to the exception's class name. A tool's `ModelRetry` or `ToolFailed` is an error, as
+        it is on the tool call's `execute_tool` span. `links` relate the span to spans that caused it
         without making them its parent, such as the `execute_tool` span of the call that started background work. In a
         Temporal workflow, from `wrap_run` on, a span that covered only replayed work is not exported again.
 

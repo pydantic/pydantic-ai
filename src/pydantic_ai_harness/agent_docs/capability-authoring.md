@@ -425,9 +425,10 @@ Content:
 - Never put content in a span's name or in `logfire.msg`. Logfire does not scrub `logfire.msg`.
 - `ctx.instrumentation.open_span` sets `error.type` on an uncaught error. It records the error's message only when the run
   captures content, because an exception message can quote content. A cancellation is not an error, and
-  neither is a deferral, an approval request, a skip or a retry (`CallDeferred`, `ApprovalRequired`,
-  `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`): they leave the
-  status unset and set `pydantic_ai.control_flow` to the exception's class name. For an exception that
+  neither is a deferral, an approval request, a skip or a retried model request (`CallDeferred`,
+  `ApprovalRequired`, `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`):
+  they leave the status unset and set `pydantic_ai.control_flow` to the exception's class name. A tool's
+  `ModelRetry` or `ToolFailed` is an error, as it is on the tool call's `execute_tool` span. For an exception that
   is an expected answer, such as a `FileNotFoundError` from an existence check, catch it inside the span
   and record the outcome as an attribute.
 - Raised means failed: let the exception reach `ctx.instrumentation.open_span`, which sets ERROR and `error.type`. A failure
