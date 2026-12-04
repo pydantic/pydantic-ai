@@ -32,6 +32,7 @@ import pytest
 from pydantic_ai import Agent, AgentStreamEvent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, ValidatedToolArgs, durable_operation
 from pydantic_ai.durable_exec.conformance import EngineRun, Recovery, Support
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CapabilityEvent, ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.conformance import CALLS as HARNESS_CALLS, HarnessDurableEngineSuite
@@ -425,36 +426,29 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
 
 
-def _temporal_refuses() -> set[str]:
-    """The cases Temporal refuses when the agent is built, which Prefect may not accept either.
-
-    Temporal's table imports its SDK, which a lane with only DBOS and Prefect lacks; it then leaves nothing out.
-    """
-    try:
-        table = engine_table('temporal')
-    except ImportError:  # pragma: lax no cover
-        return set()
-    return {name for name, cell in table.support.items() if cell.level == 'refused'}
-
-
-_TEMPORAL_REFUSES = _temporal_refuses()
-
-
 @pytest.mark.parametrize(
     'name',
-    [
-        name
-        for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and name not in _TEMPORAL_REFUSES
-    ],
+    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets, which no case has, and the cases Temporal refuses are left out."""
+    the same id-less toolsets, which no case has. A case whose capability refuses Prefect is refused when its agent is
+    built, as under Temporal."""
     skip_unless_installed(name, CASES[name].requires)
+    capabilities = build_case(name, tmp_path)
+    prefect = PrefectDurability[None]()
+    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
+        with pytest.raises(UserError, match='does not support durable execution'):
+            Agent(
+                _call_tools(),
+                name=f'wrapped_{uuid.uuid4().hex}',
+                deps_type=type(None),
+                capabilities=[*capabilities, prefect],
+            )
+        return
     Agent(
         _call_tools(),
         name=f'wrapped_{uuid.uuid4().hex}',
         deps_type=type(None),
-        capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
+        capabilities=[*capabilities, prefect],
     )
