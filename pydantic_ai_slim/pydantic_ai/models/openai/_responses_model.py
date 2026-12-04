@@ -56,6 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
+from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
@@ -94,6 +95,7 @@ from ...messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     NativeToolSearchReturnPart,
@@ -181,6 +183,7 @@ from ._citations import (
 from ._computer import (
     block_computer_calls,
     computer_calls_by_id,
+    extra_result_images,
     map_computer_call,
     map_computer_result,
     stored_computer_call,
@@ -3069,6 +3072,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         )
         if additional_tools['tools']:
             context.openai_messages.append(additional_tools)
+
+    def _named_tool_files(
+        self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> NamedToolFiles:
+        """Only the message after a `computer_call_output` names files, where the request sends the computer tool."""
+        if (
+            model_request_parameters is None
+            or ComputerTool not in self.profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS)
+            or self._native_computer_name(model_request_parameters) is None
+        ):
+            return self._tool_files_named_by_identifier
+        return functools.partial(self._computer_result_files, computer_calls=computer_calls_by_id(messages))
+
+    def _computer_result_files(
+        self, part: ToolReturnPart, *, computer_calls: dict[str, ToolCallPart]
+    ) -> Sequence[MultiModalContent]:
+        call = computer_calls.get(part.tool_call_id)
+        return () if call is None or call.provider_name != self.system else extra_result_images(part)
 
     async def _map_tool_return_part(self, part: ToolReturnPart, context: _ResponsesMapMessagesContext) -> None:
         call_id = _guard_tool_call_id(t=part)
