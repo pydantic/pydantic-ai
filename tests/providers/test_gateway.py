@@ -583,7 +583,10 @@ def test_infer_base_url_no_region():
 def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
     monkeypatch: pytest.MonkeyPatch, logfire_key: str, variables: dict[str, str], base_url: str | None
 ):
-    """A key from `LOGFIRE_API_KEY` only goes to the Gateway of its own region, never to a custom base URL."""
+    """A key from `LOGFIRE_API_KEY` only goes to the Gateway of its own region, never to a custom base URL.
+
+    Unit (not VCR): the provider refuses while it's being built, so no request is sent and there's nothing to record.
+    """
     for name in _GATEWAY_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', logfire_key)
@@ -594,7 +597,10 @@ def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
 
 
 def test_gateway_logfire_api_key_with_its_own_region_base_url(monkeypatch: pytest.MonkeyPatch):
-    """Setting the base URL to the key's own regional Gateway still uses `LOGFIRE_API_KEY`."""
+    """Setting the base URL to the key's own regional Gateway still uses `LOGFIRE_API_KEY`.
+
+    Unit (not VCR): the claim is the base URL the provider is built with, which needs no request.
+    """
     for name in _GATEWAY_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
@@ -602,11 +608,22 @@ def test_gateway_logfire_api_key_with_its_own_region_base_url(monkeypatch: pytes
     assert provider.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
 
 
-def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(monkeypatch: pytest.MonkeyPatch):
-    """With a Gateway key set, a custom base URL is fine: `LOGFIRE_API_KEY` isn't read."""
+async def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(monkeypatch: pytest.MonkeyPatch):
+    """With a Gateway key set, a custom base URL is fine: the Gateway key is sent there, never `LOGFIRE_API_KEY`.
+
+    Unit (not VCR): the claim is the `Authorization` header the request hook adds, which the hooks show without a
+    request, and a recording of a custom proxy wouldn't show it.
+    """
     for name in _GATEWAY_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
     monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
-    provider = gateway_provider('openai', base_url='https://proxy.example.com')
+
+    async with httpx2.AsyncClient() as http_client:
+        provider = gateway_provider('openai', http_client=http_client, base_url='https://proxy.example.com')
+        request = httpx2.Request('GET', f'{provider.base_url}models')
+        for hook in http_client.event_hooks['request']:
+            await hook(request)
+
     assert provider.base_url == 'https://proxy.example.com/openai/'
+    assert request.headers['Authorization'] == 'Bearer gateway-key'
