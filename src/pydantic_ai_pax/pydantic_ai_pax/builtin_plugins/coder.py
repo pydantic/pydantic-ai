@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
-from typing import Generic, Self
+from typing import Generic
 
 import anyio
 from pydantic import (
@@ -18,7 +18,6 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
-    TypeAdapter,
     ValidationInfo,
     field_validator,
     model_serializer,
@@ -57,15 +56,12 @@ from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
-
-_JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
 DEFAULT_SKILL_FOLDERS = ('.agents/skills', '.claude/skills', '~/.agents/skills', '~/.claude/skills')
 """Project skills before personal ones, `.agents` before `.claude`: the first skill with a name wins."""
@@ -266,16 +262,17 @@ class CoderSettings(BaseModel):
         return list(dict.fromkeys(libraries))
 
 
-class CoderSource(Generic[DepsT]):
+class CoderSource(ModelFieldSource[CoderSettings], Generic[DepsT]):
     """File access and delegation settings, saved through the same validated model."""
 
     title = 'Coder settings'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
+        super().__init__(host, CoderSettings, title=self.title)
         self.host = host
 
     def rows(self) -> tuple[FieldRow, ...]:
-        settings = self.host.settings(CoderSettings)
+        settings = self.settings
         folders, disabled = settings.agent_folders, settings.disabled_skills
         return (
             FieldRow(
@@ -352,37 +349,16 @@ class CoderSource(Generic[DepsT]):
             ),
         )
 
-    def current(self, row: FieldRow) -> str:
-        settings = self.host.settings(CoderSettings)
-        values: dict[str, JsonValue] = {
-            'unrestricted_filesystem': settings.unrestricted_filesystem,
-            'sub_agents': settings.sub_agents,
-            'review_agent': settings.review_agent,
-            'require_verification': settings.require_verification,
-            'session_recall': settings.session_recall,
-            'agent_folders': list[JsonValue](settings.agent_folders),
-            'skill_folders': list[JsonValue](settings.skill_folders),
-            'disabled_skills': list[JsonValue](settings.disabled_skills),
-            'delegate_models': {
-                key: option.model_dump(mode='json', exclude_unset=True)
-                for key, option in settings.delegate_models.items()
-            },
-        }
-        return json.dumps(values[row.key])
-
     def _with(self, key: str, value: JsonValue) -> CoderSettings:
-        data: dict[str, JsonValue] = self.host.settings(CoderSettings).model_dump(mode='json')
+        data: dict[str, JsonValue] = self.settings.model_dump(mode='json')
         data[key] = value
         return CoderSettings.model_validate(data)
 
-    def _updated(self, row: FieldRow, raw: str) -> CoderSettings:
-        return self._with(row.key, _JSON.validate_json(raw))
-
     def agent_folders(self) -> list[str]:
-        return self.host.settings(CoderSettings).agent_folders
+        return self.settings.agent_folders
 
     def sub_agents_enabled(self) -> bool:
-        return self.host.settings(CoderSettings).sub_agents
+        return self.settings.sub_agents
 
     def expand_folder(self, value: str) -> list[str]:
         """The locations one entry searches, in the order the Coder plugin passes them on."""
@@ -390,31 +366,14 @@ class CoderSource(Generic[DepsT]):
 
     def save_agent_folders(self, folders: list[str]) -> None:
         """Persist the folder list, keeping every other Coder preference."""
-        self.host.save_settings(self._with('agent_folders', list[JsonValue](folders)))
+        self.save(self._with('agent_folders', list[JsonValue](folders)))
 
     def disabled_skills(self) -> list[str]:
-        return self.host.settings(CoderSettings).disabled_skills
+        return self.settings.disabled_skills
 
     def save_disabled_skills(self, names: list[str]) -> None:
         """Persist the skills that are off, keeping every other Coder preference."""
-        self.host.save_settings(self._with('disabled_skills', list[JsonValue](names)))
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._updated(row, text)
-        except ValueError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        self.host.save_settings(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        data: dict[str, JsonValue] = self.host.settings(CoderSettings).model_dump(mode='json')
-        data.pop(row.key, None)
-        self.host.save_settings(CoderSettings.model_validate(data))
-        return f'Reset {row.label}.'
+        self.save(self._with('disabled_skills', list[JsonValue](names)))
 
 
 @dataclass
@@ -459,19 +418,16 @@ class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[DepsT]) -> Self:
-        # Tags the setting, so a build that cannot read it uses the default instead of failing to load `coder`.
-        requires = {
-            'task_control': [TASK_CONTROL_FEATURE],
-            'skill_folders': [SKILL_FOLDERS_FEATURE],
-            'disabled_skills': [DISABLED_SKILLS_FEATURE],
-            'delegate_models': [DELEGATE_MODELS_FEATURE],
-            'review_agent': [REVIEW_AGENT_FEATURE],
-            'require_verification': [REQUIRE_VERIFICATION_FEATURE],
-            'session_recall': [SESSION_RECALL_FEATURE],
-        }
-        return cls(host, host.settings(CoderSettings, requires=requires))
+    # Tags each setting, so a build that cannot read it uses the default instead of failing to load `coder`.
+    requires = {
+        'task_control': [TASK_CONTROL_FEATURE],
+        'skill_folders': [SKILL_FOLDERS_FEATURE],
+        'disabled_skills': [DISABLED_SKILLS_FEATURE],
+        'delegate_models': [DELEGATE_MODELS_FEATURE],
+        'review_agent': [REVIEW_AGENT_FEATURE],
+        'require_verification': [REQUIRE_VERIFICATION_FEATURE],
+        'session_recall': [SESSION_RECALL_FEATURE],
+    }
 
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
         super().__init__(host, settings)

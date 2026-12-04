@@ -41,6 +41,7 @@ from pydantic_ai_pax.plugins.menus import (
     Dialogs,
     FieldRow,
     FieldSource,
+    ModelFieldSource,
     Option,
     SettingsMenu,
 )
@@ -96,6 +97,7 @@ __all__ = (
     'LiveSession',
     'LiveSessions',
     'LoadedPlugin',
+    'ModelFieldSource',
     'ModelProvider',
     'NoSettings',
     'OAuthSignIn',
@@ -365,7 +367,7 @@ class PluginInfo:
     settings_model: type[BaseModel] | None = None
     """Its settings model while loaded, unless it takes none; validate new settings with it for `save_settings`."""
     settings: BaseModel | None = None
-    """Its saved settings while loaded, as the plugin reads them with `host.settings`."""
+    """Its saved settings while loaded, as the plugin reads them with `current_settings` or `host.settings`."""
 
 
 class PluginCatalog(Protocol):
@@ -1355,7 +1357,7 @@ class PluginHost(Generic[DepsT]):
 
     @property
     def requirements(self) -> Requirements:
-        """Feature names each setting key needs, as declared with `settings(Model, requires=...)`."""
+        """Feature names each setting key needs, as declared on `Plugin.requires` or `settings(Model, requires=...)`."""
         return dict(self._requirements)
 
     def settings(self, model: type[ModelT], /, *, requires: Mapping[str, Iterable[str]] | None = None) -> ModelT:
@@ -1367,14 +1369,7 @@ class PluginHost(Generic[DepsT]):
         its default. Keys are the saved names (aliases included); see `PLUGINS.md`.
         """
         if requires is not None:
-            declared = declared_requirements(requires)
-            known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
-            unknown = declared.keys() - known
-            if unknown:
-                raise ValueError(
-                    f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.'
-                )
-            self._requirements = declared
+            self._requirements = _validate_requires(model, requires)
         return model.model_validate(self._settings)
 
     def save_settings(self, settings: BaseModel, /) -> None:
@@ -1436,6 +1431,15 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
+    declared = declared_requirements(requires)
+    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    unknown = declared.keys() - known
+    if unknown:
+        raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
+    return declared
+
+
 class Plugin(Generic[SettingsT, DepsT]):
     """A Pax plugin, declared by overriding what it contributes, as an `AbstractCapability` is.
 
@@ -1451,6 +1455,13 @@ class Plugin(Generic[SettingsT, DepsT]):
 
     settings_type: ClassVar[type[BaseModel]] = NoSettings
     """The settings model, read from the class's `Plugin[...]` parameter; there is no need to set it."""
+    requires: ClassVar[Mapping[str, Sequence[str]]] = {}
+    """Feature names each saved setting key needs, such as `{'mode': ['fancy-mode']}`.
+
+    `from_host` passes this to `host.settings(cls.settings_type, requires=...)`, so subclasses do
+    not need to override `from_host` just to tag settings. Keys are saved setting names (aliases
+    included); a build lacking a named feature ignores that setting and uses its default.
+    """
     scope: ClassVar[PluginScope] = 'session'
     """`'session'` builds the plugin once per live session; `'process'` once for the whole Pax.
 
@@ -1460,11 +1471,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Record the settings model named in `Plugin[SettingsModel, ...]`."""
+        """Record the settings model named in `Plugin[SettingsModel, ...]` and validate `requires`."""
         super().__init_subclass__(**kwargs)
         settings = _as_model(_settings_argument(cls))
         if settings is not None:
             cls.settings_type = settings
+        if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
+            _validate_requires(cls.settings_type, cls.requires)
 
     def __init__(self, host: PluginHost[DepsT], settings: SettingsT) -> None:
         """Keep the host and validated settings; override to set up state the `get_*` methods share."""
@@ -1474,12 +1487,20 @@ class Plugin(Generic[SettingsT, DepsT]):
     @classmethod
     def from_host(cls, host: PluginHost[DepsT]) -> Self:
         """Build the plugin from the settings saved in its declaration, as the loader does."""
-        return cls(host, cast(SettingsT, host.settings(cls.settings_type)))
+        return cls(host, cast(SettingsT, host.settings(cls.settings_type, requires=cls.requires or None)))
 
     @property
     def settings(self) -> SettingsT:
-        """The settings the plugin loaded with. A settings menu reads fresh ones with `host.settings`."""
+        """The settings the plugin loaded with. Read fresh ones after `save_settings` with `current_settings()`."""
         return self._settings
+
+    def current_settings(self) -> SettingsT:
+        """Read and validate the plugin's current saved settings from the host.
+
+        Unlike `self.settings` (the snapshot this plugin loaded with), this reflects any changes
+        saved through `host.save_settings` since load.
+        """
+        return cast(SettingsT, self.host.settings(self.settings_type))
 
     async def prepare(self) -> None:
         """Read what the `get_*` methods need, such as files on disk, before Pax calls them.

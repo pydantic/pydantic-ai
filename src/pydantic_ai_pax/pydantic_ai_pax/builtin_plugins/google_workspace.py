@@ -19,7 +19,7 @@ from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.config.credential_store import delete_credentials, load_codex_credentials
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.ui.rendering import theme
 
 TOKEN_LABEL = 'GOOGLE_ACCESS_TOKEN'
@@ -102,15 +102,14 @@ _DONE = 'done'
 _AT_LEAST_ONE = 'Google Workspace needs at least one product.'
 
 
-class SettingsSource(Generic[DepsT]):
+class SettingsSource(ModelFieldSource[GoogleWorkspaceSettings], Generic[DepsT]):
     """The `/google_workspace` rows. Every edit is saved to the plugin declaration as it is made."""
 
     title = 'Google Workspace'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Read and write through `host`, so edits reach the next run without reloading."""
-        self._settings = partial(host.settings, GoogleWorkspaceSettings)
-        self._save_settings = host.save_settings
+        super().__init__(host, GoogleWorkspaceSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """The token's key name first, then the capability's non-secret options."""
@@ -158,10 +157,9 @@ class SettingsSource(Generic[DepsT]):
                 return load_connection().token.name
             except UserError:
                 return '(invalid; Enter to choose again)'
-        value = getattr(self._settings(), row.key)
-        if isinstance(value, bool):
-            return 'true' if value else 'false'
-        return ', '.join(value)
+        if row.key == 'services':
+            return ', '.join(self.settings.services)
+        return super().current(row)
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         """Only the true/false rows take typed values, and their choices are fixed."""
@@ -169,22 +167,26 @@ class SettingsSource(Generic[DepsT]):
 
     def apply(self, row: FieldRow, raw: str) -> str:
         """Save one true/false option."""
-        return self._save(f'Saved {row.label}: {raw}.', **{row.key: raw == 'true'})
+        self.save(self.updated(row, raw))
+        return f'Saved {row.label}: {raw}.'
 
     def reset(self, row: FieldRow) -> str:
         """Return one option to its default; for the token row, forget the chosen key name."""
         if row.key == 'token':
             delete_credentials(account=ACCOUNT)
             return f'Google Workspace uses the saved key {TOKEN_LABEL} again.'
-        default = getattr(GoogleWorkspaceSettings(), row.key)
-        return self._save(f'Reset {row.label}.', **{row.key: default})
+        return super().reset(row)
+
+    def save_services(self, services: Sequence[str]) -> None:
+        """Read, validate, and save the enabled Workspace products off the event loop."""
+        self.save(GoogleWorkspaceSettings.model_validate({**self.settings.model_dump(), 'services': list(services)}))
 
     async def edit_services(self, dialogs: Dialogs) -> list[str]:
         """Toggle products until Done or Esc; each toggle is saved, and the last product cannot be removed."""
         messages: list[str] = []
         refused = False
         while True:
-            chosen = (await to_thread.run_sync(self._settings)).services
+            chosen = (await to_thread.run_sync(lambda: self.settings)).services
             service = await dialogs.choose(
                 title='Google Workspace products',
                 options=[
@@ -203,29 +205,21 @@ class SettingsSource(Generic[DepsT]):
                     messages.append(_AT_LEAST_ONE)
                 continue
             services = [name for name in SERVICES if (name in chosen) != (name == service)]
-            messages.append(
-                await to_thread.run_sync(partial(self._save, f'Products: {", ".join(services)}.', services=services))
-            )
-
-    def _save(self, message: str, **changes: object) -> str:
-        current = self._settings().model_dump()
-        self._save_settings(GoogleWorkspaceSettings.model_validate({**current, **changes}))
-        return message
+            await to_thread.run_sync(self.save_services, services)
+            messages.append(f'Products: {", ".join(services)}.')
 
 
 class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
     """Load without a token so `/google_workspace` is available to supply one; every run needs it."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        host = self.host
-
         def token(ctx: RunContext[DepsT]) -> str:
             # `GoogleWorkspace` drops the tools for a run whose token is empty; failing says why instead.
             return access_token()
 
         def workspace(ctx: RunContext[DepsT]) -> GoogleWorkspace[DepsT]:
             # Built per run so `/google_workspace` edits apply to the next turn without a reload.
-            settings = host.settings(GoogleWorkspaceSettings)
+            settings = self.current_settings()
             return GoogleWorkspace[DepsT](
                 # A fixed id, not the one derived from the products, so a loaded capability stays loaded
                 # when the user changes the products mid-conversation.

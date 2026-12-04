@@ -1495,7 +1495,7 @@ and `turn_end` hooks receive empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
-[Settings that need a feature](#settings-that-need-a-feature-hostsettingsmodel-requires).
+[Settings that need a feature](#settings-that-need-a-feature-pluginrequires).
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
@@ -3404,7 +3404,9 @@ unchanged entry, or removes it if cleared; explicit Steer/send is a different ac
 
 Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
-through core's `RunContext.enqueue(priority='asap')`. Accepted steering messages
+through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
+steers the oldest queued follow-up while preserving the draft, and its hint
+appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
 without starting another turn, interrupting the current response, or cancelling
 tools. Each press sends one message. Slash commands, `!` shell
@@ -3525,22 +3527,32 @@ your plugin. A plugin with an agent dependency type names it second, as
 `self.settings` is what the plugin loaded with. To edit settings from inside the
 plugin, call `self.host.save_settings(model)` (see
 [settings menu](#offer-a-settings-menu-def-settings_menuself));
-`self.host.settings(Model)` returns them from then on. Read them per run (for
+`self.current_settings()` returns the latest validated settings from then on
+without repeating the settings model class (outside a `Plugin` method, such as
+in a `FieldSource`, call `host.settings(Model)`). Read them per run (for
 example in a capability function returned from `get_capabilities`) so an edit
 also reaches the next turn from a plugin command, without a reload.
 `google_workspace` is a worked example. Pax ignores unknown names in its own
 saved settings and preserves their values for other versions or branches. This
-does not relax validation of plugin declarations or `self.host.settings(Model)`.
+does not relax validation of plugin declarations, `self.current_settings()`, or
+`self.host.settings(Model)`.
 
-### Settings that need a feature: `host.settings(Model, requires=...)`
+### Settings that need a feature: `Plugin.requires`
 
 Every Pax on a machine shares one settings database, whatever code it runs: other
 worktrees, branches, and installs. When a setting's valid values or meaning depend
-on code that other builds may lack, tag it with the feature it needs:
+on code that other builds may lack, declare the feature tags on your `Plugin`
+subclass:
 
 ```python
-settings = host.settings(Options, requires={'mode': ['fancy-mode']})
+class Fancy(Plugin[Options]):
+    requires = {'mode': ['fancy-mode']}
 ```
+
+`Plugin.from_host` passes `cls.requires` to `host.settings(cls.settings_type, requires=...)`
+automatically, so subclasses do not need to override `from_host` just to tag
+settings. When tags depend on the saved values themselves (as in `MCPPlugin`),
+override `from_host` and call `host.settings(Options, requires=...)` directly.
 
 The contract:
 
@@ -3610,7 +3622,8 @@ than falling back to something else. To let the user choose a key, call `prompt_
 returns a `KeyReference` to a saved key, a masked new value for you to
 `save_key(name=..., value=...)`, or `None` when cancelled. Then call
 `self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.host.settings(Model)` returns the new
+declaration as `plugins add` would, and `self.current_settings()` (or
+`self.host.settings(Model)`) returns the new
 values from then on. From a settings menu, `choose_key` (below) asks through the
 menu's `Dialogs` and saves the new value for you.
 
@@ -3648,6 +3661,19 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins`) has:
   value must stay hidden `secret=True`.
   `apply` and `reset` save the change with `self.host.save_settings(model)` as the
   user makes it and return a line to show.
+
+  For a Pydantic settings model, use `ModelFieldSource` (from `pydantic_ai_pax.plugins`
+  or `pydantic_ai_pax.plugins.menus`) instead of writing a `FieldSource` by hand:
+  `ModelFieldSource(self.host, MySettings, title='My Plugin', rows=...)` reads and
+  saves through `host.settings` and `host.save_settings`, formats `current`, validates
+  typed text in `problem`, coerces `bool` and JSON fields from the model's field types,
+  and implements `apply` and `reset`. In `current`, an unset (`None`) value shows the
+  row's `default` when the model field defaults to `None` and `(not set)` otherwise; a
+  non-`None` value on a `secret=True` row shows `(hidden)`; non-string values are
+  formatted as JSON (for example, `tags` shows as `["a", "b"]`). Pass `rows` as a
+  sequence or a zero-argument callable, or subclass `ModelFieldSource[MySettings]` and
+  override `rows`, `current`, `parse`, `updated`, `apply`, `reset`, or `save` for custom
+  rows.
 - `actions`, for rows that need more than one value typed or picked, such as
   choosing a `/keys` entry or signing in: the row's key maps to an async function
   that takes a `Dialogs`, asks through it, saves, and returns the lines to show.
@@ -3679,24 +3705,41 @@ A `FieldRow` with an action may set `button`, what the web UI's button for it sa
 `host.command_menu`'s actions, needs `view` and `text`'s `multiline` too.
 
 ```python
-from pydantic_ai_pax.plugins import Dialogs, Option, Plugin, SettingsMenu
+from functools import partial
+
+from anyio import to_thread
+
+from pydantic_ai_pax.plugins import Dialogs, FieldRow, ModelFieldSource, Option, Plugin, SettingsMenu
+
+_SOUND = FieldRow(key='sound', label='Sound', description='Alert sound.', default='bell')
+_ROWS = (
+    _SOUND,
+    FieldRow(
+        key='enabled',
+        label='Enabled',
+        description='Play sound on completion.',
+        default='true',
+        choices=('true', 'false'),
+        allow_custom=False,
+    ),
+)
 
 
 class Notify(Plugin[NotifySettings]):
     def settings_menu(self) -> SettingsMenu:
-        # `NotifySource` is your `FieldSource`: rows, current values, validation, apply, and reset.
-        return SettingsMenu(source=NotifySource(self.host), actions={'sound': self._pick_sound})
+        source = ModelFieldSource(self.host, NotifySettings, title='Notify', rows=_ROWS)
+        return SettingsMenu(source=source, actions={'sound': partial(self._pick_sound, source)})
 
-    async def _pick_sound(self, dialogs: Dialogs) -> list[str]:
+    async def _pick_sound(self, source: ModelFieldSource[NotifySettings], dialogs: Dialogs) -> list[str]:
+        current = await to_thread.run_sync(lambda: source.settings.sound)
         sound = await dialogs.choose(
             title='Notification sound',
             options=[Option(value='bell', label='Bell'), Option(value='chime', label='Chime')],
-            current=self.settings.sound,
+            current=current,
         )
         if sound is None:
             return []
-        self.host.save_settings(self.settings.model_copy(update={'sound': sound}))
-        return [f'Sound set to {sound}.']
+        return [await to_thread.run_sync(source.apply, _SOUND, sound)]
 ```
 
 When the saved settings changed, Pax loads the plugin again after the menu closes,
