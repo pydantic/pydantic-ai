@@ -45,7 +45,7 @@ from pydantic_ai_harness.shell import Shell
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario, engine_support
+from ..capability_cases import DURABLE_DBOS, DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
 from ._contracts import CASES, assert_cell_holds, contract_cases
 from ._durable_cases import (
     assert_scenario_cell,
@@ -406,19 +406,26 @@ async def test_dbos_recovery_replays_plan_tool_events_in_recorded_order(
 
 @pytest.mark.parametrize(
     'name',
-    [
-        name
-        for name, case in sorted(CASES.items())
-        if DURABLE_TEMPORAL.applies(name, case) and engine_support(name, 'temporal').level != 'refused'
-    ],
+    [name for name, case in sorted(CASES.items()) if DURABLE_TEMPORAL.applies(name, case)],
 )
 def test_prefect_wraps_every_toolset_temporal_does(name: str, tmp_path: Path) -> None:
     """Prefect, like Temporal, runs each function tool in its own unit, named after the toolset's `id`, so it refuses
-    the same id-less toolsets; the cases Temporal refuses are left out."""
+    the same id-less toolsets."""
     skip_unless_installed(name, CASES[name].requires)
+    capabilities = build_case(name, tmp_path)
+    prefect = PrefectDurability[None]()
+    if any(cap.durable_unsupported_reason(prefect.engine_spec) is not None for cap in capabilities):
+        with pytest.raises(UserError, match='does not support durable execution'):
+            Agent(
+                _call_tools(),
+                name=f'wrapped_{uuid.uuid4().hex}',
+                deps_type=type(None),
+                capabilities=[*capabilities, prefect],
+            )
+        return
     Agent(
         _call_tools(),
         name=f'wrapped_{uuid.uuid4().hex}',
         deps_type=type(None),
-        capabilities=[*build_case(name, tmp_path), PrefectDurability[None]()],
+        capabilities=[*capabilities, prefect],
     )
