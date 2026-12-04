@@ -74,27 +74,28 @@ def test_every_cell_is_a_case_with_calls() -> None:
         assert CASES[name].calls is not None, f'`ENGINE_SUPPORT` names {name}, which has no `calls` to run'
 
 
-def test_untested_cells_only_go_down() -> None:
-    """How many cases each engine runs no suite for: test a cell to lower its engine's count, never raise it.
+def test_measured_cells_only_go_up() -> None:
+    """How many cases each engine's suites measure, i.e. the cells that aren't `untested`: raise a count, never lower it.
 
-    It reads test tables or source, with no provider exchange to record, so it isn't a VCR test.
+    The number of cases with calls is pinned too, so a new case that a suite doesn't measure changes a snapshot. It
+    reads test tables or source, with no provider exchange to record, so it isn't a VCR test.
     """
-    untested = Counter(
-        engine
-        for name, case in CASES.items()
-        if name in PUBLIC and case.calls is not None
-        for engine in ENGINES
-        if engine_support(name, engine).level == 'untested'
+    with_calls = [name for name, case in CASES.items() if name in PUBLIC and case.calls is not None]
+    assert len(with_calls) == snapshot(51)
+    measured = Counter(
+        engine for name in with_calls for engine in ENGINES if engine_support(name, engine).level != 'untested'
     )
-    assert dict(untested) == snapshot(
+    assert {engine: measured[engine] for engine in ENGINES} == snapshot(
         {
-            'prefect': 49,
-            'aws_lambda': 49,
-            'absurd': 49,
-            'pgtask': 49,
-            'azure_durable_task': 49,
-            'render': 49,
-            'hatchet': 49,
+            'dbos': 51,
+            'temporal': 51,
+            'prefect': 1,
+            'aws_lambda': 1,
+            'absurd': 1,
+            'pgtask': 1,
+            'azure_durable_task': 1,
+            'render': 1,
+            'hatchet': 1,
         }
     )
 
