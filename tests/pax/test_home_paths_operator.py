@@ -152,6 +152,12 @@ async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: P
     assert f'{home}/.agents/skills' in shell.session.operator_paths()
     await shell.loader.load_all()
     try:
+        entry = next(entry for entry in shell.loader.entries() if entry.name == 'coder')
+        assert entry.error is None
+        assert entry.loaded is not None
+        assert shell.session.operator_paths() == [f'{home}/skills', f'{home}/AGENTS.md', f'{home}/CLAUDE.md']
+        # `/plugins reload` imports the module again, which defines `CoderSettings` again: the folders stay the same.
+        await shell.loader.reload('coder')
         assert shell.session.operator_paths() == [f'{home}/skills', f'{home}/AGENTS.md', f'{home}/CLAUDE.md']
     finally:
         await shell.close('exit')

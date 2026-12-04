@@ -1038,9 +1038,18 @@ class SessionPlugins(Generic[DepsT]):
             loaded.plugin.host.save_settings(settings)
 
     def loaded_settings(self, model: type[ModelT]) -> ModelT | None:
-        """The settings of the first loaded plugin whose settings are a `model`, or `None` when none is."""
+        """The settings of the first loaded plugin whose settings are a `model`, or `None` when none is.
+
+        `/plugins reload` imports a plugin's module again, which defines its settings class again, so the settings
+        match `model` by the class's module and name, and are validated into `model`.
+        """
+        key = (model.__module__, model.__qualname__)
         return next(
-            (loaded.plugin.settings for loaded in self._loaded.values() if isinstance(loaded.plugin.settings, model)),
+            (
+                model.model_validate(settings.model_dump())
+                for loaded in self._loaded.values()
+                if (type(settings := loaded.plugin.settings).__module__, type(settings).__qualname__) == key
+            ),
             None,
         )
 
