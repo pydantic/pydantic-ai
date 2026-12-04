@@ -136,7 +136,7 @@ def count_requests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[
     return counting_requests(monkeypatch, tmp_path)
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS))
+@pytest.mark.parametrize('name', contract_cases(DURABLE_DBOS, runs_calls=True))
 async def test_dbos_recovery_does_not_repeat_tool_requests(
     name: str, dbos: DBOS, count_requests: Callable[[], Counter[str]]
 ) -> None:

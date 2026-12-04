@@ -220,9 +220,7 @@ class Calls:
     launches_python: str | None = None
     """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
     the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
-
-    Every contract the case runs under gets the same conditional mark, the non-durable ones included, so the
-    stale-marker check doesn't judge any of them."""
+    A contract whose test only builds the case launches nothing, so its test isn't marked."""
     model_profile: ModelProfile | None = None
     """The profile of the model that makes the calls in the durable suites, for a capability that reads it, such as
     the image media types a model accepts."""

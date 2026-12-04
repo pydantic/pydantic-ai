@@ -194,7 +194,7 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
     )
 
 
-@pytest.mark.parametrize('name', contract_cases(DURABLE_TEMPORAL))
+@pytest.mark.parametrize('name', contract_cases(DURABLE_TEMPORAL, runs_calls=True))
 async def test_a_case_replays_equal_under_temporal(
     name: str, temporal: _Temporal, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
