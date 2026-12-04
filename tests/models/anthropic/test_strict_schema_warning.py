@@ -188,10 +188,10 @@ def test_transformer_records_the_keywords_it_removed():
         pytest.param({'enum': ['a', 'b']}, {'enum': ['a']}, {'enum'}, id='shorter-list'),
         pytest.param({'enum': ['a', 'b']}, {'enum': 'a'}, {'enum'}, id='list-replaced'),
         pytest.param({'enum': ['a', 'b']}, {'enum': ['a', 'c']}, {'enum'}, id='list-item-changed'),
-        pytest.param({'enum': ['a', 'b']}, {'enum': ['b', 'a']}, set(), id='list-reordered'),
+        pytest.param({'enum': ['a', 'b']}, {'enum': ['b', 'a']}, set[str](), id='list-reordered'),
         pytest.param({'items': {'type': 'string'}}, {'items': 'string'}, {'items'}, id='schema-replaced'),
         pytest.param({'minimum': 1}, {'minimum': 2}, {'minimum'}, id='value-changed'),
-        pytest.param({'description': 'a'}, {'description': 'a, and more'}, set(), id='text-kept'),
+        pytest.param({'description': 'a'}, {'description': 'a, and more'}, set[str](), id='text-kept'),
     ],
 )
 def test_removed_keywords_compares_lists_schemas_and_values(
