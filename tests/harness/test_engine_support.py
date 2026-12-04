@@ -86,8 +86,36 @@ def _is_durability(name: str, module: str) -> bool:
     """Whether the class `name` in `module` subclasses `BaseDurabilityCapability` directly, as every engine's does."""
     tree = ast.parse(_module_file(module).read_text())
     [cls] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name]
+    return _subclasses_durability(cls)
+
+
+def _subclasses_durability(cls: ast.ClassDef) -> bool:
+    """Whether `cls` lists `BaseDurabilityCapability` as a base, by name or through a module, subscripted or not."""
     bases = [base.value if isinstance(base, ast.Subscript) else base for base in cls.bases]
-    return any(isinstance(base, ast.Name) and base.id == 'BaseDurabilityCapability' for base in bases)
+    return any(
+        (isinstance(base, ast.Name) and base.id == 'BaseDurabilityCapability')
+        or (isinstance(base, ast.Attribute) and base.attr == 'BaseDurabilityCapability')
+        for base in bases
+    )
+
+
+def test_a_durability_capability_is_found_however_its_base_is_written() -> None:
+    """A new engine's durability capability is found whether it names its base directly or through a module.
+
+    It parses source, with no provider exchange to record, so it isn't a VCR test.
+    """
+    for base in (
+        'BaseDurabilityCapability',
+        'BaseDurabilityCapability[None]',
+        'durable_exec.BaseDurabilityCapability[None]',
+        'pydantic_ai.durable_exec.BaseDurabilityCapability',
+    ):
+        [cls] = ast.parse(f'class FooDurability({base}): ...').body
+        assert isinstance(cls, ast.ClassDef)
+        assert _subclasses_durability(cls), base
+    [other] = ast.parse('class FooCapability(capabilities.AbstractCapability[None]): ...').body
+    assert isinstance(other, ast.ClassDef)
+    assert not _subclasses_durability(other)
 
 
 def _table(engine: Engine) -> EngineTable:
