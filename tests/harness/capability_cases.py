@@ -112,6 +112,9 @@ from pydantic_ai_harness import (
     WrapUpAtLimits,
 )
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.background_tools._capability import (
+    _backgrounded_call,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai_harness.conversation_search import ConversationSearch, SnapshotHistorySource
 from pydantic_ai_harness.github import GitHub
 from pydantic_ai_harness.linear import Linear
@@ -457,7 +460,10 @@ def _background_echo(_: Path) -> list[AbstractCapability[None]]:
 
     async def echo(text: str) -> str:
         """Return `text`."""
-        await finish.requested.wait()
+        # Only a background task waits: a call that runs in the foreground, such as one code mode dispatches, holds
+        # up the next request itself.
+        if _backgrounded_call.get() is not None:
+            await finish.requested.wait()
         return text
 
     return [
