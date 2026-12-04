@@ -45,6 +45,7 @@ _HARNESS_DOCS = (
     'coder',
     'compaction',
     'computer_use',
+    'conversation_search',
     'day_ai',
     'daytona_sandbox',
     'deny_unanswered',
@@ -78,6 +79,7 @@ _HARNESS_DOCS = (
     'sprites_sandbox',
     'step_persistence',
     'sub_agents',
+    'timers',
     'tool_call_judge',
     'wrap_up_at_limits',
 )

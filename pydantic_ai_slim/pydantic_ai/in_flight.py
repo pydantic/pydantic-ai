@@ -608,7 +608,7 @@ class InFlightRegistry:
             ) as span,
             # The error of failed work may quote content, so it's recorded only as the run's content policy allows.
             record_uncaught_errors(span, include_content=ctx.trace_include_content),
-            queue.notifying(lambda: self._notify_from(loop)),
+            queue.watch_append(lambda: self._notify_from(loop)),
         ):
             self._emit('draining', waiting)
             self._waited = waited = dict.fromkeys(waiting)

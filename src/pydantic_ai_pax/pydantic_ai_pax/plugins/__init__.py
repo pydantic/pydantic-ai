@@ -36,13 +36,14 @@ from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.plugin_requirements import Requirements, declared_requirements
 from pydantic_ai_pax.models import CLAI_PROVIDERS, LOGIN_ALIASES, LOGINS
-from pydantic_ai_pax.plugins.menus import SettingsMenu
+from pydantic_ai_pax.plugins.menus import ModelFieldSource as ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime.auxiliary_usage import (
     AuxiliaryUsage as AuxiliaryUsage,
     has_recorded_usage,
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
 
@@ -70,6 +71,11 @@ class Conversation(Protocol):
     @property
     def title(self) -> str | None:
         """The conversation's title; `None` until its first prompt is saved."""
+        ...
+
+    @property
+    def model(self) -> Model | str | None:
+        """The model configured for this conversation, or `None` for the agent default."""
         ...
 
     async def commit_messages(self, messages: Sequence[ModelMessage]) -> None:
@@ -143,14 +149,16 @@ class SessionCatalog(Protocol):
         limit: int = 200,
         archived: bool | None = False,
         order_by: ConversationOrder = 'updated_at',
+        backfill_names: bool = True,
     ) -> list[ConversationSummary]:
         """Saved conversations from every directory, newest first, matching `query` when it is not empty.
 
         Newest means most recently active, or with `order_by='created_at'` most recently created, so the
         conversations listed do not change as older ones are used again.
         Archived ones are left out unless `archived` is `True`, which lists only them, or `None`, which lists both.
-        As when `/resume` opens, the newest untitled ones are queued for background naming, which
-        calls the naming model when `sessions.naming` is on, so poll it no more often than a person would look.
+        When `backfill_names` is `True` (the default), the newest untitled ones are queued for background
+        naming as when `/resume` opens, calling the naming model when `sessions.naming` is on (pass
+        `backfill_names=False` for background reads that do not display titles).
         Without `sessions.naming_model` or a saved `sessions.naming true`, only those held with the current model
         are named.
         """
@@ -251,7 +259,7 @@ class PluginInfo:
     settings_model: type[BaseModel] | None = None
     """Its settings model while loaded, unless it takes none; validate new settings with it for `save_settings`."""
     settings: BaseModel | None = None
-    """Its saved settings while loaded, as the plugin reads them with `host.settings`."""
+    """Its saved settings while loaded, as the plugin reads them with `current_settings` or `host.settings`."""
 
 
 class PluginCatalog(Protocol):
@@ -1009,6 +1017,8 @@ class PluginHost(Generic[DepsT]):
         requirements: Requirements | None = None,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        wake: Callable[[], bool] | None = None,
+        can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         commands: Commands | None = None,
         sessions: SessionCatalog | None = None,
@@ -1027,8 +1037,9 @@ class PluginHost(Generic[DepsT]):
 
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
-        last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, and
-        `send_input` and `interrupt` drive the prompt as the keyboard does; see the methods of the
+        last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
+        and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
+        check automated idle wake-up turns with no user prompt; see the methods and properties of the
         same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
@@ -1058,6 +1069,8 @@ class PluginHost(Generic[DepsT]):
         self._requirements: Requirements = dict(requirements or {})
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._wake = wake
+        self._can_wake = can_wake
         self._interrupt = interrupt
         self._commands = commands
         self.sessions = sessions
@@ -1076,11 +1089,19 @@ class PluginHost(Generic[DepsT]):
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and `ask_in_composer` follow
-        `live.current()`, the session whose moment, command, or run is being handled, else the session that
-        loaded it (once that one has closed, the oldest live session). Its other attributes, such as
-        `conversation` and `status`, always name the session that loaded it.
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
+        `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
+        else the session that loaded it (once that one has closed, the oldest live session). Its other
+        attributes, such as `conversation` and `status`, always name the session that loaded it.
         """
+
+    def warn(self, message: str) -> None:
+        """Print a warning to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.WARNING), markup=False)
+
+    def info(self, message: str) -> None:
+        """Print an informational notice to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.INFO), markup=False)
 
     async def resolve_model(self, name: str) -> Model | str:
         """Resolve a model ID, saved chain, or account through the session's providers.
@@ -1148,6 +1169,20 @@ class PluginHost(Generic[DepsT]):
         if self._send_input is None:
             raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
         self._send_input(text, images)
+
+    @property
+    def can_wake(self) -> bool:
+        """Whether this host has an interactive prompt loop that `wake()` can trigger."""
+        return self._wake is not None and (self._can_wake is None or self._can_wake())
+
+    def wake(self) -> bool:
+        """Wake an idle prompt loop to run an automated turn with no user prompt.
+
+        For a plugin whose capability delivers a `DataCapabilityPart` asynchronously (such as a scheduled
+        timer firing between turns). Returns `True` when a wake was signalled, or `False` on a headless run,
+        line-mode prompt, or test host without `wake=`.
+        """
+        return self._wake() if self._wake is not None else False
 
     async def default_model(self) -> Model | str | None:
         """The model a new session starts with: the saved `model` setting, resolved as `/model NAME` does.
@@ -1242,7 +1277,7 @@ class PluginHost(Generic[DepsT]):
 
     @property
     def requirements(self) -> Requirements:
-        """Feature names each setting key needs, as declared with `settings(Model, requires=...)`."""
+        """Feature names each setting key needs, as declared on `Plugin.requires` or `settings(Model, requires=...)`."""
         return dict(self._requirements)
 
     def settings(self, model: type[ModelT], /, *, requires: Mapping[str, Iterable[str]] | None = None) -> ModelT:
@@ -1254,14 +1289,7 @@ class PluginHost(Generic[DepsT]):
         its default. Keys are the saved names (aliases included); see `PLUGINS.md`.
         """
         if requires is not None:
-            declared = declared_requirements(requires)
-            known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
-            unknown = declared.keys() - known
-            if unknown:
-                raise ValueError(
-                    f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.'
-                )
-            self._requirements = declared
+            self._requirements = _validate_requires(model, requires)
         return model.model_validate(self._settings)
 
     def save_settings(self, settings: BaseModel, /) -> None:
@@ -1323,6 +1351,15 @@ def _as_model(argument: object) -> type[BaseModel] | None:
     return argument if isinstance(argument, type) and issubclass(argument, BaseModel) else None
 
 
+def _validate_requires(model: type[BaseModel], requires: Mapping[str, Iterable[str]]) -> Requirements:
+    declared = declared_requirements(requires)
+    known = {name for key, info in model.model_fields.items() for name in (key, info.alias) if name}
+    unknown = declared.keys() - known
+    if unknown:
+        raise ValueError(f'{model.__name__} has no setting {", ".join(sorted(unknown))} to require features for.')
+    return declared
+
+
 _RENAMED_HANDLERS = {'on_task_event': 'on_task_progress', 'on_update_progress': 'on_install_progress'}
 """Deprecated `on_*` names a plugin may still define, each routed to the hook that replaced it."""
 
@@ -1342,6 +1379,13 @@ class Plugin(Generic[SettingsT, DepsT]):
 
     settings_type: ClassVar[type[BaseModel]] = NoSettings
     """The settings model, read from the class's `Plugin[...]` parameter; there is no need to set it."""
+    requires: ClassVar[Mapping[str, Sequence[str]]] = {}
+    """Feature names each saved setting key needs, such as `{'mode': ['fancy-mode']}`.
+
+    `from_host` passes this to `host.settings(cls.settings_type, requires=...)`, so subclasses do
+    not need to override `from_host` just to tag settings. Keys are saved setting names (aliases
+    included); a build lacking a named feature ignores that setting and uses its default.
+    """
     scope: ClassVar[PluginScope] = 'session'
     """`'session'` builds the plugin once per live session; `'process'` once for the whole Pax.
 
@@ -1351,11 +1395,13 @@ class Plugin(Generic[SettingsT, DepsT]):
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Record the settings model named in `Plugin[SettingsModel, ...]`."""
+        """Record the settings model named in `Plugin[SettingsModel, ...]` and validate `requires`."""
         super().__init_subclass__(**kwargs)
         settings = _as_model(_settings_argument(cls))
         if settings is not None:
             cls.settings_type = settings
+        if cls.requires and (settings is not None or not getattr(cls, '__parameters__', ())):
+            _validate_requires(cls.settings_type, cls.requires)
         for old, new in _RENAMED_HANDLERS.items():
             # The nearest class defining either name decides, so a legacy handler a mixin brings is routed too.
             owner = next(base for base in cls.__mro__ if old in base.__dict__ or new in base.__dict__)
@@ -1379,12 +1425,20 @@ class Plugin(Generic[SettingsT, DepsT]):
     @classmethod
     def from_host(cls, host: PluginHost[DepsT]) -> Self:
         """Build the plugin from the settings saved in its declaration, as the loader does."""
-        return cls(host, cast(SettingsT, host.settings(cls.settings_type)))
+        return cls(host, cast(SettingsT, host.settings(cls.settings_type, requires=cls.requires or None)))
 
     @property
     def settings(self) -> SettingsT:
-        """The settings the plugin loaded with. A settings menu reads fresh ones with `host.settings`."""
+        """The settings the plugin loaded with. Read fresh ones after `save_settings` with `current_settings()`."""
         return self._settings
+
+    def current_settings(self) -> SettingsT:
+        """Read and validate the plugin's current saved settings from the host.
+
+        Unlike `self.settings` (the snapshot this plugin loaded with), this reflects any changes
+        saved through `host.save_settings` since load.
+        """
+        return cast(SettingsT, self.host.settings(self.settings_type))
 
     async def prepare(self) -> None:
         """Read what the `get_*` methods need, such as files on disk, before Pax calls them.

@@ -435,7 +435,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
         self._closed = False
         self._lock = threading.Lock()
-        self._append_listeners: list[Callable[[], object]] = []
+        self._on_append: list[Callable[[], None]] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
         # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
         # content after those.
@@ -455,20 +455,20 @@ class PendingMessageQueue(list[PendingMessage]):
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
             super().append(pending)
-            listeners = tuple(self._append_listeners)
+            listeners = list(self._on_append)
         for listener in listeners:
             listener()
 
     @contextmanager
-    def notifying(self, listener: Callable[[], object]) -> Generator[None]:
-        """Call `listener` after each message appended while the block runs, on the thread that appended it."""
+    def watch_append(self, callback: Callable[[], None]) -> Generator[None]:
+        """Call `callback` whenever a message is appended while this context is open."""
         with self._lock:
-            self._append_listeners.append(listener)
+            self._on_append.append(callback)
         try:
             yield
         finally:
             with self._lock:
-                self._append_listeners.remove(listener)
+                self._on_append.remove(callback)
 
     def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
         """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.
