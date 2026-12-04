@@ -82,6 +82,7 @@ _HARNESS_DOCS = (
     'sub_agents',
     'timers',
     'tool_call_judge',
+    'warn_on_cache_busts',
     'wrap_up_at_limits',
 )
 """The harness capabilities Pax uses, whose READMEs ship in the `pydantic-ai-harness` package."""

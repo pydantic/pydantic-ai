@@ -85,6 +85,7 @@ def test_settings_source_validates_saves_and_resets() -> None:
         _review_agent,
         _verify,
         session_recall,
+        _cache,
     ) = source.rows()
     assert source.current(session_recall) == 'true'
     assert (source.current(skills), skills.display(source.current(skills))) == ('[]', 'All on')

@@ -252,6 +252,24 @@ the setting is off. The instruction is appended to the history like any message,
 prompt cache before it is kept. The setting is tagged `coder-require-verification`, so an
 older Pax build ignores a saved value.
 
+### Prompt cache notices
+
+By default, the `coder` plugin binds harness
+[`WarnOnCacheBusts`](../../../docs/harness/warn-on-cache-busts.md) (`warn=False`) on the
+main agent and its sub-agents. When a request misses an established prompt-cache prefix
+within the provider's retention window (or on a provider with no published window), `coder`
+shows a muted fragment in the footer's `plugins` field (`cache miss 0/166k`,
+`cache drop 41k/166k`, or `sub-agent cache miss 0/166k`) until your next prompt and prints
+a muted single-line note in the transcript (`Prompt cache: request 2 reused 0 of ~166,000
+previously cached tokens ...`, naming the sub-agent when a delegated task missed). Cache
+expiries past the provider's retention window, provider-native compactions, and unreported
+usage stay silent.
+
+To turn notices off, set **Cache notices** to `false` in `/plugins configure coder`
+(`cache_notices`, tagged `coder-cache-notices` so older builds ignore a saved value). To
+hide only the footer indicator while keeping transcript notes, hide `plugins` in `/set`
+under `display.footer_fields`.
+
 ### Folder trust
 
 Pax treats every folder as untrusted until you say otherwise, as Claude Code does. The

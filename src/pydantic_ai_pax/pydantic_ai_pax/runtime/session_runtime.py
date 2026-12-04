@@ -1140,6 +1140,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             send_input=self.send_input,
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
+            task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
@@ -1899,7 +1900,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
         self._wake_requested = False
         automated = text is None
-        start = TurnStart(text=text or '')
+        start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None
 
         async def run_turn() -> None:
@@ -2139,6 +2140,41 @@ def _run_events(
     return observe_run
 
 
+@contextmanager
+def _bind_status_usage(session: Session[DepsT, OutputT], status: Status) -> Generator[None]:
+    """Wire live context-usage, window, and cost callbacks onto `session` for one prompt run."""
+
+    def context_usage(tokens: int) -> None:
+        status.context_tokens = tokens
+        status.context_estimated = False
+
+    def context_window(window: int) -> None:
+        # The `compaction` gauge, when loaded, already measured this request, honouring its override.
+        if status.context_window is None:
+            status.context_window = window
+
+    active_messages: Sequence[ModelMessage] = session.messages
+
+    def usage(messages: Sequence[ModelMessage]) -> None:
+        nonlocal active_messages
+        active_messages = messages
+        _refresh_status_cost(status, messages, session)
+
+    previous_usage_changed = session.on_usage_changed
+    session.on_context_usage = context_usage
+    session.on_usage = usage
+    session.on_usage_changed = lambda: usage(active_messages)
+    session.on_context_window = context_window
+    try:
+        yield
+    finally:
+        usage(session.messages)
+        session.on_context_usage = None
+        session.on_usage = None
+        session.on_usage_changed = previous_usage_changed
+        session.on_context_window = None
+
+
 async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
@@ -2172,30 +2208,13 @@ async def _run_prompt(
         async with render_lock:
             await renderer.echo_prompt(text)
 
+    async def render_task_output(renderable: RenderableType) -> None:
+        async with render_lock:
+            await renderer.print_renderable(renderable)
+
     if tasks is not None:
         tasks.sink = observe
-
-    def context_usage(tokens: int) -> None:
-        status.context_tokens = tokens
-        status.context_estimated = False
-
-    def context_window(window: int) -> None:
-        # The `compaction` gauge, when loaded, already measured this request, honouring its override.
-        if status.context_window is None:
-            status.context_window = window
-
-    active_messages: Sequence[ModelMessage] = session.messages
-
-    def usage(messages: Sequence[ModelMessage]) -> None:
-        nonlocal active_messages
-        active_messages = messages
-        _refresh_status_cost(status, messages, session)
-
-    previous_usage_changed = session.on_usage_changed
-    session.on_context_usage = context_usage
-    session.on_usage = usage
-    session.on_usage_changed = lambda: usage(active_messages)
-    session.on_context_window = context_window
+        tasks.render_sink = render_task_output
 
     session.on_stream_event = _run_events(observe, tasks)
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
@@ -2208,40 +2227,37 @@ async def _run_prompt(
         async with status_line.paused():
             yield
 
-    try:
-        with screen.bound(take_screen):
-            async with status_line:
-                result = await _prompt_with_steering(session, text, images, steering, echo_steering)
-                await renderer.finish()
-        status.output_tokens = result.usage.output_tokens
-        for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
-            if isinstance(message, ModelResponse):
-                status.context_tokens = context_tokens(message) or None
-                status.context_estimated = False
-                break
-        if not renderer.rendered_text or not isinstance(result.output, str):
-            console.print(str(result.output), markup=False)
+    with _bind_status_usage(session, status):
+        try:
+            with screen.bound(take_screen):
+                async with status_line:
+                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                    await renderer.finish()
+            status.output_tokens = result.usage.output_tokens
+            for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
+                if isinstance(message, ModelResponse):
+                    status.context_tokens = context_tokens(message) or None
+                    status.context_estimated = False
+                    break
+            if not renderer.rendered_text or not isinstance(result.output, str):
+                console.print(str(result.output), markup=False)
+                console.print()
+            return TurnEnd(text=text or '', outcome='completed', result=result)
+        except asyncio.CancelledError:
+            await renderer.abort()
+            raise
+        except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
+            await renderer.finish()
+            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            console.print(
+                'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
+                style=theme.color(theme.MUTED),
+            )
             console.print()
-        return TurnEnd(text=text or '', outcome='completed', result=result)
-    except asyncio.CancelledError:
-        await renderer.abort()
-        raise
-    except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
-        await renderer.finish()
-        console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
-        console.print(
-            'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
-            style=theme.color(theme.MUTED),
-        )
-        console.print()
-        return TurnEnd(text=text or '', outcome='failed', error=exc)
-    finally:
-        if tasks is not None:
-            tasks.sink = None
-        status.activity = 'ready'
-        usage(session.messages)
-        session.on_context_usage = None
-        session.on_usage = None
-        session.on_usage_changed = previous_usage_changed
-        session.on_context_window = None
-        await renderer.finish()
+            return TurnEnd(text=text or '', outcome='failed', error=exc)
+        finally:
+            if tasks is not None:
+                tasks.sink = None
+                tasks.render_sink = None
+            status.activity = 'ready'
+            await renderer.finish()

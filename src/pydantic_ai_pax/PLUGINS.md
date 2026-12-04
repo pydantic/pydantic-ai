@@ -1430,6 +1430,15 @@ the repository, and `session_recall=false` omits the tool and its instructions. 
 tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
 `open_stock_agent` has no session catalog or step store and leaves the tool out.
 
+`cache_notices=true` (the default) adds harness `WarnOnCacheBusts(warn=False)` beside `Coder` and
+shares it with sub-agents, so `coder` shows a muted footer fragment (`cache miss 0/166k`,
+`cache drop 41k/166k`, or `sub-agent cache ...`) in the `plugins` group and a muted transcript
+note (via `render` and `render_task`) whenever a request misses an established prompt cache. While
+it is on, a separate harness `WarnOnCacheBusts` plugin stays off (`included in coder`). Set
+`cache_notices=false` to turn both off, or hide `plugins` in `display.footer_fields` to keep only
+the transcript note. The setting is tagged `coder-cache-notices`, so older builds ignore it without
+deleting it. See [Prompt cache notices](docs/reference.md#prompt-cache-notices).
+
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
 `.claude/<name>`, and `.codex/<name>` in the project, then your home directory;
@@ -2880,7 +2889,8 @@ contributes nothing:
 | `prepare()` | reading what the `get_*` methods need, such as files, once per load |
 | `get_capabilities()` | capabilities (or per-run capability functions) added to every agent run |
 | `get_commands()` | `/commands` |
-| `render(event)` | a drawing for a stream event, or `None` for the default |
+| `render(event)` | a drawing for a main-run stream event, or `None` for the default |
+| `render_task(event)` | a drawing for a delegated task's stream event (`TaskProgress`), or `None` to leave it out |
 | `get_status_segments()` | text or links in the main footer's configurable `plugins` group |
 | `get_spinners()` | working animations offered by `/spinner` |
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
@@ -2904,7 +2914,7 @@ Eleven `async` methods fire outside the agent run, in the shell:
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `agent`, `settings`, `conversation_chosen` | no |
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
-| `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` | `text` | yes: edit `event.text`, or `event.cancel()` |
+| `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, or a background task woke the session | `text`, `automated` | yes: edit `event.text`, or `event.cancel()` |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
 | `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused` | no |
@@ -3390,7 +3400,18 @@ class Writes(Plugin):
 ```
 
 Pax flushes any streaming text before it prints what you return, so your output
-never lands in the middle of a paragraph.
+never lands in the middle of a paragraph. Renderers run in load order and stop at
+the first non-`None` renderable; a renderer may also record lightweight display
+state for a `get_status_segments()` fragment alongside what it draws (noting that
+an earlier plugin's renderer claiming the event skips later renderers).
+
+Override `render_task(self, event: TaskProgress) -> RenderableType | None` to draw
+a delegated task's stream event in the transcript the same way. Pax skips
+`PartStartEvent`, `PartDeltaEvent`, and `PartEndEvent` (so text and thinking deltas
+never invoke task renderers), consults loaded plugins' `render_task` hooks in load
+order, stops at the first non-`None` renderable, releases any held task start row
+first, and prints through the active turn's `StreamRenderer` (or straight to the
+console when idle). Return `None` to leave the event out.
 
 `/resume` shows the restored conversation through the same renderers. It sends
 `FunctionToolCallEvent` and `FunctionToolResultEvent` built from the saved
