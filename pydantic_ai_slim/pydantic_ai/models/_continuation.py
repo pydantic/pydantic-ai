@@ -188,6 +188,20 @@ def merge_mode(existing: ModelResponse, new: ModelResponse) -> MergeMode:
     return 'accumulate'
 
 
+def _merge_metadata(existing: dict[str, Any] | None, new: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Merge response metadata latest-wins without aliasing, preserving sibling reserved-namespace keys."""
+    if not existing:
+        return new
+    merged = {**existing, **(new or {})}
+    existing_ns = existing.get(_PYDANTIC_AI_METADATA_KEY)
+    new_ns = (new or {}).get(_PYDANTIC_AI_METADATA_KEY)
+    if _utils.is_str_dict(existing_ns) and _utils.is_str_dict(new_ns):
+        merged[_PYDANTIC_AI_METADATA_KEY] = {**existing_ns, **new_ns}
+    elif _utils.is_str_dict(existing_ns):
+        merged[_PYDANTIC_AI_METADATA_KEY] = {**existing_ns}
+    return merged
+
+
 def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelResponse:
     """Merge a continuation response into the one it continues.
 
@@ -196,11 +210,13 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     replacements retain the prior response's billed usage; same-job polling replaces its cumulative usage
     snapshot. Otherwise accumulate parts and usage, and use other fields from the new response.
 
-    Either way, `provider_details` and `metadata` accumulate across the turn's segments (latest-wins)
-    so turn-scoped data a later segment omits isn't lost — see below — `failed_attempts` are
-    concatenated. The turn keeps the first segment's `request_timestamp`. Its `duration` adds up the segments' when
-    they accumulate, is the new response's own when it replaces the turn with a fresh one, and is unknown (`None`)
-    when it polls a server-side job: the job runs between the polls, which only time each round trip.
+    Either way, `provider_details` and `metadata` (including sibling keys under the reserved
+    `__pydantic_ai__` namespace) accumulate across the turn's segments (latest-wins) so turn-scoped
+    data a later segment omits isn't lost — see below — `failed_attempts` are concatenated. The turn
+    keeps the first segment's `request_timestamp`. Its `duration` adds up the segments' when they
+    accumulate, is the new response's own when it replaces the turn with a fresh one, and is unknown
+    (`None`) when it polls a server-side job: the job runs between the polls, which only time each
+    round trip.
     """
     mode = merge_mode(existing, new)
     if mode == 'replace-same-id':
@@ -220,16 +236,17 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
 
     # A turn's provider metadata accumulates across its segments. Turn-scoped identifiers — OpenAI
     # `background`/`conversation_id`, Anthropic `container_id` in `provider_details`, and the
-    # `FallbackModel` continuation pin in `metadata` — are only stamped on segments whose payload
-    # carries them, so a resumed or interrupted segment (e.g. a mid-flight cancel snapshot, whose
-    # in-flight segment hasn't stamped the pin yet) can omit one an earlier segment set. Merge
-    # latest-wins (`new` overrides) so they survive into the merged response; e.g.
-    # `cancel_suspended_response` relies on OpenAI's `background` marker and the `FallbackModel` pin
-    # to reach the server-side job.
+    # `FallbackModel` continuation pin / deadline in `metadata` — are only stamped on segments whose
+    # payload carries them, so a resumed or interrupted segment (e.g. a mid-flight cancel snapshot,
+    # whose in-flight segment hasn't stamped the pin yet) can omit one an earlier segment set or
+    # stamp a different reserved key (e.g. `context_input_tokens`). Merge latest-wins (`new`
+    # overrides, preserving sibling `__pydantic_ai__` keys) so they survive into the merged response;
+    # e.g. `cancel_suspended_response` relies on OpenAI's `background` marker and the `FallbackModel`
+    # pin to reach the server-side job.
     if existing.provider_details:
         merged = replace(merged, provider_details={**existing.provider_details, **(merged.provider_details or {})})
     if existing.metadata:
-        merged = replace(merged, metadata={**existing.metadata, **(merged.metadata or {})})
+        merged = replace(merged, metadata=_merge_metadata(existing.metadata, merged.metadata))
     # A segment that digested the whole response, like a retrieved background response, carries the turn's digest.
     # Otherwise the first segment's is kept: it covers fewer parts than the turn has, so the next request resends
     # the history rather than continuing from a response it can't vouch for.

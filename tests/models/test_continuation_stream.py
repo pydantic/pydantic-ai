@@ -46,6 +46,7 @@ from pydantic_ai.models._continuation import (
     merge_responses,
 )
 from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -393,6 +394,151 @@ def test_merge_preserves_metadata_pin() -> None:
         ),
     )
     assert updated.metadata == {'__pydantic_ai__': {'fallback_model_id': 'other'}}
+
+    # Sibling keys inside `__pydantic_ai__` survive when `new` writes a different reserved key
+    # (e.g. Anthropic streaming `context_input_tokens` alongside `FallbackModel`'s pin and deadline).
+    with_deadline = ModelResponse(
+        parts=[TextPart('a')],
+        provider_response_id='r1',
+        state='suspended',
+        metadata={
+            '__pydantic_ai__': {
+                'fallback_model_id': 'anthropic:claude-haiku-4-5',
+                'request_deadline': '2030-01-01T00:00:00+00:00',
+            }
+        },
+    )
+    sibling_merged = merge_responses(
+        with_deadline,
+        ModelResponse(
+            parts=[TextPart('b')],
+            provider_response_id='r2',
+            state='suspended',
+            metadata={'__pydantic_ai__': {'context_input_tokens': 500}},
+        ),
+    )
+    assert sibling_merged.metadata == {
+        '__pydantic_ai__': {
+            'fallback_model_id': 'anthropic:claude-haiku-4-5',
+            'request_deadline': '2030-01-01T00:00:00+00:00',
+            'context_input_tokens': 500,
+        }
+    }
+
+    # Carrying over `existing.metadata` when `new.metadata` is empty must not alias `existing`'s dicts.
+    copied = merge_responses(with_deadline, ModelResponse(parts=[TextPart('c')], provider_response_id='r3'))
+    assert copied.metadata is not None
+    copied.metadata['caller_key'] = 'mutated'
+    copied.metadata['__pydantic_ai__']['extra'] = True
+    assert 'caller_key' not in (with_deadline.metadata or {})
+    assert 'extra' not in (with_deadline.metadata or {})['__pydantic_ai__']
+
+
+async def test_fallback_snapshot_keeps_pin_when_inflight_segment_writes_sibling_metadata() -> None:
+    """An in-flight segment stamping a sibling `__pydantic_ai__` key must not wipe `FallbackModel`'s pin.
+
+    Anthropic streaming writes `context_input_tokens` under `metadata['__pydantic_ai__']` mid-flight
+    (before `FallbackModel.request_stream` stamps the pin on segment completion). A shallow merge
+    drops `fallback_model_id`, forcing `FallbackModel.cancel_suspended_response` to broadcast across
+    every fallback model instead of routing to the pinned model.
+    """
+
+    @dataclass
+    class _StampingStream(_FakeStream):
+        """`_FakeStream` that exposes `state` and `metadata` on the stream so `FallbackModel` can stamp it."""
+
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.state = self._response.state
+            self.metadata = self._response.metadata
+
+        def get(self) -> ModelResponse:
+            return ModelResponse(
+                parts=self._response.parts,
+                usage=self._response.usage,
+                model_name=self._response.model_name,
+                timestamp=self._response.timestamp,
+                provider_name=self._response.provider_name,
+                provider_url=self._response.provider_url,
+                provider_response_id=self._response.provider_response_id,
+                provider_details=self._response.provider_details,
+                state=self.state,
+                metadata=self.metadata,
+            )
+
+    class _RecordingCancelModel(_FakeModel):
+        def __init__(self, segments: list[_Segment], *, name: str) -> None:
+            super().__init__(segments)
+            self._name = name
+            self.cancelled_ids: list[str | None] = []
+
+        @property
+        def model_name(self) -> str:
+            return self._name
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: Any | None = None,
+        ) -> AsyncIterator[StreamedResponse]:
+            seg = self.segments.pop(0)
+            yield _StampingStream(
+                model_request_parameters=model_request_parameters,
+                _events=seg.events,
+                _response=seg.response,
+            )
+
+        async def cancel_suspended_response(self, response: ModelResponse) -> None:
+            self.cancelled_ids.append(response.provider_response_id)
+
+    primary = _RecordingCancelModel(
+        [
+            _Segment(
+                events=_starts((0, 'a')),
+                response=_response(
+                    parts=['a'],
+                    provider_response_id='r1',
+                    state='suspended',
+                    input_tokens=1,
+                    output_tokens=1,
+                ),
+            ),
+            _Segment(
+                events=_starts((0, 'b'), (1, 'c')),
+                response=_response(
+                    parts=['b', 'c'],
+                    provider_response_id='r2',
+                    state='complete',
+                    input_tokens=1,
+                    output_tokens=1,
+                    metadata={_PYDANTIC_AI_METADATA_KEY: {'context_input_tokens': 500}},
+                ),
+            ),
+        ],
+        name='primary-model',
+    )
+    secondary = _RecordingCancelModel([], name='secondary-model')
+    fallback = FallbackModel(primary, secondary)
+
+    stream = _composite(fallback)
+    iterator = stream.__aiter__()
+
+    await iterator.__anext__()  # first (suspended) segment finishes; FallbackModel stamps pin
+    await iterator.__anext__()  # second segment in flight with sibling `context_input_tokens`
+
+    snapshot = stream.get()
+    assert snapshot.state == 'incomplete'
+    assert snapshot.metadata is not None
+    ns = snapshot.metadata[_PYDANTIC_AI_METADATA_KEY]
+    assert ns['context_input_tokens'] == 500
+    assert 'fallback_model_id' in ns
+
+    await fallback.cancel_suspended_response(snapshot)
+    assert primary.cancelled_ids == ['r2']
+    assert secondary.cancelled_ids == []
 
 
 async def test_snapshot_preserves_metadata_pin_across_inflight_segment() -> None:
