@@ -118,11 +118,9 @@ def deferred_capability_ids(ctx: RunContext[AgentDepsT]) -> set[str] | None:
 
 def _run_loader(ctx: RunContext[Any]) -> CapabilityLoader[Any] | None:
     """The run's `CapabilityLoader`, if it registers one."""
-    from pydantic_ai.capabilities import AbstractCapability
     from pydantic_ai.capabilities._deferred_capability_loader import CapabilityLoader
 
-    capabilities: dict[str, AbstractCapability[Any]] = getattr(ctx, 'capabilities', None) or {}
-    return next((cap for cap in capabilities.values() if isinstance(cap, CapabilityLoader)), None)
+    return next((cap for cap in ctx.capabilities.values() if isinstance(cap, CapabilityLoader)), None)
 
 
 def capability_load_tool_name(ctx: RunContext[Any]) -> str:

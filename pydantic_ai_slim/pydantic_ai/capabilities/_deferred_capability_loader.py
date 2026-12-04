@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -12,6 +13,7 @@ from pydantic_ai._deferred_capabilities import (
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction, append_on_change_by_default
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._system_prompt import SystemPromptRunner
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import DeferredCapabilityEntry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import AbstractToolset
@@ -26,6 +28,9 @@ from .abstract import (
     CapabilityOrdering,
 )
 from .instrumentation import Instrumentation
+
+_TOOL_NAME_PATTERN = re.compile(r'[a-zA-Z0-9_-]+')
+_DISALLOWED_TOOL_NAME_CHARS = re.compile(r'[^a-zA-Z0-9_-]+')
 
 DEFERRED_CAPABILITY_CATALOG_PREFIX = (
     'The following {plural} are deferred and can be loaded using the `{tool_name}` tool. '
@@ -119,6 +124,15 @@ class CapabilityLoader(AbstractCapability[AgentDepsT]):
         default_factory=list[DeferredCapabilityEntry], init=False, repr=False
     )
 
+    def __post_init__(self) -> None:
+        if not resolve_capability_noun(self.noun)['singular'].strip():
+            raise UserError('`CapabilityLoader(noun=...)` needs a non-empty noun.')
+        if self.tool_name is not None and not _TOOL_NAME_PATTERN.fullmatch(self.tool_name):
+            raise UserError(
+                f'`CapabilityLoader(tool_name={self.tool_name!r})` is not a valid tool name: '
+                'model providers accept only letters, digits, underscores and hyphens.'
+            )
+
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
         return self._render_catalog
 
@@ -182,5 +196,7 @@ def loader_noun(loader: CapabilityLoader[Any]) -> CapabilityNoun:
 
 
 def loader_tool_name(loader: CapabilityLoader[Any]) -> str:
-    """The name of `loader`'s tool: its `tool_name`, or `load_` and the singular noun."""
-    return loader.tool_name if loader.tool_name is not None else f'load_{loader_noun(loader)["singular"]}'
+    """The name of `loader`'s tool: its `tool_name`, or `load_` and the singular noun, with runs of other characters as `_`."""
+    if loader.tool_name is not None:
+        return loader.tool_name
+    return f'load_{_DISALLOWED_TOOL_NAME_CHARS.sub("_", loader_noun(loader)["singular"].strip())}'

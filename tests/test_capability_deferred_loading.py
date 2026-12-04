@@ -5015,6 +5015,31 @@ async def test_tool_name_overrides_the_name_derived_from_the_noun() -> None:
     assert seen == [['read_playbook']]
 
 
+async def test_a_multi_word_noun_derives_a_provider_safe_tool_name() -> None:
+    seen: list[list[str]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append([tool.name for tool in info.function_tools])
+        return ModelResponse(parts=[TextPart('Done.')])
+
+    loader = CapabilityLoader[object](noun='knowledge source')
+    await Agent(FunctionModel(respond), capabilities=[_refunds_capability(), loader]).run('hi')
+
+    assert seen == [['load_knowledge_source']]
+
+
+@pytest.mark.parametrize('tool_name', ['load capability', 'load.capability', ''])
+def test_an_invalid_tool_name_raises_at_construction(tool_name: str) -> None:
+    with pytest.raises(UserError, match='is not a valid tool name'):
+        CapabilityLoader[object](tool_name=tool_name)
+
+
+@pytest.mark.parametrize('noun', ['', '  ', {'singular': '', 'plural': 'things'}])
+def test_an_empty_noun_raises_at_construction(noun: str | CapabilityNoun) -> None:
+    with pytest.raises(UserError, match='needs a non-empty noun'):
+        CapabilityLoader[object](noun=noun)
+
+
 async def test_a_name_derived_from_the_noun_that_another_tool_uses_says_to_pass_tool_name() -> None:
     agent = Agent(TestModel(), capabilities=[_refunds_capability(), CapabilityLoader[object](noun='skill')])
 
