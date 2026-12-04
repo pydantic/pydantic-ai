@@ -1084,8 +1084,7 @@ replaying the recorded checkpoints, as a re-invocation does, serves their result
 `refused` or `broken`.
 
 AWS Lambda runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what
-a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers. A
-replayed step doesn't emit its events again (#7971), so a capability that reacts to them diverges from the record.
+a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers.
 """
 
 DEFAULT_ID_MATCHES_COMBINE = Contract('default_id_matches_combine', applies=lambda _name, _case: True)
