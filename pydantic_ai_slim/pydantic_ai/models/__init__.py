@@ -2275,11 +2275,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             projection = projection_pass.run(self, projection)
         return projection.messages
 
-    def _drop_capability_loads_pass(self, projection: _Projection) -> _Projection:
-        # The model sees a capability's load as its instructions and tools, not as the record that loads it. Only after
-        # the `instruction_state` pass, which folds a code load's record in.
-        return projection.with_messages(_drop_capability_load_deltas(projection.messages))
-
     def _instruction_state_pass(self, projection: _Projection) -> _Projection:
         messages, params = projection.messages, projection.params
         if not _has_instruction_state(messages):
@@ -2296,6 +2291,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 prefix=params.instruction_parts if params is not None else None,
             )
         )
+
+    def _drop_capability_loads_pass(self, projection: _Projection) -> _Projection:
+        # The model sees a capability's load as its instructions and tools, not as the record that loads it. Only after
+        # the `instruction_state` pass, which folds a code load's record in.
+        return projection.with_messages(_drop_capability_load_deltas(projection.messages))
 
     def _system_prompt_contexts_pass(self, projection: _Projection) -> _Projection:
         params = projection.params
