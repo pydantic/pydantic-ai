@@ -1515,6 +1515,7 @@ async def test_a_float_rubric_over_the_score_limit_is_refused(allow_model_reques
 
 
 def test_a_float_rubric_schema_and_validation():
+    """Not a VCR test: the bounds live in the core schema and the generated JSON schema, which a recording holds only as the request body it was sent in."""
     adapter = TypeAdapter(Annotated[float, OneBasedImpact])
     assert adapter.json_schema(schema_generator=GenerateToolJsonSchema) == snapshot(
         {
@@ -1539,6 +1540,7 @@ def test_a_float_rubric_schema_and_validation():
 
 
 def test_a_rubric_is_an_int_or_a_float_and_choices_are_not_a_float():
+    """Not a VCR test: these are refused while the type is built, before any request is made."""
     with pytest.raises(UserError, match='A `Rubric` can only be used as `int` or `float`'):
         TypeAdapter(Annotated[str, OneBasedImpact])
     with pytest.raises(UserError, match='`Choices` are not on a scale'):
