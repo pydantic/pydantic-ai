@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from dirty_equals import IsStr
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, Instrumentation, PrepareTools
@@ -29,8 +30,10 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset
+from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
 from .conftest import try_import
@@ -43,6 +46,7 @@ with try_import() as imports_successful:
     from logfire.testing import CaptureLogfire
 
     from pydantic_ai.capabilities import MCP
+    from pydantic_ai.mcp import MCPToolset
     from pydantic_ai.native_tools import MCPServerTool
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp not installed')
@@ -392,6 +396,37 @@ async def test_approval_is_asked_for_the_servers_tool(approved: bool):
     assert (bridge_return.outcome, bridge_return.content) == (
         ('success', 3) if approved else ('failed', 'The tool call was denied.')
     )
+
+
+async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one_of_the_same_name():
+    """A handler that selects tools by definition (an approval reviewer) must not see a local tool's definition for the server's."""
+    seen: list[str | None] = []
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        assert ctx.tool_manager is not None
+        for call in requests.approvals:
+            tool_def = ctx.tool_manager.get_tool_def(call.tool_name)
+            assert tool_def is not None
+            seen.append(tool_def.description)
+        return requests.build_results(approvals={call.tool_call_id: True for call in requests.approvals})
+
+    def local_add(a: int, b: int) -> int:
+        """A local tool the handler must not mistake for the server's."""
+        return a + b  # pragma: no cover
+
+    agent, _ = bridged_run(PrepareTools(mark_add_as_needing_approval), HandleDeferredToolCalls(handler))
+    agent.tool_plain(local_add, name='add')
+    await agent.run('hi')
+
+    assert seen == [IsStr(regex='Add two numbers.*')]
+
+
+async def test_the_servers_tools_are_collected_without_a_run():
+    """Outside a run there is no tool manager, so no `prepare_tools` filter applies."""
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    toolset = MCPBridgeToolset(MCPToolset(docs_server()), server='docs')
+
+    assert list(await toolset.get_tools(ctx)) == ['docs_call_tool']
 
 
 async def test_an_approval_nothing_resolves_fails_the_run_rather_than_running_the_tool():

@@ -170,6 +170,8 @@ class MCPBridgeToolset(WrapperToolset[AgentDepsT]):
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
         )
+        # A deferred-call handler gets this context, so it must resolve the server's tool, not the local one that shares its name.
+        manager.ctx = replace(ctx, tool_manager=manager)
         assert ctx.tool_call_id is not None, 'the run sets the ID of the bridge call being executed'
         # One bridge call runs one server call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
