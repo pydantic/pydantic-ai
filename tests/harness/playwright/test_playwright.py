@@ -3604,8 +3604,7 @@ class TestPlaywrightBrowserLifecycle:
         # The dialog listener is what takes Playwright out of its auto-dismiss mode,
         # and the close listener is what keeps the tab list honest when a page closes
         # itself.
-        events = {'popup', 'console', 'pageerror', 'response', 'requestfailed', 'dialog', 'close'}
-        assert set(page.handlers) == events | {'frameattached', 'framenavigated', 'framedetached'}
+        assert set(page.handlers) == {'popup', 'console', 'pageerror', 'response', 'requestfailed', 'dialog', 'close'}
 
     async def test_cancellation_mid_tool_call_tears_down_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _HangingScreenshotPage()
@@ -4180,7 +4179,7 @@ class TestEmbeddedFrames:
         ],
     )
     @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])
-    async def test_default_context_accepts_an_aria_ref_only_on_its_own(
+    async def test_default_context_refuses_an_aria_ref_that_is_not_alone(
         self, call: Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]], selector: str
     ) -> None:
         page = _FakePage(element_text='Frame text')

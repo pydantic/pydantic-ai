@@ -437,8 +437,8 @@ With `cdp_context='default'`, page text, the child-frame waits of `wait_for` and
 the browser event logs leave out a frame outside the web, and a selector that
 switches frames itself (`internal:control`, which Playwright's frame locators
 produce) is refused, so a `snapshot` ref, passed on its own, is the way into a
-frame there, as
-[Reusing the default context](#reusing-the-default-context) describes.
+frame there, as [Reusing the default context](#reusing-the-default-context)
+describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.

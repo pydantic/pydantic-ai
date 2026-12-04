@@ -1558,10 +1558,11 @@ class PlaywrightBrowserSession:
         page.on('requestfailed', self._on_request_failed)
         page.on('dialog', self._on_dialog)
         page.on('close', self._on_page_closed)
-        on_frames_changed = partial(self._on_frames_changed, page)
-        self._frame_listeners[page] = on_frames_changed
-        for event in _FRAME_EVENTS:
-            page.on(event, on_frames_changed)
+        if self._cdp_context == 'default':
+            on_frames_changed = partial(self._on_frames_changed, page)
+            self._frame_listeners[page] = on_frames_changed
+            for event in _FRAME_EVENTS:
+                page.on(event, on_frames_changed)
 
     def _spawn(self, coro: Coroutine[object, object, None]) -> None:
         """Run work a synchronous page event cannot await, keeping a strong task reference.
