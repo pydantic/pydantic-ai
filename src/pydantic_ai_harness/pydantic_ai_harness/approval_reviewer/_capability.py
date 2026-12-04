@@ -37,6 +37,7 @@ from .._judge import (
     reported_confidence,
     tool_call_prompt,
 )
+from ..cheap_model import cheap_model
 
 _REVIEWER_INSTRUCTIONS = """{question}
 
@@ -117,8 +118,12 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     ```
     """
 
-    model: Model | KnownModelName | str
-    """The model that answers the risk question."""
+    model: Model | KnownModelName | str | None = None
+    """The model that answers the risk question.
+
+    `None` uses a small model of the run's provider, picked by `cheap_model`
+    when each review runs; the run's own model when its provider has no small model in that table.
+    """
 
     _: KW_ONLY
 
@@ -180,7 +185,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     def from_spec(
         cls,
         *,
-        model: str,
+        model: str | None = None,
         question: str,
         tools: SerializableToolSelector = 'all',
         include_conversation: bool = False,
@@ -270,6 +275,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         with second_model_prompt():
             result = await self._reviewer.run(
                 prompt,
+                model=cheap_model(ctx) if self.model is None else None,
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
             )

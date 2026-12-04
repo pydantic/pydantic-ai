@@ -89,6 +89,28 @@ With this question, a call like `find . -name '*.py' | wc -l` is expected to be 
 
 The reviewing model returns only the literal `yes`, `no`, or `unsure`, not a free-text explanation. Where a provider reports its own answer confidence in response metadata, it is read from there.
 
+## Choosing the reviewer model
+
+Without a `model`, the reviewer runs on a small model from the same provider as the run's model, which keeps the review cheap and fast. It reuses the run's provider instance, so credentials and a gateway route (`gateway/anthropic:`) carry over.
+
+```python
+from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
+
+reviewer = ApprovalReviewer(question='Could this command delete or overwrite data?')
+```
+
+The small model comes from one table, keyed by the provider:
+
+| Run's provider | Reviewer model |
+| --- | --- |
+| Anthropic | `claude-haiku-5-5` |
+| OpenAI | `gpt-6-luna` |
+| Google (Gemini API) | `gemini-3.1-flash-lite` |
+
+A run on any other provider, such as Bedrock, Vertex AI, Azure OpenAI, an OpenAI-compatible provider, or a `FallbackModel`, is reviewed by the run's own model. Pass a `model` to choose the reviewer yourself.
+
+The table is the public `pydantic_ai_harness.cheap_model.CHEAP_MODELS`, and `cheap_model(ctx)` builds the sibling of `ctx.model`, so a capability that makes its own model calls can use the same default. It looks through wrappers such as `InstrumentedModel` and returns a model of the same class on the same provider.
+
 ## Which calls are reviewed
 
 Only calls that need approval reach the reviewer. A call needs approval when its tool is registered with `requires_approval=True` or raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), which includes a [`ToolGuardrail`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/guardrails/) that returns `GuardrailResult.approve()` and a [`ToolCallJudge`](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_call_judge/) with `on_uncertain='ask'`. Calls that run without approval are not reviewed and cost nothing. Externally executed calls (`CallDeferred`) are not approval requests, so they are left alone too.
@@ -351,4 +373,4 @@ An approval a model gives is a model's decision, on input the agent partly contr
 
 ## Agent specs
 
-`ApprovalReviewer` publishes an agent-spec schema for a string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.
+`ApprovalReviewer` publishes an agent-spec schema for an optional string model identifier, the question, the serializable `tools` forms (`'all'`, a name list, a metadata match), `include_conversation`, `conversation_window`, and the standard capability fields. A live `Model`, a predicate selector, and the `on_review` callback are code-only.
