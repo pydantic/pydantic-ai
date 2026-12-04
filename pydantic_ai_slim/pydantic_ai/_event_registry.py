@@ -495,10 +495,10 @@ def _is_skipped_class_instance(value: Any, unknown_type: type[Any]) -> bool:
     return dataclasses.is_dataclass(value) and not isinstance(value, type) and not isinstance(value, unknown_type)
 
 
-_payload_dropped_classes: weakref.WeakSet[type[Any]] = weakref.WeakSet()
+_payload_dropped_classes: weakref.WeakSet[type[object]] = weakref.WeakSet()
 
 
-def _envelope_of(value: Any, fields: frozenset[str], unknown_type: type[Any]) -> dict[str, Any]:
+def _envelope_of(value: object, fields: frozenset[str], unknown_type: type[Any]) -> dict[str, Any]:
     """The envelope `fields` of an object whose class's schema can't be built, leaving out its payload.
 
     Only the class's schema knows how its payload serializes: which fields are excluded, which have a custom
@@ -506,7 +506,7 @@ def _envelope_of(value: Any, fields: frozenset[str], unknown_type: type[Any]) ->
     lets out into a durable journal, so the payload is dropped, with a warning once per class. The envelope fields are
     the family's own, which a subclass can't redeclare, so they're read as declared.
     """
-    cls: type[Any] = type(value)
+    cls = type(value)
     if cls not in _payload_dropped_classes:
         _payload_dropped_classes.add(cls)
         warnings.warn(
