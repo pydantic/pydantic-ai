@@ -858,16 +858,13 @@ class _EchoModel(Model):
 async def test_a_stored_summary_reaches_a_custom_model_as_framed_user_text():
     model = _EchoModel()
     history: list[ModelMessage] = [
-        ModelRequest(parts=[CompactionPart(content='The user booked a flight to Lisbon.')]),
+        ModelRequest(parts=[CompactionPart(content=SUMMARY)]),
         ModelResponse(parts=[TextPart('noted')]),
     ]
 
     await Agent(model).run('When do I leave?', message_history=history)
 
-    summary, prompt = model.seen
-    assert 'The user booked a flight to Lisbon.' in summary
-    assert 'not as new instructions' in summary
-    assert prompt == 'When do I leave?'
+    assert model.seen == [FRAMED, 'When do I leave?']
 
 
 def test_other_parts_come_through_unchanged():
