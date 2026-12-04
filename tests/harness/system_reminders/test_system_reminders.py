@@ -2109,6 +2109,30 @@ class TestRestateChangedInstructions:
         agent.run_sync('four', message_history=history)
         assert _request_scoped_texts(seen[-1][-1:]) == []
 
+    def test_restates_an_instruction_added_after_the_baseline_until_the_instructions_are_reopened(self):
+        rules = {'rule': 'A'}
+        agent, seen = self._agent(rules)
+        history = agent.run_sync('one').all_messages()
+
+        # An appending instruction registered after the baseline was recorded has no first value, so it is restated
+        # on every request even though its text never changes.
+        agent.instructions(name='added', on_change='append')(lambda: 'Added later.')
+        history = agent.run_sync('two', message_history=history).all_messages()
+        assert _request_scoped_texts(seen[-1][-1:]) == ['Added later.']
+        history = agent.run_sync('three', message_history=history).all_messages()
+        assert _request_scoped_texts(seen[-1][-1:]) == ['Added later.']
+
+        # Dropping the history that holds the old baseline, as compaction can, reopens the instructions: the next
+        # request records a baseline that includes it, and from then on it is not restated.
+        history = agent.run_sync('four', message_history=history[-2:]).all_messages()
+        baselines = [part for message in history for part in message.parts if isinstance(part, InstructionBaselinePart)]
+        assert [item.content for item in baselines[-1].instructions if isinstance(item, InstructionPart)] == [
+            'A',
+            'Added later.',
+        ]
+        agent.run_sync('five', message_history=history)
+        assert _request_scoped_texts(seen[-1]) == []
+
     def test_restates_the_latest_value_of_an_instruction_changed_twice(self):
         rules = {'rule': 'A'}
         agent, seen = self._agent(rules)
@@ -2181,7 +2205,9 @@ class TestRestateChangedInstructions:
                 return lambda: InstructionPart(content=text['value'], name='cap', on_change='append')
 
         class SourceToolset(AbstractToolset[None]):
-            id = 'source'
+            @property
+            def id(self) -> str:
+                return 'source'
 
             async def get_instructions(self, ctx: RunContext[None]):
                 return InstructionPart(content=text['value'], name='ts', on_change='append')
