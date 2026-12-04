@@ -2214,8 +2214,7 @@ jobs:
             "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
             "$H/pydantic_ai_harness/_history.py" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
             tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
-            tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py tests/conversation_store_cases.py \
-            "$H/integration_tests/postgres"
+            tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"
           detect azure_durable_task "$H/pydantic_ai_harness/azure_durable_task" tests/harness/azure_durable_task \
             "$H/pydantic_ai_harness/_retry_after.py" "$H/integration_tests/azure_durable_task"
