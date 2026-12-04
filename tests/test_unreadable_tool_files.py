@@ -473,6 +473,18 @@ def test_openai_chat_on_another_server_keeps_office_documents():
     assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
 
 
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_openai_chat_user_profile_can_keep_office_documents():
+    """A user's `profile=` can opt back in, for a server behind `OpenAIProvider(base_url=...)` that reads Office files."""
+    model = OpenAIChatModel(
+        'gpt-5',
+        provider=OpenAIProvider(api_key='test'),
+        profile=OpenAIModelProfile(supported_document_media_types=frozenset(ALL_DOCUMENTS)),
+    )
+
+    assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
+
+
 def _openai_responses() -> Model:
     return OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key='test'))
 

@@ -641,8 +641,8 @@
     "document.md": "read",
     "document.csv": "read",
     "document.html": "read",
-    "document.docx": "rejected_by_adapter",
-    "document.xlsx": "rejected_by_adapter",
+    "document.docx": "rejected_by_provider",
+    "document.xlsx": "rejected_by_provider",
     "document.pptx": "rejected_by_provider"
   },
   "openai_chat/user_prompt": {
