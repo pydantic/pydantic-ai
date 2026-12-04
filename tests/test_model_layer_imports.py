@@ -94,10 +94,11 @@ def _agent_layer_edges() -> dict[tuple[str, str], list[str]]:
             importer = '.'.join(parts)
             package_parts = parts if is_package else parts[:-1]
             for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-                imported: list[str] = []
+                if not isinstance(node, ast.Import | ast.ImportFrom):
+                    continue
                 if isinstance(node, ast.Import):
                     imported = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom):
+                else:
                     base = package_parts[: len(package_parts) - (node.level - 1)] if node.level else []
                     source = '.'.join([*base, *([node.module] if node.module else [])]) if node.level else node.module
                     assert source is not None
