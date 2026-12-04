@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import anyio
@@ -231,6 +231,51 @@ async def test_expired_code_raises(delays: list[float]) -> None:
         await flow.start()
         with pytest.raises(UserError, match='expired before it was approved'):
             await flow.wait_for_authorization()
+
+
+async def test_code_lifetime_is_capped_at_15_minutes(monkeypatch: pytest.MonkeyPatch, delays: list[float]) -> None:
+    """An expiry the service sets further out than 15 minutes doesn't make the login wait longer than that."""
+    now = 0.0
+    monkeypatch.setattr('pydantic_ai.providers.openai_codex.monotonic', lambda: now)
+    polls: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if str(request.url) == USER_CODE_URL:
+            expires_at = datetime.now(UTC) + timedelta(hours=1)
+            return httpx2.Response(200, json={**USER_CODE, 'expires_at': expires_at.isoformat()})
+        polls.append(request)  # pragma: no cover
+        return httpx2.Response(200, json=APPROVED)  # pragma: no cover
+
+    async with client(handler) as http_client:
+        flow = OpenAICodexDeviceOAuthFlow(http_client=http_client)
+        authorization = await flow.start()
+        assert authorization.expires_at is not None
+        assert authorization.expires_at - datetime.now(UTC) > timedelta(minutes=55)
+        now += 15 * 60 + 1
+        with pytest.raises(UserError, match='expired before it was approved'):
+            await flow.wait_for_authorization()
+    assert polls == []
+
+
+@pytest.mark.parametrize('during_poll', [False, True])
+async def test_http_failure_does_not_follow_redirects(delays: list[float], during_poll: bool) -> None:
+    """A redirect isn't followed, even by a client that follows redirects: it would send the one-time code on."""
+    hosts: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        hosts.append(request.url.host)
+        if during_poll and str(request.url) == USER_CODE_URL:
+            return httpx2.Response(200, json=USER_CODE)
+        return httpx2.Response(302, text='secret-body', headers={'location': 'https://other.example/'})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler), follow_redirects=True) as http_client:
+        flow = OpenAICodexDeviceOAuthFlow(http_client=http_client)
+        if during_poll:
+            await flow.start()
+        with pytest.raises(UserError, match='HTTP 302') as exc:
+            await (flow.wait_for_authorization() if during_poll else flow.start())
+    assert 'secret-body' not in str(exc.value)
+    assert set(hosts) == {'auth.openai.com'}
 
 
 @pytest.mark.parametrize(
