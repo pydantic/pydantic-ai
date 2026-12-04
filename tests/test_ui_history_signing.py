@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 from dirty_equals import IsStr
-from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied, _utils
 from pydantic_ai._approval_tickets import ApprovalTickets, args_digest
@@ -22,6 +21,7 @@ from pydantic_ai.history_signing import HistorySigner, HMACHistorySigner
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
+from ._inline_snapshot import snapshot
 from .conftest import try_import
 
 with try_import() as vercel_imports_successful:
@@ -453,6 +453,32 @@ async def test_protocol_without_tickets_rejects_every_approval():
         async for _ in adapter.run_stream_native():
             pass
     assert agent.executed == []
+
+
+@requires_vercel
+async def test_results_passed_to_a_run_method_are_trusted_without_a_ticket():
+    """Only the results that come with the request are checked; ones passed to a run method are trusted."""
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    await _vercel_ask(agent, signer)
+
+    responded = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolApprovalRespondedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-1', approved=True),
+            )
+        ],
+    )
+    adapter = _vercel_adapter(agent, SubmitMessage(id='chat-1', messages=[_user(), responded]), signer)
+    results = DeferredToolResults(approvals={'del-1': True})
+    async for _ in adapter.run_stream_native(deferred_tool_results=results):
+        pass
+    assert agent.executed == [('a.txt', None)]
 
 
 # The HTTP entry points
