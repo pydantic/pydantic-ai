@@ -123,6 +123,15 @@ together when it changed. Pinned in the `[playwright]` extra as
   Verified 2026-12-03 against 1.65.2 (`parseSelectorString` and
   `splitSelectorByFrame` in the bundled driver's `coreBundle.js`). Re-check:
   grep the driver bundle for `splitSelectorByFrame`.
+- The other engine that moves a query into another frame is `aria-ref`, through
+  an `f<N>e<M>` body on a selector's first step. Verified 2026-12-04 against
+  1.65.2 (`_jumpToAriaRefFrameIfNeeded` in the bundled driver). Re-check: grep
+  the driver bundle for `_jumpToAriaRefFrameIfNeeded`.
+- A frame's `url` changes on the page's `frameattached`, `framenavigated` and
+  `framedetached` events; a navigation that fails emits none and keeps the URL.
+  Verified 2026-12-04 against 1.65.2 (`_impl/frame.py`, `_impl/page.py`,
+  `frameAbortedNavigation` in `coreBundle.js`). Re-check: grep those for
+  `FrameNavigated`.
 """
 
 from __future__ import annotations
@@ -243,12 +252,31 @@ _INLINE_SUBFRAME_PREFIXES = ('about:srcdoc', 'data:', 'blob:')
 _WEB_URL_PREFIXES = ('http://', 'https://')
 """URL prefixes of documents loaded from a web origin, as opposed to pages the browser or a page supplies."""
 
+_FRAME_EVENTS: tuple[Literal['frameattached', 'framenavigated', 'framedetached'], ...] = (
+    'frameattached',
+    'framenavigated',
+    'framedetached',
+)
+"""The page events on which a frame's URL, or the set of frames, changes."""
+
 _FRAME_SWITCH_ENGINE = 'internal:control'
 """The Playwright selector engine whose steps move a selector into a child frame; see the module docstring."""
 
 _FRAME_SWITCH_REFUSAL = (
     f'Error: this browser does not accept selectors that switch frames (`{_FRAME_SWITCH_ENGINE}`). '
     'Target an element inside an iframe with its `aria-ref=` handle from `snapshot`.'
+)
+
+_ARIA_REF_ENGINE = 'aria-ref'
+_BARE_ARIA_REF = re.compile(r'aria-ref=(f\d+)?e\d+', re.ASCII)
+"""A `snapshot` handle on its own, the one form of `aria-ref` the default CDP context accepts.
+
+`aria-ref` and `internal:control` are the engines that move a query into another frame; see the module docstring.
+"""
+
+_ARIA_REF_REFUSAL = (
+    f'Error: this browser accepts an `{_ARIA_REF_ENGINE}=` handle only on its own, as `snapshot` issues it. '
+    'Pass the handle alone, such as `aria-ref=e5`.'
 )
 
 _BLOCK_SERVICE_WORKER_REGISTRATION = (
@@ -942,6 +970,9 @@ class PlaywrightBrowserSession:
         self._event_tasks: set[asyncio.Task[None]] = set()
         # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
         self._page_error_listeners: dict[_Page, Callable[[object], None]] = {}
+        self._frame_listeners: dict[_Page, Callable[[object], None]] = {}
+        self._withheld_tabs: dict[_Page, bool] = {}
+        """`_withholds_tab`'s verdict per wired page, dropped when a frame of the page changes."""
         self._launch_lock = anyio.Lock(fast_acquire=True)
         # The policy is fixed for the session, so a document's verdict depends only on its URL
         # and whether it is the top-level one. Kept across attach attempts: a retried attach
@@ -1107,6 +1138,7 @@ class PlaywrightBrowserSession:
                 ('requestfailed', self._on_request_failed),
                 ('dialog', self._on_dialog),
                 ('close', self._on_page_closed),
+                *((event, self._frame_listeners[page]) for event in _FRAME_EVENTS),
             ):
                 page.remove_listener(event, handler)
             # The same bookkeeping as a tab that closed.
@@ -1295,9 +1327,22 @@ class PlaywrightBrowserSession:
         """Whether the default context keeps what `page` reports from the agent while it holds a withheld document.
 
         Console messages, page errors and dialogs do not say which frame produced them, so the
-        whole tab is left out until the next call drops it.
+        whole tab is left out until the next call drops it. A page can report thousands of them, so
+        a wired page keeps its verdict until one of its frames changes.
         """
-        return self._cdp_context == 'default' and page is not None and self._off_web_document(page) is not None
+        if self._cdp_context != 'default' or page is None:
+            return False
+        withheld = self._withheld_tabs.get(page)
+        if withheld is None:
+            withheld = self._off_web_document(page) is not None
+            # An unwired page reports no frame changes, so its verdict is not kept.
+            if page in self._frame_listeners:
+                self._withheld_tabs[page] = withheld
+        return withheld
+
+    def _on_frames_changed(self, page: _Page, frame: object) -> None:
+        """Forget the verdict on `page`: a frame of it was attached, navigated or detached."""
+        self._withheld_tabs.pop(page, None)
 
     def _withholds_request(self, request: _FailedRequest) -> bool:
         """Whether the session keeps `request` from the agent: one a subframe it withholds makes or loads.
@@ -1513,6 +1558,10 @@ class PlaywrightBrowserSession:
         page.on('requestfailed', self._on_request_failed)
         page.on('dialog', self._on_dialog)
         page.on('close', self._on_page_closed)
+        on_frames_changed = partial(self._on_frames_changed, page)
+        self._frame_listeners[page] = on_frames_changed
+        for event in _FRAME_EVENTS:
+            page.on(event, on_frames_changed)
 
     def _spawn(self, coro: Coroutine[object, object, None]) -> None:
         """Run work a synchronous page event cannot await, keeping a strong task reference.
@@ -1561,6 +1610,10 @@ class PlaywrightBrowserSession:
         self._page_error_listeners = {
             page: listener for page, listener in self._page_error_listeners.items() if page is not closed
         }
+        self._frame_listeners = {
+            page: listener for page, listener in self._frame_listeners.items() if page is not closed
+        }
+        self._withheld_tabs = {page: verdict for page, verdict in self._withheld_tabs.items() if page is not closed}
         if self.page is closed and self.pages:
             self.page = self.pages[-1]
 
@@ -1688,6 +1741,8 @@ class PlaywrightBrowserSession:
                     self.page = None
                     self.pages = []
                     self._page_error_listeners = {}
+                    self._frame_listeners = {}
+                    self._withheld_tabs = {}
                     self._browser = None
                     try:
                         await browser.close()
@@ -1824,16 +1879,22 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         frames = await self._frame_text(page, self._frame_budget(timeout_ms))
         return self._truncate_output('\n\n'.join([text, *frames]))
 
-    def _switches_frame(self, selector: str | None) -> bool:
-        """Whether `selector` moves into a child frame by itself, which the default CDP context refuses.
+    def _selector_refusal(self, selector: str | None) -> str | None:
+        """Why the default CDP context refuses `selector`, or `None` when it accepts it.
 
-        There, the frames a tool reaches are the ones the session shows, and an `aria-ref=` handle
-        from `snapshot` is how a tool targets an element inside one. The engine name is matched in
-        any letter case, so the refusal does not depend on how a Playwright release compares names.
+        There, the frames a tool reaches are the ones the session shows, and a bare `aria-ref=` handle
+        from `snapshot` is how a tool targets an element inside one. Engine names are matched in any
+        letter case and anywhere in the selector, nested ones included, so the refusal does not depend
+        on how a Playwright release parses them.
         """
-        return (
-            self._session.cdp_context == 'default' and selector is not None and _FRAME_SWITCH_ENGINE in selector.lower()
-        )
+        if self._session.cdp_context != 'default' or selector is None:
+            return None
+        lowered = selector.lower()
+        if _FRAME_SWITCH_ENGINE in lowered:
+            return _FRAME_SWITCH_REFUSAL
+        if _ARIA_REF_ENGINE in lowered and _BARE_ARIA_REF.fullmatch(selector) is None:
+            return _ARIA_REF_REFUSAL
+        return None
 
     def _frame_budget(self, timeout_ms: int | None) -> int:
         """Return the deadline for the child-frame sweep.
@@ -2136,8 +2197,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after the click.
         """
-        if self._switches_frame(selector):
-            return await self._refuse('click', timeout_ms, _FRAME_SWITCH_REFUSAL)
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('click', timeout_ms, refusal)
         parts = selector.split(',', 1)
         coordinates: tuple[int, int] | None = None
         if len(parts) == 2:
@@ -2182,8 +2243,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after typing.
         """
-        if self._switches_frame(selector):
-            return await self._refuse('type_text', timeout_ms, _FRAME_SWITCH_REFUSAL)
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('type_text', timeout_ms, refusal)
 
         async def _type_text(page: _Page, deadlines: _Deadlines) -> str:
             if sequential:
@@ -2215,8 +2276,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after the key press.
         """
-        if self._switches_frame(selector):
-            return await self._refuse('press_key', timeout_ms, _FRAME_SWITCH_REFUSAL)
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('press_key', timeout_ms, refusal)
 
         async def _press_key(page: _Page, deadlines: _Deadlines) -> str:
             if selector is None:
@@ -2248,8 +2309,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after the selection.
         """
-        if self._switches_frame(selector):
-            return await self._refuse('select_option', timeout_ms, _FRAME_SWITCH_REFUSAL)
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('select_option', timeout_ms, refusal)
 
         async def _select_option(page: _Page, deadlines: _Deadlines) -> str:
             selected = await page.select_option(selector, values, timeout=deadlines.action)
@@ -2272,8 +2333,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after hovering.
         """
-        if self._switches_frame(selector):
-            return await self._refuse('hover', timeout_ms, _FRAME_SWITCH_REFUSAL)
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('hover', timeout_ms, refusal)
 
         async def _hover(page: _Page, deadlines: _Deadlines) -> str:
             await page.hover(selector, timeout=deadlines.action)
@@ -2321,8 +2382,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             The element's text, or the full page's visible text when no selector
             is given.
         """
-        if self._switches_frame(selector):
-            return await self._refuse('get_text', timeout_ms, _FRAME_SWITCH_REFUSAL)
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('get_text', timeout_ms, refusal)
 
         async def _get_text(page: _Page, deadlines: _Deadlines) -> str:
             if not selector:
@@ -2523,8 +2584,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             escaped = text.replace('\\', '\\\\').replace('"', '\\"')
             query = f':text("{escaped}")'
         elif selector is not None:
-            if self._switches_frame(selector):
-                return await self._refuse('wait_for', timeout_ms, _FRAME_SWITCH_REFUSAL)
+            if refusal := self._selector_refusal(selector):
+                return await self._refuse('wait_for', timeout_ms, refusal)
             query = selector
         else:
             return await self._refuse('wait_for', timeout_ms, invalid)

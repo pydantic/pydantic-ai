@@ -668,6 +668,7 @@ class _FramedWhileReadPage(_FakePage):
 
     async def inner_text(self, selector: str, *, timeout: float | None = None) -> str:
         self.frames.append(self._frame)
+        self.emit('frameattached', self._frame)
         self.emit(self._event, self._payload(self))
         return await super().inner_text(selector, timeout=timeout)
 
@@ -2500,6 +2501,7 @@ _PAGE_TEXT_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None]], Awaitable
 _SELECTOR_CALLS: dict[str, Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]]] = {
     'click': lambda tools, selector: tools.click(selector),
     'type_text': lambda tools, selector: tools.type_text(selector, 'kiwi'),
+    'type_text_sequential': lambda tools, selector: tools.type_text(selector, 'kiwi', sequential=True),
     'press_key': lambda tools, selector: tools.press_key('Enter', selector=selector),
     'select_option': lambda tools, selector: tools.select_option(selector, ['m']),
     'hover': lambda tools, selector: tools.hover(selector),
@@ -3602,7 +3604,8 @@ class TestPlaywrightBrowserLifecycle:
         # The dialog listener is what takes Playwright out of its auto-dismiss mode,
         # and the close listener is what keeps the tab list honest when a page closes
         # itself.
-        assert set(page.handlers) == {'popup', 'console', 'pageerror', 'response', 'requestfailed', 'dialog', 'close'}
+        events = {'popup', 'console', 'pageerror', 'response', 'requestfailed', 'dialog', 'close'}
+        assert set(page.handlers) == events | {'frameattached', 'framenavigated', 'framedetached'}
 
     async def test_cancellation_mid_tool_call_tears_down_browser(self, monkeypatch: pytest.MonkeyPatch) -> None:
         page = _HangingScreenshotPage()
@@ -4162,6 +4165,101 @@ class TestEmbeddedFrames:
         assert result.startswith('Error: wait_for timed out')
         assert frame.wait_states == ['hidden' if gone else 'visible']
         withholds_subframe.assert_not_called()
+
+    @pytest.mark.parametrize(
+        'selector',
+        [
+            pytest.param('aria-ref=f1e999999 >> internal:or="body"', id='union_after_ref'),
+            pytest.param('aria-ref=f1e999999 >> internal:or="#save"', id='union_with_css'),
+            pytest.param('body >> internal:or="aria-ref=f1e999999"', id='nested_in_union'),
+            pytest.param('p >> internal:and="ARIA-REF=f1e4"', id='nested_other_case'),
+            pytest.param('p >> internal:has="aria-ref=f1e4"', id='nested_in_has'),
+            pytest.param('p >> internal:chain="aria-ref=f1e4"', id='nested_in_chain'),
+            pytest.param('aria-ref=e5 >> text=Save', id='chained_after_ref'),
+            pytest.param('*aria-ref=f1e4', id='captured_ref'),
+        ],
+    )
+    @pytest.mark.parametrize('call', [pytest.param(call, id=tool) for tool, call in _SELECTOR_CALLS.items()])
+    async def test_default_context_accepts_an_aria_ref_only_on_its_own(
+        self, call: Callable[[PlaywrightBrowserToolset[None], str], Awaitable[object]], selector: str
+    ) -> None:
+        page = _FakePage(element_text='Frame text')
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            result = await call(_toolset(page, session=session), selector)
+        assert result == (
+            'Error: this browser accepts an `aria-ref=` handle only on its own, as `snapshot` issues it. '
+            'Pass the handle alone, such as `aria-ref=e5`.'
+        )
+        assert page.timeouts == {}
+
+    @pytest.mark.parametrize('selector', ['aria-ref=e5', 'aria-ref=f1e4', 'p.menu'])
+    async def test_default_context_keeps_a_bare_aria_ref_and_a_css_selector(self, selector: str) -> None:
+        page = _FakePage(element_text='Menu text')
+        page.frames.append(_FakeFrameContent(url='https://embed.example.org/'))
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            tools = _toolset(page, session=session)
+            assert await tools.get_text(selector) == 'Menu text'
+            await tools.click(selector)
+        assert page.clicked == [selector]
+
+    async def test_default_context_snapshot_issues_no_ref_in_a_tab_holding_a_frame_outside_the_web(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = _FakePage(aria_snapshot_tree='- button "Menu" [ref=f1e2]')
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            page.frames.append(_FakeFrameContent(url=_EXTENSION_FRAME))
+            result = await tools.snapshot()
+        assert result.startswith('A tab in the default CDP context is showing a page the agent cannot read')
+        assert 'ref=' not in result
+        assert 'aria_snapshot' not in page.timeouts
+
+    @pytest.mark.parametrize('event', ['frameattached', 'framenavigated', 'framedetached'])
+    async def test_default_context_rereads_the_frames_of_a_tab_when_one_changes(
+        self, monkeypatch: pytest.MonkeyPatch, event: str
+    ) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        _populate_default_context(monkeypatch, tabs=1)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        frame = _FakeFrameContent(url='https://embed.example.org/')
+
+        def log(text: str) -> None:
+            page.emit('console', _FakeConsoleMessage('log', text, page=page))
+
+        async with session:
+            tools = PlaywrightBrowserToolset[None](session=session)
+            await tools.get_text()
+            page.frames.append(frame)
+            page.emit('frameattached', frame)
+            log('before')
+            frame.url = _EXTENSION_FRAME
+            page.emit(event, frame)
+            log('withheld')
+            frame.url = 'https://embed.example.org/'
+            page.emit(event, frame)
+            log('after')
+            assert [shown.message for shown in session.events] == ['log: before', 'log: after']
+
+    async def test_default_context_rereads_the_frames_of_a_page_it_does_not_listen_to(self) -> None:
+        page = _FakePage()
+        frame = _FakeFrameContent(url='https://embed.example.org/')
+        page.frames.append(frame)
+        session = PlaywrightBrowserSession(cdp_url='http://localhost:9222', cdp_context='default')
+        session._on_console(_FakeConsoleMessage('log', 'before', page=page))  # pyright: ignore[reportPrivateUsage]
+        frame.url = _EXTENSION_FRAME
+        session._on_console(_FakeConsoleMessage('log', 'withheld', page=page))  # pyright: ignore[reportPrivateUsage]
+        assert [shown.message for shown in session.events] == ['log: before']
+
+    async def test_a_new_context_keeps_a_composite_aria_ref(self) -> None:
+        page = _FakePage(element_text='Frame text')
+        assert await _toolset(page).get_text('aria-ref=f1e4 >> text=Save') == 'Frame text'
 
     async def test_a_new_context_keeps_a_selector_that_switches_frames(self) -> None:
         page = _FakePage(element_text='Frame text')
@@ -5508,10 +5606,12 @@ class TestDialogs:
             await tools.handle_next_dialog(accept=True)
             frame = _FakeFrameContent(url=_EXTENSION_FRAME)
             page.frames.append(frame)
+            page.emit('frameattached', frame)
             await self._open(session, page, framed)
             await self._open(session, page, unload)
             # The decision stays armed for the next dialog from a tab the agent can see.
             page.frames.remove(frame)
+            page.emit('framedetached', frame)
             await self._open(session, page, later)
             assert [event.describe() for event in session.events] == ['[warning] dialog confirm accepted: Delete this?']
         assert framed.answer == 'dismiss'

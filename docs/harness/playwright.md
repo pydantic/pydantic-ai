@@ -318,7 +318,8 @@ default CDP context is left out of what tools report and act on: page text,
 tab's console messages, page errors and dialogs are left out of
 `console_messages` and its `alert`, `confirm` and `prompt` dialogs are
 dismissed. Selectors that switch frames (`internal:control`) are refused in this
-mode. The next call drops the tab.
+mode, and a selector that uses an `aria-ref` has to be the handle alone, as
+`snapshot` issues it. The next call drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
 the browser's download and emulation settings unchanged. Playwright routes
@@ -435,7 +436,8 @@ three places:
 With `cdp_context='default'`, page text, the child-frame waits of `wait_for` and
 the browser event logs leave out a frame outside the web, and a selector that
 switches frames itself (`internal:control`, which Playwright's frame locators
-produce) is refused, so a `snapshot` ref is the way into a frame there, as
+produce) is refused, so a `snapshot` ref, passed on its own, is the way into a
+frame there, as
 [Reusing the default context](#reusing-the-default-context) describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
