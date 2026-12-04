@@ -1239,3 +1239,21 @@ def test_tool_call_args_delta_does_not_attach_to_a_replaced_call():
     # The new (still nameless) part now owns `call_1`, so a later delta for it on yet another index lands there.
     assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is None
     assert manager.get_part_by_vendor_id(8) is manager.get_part_by_vendor_id(7)
+
+
+def test_tool_call_args_delta_does_not_attach_by_a_call_id_a_delta_changed():
+    """After a delta changes a call's `tool_call_id`, the old ID no longer finds that call.
+
+    Not VCR-backed for the same reason as the tests above: no recorded stream re-indexes a call mid-stream.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_delta(vendor_part_id=0, args='{"city":"Paris"}', tool_call_id='call_2')
+
+    # A delta for the old ID on an unmapped index starts its own part rather than appending to `call_2`.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"x":', tool_call_id='call_1') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_2')
+    ]
+    # The new ID still finds it.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='', tool_call_id='call_2') is not None

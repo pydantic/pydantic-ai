@@ -552,6 +552,7 @@ class ModelResponsePartsManager:
                     del buffer[buffer_length:]
                     self._string_buffers[part_index] = buffer
                 raise
+            self._unindex_tool_call_id(part_index, existing_part)
             self._parts[part_index] = updated_part
             self._index_tool_call_id(part_index, updated_part)
             if isinstance(updated_part, ToolCallPart | NativeToolCallPart):
@@ -723,9 +724,8 @@ class ModelResponsePartsManager:
         if isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart) and part.tool_call_id:
             self._tool_call_id_to_part_index.setdefault(part.tool_call_id, part_index)
 
-    def _unindex_tool_call_id(self, part_index: int) -> None:
-        """Forget the `tool_call_id` of the part at *part_index*, which is about to be replaced."""
-        part = self._parts[part_index]
+    def _unindex_tool_call_id(self, part_index: int, part: ManagedPart) -> None:
+        """Forget the `tool_call_id` of *part*, the part at *part_index* that is about to be replaced."""
         if (
             isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart)
             and part.tool_call_id
@@ -904,7 +904,7 @@ class ModelResponsePartsManager:
     def _replace_part(self, part_index: int, part: ManagedPart) -> None:
         """Fully replace a part and discard any buffered deltas."""
         self._string_buffers.pop(part_index, None)
-        self._unindex_tool_call_id(part_index)
+        self._unindex_tool_call_id(part_index, self._parts[part_index])
         self._parts[part_index] = part
         self._index_tool_call_id(part_index, part)
 
