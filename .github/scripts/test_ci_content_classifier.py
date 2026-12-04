@@ -272,7 +272,7 @@ def test_non_pr_events_keep_full_ci_defaults(tmp_path: Path):
         ([('tests/pax/test_image_input.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
         ([('.github/actions/setup-uv/action.yml', '')], 'true'),
-        ([('.github/workflows/clai2-web.yml', '')], 'false'),
+        ([('.github/workflows/pax-web.yml', '')], 'false'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
         ([('.github/scripts/test_agentic_workflow_guard.py', '')], 'false'),
         ([('src/pydantic_ai_harness/pydantic_ai_harness/media/__init__.py', '')], 'false'),
@@ -294,14 +294,14 @@ def test_clai2_clipboard_runs_only_for_clai2_changes(
         ([('src/pydantic_ai_pax/web-ui/src/App.tsx', '')], 'true'),
         ([('tests/pax/browser/test_web_browser.py', '')], 'true'),
         ([('.github/workflows/ci.yml', '')], 'true'),
-        ([('.github/workflows/clai2-web.yml', '')], 'true'),
-        ([('.github/actions/build-clai2-web-ui/action.yml', '')], 'true'),
+        ([('.github/workflows/pax-web.yml', '')], 'true'),
+        ([('.github/actions/build-pax-web-ui/action.yml', '')], 'true'),
         ([('.github/actions/setup-uv/action.yml', '')], 'true'),
         ([('pyproject.toml', '')], 'true'),
         ([('uv.lock', '')], 'true'),
         ([('.github/scripts/test_ci_content_classifier.py', '')], 'false'),
         ([('docs/agent.md', '')], 'false'),
-        ([('src/renamed.py', '.github/workflows/clai2-web.yml')], 'true'),
+        ([('src/renamed.py', '.github/workflows/pax-web.yml')], 'true'),
     ],
 )
 def test_clai2_web_runs_for_its_workflow_and_dependencies(
@@ -646,7 +646,7 @@ def test_python_test_jobs_use_content_only_output():
         'test-examples',
         'test-fastmcp-3',
         'test-harness-browser-use',
-        'test-clai2-clipboard',
+        'test-pax-clipboard',
         'coverage',
     ):
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
@@ -697,20 +697,20 @@ def test_aggregate_requires_the_selected_lightweight_job():
 
     assert 'content-checks' in docs_skips
     assert 'docs-only' not in docs_skips
-    assert {'docs-only', 'docs-assets', 'test-clai2-web'} <= content_skips
+    assert {'docs-only', 'docs-assets', 'test-pax-web'} <= content_skips
     assert 'content-checks' not in content_skips
     assert {'docs-only', 'content-checks'} <= clai2_skips
     assert {'docs-only', 'content-checks'} <= tag_skips
     assert {'docs-only', 'content-checks'} <= default_skips
-    assert 'test-clai2-web' in default_skips
-    assert 'test-clai2-clipboard' in check['needs']
-    assert 'test-clai2-web' in check['needs']
-    assert 'test-clai2-clipboard' not in clai2_skips
-    assert 'test-clai2-web' not in clai2_skips
-    assert 'test-clai2-clipboard' in tag_skips
+    assert 'test-pax-web' in default_skips
+    assert 'test-pax-clipboard' in check['needs']
+    assert 'test-pax-web' in check['needs']
+    assert 'test-pax-clipboard' not in clai2_skips
+    assert 'test-pax-web' not in clai2_skips
+    assert 'test-pax-clipboard' in tag_skips
     assert harness_skips - harness_docs_skips == {'docs-only'}
     assert harness_docs_skips <= harness_skips
-    assert {'test-clai2-web'} <= harness_skips
+    assert {'test-pax-web'} <= harness_skips
     for job in (
         'quality',
         'complexity',
@@ -738,7 +738,7 @@ def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
 def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():
     direct = {
         (path.name, name)
-        for path in (WORKFLOW, WORKFLOW.with_name('clai2-web.yml'))
+        for path in (WORKFLOW, WORKFLOW.with_name('pax-web.yml'))
         for name, job in _workflow(path)['jobs'].items()
         if 'astral-sh/setup-uv@' in json.dumps(job)
     }
@@ -816,31 +816,31 @@ def test_live_service_images_daily_runs_the_ci_jobs_on_their_floating_tags():
         assert actual == json.loads(expected), name
 
 
-def test_clai2_clipboard_job_is_gated_on_the_classifier_output():
-    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-clai2-clipboard'])
+def test_pax_clipboard_job_is_gated_on_the_classifier_output():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-clipboard'])
 
     assert "needs.classify.outputs.clai2_changed == 'true'" in job['if']
     assert "github.ref_type != 'tag'" in job['if']
 
 
-def test_clai2_web_workflow_is_gated_on_the_classifier_output():
-    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-clai2-web'])
+def test_pax_web_workflow_is_gated_on_the_classifier_output():
+    job = CONDITIONAL_JOB_ADAPTER.validate_python(_workflow()['jobs']['test-pax-web'])
 
     assert job['if'] == (
         "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.clai2_web_changed == 'true'"
     )
 
 
-def test_clai2_bleeding_validates_the_published_commit():
-    bleeding = _workflow(WORKFLOW.with_name('clai2-bleeding.yml'))
+def test_pax_bleeding_validates_the_published_commit():
+    bleeding = _workflow(WORKFLOW.with_name('pax-bleeding.yml'))
     jobs = bleeding['jobs']
     validate = TypeAdapter(dict[str, object]).validate_python(jobs['validate'])
     publish = TypeAdapter(dict[str, object]).validate_python(jobs['publish'])
-    assert validate['uses'] == './.github/workflows/clai2-web.yml'
+    assert validate['uses'] == './.github/workflows/pax-web.yml'
     assert publish['needs'] == 'validate'
     for workflow, job in (
         (bleeding, 'publish'),
-        (_workflow(WORKFLOW.with_name('clai2-web.yml')), 'web-ui'),
+        (_workflow(WORKFLOW.with_name('pax-web.yml')), 'web-ui'),
     ):
         steps = JOB_STEPS_ADAPTER.validate_python(workflow['jobs'][job])['steps']
         checkout = steps[0]
