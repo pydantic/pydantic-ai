@@ -74,17 +74,14 @@ The UI adapters leave capability parts out of the history they send to a fronten
 
 ## Authority by kind of text
 
-Each kind of text a capability sends the model has a fixed authority, set by who wrote it:
+Each kind of text this capability sends the model has a default authority, set by who wrote it:
 
 | Text | Written by | Reaches the model as |
 |---|---|---|
 | The judge's feedback (a `Steer` message) | The judge model, after reading the run's tool results | Data on the user channel, framed as written by the trajectory judge (authority `'none'`) |
-| The note that a judge steered, and the text of [`SystemReminders`](system-reminders.md)' fixed reminders and `GoalReanchor` | You, or the library's fixed wording | In the application's voice, as operator text |
-| An [`LLMReminder`](system-reminders.md)'s generated text | The reminder model | Data on the user channel, framed as written by the reminder model (authority `'none'`) |
-| [`ToolCallJudge`](tool-call-judge.md) and [`ApprovalReviewer`](approval-reviewer.md) decisions | The judge model, as a typed verdict | No model-written text reaches the agent: a `ToolCallJudge` denial returns your configured `denial_message`, and `ApprovalReviewer` only approves or defers to the person |
-| A background task's report or question from [`SubAgents`](subagents.md) | The sub-agent's model | Data on the user channel, framed as written by the sub-agent (authority `'none'`) |
+| The note that a judge steered | The library's fixed wording | In the application's voice, as operator text |
 
-This release has no option to change the authority of a kind of text, though a capability's own `authority` lowers its operator-voice text. See [capability parts](../capabilities/custom.md#capability-parts) for how a source's authority decides how text is framed.
+There's no option to raise a kind's authority. A capability's own `authority` (set with `with_authority()`) lowers its operator-voice text, so it reaches the model as data instead. See [capability parts](../capabilities/custom.md#capability-parts) for how a source's authority decides how text is framed.
 
 ## Cadence and window
 
