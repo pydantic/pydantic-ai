@@ -737,28 +737,21 @@ class TestWriteMemory:
                 '- likes pip\n- uses Linux',
                 '- likes uv\n- uses macOS',
                 '- likes uv\n- uses macOS\n',
-                id='trailing-spaces',
+                id='trailing-spaces-in-file',
             ),
             pytest.param(
-                '- likes   pip\n- uses\tLinux\n',
+                '- likes pip\t\n- uses Linux\n',
                 '- likes pip\n- uses Linux',
                 '- likes uv\n- uses macOS',
                 '- likes uv\n- uses macOS\n',
-                id='collapsed-spaces-and-tabs',
+                id='trailing-tab-in-file',
             ),
             pytest.param(
-                '## Prefs\n\n- likes pip\n\n- uses Linux\n',
-                '## Prefs\n- likes pip\n- uses Linux',
-                '## Prefs\n- likes uv\n- uses macOS',
-                '## Prefs\n- likes uv\n- uses macOS\n',
-                id='extra-blank-lines',
-            ),
-            pytest.param(
-                '- prefers short answers\n  and bullet lists\n',
-                '- prefers short answers and bullet lists',
-                '- prefers concise answers',
-                '- prefers concise answers\n',
-                id='wrapped-line',
+                '- likes pip\n- uses Linux\n',
+                '- likes pip  \n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='trailing-spaces-in-old-text',
             ),
             pytest.param(
                 '- likes pip\n- uses Linux\n',
@@ -768,25 +761,11 @@ class TestWriteMemory:
                 id='crlf-old-text-on-lf-file',
             ),
             pytest.param(
-                '- likes   pip\r\n- uses Linux\r\n- tabs\r\n',
+                '- likes pip  \r\n- uses Linux\r\n- tabs\r\n',
                 '- likes pip\n- uses Linux',
                 '- likes uv\n- uses macOS',
                 '- likes uv\r\n- uses macOS\r\n- tabs\r\n',
-                id='crlf-file-with-whitespace-diff',
-            ),
-            pytest.param(
-                '- likes  pip\r- uses Linux\r',
-                '- likes pip\n- uses Linux',
-                '- likes uv\n- uses macOS',
-                '- likes uv\r- uses macOS\r',
-                id='bare-cr-file-with-whitespace-diff',
-            ),
-            pytest.param(
-                '    - likes  pip  \n- uses Linux\n',
-                '  - likes pip\n',
-                '',
-                '- uses Linux\n',
-                id='leading-indent-and-trailing-newline-delete',
+                id='crlf-file-with-trailing-spaces',
             ),
             pytest.param(
                 '- a  \n\n- b\n',
@@ -796,73 +775,39 @@ class TestWriteMemory:
                 id='delete-trailing-blank-line',
             ),
             pytest.param(
-                '- a  \n- b\n',
-                '- a\n\n',
+                '- a\n\n- b  \n',
+                '\n\n- b\n',
                 '',
-                '- b\n',
-                id='delete-trailing-blank-line-stops-early',
-            ),
-            pytest.param(
-                '- a\n\n-  b\n',
-                '\n\n- b',
-                '',
-                '- a\n',
+                '- a',
                 id='delete-leading-blank-line',
             ),
             pytest.param(
-                '- a\r\n\r\n-  b\r\n',
-                '\n\n- b',
-                '',
-                '- a\r\n',
-                id='delete-leading-blank-line-crlf',
-            ),
-            pytest.param(
-                '## Notes\n- likes   pip\n- uses Linux\n',
-                '\n- likes pip',
-                '\n- likes uv',
-                '## Notes\n- likes uv\n- uses Linux\n',
-                id='leading-newline',
-            ),
-            pytest.param(
-                '- likes   pip\n- uses Linux\n',
-                '\n- likes pip',
-                '- likes uv',
-                '- likes uv\n- uses Linux\n',
-                id='leading-newline-at-start-of-file',
-            ),
-            pytest.param(
-                '- likes   pip  ',
+                '- likes pip tools\n- likes pip  \n',
                 '- likes pip\n',
                 '- likes uv\n',
+                '- likes pip tools\n- likes uv\n',
+                id='prefix-on-earlier-line-does-not-cause-ambiguity',
+            ),
+            pytest.param(
+                '- likes pip\n- likes pip  \n',
+                '- likes pip\n',
                 '- likes uv\n',
-                id='trailing-newline-at-end-of-file',
-            ),
-            pytest.param(
-                'foo\tbar\n',
-                'foo ',
-                'baz ',
-                'baz bar\n',
-                id='trailing-horizontal-space',
-            ),
-            pytest.param(
-                '- likes pip\n- likes  pip\n',
-                '- likes pip',
-                '- likes uv',
-                '- likes uv\n- likes  pip\n',
+                '- likes uv\n- likes pip  \n',
                 id='exact-takes-precedence',
             ),
             pytest.param(
-                '- likes pip\r\n- likes  pip\r\n',
+                '- likes pip\r\n- likes pip  \r\n',
                 '- likes pip\n',
                 '- likes uv\n',
-                '- likes uv\r\n- likes  pip\r\n',
-                id='line-ending-takes-precedence-over-whitespace',
+                '- likes uv\r\n- likes pip  \r\n',
+                id='line-ending-takes-precedence-over-trailing-spaces',
             ),
         ],
     )
-    async def test_edit_whitespace_tolerant_matching(
+    async def test_edit_trailing_whitespace_and_line_ending_matching(
         self, stored: str, old_text: str, content: str, expected: str
     ) -> None:
+        """Direct toolset matrix for line-ending and trailing-space fallback cases a VCR exchange cannot enumerate."""
         capability = Memory[None]()
         toolset = MemoryToolset(capability)
         await _seed(capability.store, 'main/MEMORY.md', stored)
@@ -877,23 +822,25 @@ class TestWriteMemory:
     @pytest.mark.parametrize(
         ('stored', 'old_text', 'expected_error'),
         [
-            pytest.param('- likes   pip\n- likes\tpip\n', '- likes pip', 'appears 2 times', id='ambiguous-whitespace'),
-            pytest.param('foo  foo  foo\n', 'foo foo', 'appears 2 times', id='overlapping-whitespace'),
+            pytest.param(
+                '- likes pip  \n- likes pip\t\n',
+                '- likes pip\n',
+                'appears 2 times',
+                id='ambiguous-trailing-whitespace',
+            ),
             pytest.param('- a\r\n- b\r\n- a\r\n- b\r\n', '- a\n- b', 'appears 2 times', id='ambiguous-crlf-normalized'),
             pytest.param('- likes pip\n', '', 'was not found', id='empty-old-text'),
-            pytest.param('- likes pip\n', '   ', 'was not found', id='whitespace-only-old-text'),
-            pytest.param('   \n', '- likes pip', 'was not found', id='whitespace-only-file'),
-            pytest.param('- likes pip-tools\n', '- likes pip\n', 'was not found', id='trailing-boundary-not-mid-token'),
-            pytest.param('foobar   baz\n', ' bar baz', 'was not found', id='leading-boundary-not-mid-token'),
-            pytest.param(
-                '- likes pip tools\n', '- likes pip\n', 'was not found', id='trailing-newline-requires-line-break'
-            ),
-            pytest.param('x - b\n', '\n- b', 'was not found', id='leading-newline-requires-line-break'),
+            pytest.param('- likes pip\n', '   \n', 'was not found', id='whitespace-only-old-text'),
+            pytest.param('Intro.\n\n## Prefs\n', 'Intro. ## Prefs', 'was not found', id='does-not-match-across-lines'),
+            pytest.param('- likes pip tools\n', '- likes pip\n', 'was not found', id='trailing-newline-requires-eol'),
+            pytest.param('x - b\n', '\n- b', 'was not found', id='leading-newline-requires-line-start'),
+            pytest.param('foobar\n', 'foo ', 'was not found', id='inline-trailing-space-not-stripped'),
         ],
     )
-    async def test_edit_whitespace_tolerant_errors_do_not_mutate(
+    async def test_edit_trailing_whitespace_errors_do_not_mutate(
         self, stored: str, old_text: str, expected_error: str
     ) -> None:
+        """Direct toolset matrix verifying ambiguous and boundary-violating fallback edits fail without mutating."""
         capability = Memory[None]()
         toolset = MemoryToolset(capability)
         await _seed(capability.store, 'main/MEMORY.md', stored)
@@ -904,9 +851,9 @@ class TestWriteMemory:
 
         assert await capability.store.read('main/MEMORY.md', max_chars=1_000) == before
 
-    async def test_agent_edit_reconstructed_from_snapshot_avoids_retry(self) -> None:
+    async def test_agent_edit_with_trailing_spaces_avoids_retry(self) -> None:
         store = InMemoryMemoryStore()
-        await _seed(store, 'main/MEMORY.md', '- likes   pip  \n\n- uses Linux\n')
+        await _seed(store, 'main/MEMORY.md', '- likes pip  \n- uses Linux\n')
         calls = 0
 
         def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

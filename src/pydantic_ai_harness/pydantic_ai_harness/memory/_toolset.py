@@ -6,7 +6,6 @@ import hashlib
 import json
 import posixpath
 import re
-from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -57,10 +56,7 @@ MAIN_FILENAME = 'MEMORY.md'
 
 _FILENAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
 _FILENAME_SPACES_RE = re.compile(r' +')
-_LINE_BREAK_RE = re.compile(r'\r\n|\r|\n')
-_NON_WHITESPACE_RE = re.compile(r'\S+')
-_TRAILING_HORIZ_RE = re.compile(r'[^\S\r\n]*')
-_TRAILING_BREAK_RE = re.compile(r'[^\S\r\n]*(?:\r\n|\r|\n)')
+_CRLF_OR_LF_RE = re.compile(r'\r?\n')
 _MAX_CAS_ATTEMPTS = 16
 _MAX_SEARCH_QUERY_CHARS = 1_000
 _MAX_SEARCH_TERMS = 32
@@ -243,105 +239,48 @@ def _apply_write(
 
 
 def _replace_normalized(existing: str, content: str, old_text: str) -> tuple[str | None, int]:
-    """Match `old_text` after line-ending, then whitespace, normalization, keeping the file's line endings."""
-    line_ending = '\r\n' if '\r\n' in existing else '\r' if '\r' in existing else '\n'
-    replacement = _LINE_BREAK_RE.sub(line_ending, content)
-    normalized_old = _LINE_BREAK_RE.sub(line_ending, old_text)
+    r"""Match `old_text` after normalizing `\r\n`/`\n` and trailing spaces or tabs before line breaks."""
+    line_ending = '\r\n' if '\r\n' in existing else '\n'
+    replacement = _CRLF_OR_LF_RE.sub(line_ending, content)
+    normalized_old = _CRLF_OR_LF_RE.sub(line_ending, old_text)
     if normalized_old != old_text and (occurrences := existing.count(normalized_old)) > 0:
         if occurrences == 1:
             return existing.replace(normalized_old, replacement, 1), 1
         return None, occurrences
-    span, occurrences = _find_whitespace_span(existing, old_text)
-    if span is None:
+    if not old_text.strip():
+        return None, 0
+    norm_existing, starts, ends = _normalize_trailing_whitespace(existing)
+    norm_old, _, _ = _normalize_trailing_whitespace(old_text)
+    occurrences = norm_existing.count(norm_old)
+    if occurrences != 1:
         return None, occurrences
-    start, end = span
+    first = norm_existing.find(norm_old)
+    start = starts[first]
+    end = ends[first + len(norm_old) - 1]
     return f'{existing[:start]}{replacement}{existing[end:]}', 1
 
 
-def _find_whitespace_span(existing: str, old_text: str) -> tuple[tuple[int, int] | None, int]:
-    """Locate a unique whitespace-normalized match of `old_text` in `existing`."""
-    tokens = old_text.split()
-    if not tokens:
-        return None, 0
+def _normalize_trailing_whitespace(text: str) -> tuple[str, list[int], list[int]]:
+    r"""Normalize `\r\n` to `\n` and strip trailing spaces/tabs before line breaks, tracking `(start, end)` offsets."""
     parts: list[str] = []
-    norm_starts: list[int] = []
-    orig_starts: list[int] = []
-    pos = 0
-    for match in _NON_WHITESPACE_RE.finditer(existing):
-        token = match.group()
-        parts.append(token)
-        norm_starts.append(pos)
-        orig_starts.append(match.start())
-        pos += len(token) + 1
-    leading = old_text[: len(old_text) - len(old_text.lstrip())]
-    trailing = old_text[len(old_text.rstrip()) :]
-    core = ' '.join(tokens)
-    # Pad with spaces so leading/trailing whitespace in `old_text` enforces a token boundary.
-    padded = f' {" ".join(parts)} '
-    needle = f'{" " if leading else ""}{core}{" " if trailing else ""}'
-    first = padded.find(needle)
-    if first == -1:
-        return None, 0
-    if padded.find(needle, first + 1) != -1:
-        return None, max(2, padded.count(needle))
-    norm_start = first if leading else first - 1
-    norm_end = norm_start + len(core)
-    start_idx = bisect_right(norm_starts, norm_start) - 1
-    end_idx = bisect_right(norm_starts, norm_end - 1) - 1
-    start = orig_starts[start_idx] + (norm_start - norm_starts[start_idx])
-    end = orig_starts[end_idx] + (norm_end - norm_starts[end_idx])
-    if leading:
-        expanded_start = _expand_leading(existing, start, leading)
-        if expanded_start is None:
-            return None, 0
-        start = expanded_start
-    if trailing:
-        expanded_end = _expand_trailing(existing, end, trailing)
-        if expanded_end is None:
-            return None, 0
-        end = expanded_end
-    return (start, end), 1
-
-
-def _skip_horiz_back(text: str, pos: int) -> int:
-    while pos > 0 and text[pos - 1] not in '\r\n' and text[pos - 1].isspace():
-        pos -= 1
-    return pos
-
-
-def _expand_leading(existing: str, start: int, leading: str) -> int | None:
-    if leading[-1] not in '\r\n':
-        start = _skip_horiz_back(existing, start)
-    for index, _ in enumerate(_LINE_BREAK_RE.finditer(leading)):
-        probe = _skip_horiz_back(existing, start)
-        if existing.endswith('\r\n', 0, probe):
-            start = probe - 2
-        elif probe > 0 and existing[probe - 1] in '\r\n':
-            start = probe - 1
-        elif index == 0 and probe > 0:
-            return None
-        else:
-            break
-    return start
-
-
-def _expand_trailing(existing: str, end: int, trailing: str) -> int | None:
-    for index, _ in enumerate(_LINE_BREAK_RE.finditer(trailing)):
-        match = _TRAILING_BREAK_RE.match(existing, end)
-        if match is None:
-            if index == 0:
-                horiz = _TRAILING_HORIZ_RE.match(existing, end)
-                assert horiz is not None
-                if horiz.end() < len(existing):
-                    return None
-                end = horiz.end()
-            break
-        end = match.end()
-    if trailing[-1] not in '\r\n':
-        match = _TRAILING_HORIZ_RE.match(existing, end)
-        assert match is not None
-        end = match.end()
-    return end
+    starts: list[int] = []
+    ends: list[int] = []
+    offset = 0
+    lines = text.split('\n')
+    last_idx = len(lines) - 1
+    for idx, line in enumerate(lines):
+        has_nl = idx < last_idx
+        body = line[:-1] if has_nl and line.endswith('\r') else line
+        trimmed = body.rstrip(' \t') if has_nl else body
+        parts.append(trimmed)
+        starts.extend(range(offset, offset + len(trimmed)))
+        ends.extend(range(offset + 1, offset + len(trimmed) + 1))
+        if has_nl:
+            parts.append('\n')
+            starts.append(offset + len(trimmed))
+            ends.append(offset + len(line) + 1)
+            offset += len(line) + 1
+    return ''.join(parts), starts, ends
 
 
 _T = TypeVar('_T')
