@@ -147,13 +147,67 @@ def test_gateway_google_ws_bearer_auth_skips_unusable_clients():
 
 def test_init_gateway_without_api_key_raises_error(env: TestEnv):
     env.remove('PYDANTIC_AI_GATEWAY_API_KEY')
+    env.remove('PAIG_API_KEY')
+    env.remove('LOGFIRE_API_KEY')
     with pytest.raises(
         UserError,
         match=re.escape(
-            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable or pass it via `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway provider.'
+            'Set the `PYDANTIC_AI_GATEWAY_API_KEY` environment variable (or `LOGFIRE_API_KEY`, for a Logfire API key'
+            ' with Gateway access) or pass it via `gateway_provider(..., api_key=...)` to use the Pydantic AI Gateway'
+            ' provider.'
         ),
     ):
         gateway_provider('openai')
+
+
+_GATEWAY_ENV = (
+    'PYDANTIC_AI_GATEWAY_API_KEY',
+    'PAIG_API_KEY',
+    'LOGFIRE_API_KEY',
+    'PYDANTIC_AI_GATEWAY_BASE_URL',
+    'PAIG_BASE_URL',
+)
+
+
+@pytest.mark.parametrize(
+    ('variables', 'expected_key'),
+    [
+        pytest.param({'LOGFIRE_API_KEY': 'pylf_v1_us_logfire'}, 'pylf_v1_us_logfire', id='logfire-only'),
+        pytest.param(
+            {'PYDANTIC_AI_GATEWAY_API_KEY': 'pylf_v1_eu_gateway', 'LOGFIRE_API_KEY': 'pylf_v1_us_logfire'},
+            'pylf_v1_eu_gateway',
+            id='gateway-wins',
+        ),
+        pytest.param(
+            {'PAIG_API_KEY': 'pylf_v1_eu_paig', 'LOGFIRE_API_KEY': 'pylf_v1_us_logfire'},
+            'pylf_v1_eu_paig',
+            id='paig-wins',
+        ),
+    ],
+)
+async def test_gateway_api_key_from_environment(
+    monkeypatch: pytest.MonkeyPatch, variables: dict[str, str], expected_key: str
+):
+    """The Gateway key comes from `PYDANTIC_AI_GATEWAY_API_KEY` or `PAIG_API_KEY`, else `LOGFIRE_API_KEY`.
+
+    The key's region still picks the base URL, so a Logfire key reaches its own region's Gateway.
+    Unit (not VCR): the claim is which key the request hook puts on the wire and which regional host it
+    targets, and a recording of the Gateway's auth wouldn't show the header the hook adds.
+    """
+    for name in _GATEWAY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+
+    async with httpx2.AsyncClient() as http_client:
+        provider = gateway_provider('openai', http_client=http_client)
+        request = httpx2.Request('GET', f'{provider.base_url}models')
+        for hook in http_client.event_hooks['request']:
+            await hook(request)
+
+    assert request.headers['Authorization'] == f'Bearer {expected_key}'
+    region = expected_key.split('_')[2]
+    assert request.url.host == f'gateway-{region}.pydantic.dev'
 
 
 async def test_init_with_http_client():
@@ -513,3 +567,74 @@ def test_infer_base_url_no_region():
         )
     ):
         gateway_provider('openai', api_key='not-a-pylf-token')
+
+
+@pytest.mark.parametrize(
+    ('logfire_key', 'variables', 'base_url'),
+    [
+        pytest.param(
+            'pylf_v1_us_logfire', {'PYDANTIC_AI_GATEWAY_BASE_URL': 'https://proxy.example.com'}, None, id='base-url-env'
+        ),
+        pytest.param('pylf_v1_us_logfire', {}, 'https://proxy.example.com', id='base-url-argument'),
+        pytest.param('pylf_v1_us_logfire', {}, 'https://gateway-eu.pydantic.dev/proxy', id='other-region'),
+        pytest.param('logfire-key', {}, 'https://proxy.example.com', id='key-without-region'),
+    ],
+)
+def test_gateway_logfire_api_key_not_sent_to_custom_base_url(
+    monkeypatch: pytest.MonkeyPatch, logfire_key: str, variables: dict[str, str], base_url: str | None
+):
+    """A key from `LOGFIRE_API_KEY` only goes to the Gateway of its own region, never to a custom base URL.
+
+    Unit (not VCR): the provider refuses while it's being built, so no request is sent and there's nothing to record.
+    """
+    for name in _GATEWAY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', logfire_key)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(UserError, match=re.escape('A custom Pydantic AI Gateway base URL needs')):
+        gateway_provider('openai', base_url=base_url)
+
+
+def test_gateway_logfire_api_key_with_its_own_region_base_url(monkeypatch: pytest.MonkeyPatch):
+    """Setting the base URL to the key's own regional Gateway still uses `LOGFIRE_API_KEY`.
+
+    Unit (not VCR): the claim is the base URL the provider is built with, which needs no request.
+    """
+    for name in _GATEWAY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    provider = gateway_provider('openai', base_url='https://gateway-us.pydantic.dev/proxy/')
+    assert provider.base_url == 'https://gateway-us.pydantic.dev/proxy/openai/'
+
+
+@pytest.mark.parametrize('key_from', ['env', 'api_key'])
+async def test_gateway_custom_base_url_uses_gateway_key_over_logfire_key(
+    monkeypatch: pytest.MonkeyPatch, key_from: Literal['env', 'api_key']
+):
+    """With a Gateway key set, a custom base URL is fine: the Gateway key is sent there, never `LOGFIRE_API_KEY`.
+
+    The key can come from `PYDANTIC_AI_GATEWAY_API_KEY` or from an explicit `api_key=`.
+
+    Unit (not VCR): the claim is the `Authorization` header the request hook adds, which the hooks show without a
+    request, and a recording of a custom proxy wouldn't show it.
+    """
+    for name in _GATEWAY_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('LOGFIRE_API_KEY', 'pylf_v1_us_logfire')
+    api_key: str | None = None
+    if key_from == 'env':
+        monkeypatch.setenv('PYDANTIC_AI_GATEWAY_API_KEY', 'gateway-key')
+    else:
+        api_key = 'gateway-key'
+
+    async with httpx2.AsyncClient() as http_client:
+        provider = gateway_provider(
+            'openai', api_key=api_key, http_client=http_client, base_url='https://proxy.example.com'
+        )
+        request = httpx2.Request('GET', f'{provider.base_url}models')
+        for hook in http_client.event_hooks['request']:
+            await hook(request)
+
+    assert provider.base_url == 'https://proxy.example.com/openai/'
+    assert request.headers['Authorization'] == 'Bearer gateway-key'

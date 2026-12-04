@@ -205,7 +205,7 @@ Shell(env=app_env, denied_env_patterns=LLM_API_KEY_ENV_PATTERNS)
 
 `LLM_API_KEY_ENV_PATTERNS` covers common provider prefixes (`ANTHROPIC_*`,
 `OPENAI_*`, `OPENROUTER_*`, `GOOGLE_*`, `GEMINI_*`, `GATEWAY_*`) plus
-`PYDANTIC_AI_GATEWAY_API_KEY`. It targets LLM credentials only; it does not
+`PYDANTIC_AI_GATEWAY_API_KEY` and `LOGFIRE_API_KEY`, which the Gateway also accepts. It targets LLM credentials only; it does not
 cover other host secrets (a `LOGFIRE_TOKEN`, a GitHub token, cloud credentials),
 and its prefixes are coarse, so `GOOGLE_*` also strips non-credential vars like
 `GOOGLE_APPLICATION_CREDENTIALS`. Treat it as a starting point and add your own

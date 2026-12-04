@@ -258,7 +258,7 @@ Examples:
 - `anthropic:claude-sonnet-4-6`
 - `google:gemini-3-pro-preview`
 
-Through the [Pydantic AI Gateway](https://pydantic.dev/docs/ai/overview/gateway/), one `PYDANTIC_AI_GATEWAY_API_KEY` reaches models from several providers, with spending limits and cost monitoring in Logfire. Prefix the model string with `gateway/`, using the provider's API format:
+Through the [Pydantic AI Gateway](https://pydantic.dev/docs/ai/overview/gateway/), one `PYDANTIC_AI_GATEWAY_API_KEY` (or, when that isn't set, a `LOGFIRE_API_KEY` with Gateway access) reaches models from several providers, with spending limits and cost monitoring in Logfire. Prefix the model string with `gateway/`, using the provider's API format:
 
 - `gateway/anthropic:claude-fable-5-2`
 - `gateway/openai:gpt-6-sol`

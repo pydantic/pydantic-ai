@@ -41,6 +41,7 @@ LLM_API_KEY_ENV_PATTERNS: tuple[str, ...] = (
     'GATEWAY_*',
     'GEMINI_*',
     'GOOGLE_*',
+    'LOGFIRE_API_KEY',
     'OPENAI_*',
     'OPENROUTER_*',
     'PYDANTIC_AI_GATEWAY_API_KEY',
