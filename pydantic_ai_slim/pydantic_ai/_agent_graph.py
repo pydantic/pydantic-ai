@@ -3342,6 +3342,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     """The capabilities below operator authority whose instructions this request resolved, by their block's id."""
     _attempt_start: AttemptStart | None = field(default=None, init=False, repr=False)
     """When the attempt whose stream was handed to the consumer started."""
+    _attempt_stream: _ContinuationStreamedResponse | None = field(default=None, init=False, repr=False)
+    """The model stream of the attempt that was handed to the consumer, unless a hook recovered its failure to open."""
     _rejection_feedback: tuple[exceptions.ModelRetry, _messages.RetryFeedbackPart] | None = field(
         default=None, init=False, repr=False
     )
@@ -5246,12 +5248,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                     replay_events=True,
                 )
                 failed.log.attach_to_stream(replay)
-                self._attempt_start = start
+                self._attempt_start, self._attempt_stream = start, None
                 compaction.commit(ctx)
                 return replay, request_context, request_start, failed.log.attempts
             stream_stack.push_async_exit(attempt_stack)
             failed.log.attach_to_stream(sr)
-            self._attempt_start = start
+            self._attempt_start, self._attempt_stream = start, sr
             # Handed over to the consumer, so this is the attempt that answers the request.
             compaction.commit(ctx)
             return sr, request_context, request_start, failed.log.attempts
@@ -5629,9 +5631,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # `wrap_model_request` recovered from the handler's retry.
             return None
         assert self._serving_model is not None and self._attempt_start is not None
-        # `kind` keeps its default, `'fallback'`: a replacement is not another attempt at the same model.
+        # `kind` keeps its default, `'fallback'`: a replacement is not another attempt at the same model. A durable
+        # model's units timed the stream they ran, which a replay hands over as recorded, so the attempt keeps that.
         reason = failed_attempt(
-            self._serving_model, streamed, start=self._attempt_start, duration=self._attempt_start.elapsed()
+            self._serving_model,
+            streamed,
+            start=self._attempt_start,
+            duration=self._attempt_start.elapsed(),
+            timing=None if self._attempt_stream is None else self._attempt_stream.durable_timing,
         )
         return _rejected_response_event(ctx, streamed, reason, attempt=attempt)
 
