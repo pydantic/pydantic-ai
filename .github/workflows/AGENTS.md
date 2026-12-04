@@ -384,8 +384,9 @@ token therefore writes no status, and the head keeps its earlier `Gate:` statuse
 creates the token.
 
 Commit statuses belong to the head commit, so open PRs at one head share them. When another open PR
-has the same head, every `Gate:` status on that head fails. Close the other PRs and rerun the head's
-`PR Review Gates` run, or push a new commit.
+has the same head, every `Gate:` status on that head fails. Close the other PRs, or push a new commit
+to one of them. A PR left alone on the old head keeps its failed statuses until its own
+`PR Review Gates` run for that head is rerun.
 
 Workflows and scripts remain owned in `.github/CODEOWNERS`.
 
