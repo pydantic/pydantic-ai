@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from dirty_equals import IsStr
+from inline_snapshot import snapshot
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 
 import pydantic_ai_harness
@@ -1844,7 +1845,29 @@ class TestSummarizerMustWriteText:
         assert isinstance(first, ModelRequest)
         assert first.parts == [
             CompactionPart(
-                content='Summary.', metadata={SUMMARY_METADATA_KEY: True, SUMMARY_TIME_METADATA_KEY: IsStr()}
+                content='Summary.',
+                metadata={
+                    SUMMARY_METADATA_KEY: True,
+                    SUMMARY_TIME_METADATA_KEY: IsStr(),
+                    '__pydantic_ai__': snapshot(
+                        {
+                            'pydantic-ai-harness.compaction.summary.replay.v1': {
+                                'given': [
+                                    'b6e14e3ff660606ce6b2d8ce907b6545',
+                                    '30c087ebc34e29c54f45c7b094c49680',
+                                    '24afb6ed9c235399de73ada21274d4be',
+                                    '698e71f004286b2cb37a5fe287b4b6b1',
+                                    '727eafb895930e5f25ee974b930f2f36',
+                                ],
+                                'size': 5,
+                                'left': [
+                                    {'kind': 'summary'},
+                                    {'kind': 'given', 'index': 4, 'digest': '727eafb895930e5f25ee974b930f2f36'},
+                                ],
+                            }
+                        }
+                    ),
+                },
             )
         ]
 
