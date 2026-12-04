@@ -33,7 +33,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApp
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.file_system import FileSystem
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest, Permissions
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionRequest
 from pydantic_ai_harness.plan_mode import (
     DEFAULT_PLAN_MODE_INSTRUCTIONS,
     EXIT_PLAN_MODE_TOOL_NAME,
@@ -588,17 +588,34 @@ async def test_unsaved_session_plan_mode_uses_memory_store_and_renders_panel(tmp
 
 
 async def test_mid_turn_toggle_drops_permissions_to_read_only(tmp_path: Path) -> None:
-    shell, _ = _shell(tmp_path)
+    calls = [ToolCallPart('write_file', {'path': 'mid_turn.txt', 'content': 'blocked'})]
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages, info
+        if calls:
+            return ModelResponse(parts=[calls.pop(0)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(_streamed(respond), deps_type=type(None), capabilities=[LocalWorkspace(tmp_path), FileSystem()])
+    shell, _ = _shell(tmp_path, agent)
     assert shell.context.settings.permissions == 'auto'
-    # Before PlanMode is bound for a turn, toggling `/plan on` mid-turn engages `pending_on`.
+    shell.session.plugins = shell.run_plugins()
+    # Before PlanMode is bound for a turn, toggling `/plan on` mid-turn engages `pending_on`, dropping
+    # permissions to `read-only` so writes ask (and are denied cleanly when headless).
     with shell.plan_mode.turn(bound=False):
         notice = shell.plan_mode.set_active(True)
         assert 'ask first for this turn' in notice
         assert shell.plan_mode.pending_on is True
-        perms = shell.permissions[0]
-        assert isinstance(perms, Permissions)
-        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
-        assert perms.mode_for(ctx) == 'read-only'  # pyright: ignore[reportUnknownMemberType]
+        result = await shell.session.prompt('write')
+    returns = [
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert [part.outcome for part in returns] == ['denied']
+    assert not (tmp_path / 'mid_turn.txt').exists()
     # Once the turn ends, `pending_on` clears and next turn binds `PlanMode` itself.
     assert shell.plan_mode.pending_on is False
 
