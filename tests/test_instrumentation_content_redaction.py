@@ -1641,6 +1641,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         reason='Its instructions, in `test_no_content_reaches_telemetry_from_what_a_run_adds`. The rest of a spec '
         "sets the agent's other parameters, classified here under their own names.",
     ),
+    ('run', 'spec_authority'): NotContent('A `Literal` naming the authority the spec is capped at.'),
     ('realtime', 'model'): ExportedByDesign(
         "The model's name is the session span's `model_name`, per "
         '`tests/realtime/test_instrumentation.py::test_session_and_tool_spans_with_usage`.'

@@ -570,6 +570,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[OutputDataT]: ...
 
     @overload
@@ -600,6 +601,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[RunOutputDataT]: ...
 
     async def run(
@@ -629,6 +631,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[Any]:
         """Run the agent with a user prompt in async mode.
 
@@ -685,6 +688,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -719,6 +723,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
                 infer_name=False,
             ) as agent_run:
                 # Drive via next() so capability hooks fire for each node. `next()` already streams a
@@ -795,6 +800,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[OutputDataT]: ...
 
     @overload
@@ -825,6 +831,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[RunOutputDataT]: ...
 
     def run_sync(
@@ -854,6 +861,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AgentRunResult[Any]:
         """Synchronously run the agent with a user prompt.
 
@@ -914,6 +922,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -949,6 +958,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
             )
         )
 
@@ -974,6 +984,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> CompactionRunResult:
         """Compact a message history without continuing the conversation, for example while the user is idle.
 
@@ -1040,6 +1051,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             capabilities: Optional additional [capabilities](https://pydantic.dev/docs/ai/capabilities/overview/)
                 for this run, merged with the agent's configured capabilities.
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The compacted history, the compaction's record and the run's usage.
@@ -1071,6 +1083,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 capabilities=capabilities,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
             )
         if not pending.claimed:
             # The run that returned ran however its `run()` runs, so its history may well continue the conversation.
@@ -1108,6 +1121,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[result.StreamedRunResult[AgentDepsT, OutputDataT]]: ...
 
     @overload
@@ -1138,6 +1152,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[result.StreamedRunResult[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
@@ -1168,6 +1183,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AsyncGenerator[result.StreamedRunResult[AgentDepsT, Any]]:
         """Run the agent with a user prompt in async streaming mode.
 
@@ -1233,6 +1249,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -1268,6 +1285,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
             ) as agent_run,
             agent_run._deliver_rejection_on_failure(event_stream_handler),  # pyright: ignore[reportPrivateUsage]
         ):
@@ -1414,6 +1432,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> result.StreamedRunResultSync[AgentDepsT, OutputDataT]: ...
 
     @overload
@@ -1443,6 +1462,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> result.StreamedRunResultSync[AgentDepsT, RunOutputDataT]: ...
 
     def run_stream_sync(
@@ -1471,6 +1491,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> result.StreamedRunResultSync[AgentDepsT, Any]:
         """Run the agent with a user prompt in sync streaming mode.
 
@@ -1548,6 +1569,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -1582,6 +1604,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
             )
         )
 
@@ -1612,6 +1635,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRunEvents[OutputDataT]]: ...
 
     @overload
@@ -1641,6 +1665,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRunEvents[RunOutputDataT]]: ...
 
     def run_stream_events(
@@ -1669,6 +1694,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRunEvents[Any]]:
         """Run the agent with a user prompt in async mode and stream events from the run.
 
@@ -1750,6 +1776,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             An async context manager that yields an [`AgentRunEvents`][pydantic_ai.agent.AgentRunEvents]
@@ -1784,6 +1811,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 workspace=workspace,
                 compact=compact,
                 spec=spec,
+                spec_authority=spec_authority,
             )
 
         return _RunStreamEventsContext(run_agent)
@@ -1815,6 +1843,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, OutputDataT]]: ...
 
     @overload
@@ -1844,6 +1873,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AbstractAsyncContextManager[AgentRun[AgentDepsT, RunOutputDataT]]: ...
 
     @asynccontextmanager
@@ -1874,6 +1904,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
     ) -> AsyncGenerator[AgentRun[AgentDepsT, Any]]:
         """A contextmanager which can be used to iterate over the agent graph's nodes as they are executed.
 
@@ -1979,6 +2010,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             workspace: Optional [workspace](../workspace.md) for this run: a backend or `Workspace` to use as is, a `WorkspaceRef` to continue in, or `'new'` for a fresh one instead of the one in `message_history`.
             compact: Compact the message history before the run's first model request: `True`, or a [`CompactionOptions`][pydantic_ai.agent.CompactionOptions] dict with a `reason` and a `focus`. See [requesting compaction](../capabilities/compaction.md#requesting-compaction).
             spec: Optional agent spec to apply for this run. At run time, spec values are additive.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
 
         Returns:
             The result of the run.
@@ -2003,6 +2035,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         model_settings: AgentModelSettings[AgentDepsT] | _utils.Unset = _utils.UNSET,
         retries: int | AgentRetries | _utils.Unset = _utils.UNSET,
         spec: dict[str, Any] | AgentSpec | None = None,
+        spec_authority: _messages.Authority = 'operator',
         workspace: WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'] | _utils.Unset = _utils.UNSET,
     ) -> Generator[None]:
         """Context manager to temporarily override agent configuration.
@@ -2034,6 +2067,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 dict to override just one (e.g. `retries={'tools': 3}`).
                 When set, any per-run `retries` argument is ignored.
             spec: Optional agent spec providing defaults for override.
+            spec_authority: The [authority][pydantic_ai.messages.Authority] the `spec` carries. Below `'operator'`, the spec's instructions and capabilities reach the model as framed data at that authority, never in the application's voice (best-effort).
             workspace: Workspace for every run in this context, in place of a per-run `workspace=` argument.
         """
         raise NotImplementedError
