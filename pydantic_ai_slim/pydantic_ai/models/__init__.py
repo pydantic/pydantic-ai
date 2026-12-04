@@ -2172,12 +2172,12 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return [file.identifier for file in self._user_files_named_by_identifier(part)]
         if not part.files:
             return []
-        named = named_tool_files(part)
+        named = {id(file) for file in named_tool_files(part)}
         texts: list[str] = []
         for file in part.files:
             if isinstance(file, SendableFile) and (unsupported := unsupported_file_input(file, self.profile)):
                 texts.append(unsupported_file_note(file, unsupported))
-            elif any(file is other for other in named):
+            elif id(file) in named:
                 texts.append(file.identifier)
         return texts
 
