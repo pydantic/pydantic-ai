@@ -95,6 +95,14 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
     handled by the model provider.
     """
 
+    validate_args: bool = False
+    """Whether to check each local tool call's arguments against the tool's `inputSchema` before the server is called.
+
+    See [`MCPToolset.validate_args`][pydantic_ai.mcp.MCPToolset.validate_args]. Applies to the local toolset the
+    capability builds from `url=` or a non-toolset `local=` input; a pre-built `MCPToolset` passed as `local=` keeps
+    its own. Native MCP tools are called by the model provider, so their arguments aren't checked.
+    """
+
     _telemetry_url_derived_id: str | None = field(init=False, repr=False, compare=False, default=None)
     """Whether the final configured ID came from the URL (retained by capability merges)."""
 
@@ -114,6 +122,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         description: str | None = None,
         include_instructions: bool = True,
         defer_loading: bool = False,
+        validate_args: bool = False,
     ) -> None:
         if tool_prefix == '':
             raise UserError(
@@ -172,7 +181,12 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             # Stamp the derived id so this leaf can be used with durable execution too. `self.url` is
             # usually `None` here (the input carries its own connection), so the id comes from an
             # explicit `id=` or a native `MCPServerTool`, matching the `_build_local` URL path.
-            local = MCPToolset(local, include_instructions=include_instructions, id=self._derive_id(self.url))
+            local = MCPToolset(
+                local,
+                include_instructions=include_instructions,
+                id=self._derive_id(self.url),
+                validate_args=validate_args,
+            )
             # Without a URL of its own the capability has no marker to give, so a client or transport the
             # toolset derived its `id` from keeps the toolset's own.
             if self._telemetry_url_derived_id is not None:
@@ -185,6 +199,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         self.description = description
         self.include_instructions = include_instructions
         self.defer_loading = defer_loading
+        self.validate_args = validate_args
         self.__post_init__()
 
     def _derived_id_source(self) -> str | None:
@@ -332,6 +347,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
                 headers=local_headers,
                 include_instructions=self.include_instructions,
                 id=self._derive_id(url),
+                validate_args=self.validate_args,
             )
             if self.id is None and not isinstance(self.native, MCPServerTool):
                 toolset._telemetry_url_derived_id = toolset.id  # pyright: ignore[reportPrivateUsage]
@@ -375,6 +391,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         description: str | None = None,
         include_instructions: bool = True,
         defer_loading: bool = False,
+        validate_args: bool = False,
     ) -> MCP[AgentDepsT]:
         """Construct an `MCP` capability from spec-serializable args.
 
@@ -397,6 +414,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             description=description,
             include_instructions=include_instructions,
             defer_loading=defer_loading,
+            validate_args=validate_args,
         )
 
 
