@@ -60,7 +60,7 @@ way — the records a search returned, the actions available on a screen. Each o
 schema, the output is validated against the keys, and it is a type, so the same value also works as a model field
 or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`, where `Intent = Choices({...})` is the set bound to a name (`list[Annotated[str, Intent]]` for several). For a set you know when you write the code, use a `Literal` or an `Enum` (with
 `UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking. Keys can be whole
-numbers (all of them) for an `int` output.
+numbers (all of them) for an `int` output, written `Annotated[int, Outcome]` as a field or parameter.
 
 ```python
 from pydantic_ai import Agent, Choices
