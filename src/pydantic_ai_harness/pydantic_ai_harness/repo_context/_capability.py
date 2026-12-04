@@ -741,7 +741,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         directory: str,
         *,
         content: str | None,
-        resent: bool = False,
+        resent: bool,
     ) -> ContextFilePart | ContextFilePathPart:
         """The file's `content` inlined, or a pointer to it when there's none, as repository data read from `workspace`.
 
