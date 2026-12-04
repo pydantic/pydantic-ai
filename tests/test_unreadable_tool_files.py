@@ -31,6 +31,7 @@ from pydantic_ai import (
     VideoUrl,
 )
 from pydantic_ai.capabilities import FileUnderstanding
+from pydantic_ai.messages import DocumentMediaType
 from pydantic_ai.models import Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -476,13 +477,20 @@ def test_openai_chat_on_another_server_keeps_office_documents():
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
 def test_openai_chat_user_profile_can_keep_office_documents():
     """A user's `profile=` can opt back in, for a server behind `OpenAIProvider(base_url=...)` that reads Office files."""
+    office: frozenset[DocumentMediaType] = frozenset(
+        {
+            'application/pdf',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }
+    )
     model = OpenAIChatModel(
         'gpt-5',
         provider=OpenAIProvider(api_key='test'),
-        profile=OpenAIModelProfile(supported_document_media_types=frozenset(ALL_DOCUMENTS)),
+        profile=OpenAIModelProfile(supported_document_media_types=office),
     )
 
-    assert sorted(model.profile.get('supported_document_media_types', ())) == ALL_DOCUMENTS
+    assert model.profile.get('supported_document_media_types') == office
 
 
 def _openai_responses() -> Model:
