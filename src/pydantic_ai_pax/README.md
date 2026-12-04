@@ -306,7 +306,7 @@ restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
 it ran in. What that harness added to the session itself, such as Claude Code's
 `<system-reminder>` blocks or Codex's environment context, comes in as data from an
-[`ImportedSource`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ImportedSource): the model is told that harness
+`ImportedSource`: the model is told that harness
 added it, and it isn't sent as instructions (see
 [capability parts](https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts)).
 
