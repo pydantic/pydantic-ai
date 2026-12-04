@@ -94,6 +94,7 @@ with try_import() as pgtask_imports:
 
 with try_import() as azure_imports:
     from durabletask.client import OrchestrationFailedError
+    from durabletask.task import FailureDetails
 
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 
@@ -329,6 +330,12 @@ async def test_an_unexpected_error_propagates() -> None:
 @pytest.mark.skipif(not azure_imports(), reason='durabletask not installed')
 def test_engine_unwraps_ignore_other_errors() -> None:
     """Only the engine's wrapped `UserError` counts as a refusal; a table check, so no request to record."""
+
+    def failed(error_type: str) -> OrchestrationFailedError:
+        return OrchestrationFailedError('failed', FailureDetails('the reason', error_type, stack_trace=None))
+
+    assert _azure_user_error(failed('pydantic_ai.exceptions.UserError')) == 'the reason'
+    assert _azure_user_error(failed('builtins.RuntimeError')) is None
     assert _azure_user_error(RuntimeError()) is None
 
 
