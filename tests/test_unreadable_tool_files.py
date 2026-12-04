@@ -523,7 +523,15 @@ ALL_VIDEO = [
     'video/x-matroska',
     'video/x-ms-wmv',
 ]
-DOCUMENTS_BUT_OFFICE = ['application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain']
+# Gemini 2.5 answers Word and Excel with a 500; PowerPoint is left in, since nothing recorded it failing.
+GEMINI_2_5_DOCUMENTS = [
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/csv',
+    'text/html',
+    'text/markdown',
+    'text/plain',
+]
 GEMINI_IMAGES = [
     'image/avif',
     'image/bmp',
@@ -623,7 +631,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': DOCUMENTS_BUT_OFFICE,
+                    'document_media_types': GEMINI_2_5_DOCUMENTS,
                     'audio': True,
                     'video': True,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -748,7 +756,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': DOCUMENTS_BUT_OFFICE,
+                    'document_media_types': GEMINI_2_5_DOCUMENTS,
                     'audio': True,
                     'video': True,
                     'image_media_types': GEMINI_IMAGES,
