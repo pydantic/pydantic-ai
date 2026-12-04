@@ -197,6 +197,7 @@ _CANONICAL_DEFAULTS: dict[str, Any] = {
     'openai_supports_reasoning': False,
     'openai_supports_reasoning_effort_none': False,
     'openai_chat_function_tools_require_reasoning_off': False,
+    'openai_responses_rejects_cut_off_reasoning': False,
     'openai_supports_minimal_reasoning_effort': True,
     'openai_responses_supports_reasoning_mode': False,
     'openai_responses_supports_reasoning_context': False,
@@ -493,6 +494,7 @@ def test_openai_gpt_5_4():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -577,6 +579,7 @@ def test_openai_gpt_5_6():
             'openai_responses_supports_prompt_cache_diagnostics': True,
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -642,6 +645,7 @@ def test_openai_gpt_6_astra():
             'openai_chat_supports_allowed_tools': True,
             'supports_mid_conversation_effort': True,
             'openai_supports_batch_api': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -869,6 +873,7 @@ def test_openai_gpt_4o():
             'supports_audio_file_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -906,6 +911,7 @@ def test_openai_o3_mini():
             'supports_audio_file_input': False,
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'openai_supports_batch_api': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': True,
@@ -959,6 +965,7 @@ def test_openai_codex_gpt_5_6():
             'supported_cache_retentions': (),
             'openai_chat_supports_allowed_tools': True,
             'openai_supports_batch_api': False,
+            'openai_responses_rejects_cut_off_reasoning': True,
             'may_tokenize_special_tokens_in_content': False,
             'supports_compaction_on_demand': False,
             'compaction_instructions': 'system_prompt',
@@ -2980,6 +2987,7 @@ def test_groq_moonshotai_kimi():
             'supports_json_object_output': True,
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3000,6 +3008,7 @@ def test_groq_meta_llama4_maverick():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3018,6 +3027,7 @@ def test_groq_meta_llama3_no_overlay():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3035,6 +3045,7 @@ def test_groq_deepseek():
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3058,6 +3069,7 @@ def test_groq_gpt_oss():
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3078,6 +3090,7 @@ def test_groq_qwen3_8():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3097,6 +3110,7 @@ def test_groq_qwen3_6():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3115,6 +3129,7 @@ def test_groq_muse_spark_open():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3132,6 +3147,7 @@ def test_groq_minimax_m2_7():
             'groq_supports_graded_reasoning_effort': False,
             'supports_json_object_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -4282,6 +4298,7 @@ def test_groq_qwen3_next():
             'groq_supports_graded_reasoning_effort': False,
             'supports_inline_system_prompts': True,
             'supports_json_object_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )

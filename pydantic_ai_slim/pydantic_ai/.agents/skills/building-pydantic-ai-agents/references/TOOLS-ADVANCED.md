@@ -81,20 +81,21 @@ Not every failure is a retry. Choose the exception by what you want the model to
 - Any other exception propagates and aborts the run.
 
 ```python
-from pathlib import Path
+from pydantic_ai import Agent, RunContext, ToolFailed
+from pydantic_ai.capabilities import LocalWorkspace
 
-from pydantic_ai import Agent, ToolFailed
-
-agent = Agent('openai:gpt-5.2')
+agent = Agent('openai:gpt-5.2', capabilities=[LocalWorkspace('.')])
 
 
-@agent.tool_plain
-def read_file(path: str) -> str:
-    file_path = Path(path)
-    if not file_path.is_file():
+@agent.tool
+async def read_file(ctx: RunContext[None], path: str) -> str:
+    try:
+        return await ctx.workspace.read_text(path)
+    except FileNotFoundError:
         raise ToolFailed(f'File not found: {path}')
-    return file_path.read_text()
 ```
+
+Tools that touch project files should use `ctx.workspace`, not `Path` or `open()`, so they follow the agent into sandboxes and remote workspaces and respect workspace authority (`ReadOnlyWorkspace`, trusted workspaces). See [WORKSPACES.md](WORKSPACES.md).
 
 The failure is recorded in message history as a `ToolReturnPart` with `outcome='failed'` — the other error outcome beside `'retried'` — and traced as an error in telemetry. Pydantic AI uses the provider's native error field where one exists; otherwise model-visible content is JSON-framed as `{"error": ...}` so the failure remains explicit.
 
@@ -141,6 +142,7 @@ Reach for these features when the user needs more than a simple function tool:
 - `ToolReturn` for rich return values, separate content/metadata, and `tools` names that reveal deferred tools
 - `prepare=` for dynamic tool definitions
 - `timeout=` for tool execution limits, or `Agent(tool_timeout=...)` for a default on every tool registered on the agent
+- `annotations=ToolAnnotations(read_only=..., destructive=..., idempotent=..., open_world=..., long_running=...)` to declare facts about the tool (mirroring MCP's `ToolAnnotations`, plus `long_running` for tools that typically take seconds or more, which MCP never sets) — never sent to the model; a capability may act on an annotation that's set, never on one left `None`, and nothing in Pydantic AI acts on them yet; placement and run policy stay in `durable`, `sequential`, `timeout`, `defer_loading` and `ui_visibility`. MCP tools carry the server's hints, so trust them only for trusted servers. Capabilities should read `ToolDefinition.annotations` instead of pattern-matching tool names
 - `sequential=True` to make a tool a barrier — it runs alone (tools emitted before it finish first, tools after it start once it finishes) while other tools parallelize around it; works on function tools and on output tools via `ToolOutput(sequential=True)`
 
 Example with `ToolReturn`:
@@ -160,7 +162,7 @@ def click_and_capture(x: int, y: int) -> ToolReturn:
     )
 ```
 
-Whether a file returned from a tool can travel inside the tool result depends on the model and the file's media type. It goes inside the tool result on Anthropic and OpenAI Responses (images and documents), Gemini 3 (the types in `google_supported_mime_types_in_tool_returns`), and Bedrock (the media kinds a family supports). Everything else — OpenAI Chat Completions, Groq, Mistral, xAI, Hugging Face, Gemini 2.5 and earlier, plus a media type Gemini 3 or Bedrock can't carry, such as audio or video on Gemini 3 — travels on the user channel instead, framed as `<pyai:tool_result tool_name="..." tool_call_id="..." file_id="...">` ... `</pyai:tool_result>` — one set of tags per file — so the model doesn't read tool output as something the user uploaded; the tool result carries `See file <id>.` in its place, except on a failed Gemini return, whose native `error` string takes no file references. A file the model can't read at all, as its profile's file-input flags (`supports_image_input`, `supports_document_input`, `supports_audio_file_input`, `supports_video_input`, and the media types each kind is narrowed to, such as `supported_image_media_types`) say, is replaced in the tool result by a note such as `File d9a13f (audio/mpeg, 48,213 bytes) was not sent: this model cannot read audio files.` instead of failing the request: audio and video on Anthropic and OpenAI Responses, a HEIC image on Claude and OpenAI models, any file on Cohere, and so on. `FileUnderstanding` describes such a file in text first when configured. A file in a user prompt or in `ToolReturn.content` is sent as it is and still fails a model that can't take it. The framing is applied while the request is built — the file itself stays on the `ToolReturnPart` in history — and it is prompt text, so it says where content came from without attesting it. `ToolReturn.content` is sent unframed: that is user content you chose to add.
+Whether a file returned from a tool can travel inside the tool result depends on the model and the file's media type. It goes inside the tool result on Anthropic and OpenAI Responses (images and documents), Gemini 3 (the types in `google_supported_mime_types_in_tool_returns`), and Bedrock (the media kinds a family supports). Everything else — OpenAI Chat Completions, Groq, Mistral, xAI, Hugging Face, Gemini 2.5 and earlier, plus a media type Gemini 3 or Bedrock can't carry, such as audio or video on Gemini 3 — travels on the user channel instead, framed as `<pyai:tool_result tool_name="..." tool_call_id="..." file_id="...">` ... `</pyai:tool_result>` — one set of tags per file — so the model doesn't read tool output as something the user uploaded; the tool result carries `See file <id>.` in its place, except on a failed Gemini return, whose native `error` string takes no file references. A file the model can't read at all, as its profile's file-input flags (`supports_image_input`, `supports_document_input`, `supports_audio_file_input`, `supports_video_input`, and the media types each kind is narrowed to, such as `supported_image_media_types`) say, is replaced in the tool result by a note such as `File d9a13f (audio/mpeg, 48,213 bytes) was not sent: this model cannot read audio files.` instead of failing the request: audio and video on Anthropic and OpenAI Responses, a HEIC image on Claude, OpenAI and Groq models, any file on Cohere, and so on. `FileUnderstanding` describes such a file in text first when configured. A file in a user prompt or in `ToolReturn.content` is sent as it is and still fails a model that can't take it. The framing is applied while the request is built — the file itself stays on the `ToolReturnPart` in history — and it is prompt text, so it says where content came from without attesting it. `ToolReturn.content` is sent unframed: that is user content you chose to add.
 
 Set `tools=['tool_name']` when the call makes a tool declared with `defer_loading=True` available. The executor deduplicates names in first-occurrence order, omits names already revealed, and stores a `ToolAvailabilityDeltaPart` immediately after that call's `ToolReturnPart`. The recorded name remains revealed when history is resumed; an unknown or already-visible name is a no-op when rendered.
 

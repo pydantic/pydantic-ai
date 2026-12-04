@@ -47,10 +47,12 @@ from .test_multimodal_tool_returns import (
     vertex_provider,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
 )
 
-with try_import() as xai_available:
+with try_import():
     from pydantic_ai.providers.xai import XaiProvider
 
-pytestmark = [pytest.mark.vcr]
+# A recording run rewrites `file_format_support.json` from each probe case and renders the docs table from it, so the
+# whole module runs on one xdist worker.
+pytestmark = [pytest.mark.vcr, pytest.mark.xdist_group('file_format_support')]
 
 FORMATS_DIR = Path(__file__).parents[1] / 'assets/formats'
 
@@ -284,8 +286,6 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
     },
     # OpenAI Chat Completions rejects Office documents.
     'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
-    # Groq's `qwen/qwen3.8-27b` reads only PNG, JPEG, GIF and WebP images.
-    'groq': {'image.heic', 'image.avif', 'image.bmp', 'image.tiff'},
 }
 """Files the probe and the model's profile disagree on today, each to be fixed in the profile and removed from here.
 
@@ -366,7 +366,7 @@ def _read_list(formats: list[Format]) -> str:
 def render_support_table(support: dict[str, dict[str, Outcome]]) -> str:
     """The support table in `docs/input.md`: what each model read in a user prompt, and how tool results differ."""
     lines = [
-        f'| Model | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
+        f'| Provider and API | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
         '|' + '---|' * (len(KIND_COLUMNS) + 2),
     ]
     for provider in sorted(PROBE_MODELS, key=lambda p: CONFIG_LABELS[p]):

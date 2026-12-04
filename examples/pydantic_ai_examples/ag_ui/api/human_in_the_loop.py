@@ -17,7 +17,7 @@ from pydantic_ai.capabilities import Caching
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
 agent = Agent(
-    'openai:gpt-5-mini',
+    'openai:gpt-6.1-terra',
     instructions=dedent(
         """
         When planning tasks use tools only, without any other messages.
