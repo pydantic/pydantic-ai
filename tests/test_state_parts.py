@@ -8,7 +8,10 @@ request matcher doesn't check. The wire test maps the history through every adap
 from __future__ import annotations as _annotations
 
 import json
+import os
 import random
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1815,3 +1818,38 @@ def test_a_set_value_is_stated_in_sorted_order():
     assert isinstance(first, StructuredContent) and isinstance(second, StructuredContent)
     assert first.content == second.content == snapshot('{"tags":["a","b","c"],"nested":[[[1,2,3],["a","b","c"]]]}')
     assert first.value == second.value
+
+
+_NESTED_SETS_SCRIPT = """
+from dataclasses import dataclass
+from pydantic import BaseModel
+from pydantic_ai._state_parts import statement_content
+
+class Model(BaseModel):
+    tags: set[str]
+
+@dataclass
+class Data:
+    tags: frozenset[str]
+
+content = statement_content({'model': Model(tags=set('abcdefghij')), 'data': [Data(tags=frozenset('klmnopqrst'))]})
+print(content.content)
+"""
+
+
+def _nested_sets_content(hash_seed: int) -> str:
+    result = subprocess.run(
+        [sys.executable, '-c', _NESTED_SETS_SCRIPT],
+        env={**os.environ, 'PYTHONHASHSEED': str(hash_seed)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout
+
+
+@pytest.mark.subprocess(reason='a set iterates in a hash-seed order that only a fresh process can change')
+def test_sets_nested_in_models_and_dataclasses_are_stated_in_sorted_order():
+    """A set inside a model or dataclass is sorted too, so a replay in another process (another hash seed) states the
+    same content."""
+    assert _nested_sets_content(3) == _nested_sets_content(5) == _nested_sets_content(0)

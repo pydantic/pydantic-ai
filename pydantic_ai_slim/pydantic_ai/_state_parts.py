@@ -23,10 +23,11 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, Literal, cast
 
 import pydantic_core
+from pydantic import BaseModel, TypeAdapter
 
 from . import _state
 from ._capability_parts import check_operator_text, effective_authority, render_capability_part
@@ -96,12 +97,14 @@ def statement_content(value: Any) -> str | StructuredContent | None:
     return StructuredContent(value=value, content=_state.json_text(value))
 
 
+_ANY_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
+
+
 def _sorted_sets(value: Any) -> Any:
     """`value` with each set in it, at any depth of dicts, lists and tuples, as a list sorted by its elements' JSON.
 
     A set iterates in an order that depends on `PYTHONHASHSEED`, so without this the same value would give different
-    content, and a different change, in another process, such as a durable execution worker replaying the run. A set
-    inside a Pydantic model or dataclass isn't sorted yet: https://github.com/pydantic/pydantic-ai/issues/16173.
+    content, and a different change, in another process, such as a durable execution worker replaying the run.
     """
     if isinstance(value, set | frozenset):
         elements = [pydantic_core.to_jsonable_python(_sorted_sets(e)) for e in cast('Collection[Any]', value)]
@@ -110,6 +113,10 @@ def _sorted_sets(value: Any) -> Any:
         return {key: _sorted_sets(item) for key, item in cast('dict[Any, Any]', value).items()}
     if isinstance(value, list | tuple):
         return [_sorted_sets(item) for item in cast('Sequence[Any]', value)]
+    if isinstance(value, BaseModel) or is_dataclass(value) and not isinstance(value, type):
+        # Not a walk over the fields, which would skip the model's aliases, exclusions and custom serializers: Pydantic
+        # serializes it to dicts, lists and sets in `python` mode (keeping the sets as sets), which is then sorted.
+        return _sorted_sets(_ANY_ADAPTER.dump_python(value, by_alias=True))
     return value
 
 
