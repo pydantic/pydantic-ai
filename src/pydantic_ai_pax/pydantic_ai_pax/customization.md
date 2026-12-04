@@ -37,9 +37,9 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   it is None while no task owner runs them, such as in a headless -p run.
 - Configure a plugin: declare a Pydantic settings model as the class's type
   parameter, `Plugin[MySettings]`, and read self.settings.
-- Offer a settings menu: return SettingsMenu(source=..., actions=...) from settings_menu();
-  an action asks through the Dialogs it gets (choose, text, confirm, wait). Override async
-  configure() only for a menu that cannot be declared; it opens in the terminal alone.
+- Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
+  title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
+  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.

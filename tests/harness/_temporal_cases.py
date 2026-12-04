@@ -13,6 +13,7 @@ live in this process, and replaying is what checks determinism.
 from __future__ import annotations
 
 import shutil
+from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from temporalio.worker import UnsandboxedWorkflowRunner
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec.temporal import TemporalDurability
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
@@ -74,25 +76,33 @@ def history_case_directory(name: str) -> Path:
     return directory
 
 
-def case_agent(name: str, directory: Path) -> Agent[None, str]:
-    """The durable agent that makes the calls of the case of `name`, built in `directory`.
+def temporal_durability() -> TemporalDurability[None]:
+    """`TemporalDurability` configured for a single attempt so a failing activity fails fast."""
+    return TemporalDurability[None](
+        activity_config=ActivityConfig(
+            start_to_close_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
+            retry_policy=RetryPolicy(maximum_attempts=1),
+        )
+    )
 
-    Raises `UserError` when Temporal refuses the agent, as it does one with an id-less toolset.
-    """
+
+def build_case_agent(
+    name: str, capabilities: Sequence[AbstractCapability[None]], durability: TemporalDurability[None]
+) -> Agent[None, str]:
+    """Build the durable Temporal agent for `name` from pre-built `capabilities` and `durability`."""
     calls = CASES[name].calls
     assert calls is not None
     return Agent(
         one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
-        capabilities=[
-            *build_case(name, directory),
-            # One attempt, so a failing activity fails the workflow instead of retrying with backoff.
-            TemporalDurability[None](
-                activity_config=ActivityConfig(
-                    start_to_close_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-                    retry_policy=RetryPolicy(maximum_attempts=1),
-                )
-            ),
-        ],
+        capabilities=[*capabilities, durability],
     )
+
+
+def case_agent(name: str, directory: Path) -> Agent[None, str]:
+    """The durable agent that makes the calls of the case of `name`, built in `directory`.
+
+    Raises `UserError` when Temporal refuses the agent, as it does one with an id-less toolset.
+    """
+    return build_case_agent(name, build_case(name, directory), temporal_durability())
