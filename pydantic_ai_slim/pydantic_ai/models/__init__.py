@@ -3469,7 +3469,7 @@ class StreamedResponse(ABC):
                         self._finished = True
 
             events = restore_special_tokens_in_stream(
-                self._timed_provider_events(self._get_event_iterator()), self._parts_manager.special_token_restorer
+                self._provider_events(), self._parts_manager.special_token_restorer
             )
             if self._request_deadline is not None:
                 events = self._request_deadline.iterate(events)
@@ -3548,6 +3548,13 @@ class StreamedResponse(ABC):
             f'Stream cancellation is not implemented for {type(self).__name__}. '
             'This model class must override `close_stream()` to support streaming cancellation.'
         )
+
+    async def _provider_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        """The provider's events, timed, then those of the text they held back as a possible thinking tag."""
+        async for event in self._timed_provider_events(self._get_event_iterator()):
+            yield event
+        for event in self._parts_manager.flush_text_tags():
+            yield event
 
     # TODO: We should not have public private methods which need to be overwritten.
     @abstractmethod

@@ -165,6 +165,39 @@ async def test_closing_think_tag_after_tool_is_not_leaked_as_text(allow_model_re
     ]
 
 
+@pytest.mark.parametrize(
+    'chunks, expected_parts',
+    [
+        pytest.param(
+            ['<th', 'ink>Check', 'ing</th', 'ink>Done'],
+            [ThinkingPart(content='Checking', id='content', provider_name='openai'), TextPart('Done')],
+            id='split-tags',
+        ),
+        pytest.param([' <thi'], [TextPart(' <thi')], id='held-back-at-the-end-of-the-stream'),
+        pytest.param(['<thi'], [TextPart('<thi')], id='held-back-from-the-start-at-the-end-of-the-stream'),
+    ],
+)
+async def test_thinking_tags_split_across_chunks(
+    allow_model_requests: None, chunks: list[str], expected_parts: list[ModelResponsePart]
+):
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [*(text_chunk(text) for text in chunks[:-1]), text_chunk(chunks[-1], finish_reason='stop')]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('<think>', '</think>')),
+    )
+    async with model.request_stream(
+        [ModelRequest(parts=[UserPromptPart('Hi.')])], None, ModelRequestParameters()
+    ) as response:
+        async for _ in response:
+            pass
+
+    assert response.get().parts == expected_parts
+
+
 @pytest.mark.skipif(not ag_ui_imports_successful(), reason='ag-ui-protocol not installed')
 @pytest.mark.parametrize(
     'ag_ui_version, expected_events',
@@ -306,6 +339,42 @@ RESUMED_CONTENT_CASES = [
                 ThinkingPart(content='Think.', id='reasoning_content', provider_name='openai'),
                 ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
                 ThinkingPart(content='Again.', id='reasoning_content', provider_name='openai'),
+            ]
+        ),
+    ),
+    ResumedContentCase(
+        id='reasoning-held-text-reasoning',
+        stream=lambda: [
+            _reasoning_chunk('A'),
+            text_chunk('<'),
+            _reasoning_chunk('B'),
+            text_chunk('done'),
+            chunk([ChoiceDelta()], finish_reason='stop'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='A', id='reasoning_content', provider_name='openai'),
+                TextPart(content='<'),
+                ThinkingPart(content='B', id='reasoning_content', provider_name='openai'),
+                TextPart(content='done'),
+            ]
+        ),
+    ),
+    ResumedContentCase(
+        id='reasoning-held-text-tool',
+        stream=lambda: [
+            _reasoning_chunk('A'),
+            text_chunk('<'),
+            struc_chunk('lookup', '{}'),
+            _reasoning_chunk('B'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='A', id='reasoning_content', provider_name='openai'),
+                TextPart(content='<'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+                ThinkingPart(content='B', id='reasoning_content', provider_name='openai'),
             ]
         ),
     ),
@@ -493,6 +562,21 @@ RESUMED_CONTENT_CASES = [
             ]
         ),
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+    ),
+    ResumedContentCase(
+        id='held-tag-prefix-is-released-into-the-text-before-a-tool-call',
+        stream=lambda: [
+            text_chunk('Checking <'),
+            struc_chunk('lookup', '{}'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                TextPart(content='Checking <'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+            ]
+        ),
+        profile=OpenAIModelProfile(),
     ),
     ResumedContentCase(
         id='leading-whitespace-before-tool-is-dropped',
