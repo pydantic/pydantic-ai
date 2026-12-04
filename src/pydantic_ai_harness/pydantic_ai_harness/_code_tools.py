@@ -151,6 +151,9 @@ class NestedCallOutcome:
     user_content: str | Sequence[UserContent] | None = None
     """`ToolReturn.content` when the tool returned a `ToolReturn`: model-facing content outside the sandbox."""
 
+    complete: bool | None = None
+    """`ToolReturn.complete` when the tool returned a `ToolReturn`, so the recorded return keeps it."""
+
     error: Exception | None = None
     """The exception the sandbox sees at the call site."""
 
@@ -231,7 +234,11 @@ async def run_nested_call(tool_manager: ToolManager[AgentDepsT], call_part: Tool
 
     if isinstance(result, ToolReturn):
         return NestedCallOutcome(
-            content=result.return_value, metadata=result.metadata, user_content=result.content, tool_kind=tool_kind
+            content=result.return_value,
+            metadata=result.metadata,
+            user_content=result.content,
+            complete=result.complete,
+            tool_kind=tool_kind,
         )
     return NestedCallOutcome(content=result, tool_kind=tool_kind)
 
@@ -268,6 +275,7 @@ def record_nested_call(
             content=outcome.content,
             tool_call_id=tool_call_id,
             metadata=outcome.metadata,
+            complete=outcome.complete,
             tool_kind=tool_kind,
         )
     )
