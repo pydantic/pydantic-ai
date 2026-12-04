@@ -49,6 +49,12 @@ from pydantic_ai.capabilities import (
     durable_operation,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, leaf_capabilities
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelHTTPError,
@@ -61,6 +67,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
@@ -80,6 +87,7 @@ with try_import() as imports_successful:
     import grpc
     from fastmcp.client.transports import FastMCPTransport
     from hatchet_sdk import ClientConfig, DurableContext, Hatchet, Standalone, Worker, embedded
+    from hatchet_sdk.clients.listeners.run_event_listener import RunEventListener
     from hatchet_sdk.clients.rest.api.durable_tasks_api import DurableTasksApi
     from hatchet_sdk.clients.rest.models.v1_durable_event_log_entry import V1DurableEventLogEntry
     from hatchet_sdk.config import EmbeddedHatchetConfig
@@ -99,6 +107,7 @@ with try_import() as imports_successful:
     )
     from pydantic_ai.durable_exec.hatchet._event_stream import task_event_stream_handler
     from pydantic_ai.durable_exec.hatchet._operation_backend import (
+        _model_error_message,  # pyright: ignore[reportPrivateUsage]
         _rebuild_error,  # pyright: ignore[reportPrivateUsage]
         _summary_metadata,  # pyright: ignore[reportPrivateUsage]
         hatchet_task_name,
@@ -1191,12 +1200,27 @@ async def _durable_event_log(hatchet: Hatchet, task_external_id: str) -> list[V1
     return await anyio.to_thread.run_sync(list_entries)
 
 
+async def _finished_in_olap(hatchet: Hatchet, workflow_run_id: str) -> None:
+    """Wait until Hatchet's OLAP tables hold a single-task run's final status, so `_durable_event_log` can find it.
+
+    `aio_result()` returns once the engine's core tables hold the result, but the event log endpoint finds the task
+    through the OLAP tables, which the engine fills afterwards, and answers 404 until then. The run's event stream
+    ends on the `workflow-run-finished` event the OLAP controller publishes once it has committed the task's final
+    status. Call this before `aio_result()`, while the run still has its child tasks to go: opened after the core tables
+    finalize the run, the stream ends at once on their status.
+    """
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async for _ in RunEventListener(hatchet.runs.client_config, workflow_run_id=workflow_run_id):
+            pass
+
+
 async def test_replayed_durable_task_reuses_child_results(app: App):
     """A durable task reset to after its child tasks replays their results instead of running them again.
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
     ref = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'), wait_for_result=False)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
 
@@ -1803,6 +1827,7 @@ async def test_tools_of_capability_without_id_replay(app: App):
     scenario = app.scenarios['anonymous_capability']
     scenario.calls.clear()
     ref = await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         first = await ref.aio_result()
     details = await app.hatchet.runs.aio_get_details(ref.workflow_run_id)
@@ -1904,6 +1929,27 @@ def test_task_failure_that_cannot_be_rebuilt_crosses_as_itself(message: str):
     """
     error = TaskRunError(message, 'NonRetryableError', '', None)
     assert _rebuild_error(error) is None
+
+
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='response'), pytest.param('tool', id='response-with-output-mode')],
+)
+def test_model_error_keeps_what_its_stream_produced(output_mode: StructuredOutputMode | None):
+    """A streamed model request's failure crosses the task with what it produced, and its resolved output mode.
+
+    A unit test: a `FallbackModel` stream that fails partway marks the error with the mode the answering model
+    resolved, and the run needs it back to replay the partial response; an error without one still loads.
+    """
+    streamed = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelHTTPError(status_code=500, model_name='backup', body='boom')
+    mark_streamed_before_failing(error, streamed)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    rebuilt = _rebuild_error(TaskRunError(_model_error_message(error), 'NonRetryableError', '', None))
+    assert rebuilt is not None
+    assert streamed_before_failing(rebuilt) == streamed
+    assert resolved_output_mode(rebuilt) == output_mode
 
 
 def test_operation_unknown_to_this_version_has_no_summary_metadata():

@@ -62,8 +62,6 @@ ACTIVE = timedelta(days=14)
 """How recently a worktree has a session to be listed on its own, rather than among the older ones."""
 
 SourceFilter = ImportSource | Literal['clai'] | None
-_FILTERS: tuple[SourceFilter, ...] = (None, 'clai', *IMPORT_SOURCES)
-"""What `f` cycles through: every session, Pax's own, then each agent's imports."""
 
 
 def colored(text: str, *, role: str = theme.INFO, bold: bool = False) -> str:
@@ -96,12 +94,13 @@ class SessionBrowser:
         archive: Callable[[ConversationSummary, bool], None],
         importing: Callable[[ConversationSummary], bool] = lambda entry: False,
         changed_since_import: Callable[[ConversationSummary], bool] = lambda entry: False,
+        sources: Sequence[ImportSource] = IMPORT_SOURCES,
         output: TextIO | None = None,
         key_source: Callable[[], str] = menu_key,
         size: Callable[[], tuple[int, int]] = terminal_size,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        """Bind an initial catalog and explicit IO operations."""
+        """Bind an initial catalog and explicit IO operations; `f` lists `sources`' imports on their own too."""
         self.entries = list(entries)
         self.workspace = workspace
         self.active_id = active_id
@@ -121,6 +120,8 @@ class SessionBrowser:
         self.now = now
         self.source: SourceFilter = None
         """The one source whose sessions are listed, or `None` for all."""
+        self.filters: tuple[SourceFilter, ...] = (None, 'clai', *sources)
+        """What `f` cycles through: every session, Pax's own, then each agent's imports."""
         self.older: dict[str, frozenset[str]] = {}
         """Each project's checkout roots that the sidebar gathers into one row, as removed or idle."""
         self.found: dict[str, ProjectIdentity] = {}
@@ -467,7 +468,7 @@ class SessionBrowser:
                 self.notice = 'Archived sessions are listed.' if self.archived else 'Archived sessions are hidden.'
                 self.reload()
             case 'f':
-                self.select_source(_FILTERS[(_FILTERS.index(self.source) + 1) % len(_FILTERS)])
+                self.select_source(self.filters[(self.filters.index(self.source) + 1) % len(self.filters)])
                 self.notice = f'Listing {self.source_name()} sessions.'
             case _ if self.mode == 'projects':
                 if key in (Key.ENTER, Key.RIGHT, Key.TAB):

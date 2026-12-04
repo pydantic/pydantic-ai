@@ -430,7 +430,7 @@ agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']),
 Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
 `chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
-`pydantic_ai_harness.cdp_browser` too).
+`pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
 - Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
   its own. A missing Chrome fails the run with `FileNotFoundError`.
@@ -442,6 +442,14 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 - WebSocket connections go through a local proxy that applies the egress policy to their host and port.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").
 - Durable execution is rejected with `UserError` at agent construction.
+- `driver='<provider>:<model>'` (or `CDPDriver(model, text_model=..., tiebreak_model=..., max_steps=15,
+  max_page_chars=20_000, tiebreak_below=0.5, tiebreak_margin=0.2)`) adds `browser_drive(goal, url=None,
+  max_steps=None)`: a decision model picks one click, type, select, scroll or Enter per step until done, stuck or out of
+  steps, and the tool returns a text report. `max_steps` on `CDPDriver` caps every call. Field text and close-call
+  tiebreaks use `text_model`/`tiebreak_model`, defaulting to the run's model. Browser and model failures become an
+  `error` report; a `UserError`, such as an unknown model name, fails the run. Each call is a `cdp_browser.drive` span.
+- `overlay=True` shows a cursor and a labelled box where each command acts, for a person watching. It needs
+  `headless=False`; with a headless browser it raises `UserError`.
 
 ## ComputerUse
 
@@ -471,7 +479,8 @@ such as 100 images on Claude models with a 200k-token context.
 Reading a run: each call is a `ComputerCallPart`, with its `actions`. Each result is a `ComputerReturnPart`, with
 `result` (a `ComputerResult`) and `screenshot`. Both come from `pydantic_ai.computer_use`. Find them with `isinstance`,
 not by the tool name. Each call that finishes with a screenshot sends an `ActionsPerformedEvent` in the `computer_use`
-namespace. Its `result` is the call's `ComputerResult`.
+namespace. Its `result` is the call's `ComputerResult`. When the display restarted, losing its windows, a
+`DisplayRestartedEvent` comes just before it, and the `result` has `display_restarted`. The model isn't told.
 
 A workspace backend with a screen implements `SupportsDisplay`: a `display` property that returns a `Display`, or
 `None` without a screen. `Display` and the optional `SupportsZoom` and `SupportsCursorPosition` are in
