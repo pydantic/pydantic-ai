@@ -451,6 +451,29 @@ def _check_advisor(merged: Advisor[None]) -> None:
     assert merged.max_tokens == 4096
 
 
+class _Release:
+    """Whether a run has made the model request after the one that called the background `echo`, shared by every
+    copy of the capability that tracks it, as a run can use a copy of the instance it was given."""
+
+    def __init__(self) -> None:
+        self.released = False
+        self.event: anyio.Event | None = None
+        """Created by the tool, on the event loop that runs it, as an `Event` binds to one."""
+
+    def start(self) -> None:
+        self.released, self.event = False, None
+
+    def release(self) -> None:
+        self.released = True
+        if self.event is not None:
+            self.event.set()
+
+    async def wait(self) -> None:
+        if not self.released:
+            self.event = self.event or anyio.Event()
+            await self.event.wait()
+
+
 @dataclass
 class _FinishAtNextRequest(AbstractCapability[None]):
     """Lets the background `echo` finish only once the run makes its next model request.
@@ -459,15 +482,16 @@ class _FinishAtNextRequest(AbstractCapability[None]):
     would join the history as a second request in a row instead, which depends on how the tasks are scheduled.
     """
 
-    requested: anyio.Event = field(default_factory=anyio.Event)
-    requests: int = 0
+    release: _Release = field(default_factory=_Release)
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        self.requests += 1
-        if self.requests > 1:
-            self.requested.set()
+        if ctx.run_step <= 1:
+            # A new run, such as another run of an agent that a suite builds once: nothing is released yet.
+            self.release.start()
+        else:
+            self.release.release()
         return request_context
 
 
@@ -487,7 +511,7 @@ def _background_echo(_: Path) -> list[AbstractCapability[None]]:
         dispatched = dispatcher is not None and dispatcher.tool_call_id is not None
         sequential = tool_manager is not None and tool_manager.get_parallel_execution_mode() == 'sequential'
         if not dispatched and not sequential:
-            await finish.requested.wait()
+            await finish.release.wait()
         return text
 
     return [
