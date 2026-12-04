@@ -67,7 +67,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 
-from ._oracles import Law, Oracle, Trace, assert_reach, calibrate, check_law
+from ._oracles import Law, Oracle, ReachTracker, Trace, assert_reach, calibrate, check_law
 
 # Hypothesis checks global `random` state around draws; under xdist another worker thread
 # touching `random` can trigger a false-positive deprecation warning (`filterwarnings = error`).
@@ -383,12 +383,7 @@ def _decode_json_unit(text: str, pos: int) -> tuple[str, str]:
         escapes = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
         return escapes.get(esc, esc), text[pos : pos + 2]
     raw = text[pos : pos + 6]
-    if len(raw) == 6:
-        try:
-            return chr(int(raw[2:], 16)), raw
-        except ValueError:
-            return raw, raw
-    return raw, raw
+    return chr(int(raw[2:], 16)), raw
 
 
 def _ref_restore_json_args(raw_json: str) -> str:
@@ -418,9 +413,8 @@ def _ref_restore_json_args(raw_json: str) -> str:
             unit = _decode_json_unit(raw_json, pos)
             units.append(unit)
             pos += len(unit[1])
-    else:
-        if in_string and units:
-            tokens.append((True, '', units))
+    if in_string:
+        tokens.append((True, '', units))
 
     for is_str, raw_seg, str_units in tokens:
         if not is_str:
@@ -628,19 +622,9 @@ def _valid_typed_dict_args(kind: str, args: ArgsInput) -> bool:
     data = dict(args)
     if kind == 'capability-load':
         return isinstance(data.get('id'), str)
-    if kind == 'tool-search':
-        allowed = {'queries', 'exact', 'regex', 'paths'}
-        if not set(data).issubset(allowed):
-            return False
-        for key in ('queries', 'exact', 'paths'):
-            if key in data:
-                val = data[key]
-                if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
-                    return False
-        if 'regex' in data and not isinstance(data['regex'], str):
-            return False
-        return True
-    return True
+    # ToolSearchArgs requires `queries: list[str]` and allows extra keys (`extra='allow'`).
+    val = data.get('queries')
+    return isinstance(val, list) and all(isinstance(item, str) for item in val)
 
 
 def _ref_stamp_and_type(
@@ -759,8 +743,8 @@ class _RefState:
                     return 'UnexpectedModelBehavior', []
 
         if step.thinking_tags and step.content == step.thinking_tags[0]:
-            if step.vendor_part_id is not None:
-                self.vendor_map.pop(step.vendor_part_id, None)
+            assert step.vendor_part_id is not None
+            self.vendor_map.pop(step.vendor_part_id, None)
             part = RefThinking(
                 content='',
                 provider_name=step.provider_name,
@@ -768,8 +752,7 @@ class _RefState:
             )
             new_idx = len(self.slots)
             self.slots.append(part)
-            if step.vendor_part_id is not None:
-                self.vendor_map[step.vendor_part_id] = new_idx
+            self.vendor_map[step.vendor_part_id] = new_idx
             return None, [RefStartEvent(index=new_idx, part=part)]
 
         if found_idx is None:
@@ -1073,7 +1056,9 @@ class _RefState:
             elif isinstance(slot, RefThinking) and isinstance(existing, RefThinking):
                 same_type = True
             elif isinstance(slot, RefToolCall) and isinstance(existing, RefToolCall):
-                same_type = slot.native == existing.native and slot.subclass == existing.subclass
+                same_type = slot.native == existing.native and (
+                    slot.subclass == existing.subclass or slot.subclass == 'base'
+                )
             elif isinstance(slot, RefOtherPart) and isinstance(existing, RefOtherPart):
                 same_type = slot.kind == existing.kind
         if existing_idx is not None and same_type:
@@ -1323,10 +1308,8 @@ def _single_shot_matches(
         got = manager.get_part_by_vendor_id(vid)
         if got is None:
             continue
-        for idx, slot_part in enumerate(all_slots):
-            if slot_part == got and idx not in slot_to_vid:
-                slot_to_vid[idx] = vid
-                break
+        matched = [idx for idx, slot_part in enumerate(all_slots) if slot_part == got and idx not in slot_to_vid]
+        slot_to_vid[matched[0]] = vid
     if len(slot_to_vid) != len(all_slots) or any(isinstance(p, ToolCallPartDelta) for p in all_slots):
         return True, True
     for idx, slot_part in enumerate(all_slots):
@@ -1414,57 +1397,49 @@ def run_driver(plan: Plan, trace: Trace[DriverObservation]) -> None:
 
 
 def _incomplete_tool_matches(actual: ManagedPart, ref: RefIncompleteToolCall) -> tuple[bool, str]:
-    if not isinstance(actual, ToolCallPartDelta):
-        return False, f'expected ToolCallPartDelta, got {actual!r}'
-    if actual.args_delta != _to_args(ref.args_delta):
-        return False, f'delta args mismatch: {actual.args_delta!r} != {_to_args(ref.args_delta)!r}'
-    if actual.tool_call_id != ref.tool_call_id:
-        return False, f'delta tool_call_id mismatch: {actual.tool_call_id!r} != {ref.tool_call_id!r}'
-    if actual.provider_name != ref.provider_name:
-        return False, f'delta provider_name mismatch: {actual.provider_name!r} != {ref.provider_name!r}'
-    if actual.provider_details != _to_dict(ref.provider_details):
-        return False, f'delta provider_details mismatch: {actual.provider_details!r}'
-    return True, ''
+    ok = (
+        isinstance(actual, ToolCallPartDelta)
+        and actual.args_delta == _to_args(ref.args_delta)
+        and actual.tool_call_id == ref.tool_call_id
+        and actual.provider_name == ref.provider_name
+        and actual.provider_details == _to_dict(ref.provider_details)
+    )
+    return ok, f'incomplete tool delta mismatch: actual={actual!r}, ref={ref!r}'
 
 
 def _tool_call_matches(actual: ManagedPart, ref: RefToolCall, resolved_ids: dict[int, str]) -> tuple[bool, str]:
-    if ref.native:
-        if not isinstance(actual, NativeToolCallPart):
-            return False, f'expected NativeToolCallPart, got {actual!r}'
-    else:
-        if not isinstance(actual, ToolCallPart):
-            return False, f'expected ToolCallPart, got {actual!r}'
-        expected_cls: type[ToolCallPart] = (
-            ToolSearchCallPart
-            if ref.subclass == 'tool-search'
-            else LoadCapabilityCallPart
-            if ref.subclass == 'capability-load'
-            else ToolCallPart
-        )
-        if type(actual) is not expected_cls:
-            return False, f'expected {expected_cls.__name__}, got {type(actual).__name__}'
-
+    expected_cls: type[ModelResponsePart] = (
+        NativeToolCallPart
+        if ref.native
+        else ToolSearchCallPart
+        if ref.subclass == 'tool-search'
+        else LoadCapabilityCallPart
+        if ref.subclass == 'capability-load'
+        else ToolCallPart
+    )
     if isinstance(ref.tool_call_id, RefAutoId):
-        if not actual.tool_call_id:
-            return False, 'expected non-empty generated tool_call_id'
         known = resolved_ids.get(ref.tool_call_id.slot_token)
-        if known is not None and actual.tool_call_id != known:
-            return False, f'generated tool_call_id drifted: {actual.tool_call_id!r} != {known!r}'
-        resolved_ids[ref.tool_call_id.slot_token] = actual.tool_call_id
-    elif actual.tool_call_id != ref.tool_call_id:
-        return False, f'tool_call_id mismatch: {actual.tool_call_id!r} != {ref.tool_call_id!r}'
+        actual_id = actual.tool_call_id if isinstance(actual, ToolCallPart | NativeToolCallPart) else None
+        id_ok = bool(actual_id) and (known is None or actual_id == known)
+        if id_ok and known is None:
+            assert actual_id
+            resolved_ids[ref.tool_call_id.slot_token] = actual_id
+    else:
+        id_ok = isinstance(actual, ToolCallPart | NativeToolCallPart) and actual.tool_call_id == ref.tool_call_id
 
-    if (
-        actual.tool_name != ref.tool_name
-        or actual.args != _to_args(ref.args)
-        or actual.id != ref.id
-        or actual.provider_name != ref.provider_name
-        or actual.provider_details != _to_dict(ref.provider_details)
-        or actual.tool_kind != ref.tool_kind
-        or actual.ui_visibility != ref.ui_visibility
-    ):
-        return False, f'tool call mismatch: actual={actual!r}, ref={ref!r}'
-    return True, ''
+    ok = (
+        type(actual) is expected_cls
+        and isinstance(actual, ToolCallPart | NativeToolCallPart)
+        and id_ok
+        and actual.tool_name == ref.tool_name
+        and actual.args == _to_args(ref.args)
+        and actual.id == ref.id
+        and actual.provider_name == ref.provider_name
+        and actual.provider_details == _to_dict(ref.provider_details)
+        and actual.tool_kind == ref.tool_kind
+        and actual.ui_visibility == ref.ui_visibility
+    )
+    return ok, f'tool call mismatch: actual={actual!r}, ref={ref!r}'
 
 
 def _other_part_matches(actual: ManagedPart, ref: RefOtherPart) -> tuple[bool, str]:
@@ -1491,8 +1466,6 @@ def _slot_matches(
     if isinstance(ref, RefIncompleteToolCall):
         return _incomplete_tool_matches(actual, ref)
     if isinstance(ref, RefText):
-        if not isinstance(actual, TextPart):
-            return False, f'expected TextPart, got {actual!r}'
         expected = TextPart(
             content=ref.content,
             id=ref.id,
@@ -1500,18 +1473,18 @@ def _slot_matches(
             provider_details=_to_dict(ref.provider_details),
             citations=_to_citations(ref.citations),
         )
-        return (actual == expected), f'{actual!r} != {expected!r}'
+        return (isinstance(actual, TextPart) and actual == expected), f'{actual!r} != {expected!r}'
     if isinstance(ref, RefThinking):
-        if not isinstance(actual, ThinkingPart):
-            return False, f'expected ThinkingPart, got {actual!r}'
-        expected = ThinkingPart(
+        expected_thinking = ThinkingPart(
             content=ref.content,
             id=ref.id,
             signature=ref.signature,
             provider_name=ref.provider_name,
             provider_details=_to_dict(ref.provider_details),
         )
-        return (actual == expected), f'{actual!r} != {expected!r}'
+        return (
+            isinstance(actual, ThinkingPart) and actual == expected_thinking
+        ), f'{actual!r} != {expected_thinking!r}'
     if isinstance(ref, RefToolCall):
         return _tool_call_matches(actual, ref, resolved_ids)
     if isinstance(ref, RefOtherPart):
@@ -1528,7 +1501,8 @@ def _independent_reduce_events(events: Sequence[ModelResponseStreamEvent]) -> li
             if ev.index not in by_index:
                 order.append(ev.index)
             by_index[ev.index] = replace(ev.part)
-        elif isinstance(ev, PartDeltaEvent):
+        else:
+            assert isinstance(ev, PartDeltaEvent)
             cur = by_index[ev.index]
             d = ev.delta
             if isinstance(cur, TextPart) and isinstance(d, TextPartDelta):
@@ -1552,7 +1526,8 @@ def _independent_reduce_events(events: Sequence[ModelResponseStreamEvent]) -> li
                     provider_name=d.provider_name if d.provider_name is not None else cur.provider_name,
                     provider_details=merged_details,
                 )
-            elif isinstance(cur, ToolCallPart | NativeToolCallPart) and isinstance(d, ToolCallPartDelta):
+            else:
+                assert isinstance(cur, ToolCallPart | NativeToolCallPart) and isinstance(d, ToolCallPartDelta)
                 new_name = cur.tool_name + d.tool_name_delta if d.tool_name_delta else cur.tool_name
                 new_args = cur.args
                 if isinstance(d.args_delta, str):
@@ -1659,8 +1634,8 @@ def _check_event_delta(
                 detail=f'delta tool_call_id {ev.delta.tool_call_id!r} != expected {known!r}',
                 counterexample=plan,
             )
-            if ev.delta.tool_call_id:
-                resolved_ids[ref_ev.delta.tool_call_id.slot_token] = ev.delta.tool_call_id
+            assert ev.delta.tool_call_id
+            resolved_ids[ref_ev.delta.tool_call_id.slot_token] = ev.delta.tool_call_id
         else:
             check_law(
                 ev.delta.tool_call_id == ref_ev.delta.tool_call_id,
@@ -1882,9 +1857,6 @@ def check_oracle(plan: Plan, expected: RefModelOutput, trace: Trace[DriverObserv
             detail=f'single_shot_eq={final_obs.single_shot_eq}, single_shot_repr_eq={final_obs.single_shot_repr_eq}',
             counterexample=plan,
         )
-        if not expected.replay_safe:
-            # Ensure we don't silently drop check; replay_safe False is covered by PM-001 limits.
-            pass
 
 
 ORACLE: Oracle[Plan, RefModelOutput, DriverObservation] = Oracle(
@@ -2147,8 +2119,11 @@ CONSTRUCTED_BOUNDARIES: dict[str, Plan] = {
         tools=_DEFAULT_TOOLS,
         steps=(
             ToolCallDeltaStep(vendor_part_id='k1', tool_name='load_capability', args=(('id', 'c1'),)),
-            ToolCallDeltaStep(vendor_part_id='k2', tool_name='tool_search', args=(('queries', ['q']),)),
+            ToolCallDeltaStep(vendor_part_id='k1', args=(('scope', 'read'),)),
+            ToolCallDeltaStep(vendor_part_id='k2', tool_name='tool_search', args=(('queries', ['q']), ('extra', 1))),
+            ToolCallDeltaStep(vendor_part_id='k2_bad', tool_name='tool_search', args=(('queries', [1]),)),
             ToolCallDeltaStep(vendor_part_id='k3', tool_name='ext_tool', args=(('a', 1),)),
+            ToolCallDeltaStep(vendor_part_id='k3', args=(('b', 2),), provider_details=(('k', 1),)),
             ToolCallDeltaStep(vendor_part_id='k4', tool_name='approval_tool', args=(('a', 1),)),
             ToolCallDeltaStep(vendor_part_id='k5', tool_name='final_result', args=(('a', 1),)),
             ToolCallDeltaStep(vendor_part_id='k6', tool_name='custom_tool', args=(('a', 1),)),
@@ -2164,9 +2139,17 @@ CONSTRUCTED_BOUNDARIES: dict[str, Plan] = {
             ThinkingDeltaStep(vendor_part_id='th', content='initial', provider_details=(('keep', True),)),
             ThinkingDeltaStep(vendor_part_id='th', content=' bad', callback_mode='failing'),
             ThinkingDeltaStep(vendor_part_id='th', content=' good', callback_mode='increment'),
+            ThinkingDeltaStep(vendor_part_id=None, content='unkeyed '),
+            ThinkingDeltaStep(vendor_part_id=None, content='more'),
+            ThinkingDeltaStep(vendor_part_id=None, content=None),
+            ToolCallDeltaStep(vendor_part_id=None, tool_name=None, args='{"u":1}'),
+            ToolCallDeltaStep(vendor_part_id='inc', tool_name=None, args='{"a":'),
+            ToolCallDeltaStep(vendor_part_id='inc', tool_name=None, args=(('bad', 1),)),
             ToolCallDeltaStep(vendor_part_id='tc', tool_name='alpha', args='{"x":'),
             ToolCallDeltaStep(vendor_part_id='tc', args=(('y', 1),)),
             ToolCallDeltaStep(vendor_part_id='tc', args='1}'),
+            ToolCallDeltaStep(vendor_part_id='dc', tool_name='alpha', args=(('x', 1),)),
+            ToolCallDeltaStep(vendor_part_id='dc', args='bad_str'),
         ),
     ),
     'empty_provider_details_normalization': Plan(
@@ -2181,13 +2164,31 @@ CONSTRUCTED_BOUNDARIES: dict[str, Plan] = {
     'direct_part_and_tool_part_overrides': Plan(
         tools=_DEFAULT_TOOLS,
         steps=(
+            DirectPartStep(vendor_part_id='t1', kind='text', text_or_name='first'),
+            DirectPartStep(vendor_part_id='t1', kind='text', text_or_name='replaced'),
+            DirectPartStep(vendor_part_id='th1', kind='thinking', text_or_name='think1'),
+            DirectPartStep(vendor_part_id='th1', kind='thinking', text_or_name='think2'),
             DirectPartStep(vendor_part_id='n1', kind='builtin-tool-call', text_or_name='web_search', args='{"q":'),
             ToolCallDeltaStep(vendor_part_id='n1', args='"hi"}'),
+            DirectPartStep(
+                vendor_part_id='p1', kind='tool-call', text_or_name='alpha', args='{"a": 1}', tool_call_id='p1'
+            ),
+            DirectPartStep(
+                vendor_part_id='p1', kind='tool-call', text_or_name='alpha', args='{"a": 2}', tool_call_id='p2'
+            ),
+            ToolCallDeltaStep(vendor_part_id='cap_ow', tool_name='load_capability', args=(('id', 'c1'),)),
+            DirectPartStep(
+                vendor_part_id='cap_ow', kind='tool-call', text_or_name='alpha', args='{}', tool_call_id='c2'
+            ),
             ToolCallPartStep(vendor_part_id='tc', tool_name='alpha', args='{"a": 1}', tool_call_id='id_1'),
             ToolCallPartStep(vendor_part_id='tc', tool_name='final_result', args='{"b": 2}', tool_call_id='id_2'),
             DirectPartStep(vendor_part_id='f1', kind='file', text_or_name='data'),
             DirectPartStep(vendor_part_id='c1', kind='compaction', text_or_name='summary'),
             DirectPartStep(vendor_part_id='r1', kind='builtin-tool-return', text_or_name='web_search'),
+            DirectPartStep(vendor_part_id='r1', kind='builtin-tool-return', text_or_name='web_search'),
+            DirectPartStep(vendor_part_id='t1', kind='compaction', text_or_name='diff_kind'),
+            DirectPartStep(vendor_part_id=None, kind='text', text_or_name='unkeyed_direct'),
+            ToolCallPartStep(vendor_part_id=None, tool_name='alpha', args='{}', tool_call_id='unkeyed_tc'),
         ),
     ),
     'stream_restorer_split_tokens_and_json_escapes': Plan(
@@ -2197,9 +2198,24 @@ CONSTRUCTED_BOUNDARIES: dict[str, Plan] = {
             TextDeltaStep(vendor_part_id='t', content='hi <\u200d|im'),
             TextDeltaStep(vendor_part_id='t', content='_start|> and <\u200d'),
             TextDeltaStep(vendor_part_id='t', content='non_token'),
-            ToolCallDeltaStep(vendor_part_id='c', tool_name='alpha', args='{"a":"<\\u200d|im'),
-            ToolCallDeltaStep(vendor_part_id='c', args='_start|>","b":"[\\u200bINST]"}'),
-            TextDeltaStep(vendor_part_id='t2', content=']\u200d~b]'),
+            ToolCallDeltaStep(vendor_part_id='c', tool_name='alpha', args='{"a":"line\\n<\\u200d|im'),
+            ToolCallDeltaStep(vendor_part_id='c', args='_start|>","b":"[\\u200bINST]","c":"<\\u200bfoo"}'),
+            ToolCallDeltaStep(
+                vendor_part_id='d',
+                tool_name='alpha',
+                args=(('nested', {'a': '<\u200d|im_start|>'}), ('items', ['<\u200d|endoftext|>', 1])),
+            ),
+            ToolCallDeltaStep(vendor_part_id='u', tool_name='alpha', args='{"tail":"unclosed'),
+            TextDeltaStep(vendor_part_id='t2', content=']\u200d~b] end <\u200d|im'),
+        ),
+    ),
+    'out_of_order_promotion_with_restorer': Plan(
+        tools=_DEFAULT_TOOLS,
+        enable_restorer=True,
+        steps=(
+            ToolCallDeltaStep(vendor_part_id='late', tool_name=None, args='{"a":1}'),
+            TextDeltaStep(vendor_part_id='mid', content='between'),
+            ToolCallDeltaStep(vendor_part_id='late', tool_name='alpha'),
         ),
     ),
     'long_chunked_buffering_eq_and_repr': Plan(
@@ -2269,7 +2285,7 @@ REACH_PREDICATES: dict[str, Callable[[Plan], bool]] = {
     'callback_provider_details': lambda p: any(
         isinstance(s, ThinkingDeltaStep) and s.callback_mode != 'none' for s in p.steps
     ),
-    'empty_provider_details': lambda p: any(getattr(s, 'provider_details', None) == () for s in p.steps),
+    'empty_provider_details': lambda p: any(s.provider_details == () for s in p.steps),
     'stream_restorer': lambda p: p.enable_restorer,
     'tool_name_prefix_growth': lambda p: any(
         isinstance(s, ToolCallDeltaStep) and s.tool_name == '_fn' for s in p.steps
@@ -2287,11 +2303,8 @@ REACH_PREDICATES: dict[str, Callable[[Plan], bool]] = {
 
 def test_constructed_boundaries_satisfy_laws_and_reach() -> None:
     """Every constructed boundary witness passes all laws and reaches every declared axis."""
-    for name, plan in CONSTRUCTED_BOUNDARIES.items():
-        try:
-            ORACLE.verify(plan)
-        except AssertionError as exc:
-            raise AssertionError(f'Constructed boundary {name!r} failed: {exc}') from exc
+    for plan in CONSTRUCTED_BOUNDARIES.values():
+        ORACLE.verify(plan)
     assert_reach(CONSTRUCTED_BOUNDARIES.values(), REACH_PREDICATES)
 
 
@@ -2308,52 +2321,125 @@ def test_generator_reaches_all_boundary_axes() -> None:
     assert_reach(drawn, REACH_PREDICATES)
 
 
+def test_snapshot_isolation_probe_detects_aliasing() -> None:
+    """Snapshot probe detects when an emitted snapshot shares `provider_details` with manager state."""
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_part(vendor_part_id='t', part=TextPart(content='a', provider_details={'stable': 1}))
+    snap = manager.get_part(0)
+    assert isinstance(snap, TextPart) and snap.provider_details is not None
+    corrupted = _apply_snapshot_isolation_probe(
+        TextDeltaStep(vendor_part_id='t', content='b'),
+        [PartDeltaEvent(index=0, delta=TextPartDelta(content_delta='b'))],
+        [(0, snap, dict(snap.provider_details))],
+        manager,
+    )
+    assert corrupted is True
+
+
+def test_oracle_primitives_contracts() -> None:
+    """Exercise error/edge paths of `tests/_oracles.py` helpers cleanly."""
+    with pytest.raises(ValueError, match=r'Law\.id'):
+        Law(id=' ', statement='s', authority='a', limits='l')
+
+    msg = LAW_EVENT_REPLAY.format_failure(checkpoint='cp', detail='bad', counterexample=None)
+    assert 'Counterexample:' not in msg
+
+    trace: Trace[int] = Trace()
+    trace.observe('first', 1)
+    trace.observe('second', 2)
+    assert trace.last('first') == 1
+    with pytest.raises(KeyError, match='missing'):
+        trace.last('missing')
+
+    with pytest.raises(ValueError, match='at least one Law'):
+        Oracle(laws=(), model=lambda x: x, driver=lambda x, t: None, check=lambda x, y, t: None)
+    with pytest.raises(ValueError, match='Duplicate law id'):
+        Oracle(
+            laws=(LAW_EVENT_REPLAY, LAW_EVENT_REPLAY),
+            model=lambda x: x,
+            driver=lambda x, t: None,
+            check=lambda x, y, t: None,
+        )
+
+    unregistered = Law(id='UNREG', statement='s', authority='a', limits='l')
+    with pytest.raises(ValueError, match='not registered'):
+        calibrate(ORACLE, Plan(), expected_law=unregistered, corrupt=lambda t: t)
+    with pytest.raises(AssertionError, match='accepted the corrupted trace'):
+        calibrate(
+            ORACLE,
+            CONSTRUCTED_BOUNDARIES['keyed_interleaved_text_and_tool'],
+            expected_law=LAW_EVENT_REPLAY,
+            corrupt=lambda t: t,
+        )
+    with pytest.raises(AssertionError, match='but checker raised'):
+        calibrate(
+            ORACLE,
+            CONSTRUCTED_BOUNDARIES['keyed_interleaved_text_and_tool'],
+            expected_law=LAW_ROUTING_AND_ATOMICITY,
+            corrupt=_corrupt_replay_parts,
+        )
+
+    tracker = ReachTracker(required=frozenset({'missing_state'}))
+    with pytest.raises(AssertionError, match='Unreached boundary states'):
+        tracker.assert_reached()
+
+
 # ---------------------------------------------------------------------------
 # Checker calibration (ORC-006)
 # ---------------------------------------------------------------------------
 
 
+def _replace_first(
+    trace: Trace[DriverObservation],
+    predicate: Callable[[DriverObservation], bool],
+    transform: Callable[[DriverObservation], DriverObservation],
+) -> Trace[DriverObservation]:
+    idx = [i for i, entry in enumerate(trace.observations) if predicate(entry.value)][0]
+    return trace.with_replaced(idx, transform(trace.observations[idx].value))
+
+
 def _corrupt_replay_parts(trace: Trace[DriverObservation]) -> Trace[DriverObservation]:
-    for i, entry in enumerate(trace.observations):
-        obs = entry.value
-        if obs.kind == 'step' and obs.replay_parts:
-            return trace.with_replaced(i, replace(obs, replay_parts=()))
-    raise AssertionError('Expected non-empty replay_parts in calibration trace')
+    return _replace_first(
+        trace,
+        lambda obs: obs.kind == 'step' and obs.step_index > 0 and bool(obs.replay_parts),
+        lambda obs: replace(obs, replay_parts=()),
+    )
 
 
 def _corrupt_error_type(trace: Trace[DriverObservation]) -> Trace[DriverObservation]:
-    for i, entry in enumerate(trace.observations):
-        obs = entry.value
-        if obs.kind == 'step' and obs.error_type is not None:
-            return trace.with_replaced(i, replace(obs, error_type=None))
-    raise AssertionError('Expected an error_type in calibration trace')
+    return _replace_first(
+        trace,
+        lambda obs: obs.kind == 'step' and obs.error_type is not None,
+        lambda obs: replace(obs, error_type=None),
+    )
 
 
 def _corrupt_tool_promotion(trace: Trace[DriverObservation]) -> Trace[DriverObservation]:
-    for i, entry in enumerate(trace.observations):
-        obs = entry.value
-        if obs.kind == 'step' and any(isinstance(p, LoadCapabilityCallPart) for p in obs.parts_after):
-            demoted: tuple[ModelResponsePart, ...] = tuple(
+    return _replace_first(
+        trace,
+        lambda obs: obs.kind == 'step' and any(isinstance(p, ToolSearchCallPart) for p in obs.parts_after),
+        lambda obs: replace(
+            obs,
+            parts_after=tuple(
                 ToolCallPart(
                     tool_name=p.tool_name,
                     args={k: v for k, v in p.args.items()} if isinstance(p.args, dict) else p.args,
                     tool_call_id=p.tool_call_id,
                 )
-                if isinstance(p, LoadCapabilityCallPart)
+                if isinstance(p, ToolSearchCallPart)
                 else p
                 for p in obs.parts_after
-            )
-            return trace.with_replaced(i, replace(obs, parts_after=demoted))
-    raise AssertionError('Expected LoadCapabilityCallPart in calibration trace')
+            ),
+        ),
+    )
 
 
 def _corrupt_restorer_output(trace: Trace[DriverObservation]) -> Trace[DriverObservation]:
-    for i, entry in enumerate(trace.observations):
-        obs = entry.value
-        if obs.kind == 'final' and obs.parts_after:
-            corrupted_parts = (TextPart(content='corrupted<\u200d|im_start|>'), *obs.parts_after[1:])
-            return trace.with_replaced(i, replace(obs, parts_after=corrupted_parts))
-    raise AssertionError('Expected final parts in calibration trace')
+    return _replace_first(
+        trace,
+        lambda obs: obs.kind == 'final' and bool(obs.parts_after),
+        lambda obs: replace(obs, parts_after=(TextPart(content='corrupted<\u200d|im_start|>'), *obs.parts_after[1:])),
+    )
 
 
 @pytest.mark.parametrize(

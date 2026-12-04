@@ -158,13 +158,6 @@ class Oracle(Generic[PlanT, ModelStateT, ObsT]):
                 raise ValueError(f'Duplicate law id: {law.id!r}')
             seen.add(law.id)
 
-    def law(self, law_id: str) -> Law:
-        """Look up a declared `Law` by `id`."""
-        for item in self.laws:
-            if item.id == law_id:
-                return item
-        raise KeyError(f'Unknown law id: {law_id!r}')
-
     def verify(self, plan: PlanT) -> tuple[ModelStateT, Trace[ObsT]]:
         """Derive expected state from `model`, run `driver`, and verify with `check`."""
         expected = self.model(plan)
