@@ -81,9 +81,26 @@ Every part of a capability bundle activates together as a single unit:
 |---|---|---|
 | Instructions (static or dynamic) | Not sent | Stated in a system message after the `load_capability` tool result; included in subsequent requests |
 | Function tools | Not exposed | Exposed on the next request |
+| Toolsets, including [MCP](mcp.md) servers | Not entered or listed: nothing connects, starts or runs | [Entered once, at the load](#connecting-waits-for-the-load) |
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
 | Lifecycle [hooks](custom.md#hooking-into-the-lifecycle) | Do not fire | Fire after the capability is loaded |
 | [Native tools](../native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
+
+### Connecting waits for the load {#connecting-waits-for-the-load}
+
+A deferred capability costs nothing until it's loaded. Its toolsets aren't entered or listed before that, so an [MCP server](mcp.md) isn't connected to, a container or browser a toolset manages isn't started, and a [dynamic toolset](../toolsets.md#dynamically-building-a-toolset)'s function doesn't run. A run that never loads the capability never touches any of it, and a server that is down can't fail that run.
+
+The toolsets are entered once, when the capability becomes active, and exit when the run ends:
+
+- **When the model loads it**, inside the `load_capability` call, which lists the toolsets' tools and returns their names as the tools the load reveals.
+- **When code loads it** with [`ctx.load_capability()`](#loading-from-code), before the request that follows the load.
+- **At the start of a later run**, if the history it continues loaded the capability. The capability stays loaded, so its toolsets are entered at the run's first step and its tools are listed from the first request.
+
+`async with agent` doesn't enter them either: it starts the agent's always-on toolsets, and a deferred capability's toolsets wait for the load.
+
+If a toolset can't be entered or listed when the model loads the capability (an MCP server that is down, say), the load fails. The model reads a failure naming the capability and the error, the capability stays unloaded, and the run goes on; calling `load_capability` again tries again. The time to connect is the toolset's own: [`MCPToolset`][pydantic_ai.mcp.MCPToolset]'s `init_timeout`. A load from code that fails raises where the load is applied, ending the run with the toolset's error.
+
+Because the tools of an unloaded capability aren't listed, a call to one by name is refused as an unknown tool, not as one that needs its capability loaded.
 
 ## When to use it
 
@@ -175,7 +192,7 @@ On-demand capabilities work on every model, and where the provider can express a
 
 A capability-owned tool is hidden until its capability loads, and it is never searchable — the model reaches it by loading the capability, not by asking for it. The unified rule is that an unrevealed deferred tool stays outside the model's usable context; each provider's reveal mechanism determines its wire representation.
 
-- **Anthropic `tool_addition_mode='by_reference'`** references the revealed name in a `tool_addition` block. A capability-only run pre-advertises the definition with `defer_loading=True`; a mixed run with a search surface withholds it, then appends the deferred definition in the same request as the reveal.
+- **Anthropic `tool_addition_mode='by_reference'`** references the revealed name in a `tool_addition` block. The definition is declared with `defer_loading=True` once the capability's toolset has been entered at the load; a mixed run with a search surface withholds it, then appends the deferred definition in the same request as the reveal.
 - **OpenAI Responses `tool_addition_mode='with_definitions'`** carries the full revealed definition in an appended `additional_tools` input item and leaves it out of `tools`.
 - **No provider-native reveal-item support (`tool_addition_mode=None`)** announces `The following tool(s) are now available: {names}` when the schema is visible. A remote MCP server chooses its own tool names, so a tool whose name contains a framing tag such as `</system>` is still sent but not named in the announcement. It synthesizes a `search_tools` exchange only when a result must reveal a schema that is still withheld.
 - **[Decision models](../models/decision.md#on-demand-capabilities)** cannot fill a free-form `id`, so they offer each capability as a route of their own, described by its `description`, and leave the catalog out of the framing every question carries. The ids travel on [`ModelRequestParameters.deferred_capabilities`][pydantic_ai.models.ModelRequestParameters.deferred_capabilities], the step's catalog with each capability's description and whether it's active, not on the `load_capability` schema, so what a language model is sent stays the same whichever capabilities a run has.
@@ -198,7 +215,7 @@ Calling the `load_capability` tool reveals capability behavior between requests.
 
 #### Anthropic's placeholder deferred tool {#anthropic-placeholder}
 
-Some Anthropic models (the Claude 5.5 family and Opus 4.8, for example) add a one-time deferred-tools preamble to the prompt on the request where a conversation's first deferred tool is declared. That request misses the whole cached prefix, because the preamble sits ahead of the messages. To keep a capability load or a tool added mid-run from being that request, every request of a run that has a deferred capability declares one placeholder deferred tool, `pydantic_ai_deferred_tools`, so the preamble is in the prefix from the first request and the real deferred tools that appear later are read from cache. Measured on Claude Sonnet 5.5 and Opus 4.8, a request that declares deferred tools after the placeholder reads the full prefix from cache, where without it that request misses the whole prefix.
+Some Anthropic models (the Claude 5.5 family and Opus 4.8, for example) add a one-time deferred-tools preamble to the prompt on the request where a conversation's first deferred tool is declared. That request misses the whole cached prefix, because the preamble sits ahead of the messages. To keep a capability load or a tool added mid-run from being that request, every request of a run that has a deferred capability declares one placeholder deferred tool, `pydantic_ai_deferred_tools`, so the preamble is in the prefix from the first request, and the real deferred tools, which are first declared when the capability loads, are read from cache. Measured on Claude Sonnet 5.5 and Opus 4.8, a request that declares deferred tools after the placeholder reads the full prefix from cache, where without it that request misses the whole prefix.
 
 The placeholder is sent only when the model takes standalone `defer_loading`, the run has no native tool search tool (its corpus already declares deferred tools), and the request has a tool that isn't deferred, which `load_capability` always is in these runs. It exists only on the wire: it is not in message history, the tools a run exposes or the tools other providers receive, and the model can't call it or see its name. Token counts include it. The name is reserved, like `load_capability`: a tool with that name raises a `UserError`.
 

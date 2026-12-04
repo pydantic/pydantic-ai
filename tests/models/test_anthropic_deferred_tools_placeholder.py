@@ -71,9 +71,12 @@ async def test_anthropic_deferred_capability_run_declares_a_placeholder_deferred
     result = await agent.run('First load the refunds capability. Then reply with just "Done."')
 
     bodies = request_capture.bodies('/v1/messages')
-    assert len(bodies) >= 2
+    # The capability's toolset waits for the load, so its tool joins `tools` after the placeholder, which is there
+    # from the first request.
+    first_body, body_after_load = bodies
+    assert _tool_names(first_body) == ['load_capability', 'pydantic_ai_deferred_tools']
+    assert _tool_names(body_after_load) == ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
     for body in bodies:
-        assert _tool_names(body) == ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
         assert json_objects(body['tools'])[1] == _DEFERRED_TOOLS_PLACEHOLDER
     assert 'pydantic_ai_deferred_tools' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
 
@@ -102,7 +105,8 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
         toolset.add_function(late_notes_lookup)
         return 'Added.'
 
-    await agent.run('Call add_tool once, then reply with just "Done."')
+    # The capability's toolset waits for the load, so `late_notes_lookup` joins `tools` only once `notes` is loaded.
+    await agent.run('Call add_tool once, then load the notes capability, then reply with just "Done."')
 
     names = [_tool_names(body) for body in request_capture.bodies('/v1/messages')]
     assert len(names) >= 2
@@ -118,7 +122,7 @@ async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_plac
 async def test_anthropic_placeholder_deferred_tool_is_declared_alike_in_a_later_run(
     allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
 ):
-    """A later run over a history that loaded the capability declares the same `tools` as the first run did."""
+    """A later run over a history that loaded the capability declares the same `tools` as the first run did after the load."""
     agent: Agent[None, str] = Agent(
         anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None), capabilities=[_refunds_capability()]
     )
@@ -129,7 +133,7 @@ async def test_anthropic_placeholder_deferred_tool_is_declared_alike_in_a_later_
 
     bodies = request_capture.bodies('/v1/messages')
     assert len(bodies) > first_count
-    assert bodies[first_count]['tools'] == bodies[0]['tools']
+    assert bodies[first_count]['tools'] == bodies[1]['tools']
 
 
 @pytest.mark.vcr()
@@ -149,7 +153,7 @@ async def test_anthropic_placeholder_deferred_tool_is_not_an_agent_tool(
 
     await agent.run('Call inspect_tools once, then reply with just "Done."')
 
-    assert sorted(seen) == ['inspect_tools', 'load_capability', 'lookup_refund_policy']
+    assert sorted(seen) == ['inspect_tools', 'load_capability']
     assert 'pydantic_ai_deferred_tools' in _tool_names(request_capture.body('/v1/messages'))
 
 

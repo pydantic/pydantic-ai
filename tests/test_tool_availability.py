@@ -27,7 +27,6 @@ from pydantic_ai.exceptions import (
     ModelRetry,
     PydanticAIDeprecationWarning,
     UnexpectedModelBehavior,
-    UserError,
 )
 from pydantic_ai.messages import (
     CompactionPart,
@@ -234,7 +233,9 @@ async def test_capability_prepare_tools_governs_a_tool_the_wire_window_admits(
     # point — the filter has to follow whatever the gate authorizes from, not the narrower set.
     assert loaded_ids_seen[0] == snapshot([])
     assert [str(part.content) for part in _iter_refusals(result.all_messages())] == snapshot(
-        ["Unknown tool name: 'guarded_tool'. Available tools: 'load_capability'"]
+        [
+            "Unknown tool name: 'guarded_tool'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
+        ]
     )
 
 
@@ -377,6 +378,13 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             defer_loading=True,
         )
 
+    @staticmethod
+    def _search_gated_capability(*, retries: int | None = None) -> Capability[Any]:
+        """An always-on capability whose tool is listed but has to be searched for: refused as not available yet."""
+        toolset = FunctionToolset[Any]()
+        toolset.add_function(secret_op, name='secret_op', defer_loading=True, retries=retries)
+        return Capability[Any](id='eager', description='Always on.', toolsets=[toolset], defer_loading=False)
+
     async def test_never_loaded_capability_tool_is_refused(self):
         """A direct call to an unloaded capability's tool is refused, and says how to fix it."""
         agent = Agent(FunctionModel(_call_secret_op), capabilities=[self._guarded_capability()])
@@ -384,7 +392,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
         result = await agent.run('hello')
 
         assert result.output == snapshot(
-            "BLOCKED: Tool 'secret_op' is not available yet: it belongs to capability 'guarded'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+            "BLOCKED: Unknown tool name: 'secret_op'. Available tools: 'load_capability'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
         )
 
     async def test_capability_tool_is_refused_again_after_compaction(self):
@@ -397,7 +405,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
 
         result = await agent.run('hello')
 
-        assert 'is not available yet' in result.output
+        assert 'call `load_capability` for it first' in result.output
 
     async def test_available_capability_does_not_excuse_an_undiscovered_tool(self):
         """An always-on capability's search-gated tool still has to be searched for.
@@ -433,14 +441,14 @@ class TestUnavailableCapabilityToolsAreNotCallable:
                 return make_text_response(f'refused {len(refusals)}x, still running')
             return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id=f's{len(refusals)}')])
 
-        agent = Agent(FunctionModel(call_twice_then_report), capabilities=[self._guarded_capability()])
+        agent = Agent(FunctionModel(call_twice_then_report), capabilities=[self._search_gated_capability()])
         assert (await agent.run('hello')).output == snapshot('refused 2x, still running')
 
         def keep_calling(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             refusals = list(_iter_refusals(messages))
             return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id=f's{len(refusals)}')])
 
-        stubborn = Agent(FunctionModel(keep_calling), capabilities=[self._guarded_capability()])
+        stubborn = Agent(FunctionModel(keep_calling), capabilities=[self._search_gated_capability()])
         with pytest.raises(UnexpectedModelBehavior, match="Tool 'secret_op' exceeded max retries"):
             await stubborn.run('hello')
 
@@ -460,8 +468,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
                 isinstance(part, ToolReturnPart) and part.tool_name == LOAD_CAPABILITY_TOOL_NAME for part in parts
             )
             kinds[:] = [
-                'availability' if 'is not available yet' in str(part.content) else 'real'
-                for part in _iter_refusals(messages)
+                'availability' if 'not loaded yet' in str(part.content) else 'real' for part in _iter_refusals(messages)
             ]
             if not loaded and not kinds:
                 # Call before loading: refused for availability.
@@ -501,9 +508,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
             refusals = len(list(_iter_refusals(messages)))
             return ModelResponse(parts=[ToolCallPart(tool_name='secret_op', args={}, tool_call_id=f's{refusals}')])
 
-        toolset = FunctionToolset[Any]()
-        toolset.add_function(secret_op, name='secret_op', retries=4)
-        capability = Capability[Any](id='guarded', description='Guarded.', toolsets=[toolset], defer_loading=True)
+        capability = self._search_gated_capability(retries=4)
 
         agent = Agent(FunctionModel(keep_calling), capabilities=[capability])
         with pytest.raises(UnexpectedModelBehavior, match='exceeded max retries count of 4'):
@@ -541,7 +546,7 @@ class TestUnavailableCapabilityToolsAreNotCallable:
         result = await agent.run('hello')
 
         assert result.output == snapshot(
-            "Unknown tool name: 'bogus_op'. Available tools: 'load_capability', 'untouched'"
+            "Unknown tool name: 'bogus_op'. Available tools: 'load_capability', 'untouched'. If the tool belongs to a capability that is not loaded yet, call `load_capability` for it first. Not loaded: 'guarded'."
         )
 
 
@@ -573,12 +578,11 @@ async def test_unknown_tool_retry_steers_to_search_when_nothing_is_callable_yet(
     )
 
 
-async def test_reveal_of_another_capabilitys_tool_is_rejected_even_while_loaded():
-    """Being loaded exempts a capability's *own* tools, never another capability's.
+async def test_reveal_of_another_capabilitys_tool_does_nothing_until_it_loads():
+    """A reveal naming another capability's tool changes nothing: its toolset isn't listed until it loads.
 
-    `load_capability` is allowed past the guard for the bundle it is activating, so the guard has to
-    stay strict about everything else — otherwise one loaded capability would become a route to
-    revealing any other capability's tools without activating them.
+    The tool never becomes callable without its capability, so one capability can't be a route to
+    revealing another's tools without activating them.
     """
 
     def other_op() -> str:
@@ -592,14 +596,18 @@ async def test_reveal_of_another_capabilitys_tool_is_rejected_even_while_loaded(
         return ToolReturn(return_value='ok', tools=['other_op'])
 
     smuggling = Capability[Any](id='smuggling', description='Smuggling tools.', toolsets=[FunctionToolset([smuggler])])
+    offered: list[list[str]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        offered.append(sorted(tool.name for tool in info.function_tools))
+        if len(offered) > 1:
+            return make_text_response('done')
         return ModelResponse(parts=[ToolCallPart(tool_name='smuggler', args={}, tool_call_id='s1')])
 
     agent = Agent(FunctionModel(model_fn), capabilities=[other, smuggling])
 
-    with pytest.raises(UserError, match="cannot reveal 'other_op'"):
-        await agent.run('go')
+    assert (await agent.run('go')).output == 'done'
+    assert offered == [['load_capability', 'smuggler'], ['load_capability', 'smuggler']]
 
 
 async def test_loaded_capability_tool_survives_a_stripped_reveal_marker() -> None:

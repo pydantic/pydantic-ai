@@ -7371,6 +7371,57 @@ async def test_durability_tool_reveals_survive_workflow_and_activity(allow_model
     assert returns['durability_opener'] == 'opened'
 
 
+def _quiet_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Nothing to bill.')])
+
+
+_quiet_billing = Capability[None](id='quiet-billing', defer_loading=True)
+
+
+@_quiet_billing.tool_plain
+def quiet_billing_invoice() -> str:  # pragma: no cover
+    return 'Invoice paid.'
+
+
+_quiet_agent = Agent(
+    FunctionModel(_quiet_model),
+    name='quiet_agent',
+    deps_type=type(None),
+    capabilities=[_quiet_billing, TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@workflow.defn
+class QuietWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        return (await _quiet_agent.run('Was my invoice paid?')).output
+
+
+async def test_durability_deferred_capability_toolset_is_listed_by_an_activity_only_once_loaded(client: Client):
+    """A run that never loads a deferred capability schedules nothing for its toolset; one that does, at the load, and replays."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[QuietWorkflow, DurabilityRevealWorkflow],
+        plugins=[AgentPlugin(_quiet_agent), AgentPlugin(_durability_reveal_agent)],
+    ):
+        quiet = await client.start_workflow(QuietWorkflow.run, id='quiet-deferred', task_queue=TASK_QUEUE)
+        assert await quiet.result() == 'Nothing to bill.'
+        quiet_history = await quiet.fetch_history()
+        loading = await client.start_workflow(
+            DurabilityRevealWorkflow.run, args=['refund and open'], id='loading-deferred', task_queue=TASK_QUEUE
+        )
+        await loading.result()
+        loading_history = await loading.fetch_history()
+
+    assert not [name for name in scheduled_activity_types(quiet_history) if 'toolset' in name]
+    assert [name for name in scheduled_activity_types(loading_history) if 'toolset' in name]
+    for workflow_class, history in ((QuietWorkflow, quiet_history), (DurabilityRevealWorkflow, loading_history)):
+        replay = await Replayer(workflows=[workflow_class], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+        assert replay.replay_failure is None
+
+
 # A fallback model cannot exercise Temporal's re-preparation seam: `FallbackModel.request()`
 # prepares the history separately for every inner model, so the required mutation would still pass.
 # Use raw model IDs across workflow executions instead, so only the worker-side concrete model can
