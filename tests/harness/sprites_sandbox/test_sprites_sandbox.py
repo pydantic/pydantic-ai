@@ -991,9 +991,9 @@ class TestSpritesSandbox:
         deadlines: list[float] = []
         get = transport.get
 
-        async def observed_get(*args: Any, **kwargs: Any) -> Any:
+        async def observed_get(client: AsyncSpritesClient, name: str) -> AsyncSprite:
             deadlines.append(anyio.current_effective_deadline())
-            return await get(*args, **kwargs)
+            return await get(client, name)
 
         monkeypatch.setattr(transport, 'get', observed_get)
         start = anyio.current_time()
