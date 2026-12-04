@@ -9,7 +9,7 @@ import re
 import sqlite3
 import threading
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1519,7 +1519,7 @@ class SqliteStepStore:
         while len(self._last_saved) > _LAST_SAVED_RUNS:
             self._last_saved.popitem(last=False)
 
-    async def _serialize(self, messages: Sequence[ModelMessage]) -> object:
+    async def _serialize(self, messages: list[ModelMessage]) -> object:
         messages_json: object = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
         if self._media_store is not None:
             messages_json = await externalize_media(

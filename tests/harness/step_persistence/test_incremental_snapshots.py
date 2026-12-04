@@ -165,7 +165,7 @@ class TestIncrementalSnapshots:
         self, tmp_path: Path, serialized: list[int], edit: bool, expected: list[int]
     ) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
-        agent = Agent(FunctionModel(lookup_twice), capabilities=[StepPersistence(store=store)])
+        agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
 
         @agent.tool
         def lookup(ctx: RunContext[None], q: str) -> str:
