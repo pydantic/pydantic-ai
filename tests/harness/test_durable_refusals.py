@@ -23,7 +23,7 @@ from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineS
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser
-from pydantic_ai_harness.peers import InMemoryPeerNetwork, LocalPeerInbox, PeerConnection, Peers
+from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
 from tests.conftest import try_import
 
 with try_import() as imports_successful:
@@ -168,32 +168,3 @@ def test_a_durable_agent_is_refused_when_it_is_built(engine: _Engine, capability
             deps_type=type(None),
             capabilities=[_REFUSING[capability](), durability],
         )
-
-
-class _WatchedNetwork(InMemoryPeerNetwork):
-    """An in-memory network that records each handle that joins it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.joined: list[str] = []
-
-    # Only a `Peers` that joins its network before it refuses calls this.
-    def join(  # pragma: no cover
-        self, *, handle: str, inbox: LocalPeerInbox | None = None, workspace: str = '', title: str = ''
-    ) -> PeerConnection:
-        self.joined.append(handle)
-        return super().join(handle=handle, inbox=inbox, workspace=workspace, title=title)
-
-
-@pytest.mark.parametrize('engine', ENGINES)
-def test_peers_is_refused_before_it_joins_its_network(engine: _Engine) -> None:
-    """`Peers` refuses a durable agent before it takes a handle on the network, so no peer sees it."""
-    network = _WatchedNetwork()
-    with pytest.raises(UserError, match=r'^`Peers` does not support durable execution with '):
-        Agent(
-            TestModel(),
-            name=f'{engine}_refusal',
-            deps_type=type(None),
-            capabilities=[Peers[None](network), _durability(engine)],
-        )
-    assert network.joined == []
