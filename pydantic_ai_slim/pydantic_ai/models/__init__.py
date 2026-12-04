@@ -5513,8 +5513,9 @@ def _tool_returns_as_json_strings(messages: list[ModelMessage], profile: ModelPr
 def _as_json_string_tool_return(part: ModelRequestPart) -> ModelRequestPart:
     """`part` with its content as `{"tool_output": ...}` JSON when it's a successful string return of a tool's text.
 
-    Status text is recognised by its content, because history from an earlier run can hold it for an output tool that
-    isn't in this request and `ToolReturnPart` carries no marker for it. So a tool that returns exactly one of
+    A call skipped after the final result is `outcome='skipped'`, so it's left as it is. Status text is still recognised
+    by its content, because history from an earlier run can hold it for an output tool that isn't in this request, and
+    history stored before `'skipped'` existed carries it as a `'success'`. So a tool that returns exactly one of
     `TOOL_STATUS_TEXTS` is sent as it is, without the JSON field.
     """
     if (

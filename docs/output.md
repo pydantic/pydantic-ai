@@ -499,6 +499,8 @@ Choose `'early'` to end the run the instant an output tool succeeds — function
 
 Choose `'exhaustive'` to run every tool, including additional output tools whose results won't be used. This gives the model full visibility that each tool ran, at the cost of executing output-tool side effects that are ultimately discarded.
 
+A call that is skipped this way gets a return with [`outcome='skipped'`][pydantic_ai.messages.BaseToolReturnPart.outcome], whose content says the tool wasn't executed. The model sees it as an ordinary result, and it isn't an error outcome, so you and [UI adapters](ui/overview.md) can tell skipped calls from executed ones by the field instead of matching the text.
+
 When *every* output tool fails, function tools run and the run continues under all three strategies: there is no result to end on, so the output failures go back to the model as retries and the function tools the model also asked for are run, letting it react to both on the next round.
 
 A [deferred tool](deferred-tools.md) call in a response that ends on a final result still gets a result in the message history, since providers reject a tool call without one. A call deferred by its tool's kind, like a tool with `requires_approval=True`, didn't run, so its result says it wasn't executed. A call its tool deferred while running, by raising [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] or [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], may have started work elsewhere first, so its result only says the run ended before its result was collected.

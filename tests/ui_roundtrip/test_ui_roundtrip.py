@@ -1827,7 +1827,7 @@ async def test_vercel_skipped_tool_call_never_reaches_on_tool_call(js_driver: JS
             'state': 'output-error',
             'rawInput': {'query': 'hi'},
             'errorText': 'Tool not executed - a final result was already processed.',
-            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'success'}},
+            'resultProviderMetadata': {'pydantic_ai': {'outcome': 'skipped'}},
         }
     )
 
