@@ -373,6 +373,14 @@ Forwarding the transcript gives the advisor more context, but also sends more in
 [OpenRouter advisor documentation](https://openrouter.ai/docs/guides/features/server-tools/advisor)
 for details.
 
+## Request cost
+
+OpenRouter reports what each request cost in its response usage, and [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses that cost instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate. That way [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit] also covers models genai-prices has no pricing data for, and charges like web search fees that the estimate doesn't include.
+
+With [your own provider key (BYOK)](https://openrouter.ai/docs/use-cases/byok), OpenRouter's `cost` is only its BYOK fee, and the upstream provider bills the inference to your key. `usage.cost` then adds the upstream inference cost OpenRouter reports to the fee, so it counts everything the request cost you.
+
+OpenRouter's own cost fields stay available under [`ModelResponse.provider_details`][pydantic_ai.messages.ModelResponse.provider_details]: `cost`, `is_byok`, and `upstream_inference_cost`, `upstream_inference_prompt_cost` and `upstream_inference_completions_cost`. The [`ModelResponse.cost()`][pydantic_ai.messages.ModelResponse.cost] method always returns the genai-prices estimate.
+
 ## Errors
 
 OpenRouter reports some errors from the upstream provider as a generic `Provider returned error` rejection, with

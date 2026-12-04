@@ -44,6 +44,7 @@ from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
+    CachePoint,
     InstructionDeltaPart,
     InstructionId,
     InstructionPart,
@@ -3040,6 +3041,42 @@ class TestSamplingMessageMapping:
         assert _mcp.map_from_pai_messages(
             [ModelRequest(parts=[SpeechPart(speaker='user'), ToolAvailabilityDeltaPart(tools_added=['weather'])])]
         ) == ('', [])
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_cache_point_in_sampling_prompt_is_dropped(self):
+        """An agent on `MCPSamplingModel` takes a prompt with a `CachePoint`, which other models filter out too.
+
+        The client's sampling model gets the text around it on the user channel, in order.
+        """
+        received: list[ModelMessage] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            received.extend(messages)
+            return ModelResponse(parts=[TextPart('sampled')])
+
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_with_cache_point(ctx: Context) -> str:
+            result = await Agent(MCPSamplingModel(ctx.session)).run(['before', CachePoint(), 'after'])
+            return result.output
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        async with toolset:
+            assert await toolset.direct_call_tool('sample_with_cache_point', {}) == 'sampled'
+
+        user_texts = [
+            content
+            for message in received
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+            for content in ([part.content] if isinstance(part.content, str) else part.content)
+        ]
+        assert user_texts == ['before', 'after']
 
     async def test_map_handles_image_audio_and_role_transitions(self):
         from pydantic_ai import _mcp as _mcp_helpers
