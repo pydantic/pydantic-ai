@@ -1166,6 +1166,28 @@ def test_every_gate_fails_on_a_head_that_several_open_prs_share(opened: str):
     ]
 
 
+def test_the_shared_head_status_keeps_its_next_step_with_many_pull_requests():
+    descriptions: list[str] = []
+
+    class Recorded(ReviewGitHub):
+        def status(
+            self,
+            head: str,
+            gate: review_gates.ReviewGate,
+            state: review_gates.CommitStatus,
+            description: str,
+            url: str,
+        ) -> None:
+            descriptions.append(description)
+
+    assert review_gates.reconcile_reviews(Recorded(shared=list(range(16000, 16040))), ENV) == 0
+    next_step = (
+        'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit.'
+    )
+    assert len(descriptions) == len(review_gates.REVIEW_CONTEXTS)
+    assert all(len(description) == 140 and description.startswith(next_step) for description in descriptions)
+
+
 def test_gh_cli_reads_with_the_github_token_and_writes_statuses_with_the_status_token(
     monkeypatch: pytest.MonkeyPatch,
 ):
