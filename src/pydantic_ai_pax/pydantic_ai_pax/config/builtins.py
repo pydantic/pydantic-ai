@@ -21,6 +21,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
     PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
     PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=False),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
+    PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
     PluginSettings(id='notifications', factory='pydantic_ai_pax.builtin_plugins.notifications'),
     PluginSettings(id='terminal_status', factory='pydantic_ai_pax.builtin_plugins.terminal_status'),

@@ -27,13 +27,13 @@ from pydantic_ai_harness.permissions import (
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
-from pydantic_ai_pax.app import _say_read_only as say_read_only  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, TerminalAnswerer, terminal_approver
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
 from pydantic_ai_pax.cli import cli, headless, web
-from pydantic_ai_pax.config import PermissionMode, Settings
+from pydantic_ai_pax.cli.headless import run_headless
+from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
@@ -184,19 +184,51 @@ async def test_only_a_session_no_one_can_be_asked_in_denies_other_approvals(
 
 async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> None:
     shell, output = runtime(tmp_path, removing_agent(tmp_path, []))
+    assert 'auto mode' in shell.status.text()
     shell.send_input('/permissions')
     shell.send_input('/permissions read-only')
     shell.send_input('/permissions sometimes')
     shell.send_input('/exit')
     await shell.run()
     text = output.getvalue()
-    assert 'Permissions: Full access: everything runs without asking.' in text
+    assert (
+        'Permissions: Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first.'
+        in text
+    )
     assert '/permissions auto' in text
     assert 'Permissions: Read only: every file write and command asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
     assert shell.context.settings.permissions == 'read-only'
     assert 'read-only' in shell.status.text()
     assert shell.commands.get('permissions').complete([]) == ('full', 'auto', 'read-only')  # pyright: ignore[reportOptionalMemberAccess]
+
+
+def test_default_permission_mode_is_auto_and_explicit_saved_mode_is_preserved(tmp_path: Path) -> None:
+    """New sessions start in `auto`, while an explicitly saved `run.permissions` override is kept."""
+    assert Settings().permissions == 'auto'
+    store = SettingsStore(tmp_path / 'config.db')
+    assert store.load().permissions == 'auto'
+    for saved in ('full', 'auto', 'read-only'):
+        store.set(PERMISSIONS_SETTING, saved)
+        assert SettingsStore(tmp_path / 'config.db').load().permissions == saved
+
+
+async def test_headless_denies_held_command_under_default_auto_without_hanging(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`pax -p` with default settings starts in `auto` and denies held commands immediately instead of hanging."""
+    ran: list[str] = []
+    store = SettingsStore(tmp_path / 'config.db')
+    code = await run_headless(
+        text='clean up',
+        settings=Settings(model=None, code_mode=False),
+        store=store,
+        project=ProjectSettings(),
+        agent=removing_agent(tmp_path, ran),
+    )
+    assert code == 0
+    assert ran == []
+    assert f'Tool said: {UNANSWERED}' in capsys.readouterr().out
 
 
 def test_approval_question_offers_the_three_choices() -> None:
@@ -487,7 +519,8 @@ async def test_an_untrusted_folder_is_read_only_unless_you_chose_a_mode(
 ) -> None:
     """The folder's `rm -rf` is held, and denied where no one can be asked, unless trusted or `full` was chosen."""
     ran: list[str] = []
-    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=trusted)
+    settings = Settings(model=None, code_mode=False, permissions='full')  # The mode a trusted folder keeps.
+    shell, output = runtime(tmp_path, removing_agent(tmp_path, ran), trusted=trusted, settings=settings)
     if chosen:
         shell.send_input(f'/permissions {chosen}')
     shell.send_input('/permissions')
@@ -544,7 +577,7 @@ async def test_a_headless_run_says_when_the_untrusted_folder_made_it_read_only(
     ran: list[str] = []
     code = await headless.run_headless(
         text='clean up',
-        settings=store.load().model_copy(update={'model': None}),
+        settings=store.load().model_copy(update={'model': None, 'permissions': 'full'}),
         store=store,
         project=ProjectSettings(),
         agent=removing_agent(tmp_path, ran),
@@ -584,21 +617,12 @@ async def test_web_launch_prints_the_floor_notice_only_for_an_untrusted_folder_y
     assert ('Permissions are read-only here, as this folder is untrusted' in text) is floor
 
 
-@pytest.mark.parametrize('trusted', [False, True])
-async def test_the_terminal_says_when_the_untrusted_folder_made_the_session_read_only(
-    tmp_path: Path, trusted: bool
-) -> None:
-    shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted)
-    output = io.StringIO()
-    say_read_only(shell, console=Console(file=output, force_terminal=False, width=200))
-    assert ('Permissions are read-only here, as this folder is untrusted' in output.getvalue()) is not trusted
-
-
 @pytest.mark.parametrize(('trusted', 'shown'), [(False, 'read-only'), (True, 'full')])
 async def test_the_value_plugins_read_for_the_web_chip_is_the_effective_mode(
     tmp_path: Path, trusted: bool, shown: str
 ) -> None:
-    shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted)
+    settings = Settings(model=None, code_mode=False, permissions='full')
+    shell, _ = runtime(tmp_path, removing_agent(tmp_path, []), trusted=trusted, settings=settings)
     assert shell.live_session.setting('run.permissions') == shown
     assert shell.live_session.setting('run.code_mode') is False
 

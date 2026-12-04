@@ -32,6 +32,7 @@ CURATED = {
     'detect_loops',
     'planning',
     'persistence',
+    'timers',
     'observability',
     'notifications',
     'terminal_status',
