@@ -638,25 +638,25 @@ async def test_local_fallback_tool_is_dispatched_through_tool_manager() -> None:
 
 
 async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None:
-    """Hooks and tools in a realtime session find the session's run through `get_current_run_context()`."""
-    seen: dict[str, str | None] = {}
+    """Hooks and tools in a realtime session find the session's run, and a tool call its own context, through `get_current_run_context()`."""
+    seen: dict[str, tuple[str, str | None, str | None] | None] = {}
 
-    def current_run_id() -> str | None:
+    def current() -> tuple[str, str | None, str | None] | None:
         ctx = get_current_run_context()
-        return ctx.run_id if ctx is not None else None
+        return None if ctx is None else (ctx.run_id, ctx.tool_name, ctx.tool_call_id)
 
     def lookup(query: str) -> str:
-        seen['tool'] = current_run_id()
+        seen['tool'] = current()
         return query
 
     class Probe(AbstractCapability[None]):
         async def before_run(self, ctx: RunContext[None]) -> None:
-            seen['before_run'] = current_run_id()
+            seen['before_run'] = current()
 
         async def before_tool_execute(
             self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
         ) -> dict[str, Any]:
-            seen['before_tool_execute'] = current_run_id()
+            seen['before_tool_execute'] = current()
             return args
 
     agent = Agent(deps_type=type(None), tools=[lookup], capabilities=[Probe()])
@@ -668,8 +668,12 @@ async def test_current_run_context_is_set_for_a_session_tool_and_hooks() -> None
             pass
 
     assert session.result is not None
-    assert all(run_id is not None for run_id in seen.values())
-    assert set(seen) == {'before_run', 'before_tool_execute', 'tool'}
+    run_id = session.result.run_id
+    assert seen == {
+        'before_run': (run_id, None, None),
+        'before_tool_execute': (run_id, 'lookup', 'tc_1'),
+        'tool': (run_id, 'lookup', 'tc_1'),
+    }
     assert get_current_run_context() is None
 
 
