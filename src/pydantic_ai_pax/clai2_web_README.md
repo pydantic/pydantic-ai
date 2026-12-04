@@ -346,7 +346,8 @@ The web UI has an agent that does that for you: "clone pydantic-ai off main and 
 Click **Orchestrator** in the sidebar, right below **New session**, to open its chat. It is a
 separate agent with its own conversation, and the only one with these tools: it makes workspaces,
 starts a session in each one with a prompt, waits for and reads its turns, steers it with more
-prompts, answers its questions, and reports back. Those sessions are ordinary live sessions, listed
+prompts, answers its questions, and reports back. A tool call a session holds for approval waits
+for you, in that session. Those sessions are ordinary live sessions, listed
 in the sidebar under their repository; a tool card's **Open** shows one in the main pane, where you
 can follow it or type too. It destroys a workspace only after you picked **Destroy ID** when it
 asked, in its chat. It also finds the saved sessions of every project and cleans them up by
