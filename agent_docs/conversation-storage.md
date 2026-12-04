@@ -125,7 +125,7 @@ A reviewer of a PR in this area verifies:
 - New public API on `Conversation`, `ConversationStore` or `ConversationRecord`, including query filters (`updated_at` ranges, cursors, metadata filters), retention, or a `user_id` to `scope` mapping.
 - A new backend engine, or a change to what `delete` removes on an existing one.
 - A change to the stored format, `format_version`, or `ConversationEntry.kind`.
-- Anything that makes `scope` or `Memory` namespaces an isolation guarantee (a `THREAT_MODEL.md` change: needs Douwe's OK).
+- Anything that makes `scope` or `Memory` namespaces an isolation guarantee (a `THREAT_MODEL.md` change, which needs maintainer sign-off).
 - Replacing the `save` guessers (#14932) or moving Pax sessions onto `ConversationStore`.
 
 ## Canary rule
