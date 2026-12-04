@@ -12,13 +12,14 @@ import pytest
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.agent import WrapperAgent
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import ToolDefinition
 
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
@@ -318,6 +319,41 @@ async def test_post_run_hooks_start_nested_runs_as_the_runs_user_not_the_callers
 
     await caller.run('go', user_id='alice')
     assert seen == ['bob']
+
+
+async def test_a_tool_step_its_consumer_stops_early_finishes_as_the_runs_user():
+    """A consumer that stops iterating a tool step leaves the rest of the step, hooks included, to finish as the run's user."""
+    seen: list[str | None] = []
+    recorder = _recording_agent(seen)
+
+    @dataclass
+    class StartsRunAfterTool(AbstractCapability[object]):
+        async def after_tool_execute(
+            self,
+            ctx: RunContext[object],
+            *,
+            call: ToolCallPart,
+            tool_def: ToolDefinition,
+            args: ValidatedToolArgs,
+            result: Any,
+        ) -> Any:
+            await recorder.run('after the tool')
+            return result
+
+    agent = Agent(TestModel(call_tools=['noop']), capabilities=[StartsRunAfterTool()])
+
+    @agent.tool_plain
+    def noop() -> str:
+        return 'ok'
+
+    async with agent.iter('hi', user_id='u-early') as run:
+        async for node in run:
+            if Agent.is_call_tools_node(node):
+                async with node.stream(run.ctx) as events:
+                    async for _ in events:
+                        break
+
+    assert seen == ['u-early']
 
 
 class _UserRecordingContinuationModel(ScriptedContinuationModel):
