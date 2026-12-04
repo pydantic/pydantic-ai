@@ -361,6 +361,11 @@ class SpecPolicy:
     after the check. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP`
     whichever target it's loaded from."""
 
+    def __post_init__(self) -> None:
+        # A bare string is a `Sequence[str]` of its characters, which would refuse every target.
+        if isinstance(self.allow, str):
+            raise TypeError(f'`allow` takes a list of patterns, not a string: use `[{self.allow!r}]`.')
+
     @classmethod
     def strict(
         cls, *, allow: Sequence[str] = (), config: Mapping[str, CapabilityArgumentCheck] | None = None
@@ -379,6 +384,8 @@ class SpecPolicy:
             config: Checks for the arguments of capabilities, as in
                 [`config`][pydantic_ai.agent.SpecPolicy.config].
         """
+        if isinstance(allow, str):
+            raise TypeError(f'`allow` takes a list of patterns, not a string: use `[{allow!r}]`.')
         return cls(
             allow=[*(f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS), *allow],
             config=config or {},
@@ -418,6 +425,11 @@ def _checked_arguments(
             checked = check(arguments)
     except (ValueError, TypeError) as e:
         raise UserError(f'The spec policy does not allow the arguments of capability {name!r}: {e}') from e
+    if not isinstance(checked, dict):
+        raise UserError(
+            f'The spec policy check for capability {name!r} returned {type(checked).__name__},'
+            ' not a dict of keyword arguments.'
+        )
     # Checked again as the capability will get it: a check can turn bytes or another value into a template.
     if _has_template(checked):
         raise UserError(
@@ -473,18 +485,34 @@ def _has_template(value: Any) -> bool:
     pending = [value]
     while pending:
         item = pending.pop()
-        if isinstance(item, str):
-            if '{{' in item:
-                return True
-        elif isinstance(item, bytes):
-            # YAML's `!!binary` gives bytes, which a `str` field decodes.
-            if b'{{' in item:
-                return True
-        elif isinstance(item, Mapping | list | tuple) and id(item) not in seen:
+        if _is_template(item):
+            return True
+        if id(item) not in seen and (children := _template_children(item)) is not None:
             seen.add(id(item))
-            items = cast(Mapping[Any, Any], item).values() if isinstance(item, Mapping) else cast(Sequence[Any], item)
-            pending.extend(items)
+            pending.extend(children)
     return False
+
+
+def _is_template(item: Any) -> bool:
+    if isinstance(item, TemplateStr):
+        # A check can return one directly; it renders per run like a `{{ ... }}` string.
+        return True
+    if isinstance(item, str):
+        return '{{' in item
+    if isinstance(item, bytes):
+        # YAML's `!!binary` gives bytes, which a `str` field decodes.
+        return b'{{' in item
+    return False
+
+
+def _template_children(item: Any) -> Collection[Any] | None:
+    if isinstance(item, Mapping):
+        # A key can be a template too, for a capability that takes a mapping of templates.
+        mapping = cast(Mapping[Any, Any], item)
+        return [*mapping.keys(), *mapping.values()]
+    if isinstance(item, list | tuple | set | frozenset):
+        return cast(Collection[Any], item)
+    return None
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,7 @@ from pydantic_ai import Agent, CapabilityNamespace, SpecPolicy
 from pydantic_ai.agent.spec import AgentSpec, get_capability_registry
 from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, SetToolMetadata, Thinking
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.template import TemplateStr
 
 _CAPABILITY_MODULE = """
 from dataclasses import dataclass
@@ -918,6 +919,47 @@ def test_a_policy_model_refuses_keyword_arguments_it_does_not_list():
             _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True, 'secret': 'x'}}),
             spec_policy=policy,
         )
+
+
+@pytest.mark.parametrize('returned', [None, ['x'], 42, ('hi', 'there')])
+def test_a_policy_check_must_return_a_dict(returned: object):
+    with pytest.raises(UserError, match=r"check for capability 'Greeting' returned \w+, not a dict"):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: returned}),  # pyright: ignore[reportArgumentType]
+        )
+
+
+@pytest.mark.parametrize(
+    'greeting',
+    [{'{{name}}': 'hi'}, {'{{name}}'}, frozenset({'{{name}}'})],
+    ids=['mapping-key', 'set', 'frozenset'],
+)
+def test_a_policy_refuses_a_template_in_any_part_of_the_checked_arguments(greeting: object):
+    with pytest.raises(UserError, match='template in its checked arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: {'greeting': greeting}}),
+        )
+
+
+def test_a_policy_refuses_a_template_str_its_check_returns():
+    pytest.importorskip('pydantic_handlebars')
+    with pytest.raises(UserError, match='template in its checked arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: {'greeting': TemplateStr('hi {{name}}')}}),
+        )
+
+
+def test_a_policy_refuses_a_bare_string_of_patterns():
+    with pytest.raises(TypeError, match=r"use `\['pydantic_ai.capabilities:\*'\]`"):
+        SpecPolicy(allow='pydantic_ai.capabilities:*')
+    with pytest.raises(TypeError, match='not a string'):
+        SpecPolicy.strict(allow='pydantic_ai.capabilities:MCP')
 
 
 def test_a_policy_checks_aliased_arguments_once_per_object():
