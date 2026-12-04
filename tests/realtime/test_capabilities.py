@@ -29,6 +29,7 @@ from pydantic_ai.capabilities import (
     CombinedCapability,
     CompactionRequest,
     CompactionResult,
+    DynamicCapability,
     Hooks,
     Instrumentation,
     NativeTool,
@@ -1498,6 +1499,44 @@ async def test_loading_a_capability_reveals_its_tools() -> None:
     assert isinstance(load_request, ModelRequest)
     assert isinstance(load_request.parts[0], LoadCapabilityReturnPart)
     assert load_request.parts[1] == ToolAvailabilityDeltaPart(tools_added=['get_forecast'], tool_call_id='load')
+
+
+async def test_a_per_step_capability_the_factory_stops_returning_can_no_longer_be_called() -> None:
+    """A `DynamicCapability(per_run_step=True)` is called again ahead of each model turn, as ahead of each run step.
+
+    Once its factory stops returning a capability, the tools that capability revealed earlier in the session are
+    refused, as in a standard run, instead of staying callable for the rest of the session.
+    """
+    weather = _forecast_capability()
+    authorized = True
+
+    def weather_if_authorized(ctx: RunContext[None]) -> AbstractCapability[None] | None:
+        return weather if authorized else None
+
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None), capabilities=[DynamicCapability(weather_if_authorized, per_run_step=True)]
+    )
+    turns = [_call('get_forecast', '{"city": "Paris"}', call_id='forecast'), _ANSWER]
+    results: list[ToolReturnPart] = []
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        connection.push(*_call('load_capability', '{"id": "weather"}', call_id='load'))
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async for event in session:  # pragma: no branch
+                if isinstance(event, FunctionToolResultEvent):
+                    assert isinstance(event.part, ToolReturnPart)
+                    results.append(event.part)
+                    # Revoked once the load has revealed the capability's tools.
+                    authorized = False
+                    connection.push(*turns.pop(0))
+                elif isinstance(event, RealtimeTurnCompleteEvent) and not turns:
+                    break
+
+    assert [(part.tool_name, part.outcome) for part in results] == [
+        ('load_capability', 'success'),
+        ('get_forecast', 'retried'),
+    ]
+    assert results[1].content == "Unknown tool name: 'get_forecast'. Available tools: 'load_capability'"
 
 
 async def test_a_loaded_capabilitys_prepare_tools_shapes_the_update() -> None:

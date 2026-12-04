@@ -56,6 +56,7 @@ from .._tool_execution import (
     tool_bound_retry_part,
 )
 from .._utils import aclose_all, cancel_and_drain, dataclasses_no_defaults_repr, fill_run_metadata, now_utc
+from ..capabilities._dynamic import refresh_per_step_capabilities
 from ..conversation import Conversation
 from ..exceptions import (
     ApprovalRequired,
@@ -2859,6 +2860,12 @@ class RealtimeSession:
                     # only a reveal does (`_reveal_tools`), so a prepare filter changing here only
                     # affects whether a call the model makes is accepted or settled as unknown-tool.
                     if ctx.run_step < run_step:
+                        step_ctx = replace(ctx, run_step=run_step)
+                        # As the graph does ahead of each step: the factories of per-step `DynamicCapability`s
+                        # are called again, so a capability one stops returning leaves the registry, and with it
+                        # the loaded capabilities below, before the tools are prepared. In place: every copy of
+                        # the context shares the registry.
+                        await refresh_per_step_capabilities(step_ctx)
                         # What the model has loaded and had revealed is read off history, as the graph reads
                         # it before each request, so the tools a reveal gave the model can be called.
                         # In place: every copy of the context shares these sets.
@@ -2868,7 +2875,7 @@ class RealtimeSession:
                         )
                         ctx.discovered_tool_names.clear()
                         ctx.discovered_tool_names.update(parse_discovered_tools(ctx.messages))
-                        self._tool_manager = await self._tool_manager.for_run_step(replace(ctx, run_step=run_step))
+                        self._tool_manager = await self._tool_manager.for_run_step(step_ctx)
                 # Pin the step-synchronized manager for this call: a concurrent tool task can swap
                 # `self._tool_manager` (its own `for_run_step` advance) between here and the calls below,
                 # so re-reading the attribute there could run against a different run-step's manager.
