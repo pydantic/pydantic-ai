@@ -15,6 +15,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import warnings
+import weakref
 from collections.abc import Callable, Mapping
 from types import GenericAlias
 from typing import Any, Generic, TypeVar, cast, overload
@@ -440,7 +441,7 @@ def _gather_unknown_payload(
 
     def gather(value: Any) -> Any:
         if _is_skipped_class_instance(value, unknown_type):
-            value = _event_fields(value)
+            value = _envelope_of(value, carried_fields, unknown_type)
         if is_str_dict(value):
             envelope = {k: v for k, v in value.items() if k in carried_fields}
             payload = {k: v for k, v in value.items() if k not in carried_fields}
@@ -464,23 +465,23 @@ def _flatten_unknown(
 ) -> Callable[[Any, pydantic_core.core_schema.SerializerFunctionWrapHandler], Any]:
     """Serializer for the unknown-event envelope: re-flatten `data` so the typed event can be recovered.
 
-    An instance of a class left out of the union because its schema can't be built is serialized as the envelope it
-    would validate to, so its payload fields reach the wire as the class's own serializer would have put them.
+    An instance of a class left out of the union because its schema can't be built is serialized as an envelope with
+    no payload: see `_envelope_of`.
     """
     init_fields = frozenset(f.name for f in dataclasses.fields(unknown_type) if f.init) & (envelope_fields - {'data'})
 
     def flatten(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
-        if _is_skipped_class_instance(value, unknown_type):
-            fields = _event_fields(value)
-            payload = {k: v for k, v in fields.items() if k not in envelope_fields - {'data'}}
-            value = unknown_type(**{k: v for k, v in fields.items() if k in init_fields}, data=payload or None)
+        live_instance = _is_skipped_class_instance(value, unknown_type)
+        if live_instance:
+            value = unknown_type(**_envelope_of(value, init_fields, unknown_type))
         dumped: Any = serializer(value)
         # The family serializer always produces a dict.
         if not is_str_dict(dumped):  # pragma: no cover
             return dumped
         if is_str_dict(data := dumped.pop('data', None)):
             return {**data, **dumped}
-        dumped['data'] = data
+        if not live_instance:
+            dumped['data'] = data
         return dumped
 
     return flatten
@@ -494,10 +495,24 @@ def _is_skipped_class_instance(value: Any, unknown_type: type[Any]) -> bool:
     return dataclasses.is_dataclass(value) and not isinstance(value, type) and not isinstance(value, unknown_type)
 
 
-def _event_fields(value: Any) -> dict[str, Any]:
-    """An event object's fields by name, for an object of a class whose schema can't be built.
+_payload_dropped_classes: weakref.WeakSet[type[Any]] = weakref.WeakSet()
 
-    This reads fields off an application-defined class resolved at runtime, the exception to the "no `fields()` +
-    `getattr` copying" rule in `agent_docs/index.md` that `_canonicalize` describes.
+
+def _envelope_of(value: Any, fields: frozenset[str], unknown_type: type[Any]) -> dict[str, Any]:
+    """The envelope `fields` of an object whose class's schema can't be built, leaving out its payload.
+
+    Only the class's schema knows how its payload serializes: which fields are excluded, which have a custom
+    serializer (e.g. one that redacts a secret). Copying the fields without it could write a value the class never
+    lets out into a durable journal, so the payload is dropped, with a warning once per class. The envelope fields are
+    the family's own, which a subclass can't redeclare, so they're read as declared.
     """
-    return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+    cls = type(value)
+    if cls not in _payload_dropped_classes:
+        _payload_dropped_classes.add(cls)
+        warnings.warn(
+            f"{cls.__qualname__}'s schema can't be built, so an instance of it is carried as {unknown_type.__name__} "
+            'without its payload fields.',
+            UserWarning,
+            stacklevel=3,
+        )
+    return {name: getattr(value, name) for name in fields}

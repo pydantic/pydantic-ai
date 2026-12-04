@@ -40,7 +40,13 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolse
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
 from ._inline_snapshot import snapshot
-from .unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
+from .conftest import IsStr
+from .unbuildable_event import (
+    PAYLOAD_DROPPED_WARNING,
+    SECRET,
+    UNBUILDABLE_EVENT_WARNING,
+    unbuildable_event_registered,
+)
 
 FILE_SYSTEM_EVENTS = 'test_file_system'
 
@@ -300,7 +306,7 @@ def test_unbuildable_event_class_degrades_to_unknown():
     Its tag degrades to the unknown envelope as an unregistered one does, and a warning names the class. Durable unit
     results carry the family union, so before this even an empty result failed to decode.
     """
-    with unbuildable_event_registered() as charge_event:
+    with unbuildable_event_registered() as events:
         with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
             adapter = pydantic.TypeAdapter(UnitSideEffects)
         assert adapter.validate_json(b'{"enqueued":[],"emitted":[]}').emitted == []
@@ -314,13 +320,29 @@ def test_unbuildable_event_class_degrades_to_unknown():
             [UnknownCapabilityEvent(kind='unbuildable_test.charge', data={'amount': '1.5'})]
         )
 
-        # A capability can still emit an instance inside a durable unit: it serializes as the unknown envelope it
-        # decodes to, with no serializer warning, and keeps its payload.
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            dumped = adapter.dump_json(UnitSideEffects(emitted=[charge_event(amount=Decimal('1.5'))]))
-        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
-            assert adapter.validate_json(dumped).emitted == effects.emitted
+        # A capability can still emit an instance inside a durable unit. Without its class's schema nothing knows which
+        # fields it keeps off the wire, so it's carried as its envelope alone: a secret its schema excludes or redacts
+        # never reaches the journal. There's one warning per class, and no serializer warning.
+        live = UnitSideEffects(
+            emitted=[
+                events.charge(amount=Decimal('1.5'), api_key=SECRET),
+                events.refund(amount=Decimal('1.5'), token=SECRET),
+            ]
+        )
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter('always')
+            dumped = adapter.dump_json(live)
+            assert adapter.dump_json(live) == dumped
+        assert [str(w.message) for w in record] == [IsStr(regex=PAYLOAD_DROPPED_WARNING + '.*')] * 2
+        assert SECRET.encode() not in dumped
+        assert b'1.5' not in dumped
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.(charge|refund)'"):
+            assert adapter.validate_json(dumped).emitted == snapshot(
+                [
+                    UnknownCapabilityEvent(kind='unbuildable_test.charge'),
+                    UnknownCapabilityEvent(kind='unbuildable_test.refund'),
+                ]
+            )
 
         # The stream event union, which plain runs build, degrades the same way.
         with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
@@ -328,12 +350,10 @@ def test_unbuildable_event_class_degrades_to_unknown():
         event = FileReadEvent(path='a.txt')
         assert stream_adapter.validate_python(stream_adapter.dump_python(event)) == event
         with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
-            unknown = stream_adapter.validate_python(charge_event(amount=Decimal('1.5'), capability_id='billing'))
-        assert unknown == snapshot(
-            UnknownCapabilityEvent(
-                kind='unbuildable_test.charge', capability_id='billing', data={'amount': Decimal('1.5')}
+            unknown = stream_adapter.validate_python(
+                events.charge(amount=Decimal('1.5'), api_key=SECRET, capability_id='billing')
             )
-        )
+        assert unknown == snapshot(UnknownCapabilityEvent(kind='unbuildable_test.charge', capability_id='billing'))
 
 
 def test_mutable_decision_field_serializes():
