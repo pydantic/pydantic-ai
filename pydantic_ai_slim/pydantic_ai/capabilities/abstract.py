@@ -157,7 +157,6 @@ _REALTIME_UNCALLED_HOOKS: tuple[str, ...] = (
     'after_node_run',
     'wrap_node_run',
     'on_node_run_error',
-    'process_history',
     'before_model_request',
     'prepare_model_request',
     'after_model_request',
@@ -1350,6 +1349,8 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         so it gets the messages the capabilities ahead of it left, and the capabilities after it get its result.
         Every attempt of the step, such as each model [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] tries,
         is sent the same processed history, and the next step processes the history again, as it then stands.
+        A [realtime session](../realtime/capabilities.md#processing-seeded-history), which has no request steps, runs
+        it once over the history it's seeded with, before it connects.
 
         Compaction has a hook of its own,
         [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history], which runs per attempt,

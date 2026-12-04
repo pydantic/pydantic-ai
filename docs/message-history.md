@@ -1432,6 +1432,9 @@ only the history from earlier runs, use a [context-aware processor](#runcontext-
 the messages whose [`run_id`][pydantic_ai.messages.ModelRequest.run_id] equals
 [`ctx.run_id`][pydantic_ai.tools.RunContext.run_id].
 
+Processors also run over the history a [realtime session](realtime/overview.md) is seeded with, once, before it
+connects: see [processing seeded history](realtime/capabilities.md#processing-seeded-history).
+
 !!! note "History processors are a `process_history` hook"
     [`ProcessHistory`][pydantic_ai.capabilities.ProcessHistory] runs its processor as the
     [`process_history`][pydantic_ai.capabilities.AbstractCapability.process_history] capability hook, once per request
