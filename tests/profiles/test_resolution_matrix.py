@@ -2875,6 +2875,7 @@ def test_azure_openai_gpt_oss():
     )
 
 
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_azure_mistral_prefix():
     profile = AzureProvider.model_profile('mistral-large-latest')
     assert _normalize(profile) == snapshot(
