@@ -153,9 +153,9 @@ SECRETS = {
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
     'compact': 'SENTINEL-compact-focus',
-    'tool_return_metadata': 'SENTINEL-tool-return-metadata',
+    'tool_return_metadata': 'SENTINEL-metadata-note',
     'nested_tool_return': 'SENTINEL-nested-tool-return',
-    'nested_tool_return_metadata': 'SENTINEL-nested-tool-return-metadata',
+    'nested_tool_return_metadata': 'SENTINEL-nested-metadata-note',
 }
 
 
