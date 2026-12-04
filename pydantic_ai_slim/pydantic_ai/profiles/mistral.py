@@ -28,7 +28,8 @@ class MistralModelProfile(ModelProfile, total=False):
     When `False`, `MistralModel` puts an assistant message with the text `'OK'` between the two, for endpoints
     that reject the sequence with `Unexpected role 'user' after role 'tool'`. When unset, `MistralModel` decides by
     the host of the provider's base URL: `True` on Mistral's own API (`api.mistral.ai`), `False` on any other host,
-    such as a self-hosted or Mistral-compatible endpoint. An explicit value in the model's `profile=` wins.
+    such as a self-hosted or Mistral-compatible endpoint. An explicit value wins, set either in the model's `profile=`
+    or in a provider subclass's `model_profile`.
     """
 
 
