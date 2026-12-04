@@ -187,6 +187,17 @@ def test_untrusted_folder_dotenv_is_not_loaded(
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
 
 
+def test_undecided_folder_dotenv_is_not_loaded_without_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+) -> None:
+    """Piped input and no subcommand, prompt or web flag can't answer the trust prompt, so the notice is printed instead."""
+    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: False)
+    assert launch(monkeypatch, folder, tmp_path / 'config.db') == [None]
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
 @pytest.mark.parametrize('decision', [None, False], ids=['undecided', 'untrusted'])
 def test_untrusted_folder_dotenv_is_not_loaded_interactive(
     tmp_path: Path,
