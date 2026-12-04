@@ -368,6 +368,31 @@ class MalformedPortModel(MyModel):
         return 'https://example.com:notaport/foo'
 
 
+def test_agent_run_span_aggregates_reasoning_output_tokens(capfire: CaptureLogfire):
+    """The run span sums `gen_ai.usage.reasoning.output_tokens` under the aggregated namespace, like the other counts."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('done')],
+            usage=RequestUsage(input_tokens=10, output_tokens=200, output_reasoning_tokens=30),
+        )
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation()])
+    agent.run_sync('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [run_span] = [span for span in spans if 'gen_ai.aggregated_usage.output_tokens' in span['attributes']]
+    assert {k: v for k, v in run_span['attributes'].items() if k.startswith('gen_ai.aggregated_usage.')} == snapshot(
+        {
+            'gen_ai.aggregated_usage.input_tokens': 10,
+            'gen_ai.aggregated_usage.output_tokens': 200,
+            'gen_ai.aggregated_usage.reasoning.output_tokens': 30,
+        }
+    )
+    [chat_span] = [span for span in spans if 'gen_ai.usage.output_tokens' in span['attributes']]
+    assert chat_span['attributes']['gen_ai.usage.reasoning.output_tokens'] == 30
+
+
 async def test_instrumented_model_malformed_base_url_port(capfire: CaptureLogfire):
     """A `base_url` whose port isn't an integer omits the server attributes instead of failing the request.
 

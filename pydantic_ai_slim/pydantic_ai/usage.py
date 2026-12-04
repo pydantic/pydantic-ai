@@ -273,7 +273,7 @@ class UsageBase:
         if self.output_tokens:
             result['gen_ai.usage.output_tokens'] = self.output_tokens
         if self.output_reasoning_tokens:
-            # Part of `output_tokens`, not in addition to it. Adapters also keep the provider's own
+            # Part of `output_tokens`, not in addition to it. Some adapters also keep the provider's own
             # count in `details` (e.g. `reasoning_tokens`), which stays emitted for existing queries.
             result['gen_ai.usage.reasoning.output_tokens'] = self.output_reasoning_tokens
 
