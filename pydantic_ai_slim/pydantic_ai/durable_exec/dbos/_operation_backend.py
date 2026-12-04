@@ -276,7 +276,9 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
             retry_after_max_attempts = config.get('max_attempts', _DBOS_DEFAULT_MAX_ATTEMPTS)
 
         step_options: StepOptions = {'name': name, **config}
-        if config.get('retries_allowed'):
+        # A step that allows retries gets a `should_retry` that refuses to retry a non-retryable
+        # error, unless the step config already provides its own.
+        if config.get('retries_allowed') and 'should_retry' not in config:
             step_options['should_retry'] = _should_retry
         bound_operation = DBOSBoundOperation(
             operation,
