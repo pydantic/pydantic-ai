@@ -154,6 +154,7 @@ from ..tools import (
     RunContext,
     SystemPromptFunc,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolDenied,
     ToolFuncContext,
@@ -3488,6 +3489,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3513,6 +3515,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3538,6 +3541,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3603,6 +3607,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3638,6 +3644,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -3669,6 +3676,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3694,6 +3702,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3719,6 +3728,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3785,6 +3795,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3818,6 +3830,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,

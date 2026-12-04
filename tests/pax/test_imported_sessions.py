@@ -543,10 +543,12 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     assert (report.task_id, report.agent_name, report.content) == (task_id, 'self', 'Looks good\n- one nit')
     assert context(unknown)[0] == 'meta'
     assert isinstance(done, ModelResponse) and done.parts == [TextPart('Done')]
+    child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
     assert context(closing.parts[0])[1].endswith(
-        f'- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
-        f'- Claude Code agent child is task {claude_code_sessions.tasks(path, "conversation")[1].id} '
-        '(general-purpose: )'
+        "Claude Code's sub-agents were imported as tasks, by task ID.\n"
+        "These reported. A report that isn't above, such as one from before a compaction, is its task's "
+        f'output:\n- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
+        f'These stopped before they reported:\n- Claude Code agent child is task {child_id} (general-purpose: )'
     )
     assert claude_code_sessions.header(path) == Header(
         native_id=CLAUDE_ID, cwd=str(tmp_path), title='My name', named=True
@@ -607,6 +609,59 @@ def test_claude_code_import_starts_at_the_compaction_summary(tmp_path: Path, seg
         'file',
         'import_end',
     ]
+
+
+@pytest.mark.parametrize('present', [('done', 'cut'), ('done',), ('cut',)], ids=['both', 'reported', 'stopped'])
+def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
+    tmp_path: Path, present: tuple[str, ...]
+) -> None:
+    """The note lists reported and stopped sub-agents under their own sentence, and leaves out an empty one."""
+    model = 'claude-opus-5'
+    path = write_jsonl(
+        Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl',
+        [
+            {**claude_entry('old', None, 'user', 'Delegate'), 'cwd': str(tmp_path)},
+            # The report arrived before the compaction, so it is not in the imported history.
+            claude_entry('hb', 'old', 'user', 'Reported', isMeta=True),
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'boundary', 'parentUuid': None},
+            claude_entry('summary', 'boundary', 'user', 'Summary', isCompactSummary=True),
+            claude_entry('u1', 'summary', 'user', 'Next'),
+            claude_entry('a1', 'u1', 'assistant', [{'type': 'text', 'text': 'Done'}], model=model),
+        ],
+    )
+    agents = path.with_suffix('') / 'subagents'
+    if 'done' in present:
+        write_jsonl(
+            agents / 'agent-done.jsonl',
+            [
+                claude_entry('d1', None, 'user', 'Check', isSidechain=True),
+                claude_entry(
+                    'd2', 'd1', 'assistant', [{'type': 'text', 'text': 'All fine'}], model=model, isSidechain=True
+                ),
+            ],
+        )
+        (agents / 'agent-done.meta.json').write_text(json.dumps({'description': 'Check'}))
+    if 'cut' in present:
+        write_jsonl(agents / 'agent-cut.jsonl', [claude_entry('c1', None, 'user', 'Look deeper', isSidechain=True)])
+        (agents / 'agent-cut.meta.json').write_text(json.dumps({'description': 'Dig'}))
+    tasks = {
+        'done' if task.outcome == 'ok' else 'cut': task for task in claude_code_sessions.tasks(path, 'conversation')
+    }
+    expected = ' were imported as tasks, by task ID.'
+    if done := tasks.get('done'):
+        assert done.output == 'All fine'
+        expected += (
+            "\nThese reported. A report that isn't above, such as one from before a compaction, is its task's "
+            f'output:\n- Claude Code agent done is task {done.id} (general-purpose: Check)'
+        )
+    if cut := tasks.get('cut'):
+        assert cut.outcome == 'cancelled'
+        expected += (
+            f'\nThese stopped before they reported:\n- Claude Code agent cut is task {cut.id} (general-purpose: Dig)'
+        )
+    assert sorted(tasks) == sorted(present)
+    closing = context(claude_code_sessions.messages(path)[-1].parts[0])[1]
+    assert closing.split("Claude Code's sub-agents")[1] == expected
 
 
 async def test_claude_code_sub_agents_become_tasks(tmp_path: Path) -> None:

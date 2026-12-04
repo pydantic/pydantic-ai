@@ -13,7 +13,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal, Self
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -21,7 +21,6 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
-    TypeAdapter,
     model_serializer,
 )
 
@@ -50,7 +49,7 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import Conversation, ConversationChanged, Plugin, PluginHost, SessionEnd, TurnEnd
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui.menus import dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error, shown
@@ -124,16 +123,14 @@ THRESHOLD_TOKENS_FEATURE = 'compaction-threshold-tokens'
 COMPACT_AT = 'compact_at'
 """The settings menu row that edits `threshold` and `threshold_tokens` together; not a setting itself."""
 
-_TEXT_FIELDS = frozenset({'strategy', 'summarization_model'})
-"""Settings typed as plain text; the others are typed as JSON numbers."""
 
-
-class CompactionSource:
+class CompactionSource(ModelFieldSource[CompactionSettings]):
     """The compaction settings, one row each, saved through the validated model; empty input resets."""
 
     title = 'Compaction settings'
 
     def __init__(self, host: PluginHost[None]) -> None:
+        super().__init__(host, CompactionSettings, title=self.title)
         self.host = host
 
     def rows(self) -> tuple[FieldRow, ...]:
@@ -162,7 +159,7 @@ class CompactionSource:
 
     def _compact_at(self) -> FieldRow:
         """`threshold` and `threshold_tokens` as one row: shares of the window to step through, or a token count."""
-        settings = self.host.settings(CompactionSettings)
+        settings = self.settings
         # A saved share the presets lack sits among them, in order; a saved token count follows them.
         fractions = sorted({*_PRESETS, *(() if settings.threshold_tokens is not None else (settings.threshold,))})
         shares = [_share(fraction) for fraction in fractions]
@@ -184,47 +181,27 @@ class CompactionSource:
         )
 
     def current(self, row: FieldRow) -> str:
-        settings = self.host.settings(CompactionSettings)
-        values: dict[str, JsonValue] = {
-            COMPACT_AT: _trigger_text(settings),
-            'strategy': settings.strategy,
-            'protected_tokens': settings.protected_tokens,
-            'context_window': settings.context_window,
-            'summarization_model': settings.summarization_model,
-            'background_compaction': settings.background_compaction,
-            'background_start': settings.background_start,
-        }
-        return shown(values[row.key])
-
-    def _updated(self, row: FieldRow, raw: str) -> CompactionSettings:
         if row.key == COMPACT_AT:
-            return _with_trigger(self.host.settings(CompactionSettings), raw)
-        data: dict[str, JsonValue] = self.host.settings(CompactionSettings).model_dump(mode='json')
-        data[row.key] = raw if row.key in _TEXT_FIELDS else TypeAdapter(JsonValue).validate_json(raw)
-        return CompactionSettings.model_validate(data)
+            return _trigger_text(self.settings)
+        return super().current(row)
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        try:
-            self._updated(row, text)
-        except ValueError as exc:
-            return first_error(exc)
-        return None
+    def updated(self, row: FieldRow, raw: str) -> CompactionSettings:
+        if row.key == COMPACT_AT:
+            return _with_trigger(self.settings, raw)
+        return super().updated(row, raw)
 
     def apply(self, row: FieldRow, raw: str) -> str:
-        settings = self._updated(row, raw)
-        self.host.save_settings(settings)
+        settings = self.updated(row, raw)
+        self.save(settings)
         if row.key == COMPACT_AT and (note := _beyond_window(settings, self.host.status.window)):
             return f'Saved {row.label}{note}.'
         return f'Saved {row.label}.'
 
     def reset(self, row: FieldRow) -> str:
         if row.key == COMPACT_AT:
-            self.host.save_settings(_with_trigger(self.host.settings(CompactionSettings), 'reset'))
+            self.save(_with_trigger(self.settings, 'reset'))
             return f'Reset {row.label}.'
-        data: dict[str, JsonValue] = self.host.settings(CompactionSettings).model_dump(mode='json')
-        data.pop(row.key, None)
-        self.host.save_settings(CompactionSettings.model_validate(data))
-        return f'Reset {row.label}.'
+        return super().reset(row)
 
 
 _TOKEN_COUNT = re.compile(r'(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([km]?)', re.IGNORECASE)
@@ -409,12 +386,12 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     the strategies never read them, so the plugin works with any agent.
     """
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        # Tags the settings, so a build without a feature uses the defaults instead of failing to load.
-        requires = {key: [BACKGROUND_COMPACTION_FEATURE] for key in ('background_compaction', 'background_start')}
-        requires['threshold_tokens'] = [THRESHOLD_TOKENS_FEATURE]
-        return cls(host, host.settings(CompactionSettings, requires=requires))
+    # Tags the settings, so a build without a feature uses the defaults instead of failing to load.
+    requires = {
+        'background_compaction': [BACKGROUND_COMPACTION_FEATURE],
+        'background_start': [BACKGROUND_COMPACTION_FEATURE],
+        'threshold_tokens': [THRESHOLD_TOKENS_FEATURE],
+    }
 
     def __init__(self, host: PluginHost[None], settings: CompactionSettings) -> None:
         super().__init__(host, settings)

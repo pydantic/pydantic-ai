@@ -37,9 +37,9 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   it is None while no task owner runs them, such as in a headless -p run.
 - Configure a plugin: declare a Pydantic settings model as the class's type
   parameter, `Plugin[MySettings]`, and read self.settings.
-- Offer a settings menu: return SettingsMenu(source=..., actions=...) from settings_menu();
-  an action asks through the Dialogs it gets (choose, text, confirm, wait). Override async
-  configure() only for a menu that cannot be declared; it opens in the terminal alone.
+- Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
+  title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
+  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
@@ -162,9 +162,8 @@ opt in. An explicit false remains an opt-out. To run without coding tools,
 /plugins disable coder; to stop reading the instruction file,
 /plugins disable repo_context. /plugins remove coder resets the
 built-in to its defaults rather than removing it. A repository's
-.pax/settings.json (or legacy .clai/settings.json) can declare plugins too; they show as (project), rank
-just above the built-ins, and start off until the user runs /plugins enable
-NAME, so repository code never runs without that approval. Its "hooks" table
+.pax/settings.json (or .clai/) declares plugins; they show as (project), rank
+above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
 project plugin project_hooks, approved the same way; any change to the table,
 or to a program inside the project that a list command runs, such as
@@ -449,17 +448,17 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 
 ### Tag the setting
 
-A Plugin subclass declares tags where it reads its settings. Override from_host so
-requirements are recorded before the plugin is built. Keys are the saved names,
-aliases included:
+A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
+them to `host.settings(...)` automatically so requirements are recorded before the plugin
+is built. Keys are the saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
-    @classmethod
-    def from_host(cls, host):
-        settings = host.settings(Options, requires={'mode': ['fancy-mode']})
-        return cls(host, settings)
+    requires = {'mode': ['fancy-mode']}
 ```
+
+When tags depend on the saved settings themselves, override `from_host` and call
+`host.settings(Options, requires=...)` directly.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
@@ -729,11 +728,11 @@ module's top-level name (otherwise the installed package wins). Either runs with
 deps=None, so an agent with required deps_type or deps_schema is refused at
 launch. For that session only (without changing saved settings), Pax loads no
 plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
-reports them off. The agent keeps its model unless -m or PAX_MODEL (or
-CLAI_MODEL) overrides it (saved/project models do not). Code mode starts off
-until /set run.code_mode true. -p, --resume, and --worktree work as usual;
---agent cannot combine with the config or plugins subcommands. Use a launcher to
-pass deps, plugins, or builtin_plugins.
+reports them off. The agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL
+overrides it (saved/project models do not). Code mode starts off until /set
+run.code_mode true. -p, --resume, and --worktree work as usual; --agent cannot
+combine with the config or plugins subcommands. Use a launcher to pass deps,
+plugins, or builtin_plugins.
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model

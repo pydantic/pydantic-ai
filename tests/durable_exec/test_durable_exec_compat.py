@@ -927,6 +927,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                     'sequential': False,
                     'kind': 'function',
                     'metadata': None,
+                    'annotations': None,
                     'timeout': None,
                     'durable': None,
                     'ui_visibility': None,
