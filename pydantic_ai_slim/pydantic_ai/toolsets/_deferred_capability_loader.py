@@ -24,7 +24,6 @@ from pydantic_ai.messages import (
     InstructionId,
     InstructionPart,
     ModelResponse,
-    ToolAvailabilityDeltaPart,
     ToolReturn,
 )
 from pydantic_ai.tools import ToolDefinition
@@ -214,7 +213,8 @@ def _describe_error(error: BaseException) -> str:
     """
     # An exception group can't be empty, so each level has a first exception to descend to.
     while isinstance(error, BaseExceptionGroup):
-        error = error.exceptions[0]
+        group: BaseExceptionGroup[BaseException] = error
+        error = group.exceptions[0]
     return type(error).__name__
 
 
@@ -320,14 +320,13 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
 
     # Recorded without a `load_capability` call, which the request may have no tool for: a
-    # `CapabilityLoadDeltaPart` naming the capability, then the same `ToolAvailabilityDeltaPart` a
-    # model's load leaves after its return, revealing its tools. The request it's recorded on then states the
-    # capability's instructions, as after a model's load.
+    # `CapabilityLoadDeltaPart` naming the capability. Its toolsets aren't listed until it's active, so the run
+    # adds the `ToolAvailabilityDeltaPart` revealing its tools where the load is applied, as a model's load leaves
+    # one after its return. The request it's recorded on then states the capability's instructions, as after a
+    # model's load.
     records: list[CapabilityLoadRecord] = [
         CapabilityLoadDeltaPart(loaded=[capability_id], tool_call_id=ctx.tool_call_id)
     ]
-    if tools := capability_tool_names(ctx.tools, capability_id):
-        records.append(ToolAvailabilityDeltaPart(tools_added=tools, tool_call_id=ctx.tool_call_id))
     # Delivered with the request being prepared (from `before_model_request`) or the next one; if a tool call's step
     # ends the run instead (a tool call needs approval or is deferred, or output is produced), the load is dropped
     # rather than forcing a request. `False` if an earlier or parallel call already queued it.

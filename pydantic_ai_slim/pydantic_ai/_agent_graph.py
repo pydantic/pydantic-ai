@@ -6584,9 +6584,9 @@ def _deliver_capability_loads(
 ) -> list[_enqueue.CapabilityLoadRecord]:
     """Record the capability loads `RunContext.load_capability` queued on `request`, the request being prepared.
 
-    Each is a `CapabilityLoadDeltaPart` naming the capability, followed by a `ToolAvailabilityDeltaPart`
-    revealing its tools if it has any, the reveal a model's `load_capability` call leaves after its return.
-    There's no call: the request may have no `load_capability` tool to call. Recorded before
+    Each is a `CapabilityLoadDeltaPart` naming the capability; `_reveal_tools_of_loads_before_run` then adds the
+    `ToolAvailabilityDeltaPart` revealing its tools, the reveal a model's `load_capability` call leaves after its
+    return. There's no call: the request may have no `load_capability` tool to call. Recorded before
     `_refresh_loaded_capability_ids`, so the request sees the loaded capability in full: its tools,
     instructions, model settings, native tools, and hooks.
 
@@ -6605,11 +6605,10 @@ def _reveal_tools_of_loads_before_run(
     request: _messages.ModelRequest,
     records: list[_enqueue.CapabilityLoadRecord],
 ) -> list[_enqueue.CapabilityLoadRecord]:
-    """Reveal the tools of the loads delivered on `request` that were queued without a reveal, and return all records.
+    """Reveal the tools of the loads delivered on `request`, and return all records.
 
-    A load from `before_run` is queued before any step has resolved its tools, so it can't name them. Now that this
-    step has, each one's `ToolAvailabilityDeltaPart` goes right after its `CapabilityLoadDeltaPart`, as for any other
-    load from code.
+    A load from code is queued before its capability's toolsets are listed, so it can't name its tools. Now that this
+    step has listed them, each one's `ToolAvailabilityDeltaPart` goes right after its `CapabilityLoadDeltaPart`.
     """
     reveals = _load_reveals(ctx, records)
     if not reveals:
@@ -6622,16 +6621,19 @@ def _reveal_tools_of_loads_before_run(
 def _load_reveals(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, Any]], records: list[_enqueue.CapabilityLoadRecord]
 ) -> dict[int, _messages.ToolAvailabilityDeltaPart]:
-    """The `ToolAvailabilityDeltaPart` for each load in `records` that has none after it, keyed by the load's `id()`."""
+    """The `ToolAvailabilityDeltaPart` revealing the tools of each load in `records`, keyed by the load's `id()`.
+
+    A load from code is queued before its capability's toolsets are listed, so it's queued without one.
+    """
     tool_defs = {name: tool.tool_def for name, tool in (ctx.deps.tool_manager.tools or {}).items()}
     reveals: dict[int, _messages.ToolAvailabilityDeltaPart] = {}
-    for index, record in enumerate(records):
-        if not isinstance(record, _messages.CapabilityLoadDeltaPart) or (
-            index + 1 < len(records) and isinstance(records[index + 1], _messages.ToolAvailabilityDeltaPart)
-        ):
-            continue
-        names = sorted(
-            {name for capability_id in record.loaded for name in capability_tool_names(tool_defs, capability_id)}
+    for record in records:
+        names = (
+            sorted(
+                {name for capability_id in record.loaded for name in capability_tool_names(tool_defs, capability_id)}
+            )
+            if isinstance(record, _messages.CapabilityLoadDeltaPart)
+            else []
         )
         if names:
             reveals[id(record)] = _messages.ToolAvailabilityDeltaPart(
