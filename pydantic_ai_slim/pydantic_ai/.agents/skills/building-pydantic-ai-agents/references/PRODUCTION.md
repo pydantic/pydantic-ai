@@ -35,7 +35,7 @@ Then there are two levels, and they are not the same:
 
 Both, and they answer different questions:
 
-- `UsageLimits` per run: this run cannot exceed N requests or tokens.
+- `UsageLimits` per run: this run cannot exceed N requests or tokens. A run given `conversation=` or `usage=` counts on from that usage, so the limit covers the whole conversation; to cap each turn, add the carried counts to each limit. See [Limiting each turn of a conversation](https://pydantic.dev/docs/ai/core-concepts/agent/#limiting-each-turn-of-a-conversation).
 - `SpendLimits` (Harness) per day, tenant or month: this tenant cannot exceed a budget. Two caveats that only matter in production: its default store is in memory, so a budget resets on every restart and is not shared between worker processes, and it is a brake rather than a reservation, so concurrent runs can overshoot. See [Spend](https://pydantic.dev/docs/ai/harness/spend/). Where neither caveat is acceptable, the Gateway enforces daily, weekly and monthly caps per project, user and key before the request reaches the provider.
 
 A loop that never terminates is a cost incident, so set the per-run limit on every agent that runs
@@ -88,6 +88,14 @@ OpenTelemetry traces of every run, model request and tool call, in Logfire or an
 this up by default, before shipping rather than after the first incident; `SKILL.md` has the setup
 and the credential handling.
 
+Under DBOS, don't call `logfire.instrument_sqlalchemy()` with no arguments: it instruments every SQLAlchemy
+engine in the process, including the engine DBOS creates for its system database, and that database's queue
+polling and transaction setup then produce most of your spans. Pass the app's own engine instead
+(`logfire.instrument_sqlalchemy(engine=app_engine)`), so the system database engine, which DBOS creates unless
+you give it one with `system_database_engine`, stays uninstrumented.
+
+To use Logfire for local development without a deployment exporting to it, see the **Local development** bullet in `SKILL.md`.
+
 ## Test and evaluate changes
 
 Unit tests with `TestModel` first, then evals on datasets and on live traffic. The second half is
@@ -102,6 +110,27 @@ evals, which is also where to start for [online evaluation](https://pydantic.dev
 `conversation_scope=<the authenticated user or tenant>` and the adapter does the loading, saving and
 scoping above for you, answering 404 for a conversation that scope can't reach. The skill content is
 in [Input and History](./INPUT-AND-HISTORY.md#correlate-runs-with-run_id-and-conversation_id).
+
+Pick the adapter that matches the frontend, not the other way round: `VercelAIAdapter` for AI SDK UI
+(`useChat`), `AGUIAdapter` for AG-UI clients such as CopilotKit. Both serve the same way:
+
+```python
+from starlette.requests import Request
+from starlette.responses import Response
+
+from pydantic_ai import Agent
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+agent = Agent('openai:gpt-5.2')
+
+
+async def chat(request: Request) -> Response:  # called from the app's own authenticated route
+    return await VercelAIAdapter.dispatch_request(request, agent=agent, sdk_version=6)
+```
+
+- `VercelAIAdapter` targets AI SDK v5 unless you set `sdk_version`. Set it to the frontend's major version (`6` or `7`): tool approval streaming (`requires_approval=True` tools) needs `6` or later.
+- For approval-gated tools, keep the history on the server (`manage_message_history='server'` or a `conversation_store`), so an approval can only answer a tool call the stored history is waiting on. For AG-UI, approvals are interrupts: include `DeferredToolRequests` in the agent's `output_type`. See [UI Event Streams](https://pydantic.dev/docs/ai/integrations/ui/overview/) for both protocols' approval flows.
+- Everything the client sends (messages, and AG-UI's `tools`) is untrusted. Enforce authorization inside the tool function against the authenticated user in `deps`, not against the client's approval. The adapter strips untrusted parts by default; see its [trust model](https://pydantic.dev/docs/ai/integrations/ui/overview/#trust-model-for-client-submitted-messages).
 
 **The adapter endpoint is not an authentication boundary.** Run it inside the application's own authenticated route, because messages submitted by a client are untrusted. Mounting `dispatch_request` on a bare route hands anyone who finds it an agent run.
 

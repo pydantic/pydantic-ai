@@ -353,6 +353,24 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
         assert live.buffer.text.endswith('plain\ntext')
 
 
+async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows Terminal sends an empty bracketed paste when its clipboard holds only an image."""
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
+        live.feed('paste', '')
+        assert live.images.resolve(live.buffer.text) == ('', [image])
+
+        def fail() -> list[BinaryContent]:
+            raise ValueError('No image in the clipboard')
+
+        live.buffer.replace('')
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
+        live.feed('paste', '')
+        assert live.buffer.text == ''
+        assert 'No image in the clipboard' in live.images.notice
+
+
 @pytest.mark.parametrize('replacement', ['none', 'error', 'success', 'unrelated'])
 async def test_paste_error_expires_without_input_or_state_loss(
     monkeypatch: pytest.MonkeyPatch, replacement: str

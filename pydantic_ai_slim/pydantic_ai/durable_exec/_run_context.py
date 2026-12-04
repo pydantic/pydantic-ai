@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, overload
 
+from opentelemetry.trace import NoOpTracer
 from pydantic import TypeAdapter
 from typing_extensions import TypeVar
 
@@ -24,6 +25,7 @@ from ._toolset import (
     compaction_request_not_supported_message,
     validation_context_from_agent,
 )
+from ._utils import agent_instrumentation_settings
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -270,14 +272,19 @@ class DurableRunContext(RunContext[AgentDepsT]):
     async def emit(self, event: CapabilityEventT, /) -> CapabilityEventT: ...
 
     async def emit(self, event: CustomEvent | CapabilityEvent, /) -> CustomEvent | CapabilityEvent:
-        """Reject `emit` from inside a durable unit, where the run's event stream isn't reachable.
+        """Record the event in the durable unit's result, or reject it where nothing carries it back.
 
-        Raising beats silently dropping the event. Engines that can carry events back to the
-        container override this.
+        The run's event stream isn't reachable from inside the unit, so a unit whose result carries its side
+        effects records the event, and the container emits it when it gets the result. Elsewhere, and for an
+        event dispatched immediately, raising beats silently dropping the event.
         """
+        if self._record_in_durable_unit(event, attributed=False):
+            return event
         raise UserError(
-            'Emitting events from a tool or event stream handler is not supported inside a durable unit that runs '
-            'outside the run, as it cannot reach the run event stream. Emit events from capability hooks instead.'
+            'Emitting events inside a durable unit that runs outside the run is only supported from a tool call or '
+            'a capability durable operation that a durability capability runs, whose result carries them to the '
+            "run, and not for an event that's dispatched immediately or from a deprecated wrapper agent's units. "
+            'Emit events from capability hooks instead.'
         )
 
     @classmethod
@@ -416,3 +423,24 @@ def _tool_names_by_kind(ctx: RunContext[Any]) -> dict[str, str]:
         if tool_def.tool_kind is not None:
             names.setdefault(tool_def.tool_kind, name)
     return names
+
+
+def restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) -> None:
+    """Give `ctx.tracer` the tracer the worker's agent would trace a run with.
+
+    A run always has a tracer, a no-op one when it isn't instrumented, so tools open spans without checking
+    for one. The live tracer can't cross the durable unit boundary, so it's resolved here the way model units
+    resolve their instrumentation: from the worker's agent, which can't see an `Instrumentation` passed to a
+    single `run()`. A tracer the subclass already restored is left alone, and so is the content flag beside it.
+
+    The run's `trace_include_content` crosses the boundary, but the unit's spans go to this worker's
+    tracer, so they record content only if this worker's instrumentation allows it too, as model requests do.
+    """
+    if 'tracer' in ctx.__dict__:
+        return
+    settings = agent_instrumentation_settings(agent) if agent is not None else None
+    if 'trace_include_content' in ctx.__dict__:
+        ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
+    ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
+    assert isinstance(ctx, DurableRunContext)
+    ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]
