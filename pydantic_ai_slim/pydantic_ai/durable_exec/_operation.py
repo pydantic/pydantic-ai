@@ -392,7 +392,8 @@ class ParameterTransports:
     # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
     # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
     # defaults, `TypeAdapter.dump_python`'s: a model nested in such an argument dumps by field name,
-    # unless its config sets `serialize_by_alias`.
+    # unless its config sets `serialize_by_alias`, and `revalidate_function_call` reads an aliased
+    # field back only when the model also sets `validate_by_name`.
     _function_args_by_alias: ClassVar[bool | None] = None
     _function_args_round_trip: ClassVar[bool] = False
 
