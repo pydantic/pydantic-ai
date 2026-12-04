@@ -7,13 +7,10 @@ provider maps that history to its request body, and the markers below `'operator
 developer field (`instructions`, `system`, `system_instruction`, a `system` or `developer` role) while the
 `'operator'` ones show up there.
 
-Not VCR tests: a cassette's matcher doesn't read the request body, and nothing is sent. Each provider is built by one of
-two paths, the `path` of its `Capture`: `request` (`REQUEST`: OpenAI Chat and Responses, Anthropic, Google and xAI)
-runs `Model.request` against a client that hands its keyword arguments back instead of sending them, so the body is
-the one the SDK would get, tools included; `mapper` (`MAPPER`: every other adapter in `MAPPER_CASES`, such as Bedrock,
-Groq, Mistral, Cohere and Hugging Face) runs the model's private message mapper through the one
-`tests/test_history_properties.py` uses, which builds the messages and the system field but not the tool definitions,
-so the tool-definition check below doesn't cover those adapters.
+Not VCR tests: a cassette's matcher doesn't read the request body, and nothing is sent. Every provider is built the
+same way: `Model.request` runs against its SDK's client (the real one, or for Anthropic and xAI a stub standing in for it),
+whose sending method raises its arguments instead of sending them (Bedrock's `request` reads `converse_stream`). The body is the one the SDK would get, with the system placement, roles and
+tool definitions in the provider's own wire shape, so the tool-definition check below covers all eleven providers.
 """
 
 from __future__ import annotations
@@ -50,7 +47,6 @@ from pydantic_ai.profiles import ModelProfile
 
 from .conftest import try_import
 from .function_model_prefix import _Captured, _CapturingAnthropicClient  # pyright: ignore[reportPrivateUsage]
-from .test_history_properties import MAPPER_CASES
 
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
@@ -68,7 +64,36 @@ with try_import() as google_imports_successful:
     from google.genai import Client
 
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModel
     from pydantic_ai.providers.google import GoogleProvider
+
+with try_import() as bedrock_imports_successful:
+    from pydantic_ai.models.bedrock import BedrockConverseModel
+    from pydantic_ai.providers.bedrock import BedrockProvider
+
+with try_import() as groq_imports_successful:
+    from groq import AsyncGroq
+
+    from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.providers.groq import GroqProvider
+
+with try_import() as mistral_imports_successful:
+    from mistralai.client import Mistral
+
+    from pydantic_ai.models.mistral import MistralModel
+    from pydantic_ai.providers.mistral import MistralProvider
+
+with try_import() as cohere_imports_successful:
+    from cohere import AsyncClientV2
+
+    from pydantic_ai.models.cohere import CohereModel
+    from pydantic_ai.providers.cohere import CohereProvider
+
+with try_import() as huggingface_imports_successful:
+    from huggingface_hub import AsyncInferenceClient
+
+    from pydantic_ai.models.huggingface import HuggingFaceModel
+    from pydantic_ai.providers.huggingface import HuggingFaceProvider
 
 with try_import() as xai_imports_successful:
     from google.protobuf.json_format import MessageToDict
@@ -175,7 +200,7 @@ class Sent:
     system: list[str]
     """The text of every system or developer field in it."""
     tools: Any
-    """The tool definitions, or `None` for a path that has none."""
+    """The tool definitions, in the provider's own shape."""
 
 
 _SYSTEM_KEYS = frozenset({'system', 'instructions', 'system_instruction'})
@@ -226,8 +251,8 @@ async def _through_request(model: Model, history: list[ModelMessage], parameters
     return captured.value.body
 
 
-def _profile(inline: bool | None) -> ModelProfile | None:
-    return None if inline is None else ModelProfile(supports_inline_system_prompts=inline)
+def _profile(inline: bool) -> ModelProfile:
+    return ModelProfile(supports_inline_system_prompts=inline)
 
 
 class _Client:
@@ -237,7 +262,7 @@ class _Client:
         raise _Captured(kwargs)
 
 
-async def _openai_chat(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
+async def _openai_chat(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncOpenAI(api_key='test-key')
     client.chat.completions.create = _Client().create
     model = OpenAIChatModel('gpt-5.5', provider=OpenAIProvider(openai_client=client), profile=_profile(inline))
@@ -245,9 +270,7 @@ async def _openai_chat(history: list[ModelMessage], parameters: ModelRequestPara
     return _sent(body, body.get('tools'))
 
 
-async def _openai_responses(
-    history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None
-) -> Sent:
+async def _openai_responses(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = AsyncOpenAI(api_key='test-key')
     client.responses.create = _Client().create
     model = OpenAIResponsesModel('gpt-5.5', provider=OpenAIProvider(openai_client=client), profile=_profile(inline))
@@ -255,7 +278,7 @@ async def _openai_responses(
     return _sent(body, body.get('tools'))
 
 
-async def _anthropic(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
+async def _anthropic(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = cast(AsyncAnthropic, _CapturingAnthropicClient())
     model = AnthropicModel(
         'claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client), profile=_profile(inline)
@@ -264,7 +287,7 @@ async def _anthropic(history: list[ModelMessage], parameters: ModelRequestParame
     return _sent(body, body.get('tools'))
 
 
-async def _google(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
+async def _google(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     client = Client(api_key='test-key')
 
     async def generate_content(**kwargs: Any) -> Any:
@@ -277,7 +300,7 @@ async def _google(history: list[ModelMessage], parameters: ModelRequestParameter
     return _sent(body, config.get('tools'))
 
 
-async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
+async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
     """xAI's messages are protobuf, so the system voice is read off each message's `role`, not off a key."""
 
     def create(*_args: object, **kwargs: object) -> object:
@@ -302,21 +325,73 @@ async def _xai(history: list[ModelMessage], parameters: ModelRequestParameters, 
     return Sent({'messages': dump(messages), 'tools': dump(kwargs['tools'])}, system, dump(kwargs['tools']))
 
 
-def _mapper(case_id: str) -> Callable[[list[ModelMessage], ModelRequestParameters, bool | None], Awaitable[Sent]]:
-    case = next(case for case in MAPPER_CASES if case.id == case_id)
+async def _google_interactions(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
+    client = Client(api_key='test-key')
+    setattr(client.aio.interactions, 'create', _Client().create)
+    model = GoogleInteractionsModel(
+        'gemini-3.8-flash', provider=GoogleProvider(client=client), profile=_profile(inline)
+    )
+    sent = await _through_request(model, history, parameters)
+    # The SDK sends `extra_body` merged into the request body: that is where the conversation's steps travel.
+    body = {**sent['request']['body'], **sent['extra_body']}
+    return _sent(body, body.get('tools'))
 
-    async def capture(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
-        body = await case.body(history)
-        return _sent({'system': body.system, 'messages': body.messages})
 
-    return capture
+async def _bedrock(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
+    provider = BedrockProvider(api_key='test-key', region_name='us-east-1')
+
+    def converse(**kwargs: Any) -> Any:
+        raise _Captured(kwargs)
+
+    # `BedrockConverseModel.request` opens a `converse_stream` response and reads it, so both methods are replaced.
+    setattr(provider.client, 'converse', converse)
+    setattr(provider.client, 'converse_stream', converse)
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-5', provider=provider, profile=_profile(inline))
+    body = await _through_request(model, history, parameters)
+    return _sent(body, body.get('toolConfig'))
+
+
+async def _groq(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
+    client = AsyncGroq(api_key='test-key')
+    setattr(client.chat.completions, 'create', _Client().create)
+    model = GroqModel('openai/gpt-oss-120b', provider=GroqProvider(groq_client=client), profile=_profile(inline))
+    body = await _through_request(model, history, parameters)
+    return _sent(body, body.get('tools'))
+
+
+async def _mistral(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
+    client = Mistral(api_key='test-key')
+    setattr(client.chat, 'complete_async', _Client().create)
+    model = MistralModel(
+        'mistral-large-latest', provider=MistralProvider(mistral_client=client), profile=_profile(inline)
+    )
+    body = await _through_request(model, history, parameters)
+    return _sent(body, body.get('tools'))
+
+
+async def _cohere(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
+    client = AsyncClientV2(api_key='test-key')
+    setattr(client, 'chat', _Client().create)
+    model = CohereModel('command-r7b-12-2024', provider=CohereProvider(cohere_client=client), profile=_profile(inline))
+    body = await _through_request(model, history, parameters)
+    return _sent(body, body.get('tools'))
+
+
+async def _huggingface(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool) -> Sent:
+    client = AsyncInferenceClient(api_key='test-key')
+    setattr(client, 'chat_completion', _Client().create)
+    model = HuggingFaceModel(
+        'Qwen/Qwen3-235B-A22B',
+        provider=HuggingFaceProvider(hf_client=client, api_key='test-key'),
+        profile=_profile(inline),
+    )
+    body = await _through_request(model, history, parameters)
+    return _sent(body, body.get('tools'))
 
 
 @dataclass(frozen=True)
 class Capture:
-    path: str
-    """`'request'` or `'mapper'`, as the module docstring says."""
-    build: Callable[[list[ModelMessage], ModelRequestParameters, bool | None], Awaitable[Sent]]
+    build: Callable[[list[ModelMessage], ModelRequestParameters, bool], Awaitable[Sent]]
     marks: tuple[pytest.MarkDecorator, ...] = ()
 
 
@@ -324,21 +399,26 @@ def _needs(imports_successful: Callable[[], bool], package: str) -> tuple[pytest
     return (pytest.mark.skipif(not imports_successful(), reason=f'{package} not installed'),)
 
 
-REQUEST = {
-    'openai-chat': Capture('request', _openai_chat, _needs(openai_imports_successful, 'openai')),
-    'openai-responses': Capture('request', _openai_responses, _needs(openai_imports_successful, 'openai')),
-    'anthropic': Capture('request', _anthropic, _needs(anthropic_imports_successful, 'anthropic')),
-    'google': Capture('request', _google, _needs(google_imports_successful, 'google-genai')),
-    'xai': Capture('request', _xai, _needs(xai_imports_successful, 'xai-sdk')),
+PROVIDERS = {
+    'openai-chat': Capture(_openai_chat, _needs(openai_imports_successful, 'openai')),
+    'openai-responses': Capture(_openai_responses, _needs(openai_imports_successful, 'openai')),
+    'anthropic': Capture(_anthropic, _needs(anthropic_imports_successful, 'anthropic')),
+    'google': Capture(_google, _needs(google_imports_successful, 'google-genai')),
+    'google-interactions': Capture(_google_interactions, _needs(google_imports_successful, 'google-genai')),
+    'xai': Capture(_xai, _needs(xai_imports_successful, 'xai-sdk')),
+    'bedrock': Capture(_bedrock, _needs(bedrock_imports_successful, 'boto3')),
+    'groq': Capture(_groq, _needs(groq_imports_successful, 'groq')),
+    'mistral': Capture(_mistral, _needs(mistral_imports_successful, 'mistralai')),
+    'cohere': Capture(_cohere, _needs(cohere_imports_successful, 'cohere')),
+    'huggingface': Capture(_huggingface, _needs(huggingface_imports_successful, 'huggingface-hub')),
 }
-MAPPER = {case.id: Capture('mapper', _mapper(case.id), case.marks) for case in MAPPER_CASES if case.id not in REQUEST}
 
 CASES = [
     pytest.param(capture, inline, id=f'{name}-{label}', marks=capture.marks)
-    for name, capture in REQUEST.items()
+    for name, capture in PROVIDERS.items()
     for inline, label in ((True, 'inline'), (False, 'tagged'))
-] + [pytest.param(capture, None, id=f'{name}-mapper', marks=capture.marks) for name, capture in MAPPER.items()]
-"""A case per provider: both profiles where the request is built, the provider's own where only its mapper runs."""
+]
+"""A case per provider and per profile: with and without the native mid-conversation system role."""
 
 
 @pytest.fixture(scope='module')
@@ -363,7 +443,7 @@ def test_the_conversation_holds_every_marker(conversation: tuple[list[ModelMessa
 
 @pytest.mark.parametrize(('capture', 'inline'), CASES)
 async def test_no_system_field_holds_text_below_operator(
-    capture: Capture, inline: bool | None, conversation: tuple[list[ModelMessage], ModelRequestParameters]
+    capture: Capture, inline: bool, conversation: tuple[list[ModelMessage], ModelRequestParameters]
 ) -> None:
     history, parameters = conversation
     sent = await capture.build(history, parameters, inline)
@@ -395,12 +475,12 @@ async def test_no_system_field_holds_text_below_operator(
                 ),
             ),
         )
-        for name, capture in REQUEST.items()
+        for name, capture in PROVIDERS.items()
         for inline, label in ((True, 'inline'), (False, 'tagged'))
     ],
 )
 async def test_no_tool_definition_holds_text_below_operator(
-    capture: Capture, inline: bool | None, conversation: tuple[list[ModelMessage], ModelRequestParameters]
+    capture: Capture, inline: bool, conversation: tuple[list[ModelMessage], ModelRequestParameters]
 ) -> None:
     history, parameters = conversation
     tools = json.dumps((await capture.build(history, parameters, inline)).tools)
