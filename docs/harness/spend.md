@@ -163,7 +163,7 @@ async def show(ctx, event):
     print(f'{event.model} cost ${event.usd}')
 ```
 
-`SpendRecordedEvent` carries the response usage and serializable budget readings. It is emitted after each response `SpendLimits` records, including one `on_unpriced='raise'` is about to reject. A response a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or the `ModelFallback` capability rejected gets its own event (`failed_attempt=True`) and `on_spend` call with that attempt's model and usage; see [Composition](#composition). Under durable execution an event can be delivered again although the journaled accrual ran once, so keep listeners that write audit or billing records idempotent.
+`SpendRecordedEvent` carries the response usage, the serving provider when reported, and serializable budget readings. It is emitted after each response `SpendLimits` records, including one `on_unpriced='raise'` is about to reject. A response a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or the `ModelFallback` capability rejected gets its own event (`failed_attempt=True`) and `on_spend` call with that attempt's model and usage; see [Composition](#composition). Under durable execution an event can be delivered again although the journaled accrual ran once, so keep listeners that write audit or billing records idempotent.
 
 `on_spend` is deprecated but still works, with the same idempotency requirement; move its body to a `SpendRecordedEvent` subscription.
 
