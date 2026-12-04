@@ -9,11 +9,11 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
     ToolConfig,
-    dump_json_function_args,
     holds_tool_instance_defaults,
     listing_tools_before_tool_instance_defaults,
     unwrap_tool_call_result,
