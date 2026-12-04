@@ -5367,7 +5367,7 @@ class TestTranscriptHandleDiscovery:
         compaction = SlidingWindowCompaction(
             max_messages=3, keep_messages=1, receipts=True, preserve_first_user_message=False
         )
-        agent = Agent(FunctionModel(model_fn), capabilities=[provider, compaction])
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[provider, compaction])
         history: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
         await agent.run('e', message_history=history)
         assert '[History before this point' in sent[0]
