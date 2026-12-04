@@ -149,14 +149,7 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
         return
     workflow_id = str(uuid.uuid4())
     with SetWorkflowID(workflow_id):
-        try:
-            output = await _WORKFLOWS[name]()
-        except UserError as error:
-            # A capability that refuses the engine raises when the run starts, before any step is recorded, which its
-            # `refused` cell names.
-            assert not await dbos.list_workflow_steps_async(workflow_id)
-            assert_cell_holds('dbos', DURABLE_DBOS, name, [f'the workflow fails: {error}'])
-            return
+        output = await _WORKFLOWS[name]()
     assert output == 'done'
     first_run = count_requests()
     assert first_run == Counter(calls.durable_steps.requests), (
