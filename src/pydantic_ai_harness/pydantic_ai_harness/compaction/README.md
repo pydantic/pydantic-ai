@@ -201,7 +201,10 @@ nothing), and counts a file in a tool return as its `See file <identifier>.` ref
 replacement and withdrawal records count their full rendered system text; superseded updates before
 a new instruction baseline are excluded. Instructions changed since the anchor replace the old set
 in the estimate rather than adding to it, since a request sends one. Tool schemas newly revealed for
-the pending request are estimated conservatively, since the anchor does not cover them.
+the pending request are estimated conservatively, since the anchor does not cover them. A
+compaction records on its last request how many messages the history it left held, so when a
+history reloaded from a conversation store, which keeps every message, holds more before the
+anchor, the earlier ones are estimated from their text.
 
 If you already set an absolute `max_tokens`, re-check it. Besides user and system prompts, tool
 returns, response text, and tool calls, the estimator now counts `ThinkingPart` / `CompactionPart`

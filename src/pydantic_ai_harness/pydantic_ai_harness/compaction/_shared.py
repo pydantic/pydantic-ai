@@ -364,6 +364,11 @@ def estimate_context_tokens(
     while schemas named by availability deltas are still estimated from the pending request
     parameters.
 
+    A compaction records on the last request of the history it leaves how many messages that
+    history held. When the history before the anchor holds more, as one reloaded from a
+    conversation store does, which keeps every message, the earlier ones went uncounted by the
+    anchor's request, so their text estimate is added.
+
     A history rewritten *after* the anchor's request went out (a compaction strategy editing
     older messages mid-cycle) is overestimated, because the anchor still describes the
     pre-rewrite request; the next real response re-anchors it. `TieredCompaction` compensates
@@ -389,10 +394,39 @@ def estimate_context_tokens(
         if current_instructions != anchored_instructions:
             anchored += _count_segments(current_instructions, tokenizer)
             anchored -= _count_segments(anchored_instructions, tokenizer)
+        segments.extend(_collect_message_text(_left_out_of_anchor(messages, index)))
         return max(anchored + _count_segments(segments, tokenizer), 0)
     return _count_segments(
         [*_collect_text(messages), *_revealed_tool_schema_text(messages, model_request_parameters)], tokenizer
     )
+
+
+_COMPACTED_SIZE_KEY = 'pydantic_ai_harness.compaction.compacted_size'
+"""Request metadata: how many messages the compacted history that request went out in held."""
+
+
+def record_compacted_size(compacted: Sequence[ModelMessage]) -> None:
+    """Record on the request a compacted history ends with how many messages that history holds.
+
+    That request is the one about to be sent, new in the run, so a conversation store keeps it, and
+    the record with it. A history compacted between runs ends with a response whose request measured
+    the history before the compaction, so nothing is recorded.
+    """
+    if compacted and isinstance(last := compacted[-1], ModelRequest):
+        last.metadata = {**(last.metadata or {}), _COMPACTED_SIZE_KEY: len(compacted)}
+
+
+def _left_out_of_anchor(messages: Sequence[ModelMessage], index: int) -> Sequence[ModelMessage]:
+    """The earliest messages before the anchor at *index* that its compacted request didn't hold.
+
+    The anchor's request is the message right before it, which records the size if a compaction left it.
+    """
+    previous = messages[index - 1 : index]
+    request = previous[0] if previous and isinstance(previous[0], ModelRequest) else None
+    size = (request.metadata or {}).get(_COMPACTED_SIZE_KEY) if request is not None else None
+    if isinstance(size, int) and 0 < size < index:
+        return messages[: index - size]
+    return ()
 
 
 def estimate_message_tokens(
@@ -699,6 +733,7 @@ async def compact_with_span(
     tokenizer: Callable[[str], int] | None = None,
     model_requested: bool = False,
     background: BackgroundOutcome | None = None,
+    record_size: bool = True,
 ) -> list[ModelMessage]:
     """Run *compact* and emit a `compact_messages` span when it changes the history.
 
@@ -718,6 +753,9 @@ async def compact_with_span(
             `compaction.model_requested` (set only when `True`).
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
+        record_size: Whether to record the compacted history's size on the request it ends with,
+            the request about to be sent. A history compacted between runs doesn't send it, and
+            its last request is the caller's, so it's left as it was.
     """
     token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
@@ -730,6 +768,8 @@ async def compact_with_span(
         reset_receipt_scope(token)
     if not _history_changed(messages, compacted):
         return messages
+    if record_size:
+        record_compacted_size(compacted)
     with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
