@@ -868,7 +868,10 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'ServingModelRecorder': CapabilityCase(Anonymous('one per sub-agent run, added by the delegating toolset')),
     'DelegatedTask': CapabilityCase(
-        Anonymous("one per sub-agent run, added by the delegating toolset with that run's task"),
+        Rejected(
+            "one per sub-agent run, added by the delegating toolset with that run's task; its `delegated_task` id "
+            'is set in `__init__`, so a second copy raises rather than coexisting'
+        ),
         build=lambda _: DelegatedTask('Summarize the report.', task_authority='none'),
     ),
     '_Skill': CapabilityCase(
