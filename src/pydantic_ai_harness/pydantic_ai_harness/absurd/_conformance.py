@@ -21,6 +21,9 @@ _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 
+_SIDE_EFFECTS_DROPPED = (
+    "a tool call's checkpoint keeps only its return value, so a recovery doesn't emit or enqueue what the call did"
+)
 _RETRY_RERUNS = (
     "a tool call that ends in `ModelRetry` isn't checkpointed, so recovery runs it again, with the request it makes"
 )
@@ -70,6 +73,15 @@ SUPPORT: Mapping[str, Support] = {
         'its `for_run` copy builds a new toolset, which Absurd refuses as one added at run time',
         match='cannot be added at runtime with Absurd',
         issue=14403,
+    ),
+    'RunContext.emit_from_tool': Support(
+        'broken', _SIDE_EFFECTS_DROPPED, match=r"recovery lost \['event:tool'\]", issue=16204
+    ),
+    'RunContext.enqueue_from_tool': Support(
+        'broken',
+        _SIDE_EFFECTS_DROPPED,
+        match=r"the run observed \[\], not \['enqueued:note from the tool'",
+        issue=16204,
     ),
     'WorkLog': Support(
         'broken',
