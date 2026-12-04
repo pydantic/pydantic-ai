@@ -538,6 +538,36 @@ class TestRepairToolArguments:
         await agent.run('Go')
         assert received == [{'x': 'ok'}]
 
+    async def test_arguments_nested_too_deep_to_decode_are_left_as_they_are(self) -> None:
+        """Arguments nested deeper than the decoder can walk through a recursive schema are left alone, not a crash."""
+        schema = {
+            'type': 'object',
+            'properties': {'node': {'$ref': '#/$defs/Node'}},
+            '$defs': {'Node': {'type': 'object', 'properties': {'child': {'$ref': '#/$defs/Node'}}}},
+        }
+        node: dict[str, object] = {}
+        for _ in range(600):
+            node = {'child': node}
+        arguments = json.dumps({'node': node})
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            return 'ok'  # pragma: no cover - not reached
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        result = await agent.run('Go')
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert result.output == 'done'
+        assert [call.args for call in calls] == [arguments]
+
     async def test_unparseable_repair_result_is_returned_as_is(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def fail(json_str: str, *, skip_json_loads: bool, ensure_ascii: bool) -> str:
             return 'nope'

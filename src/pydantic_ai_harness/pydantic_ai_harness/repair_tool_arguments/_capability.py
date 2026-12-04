@@ -54,7 +54,10 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         parsed = _load(current)
         if isinstance(parsed, dict):
             schema = tool_def.parameters_json_schema
-            decoded = _decode(parsed, schema, schema.get('$defs', {}))
+            try:
+                decoded = _decode(parsed, schema, schema.get('$defs', {}))
+            except RecursionError:
+                decoded = parsed  # Nested deeper than the decoder can walk: validation reports it as it is.
             if decoded is not parsed:
                 with ctx.tracer.start_as_current_span('repair_tool_arguments'):
                     current = json.dumps(decoded, ensure_ascii=False) if isinstance(args, str) else decoded
