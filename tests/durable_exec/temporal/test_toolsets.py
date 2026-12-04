@@ -6,6 +6,7 @@ import sys
 import uuid
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -60,6 +61,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.models import (
     ModelRequestContext,
     ModelRequestParameters,
+    StreamedResponse,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -2874,7 +2876,19 @@ async def test_function_toolset_defaults_on_tool_instances_replay(
         assert (await replayer.replay_workflow(history)).replay_failure is None
 
 
+# The run IDs each activity site saw as the current run context, by site.
+ambient_sites: dict[str, list[str]] = {}
+
+
+def _record_ambient(site: str) -> None:
+    ctx = get_current_run_context()
+    ambient_sites.setdefault(site, []).append(
+        ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
+    )
+
+
 def _ambient_context_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    _record_ambient('model request')
     if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
         return ModelResponse(parts=[TextPart('done')])
     return ModelResponse(
@@ -2922,10 +2936,11 @@ class AmbientRunContextWorkflow:
 
 
 async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client: Client):
-    """Tool activities, a dynamic toolset's included, install the rebuilt run context as the ambient one.
+    """Model and tool activities, a dynamic toolset's included, install the rebuilt run context as the ambient one.
 
     So code without a `RunContext` argument finds the run it belongs to, not just some run.
     """
+    ambient_sites.clear()
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -2941,17 +2956,7 @@ async def test_a_tool_running_in_an_activity_sees_the_current_run_context(client
 
     run_id, *tool_returns = returned
     assert tool_returns == [run_id, run_id]
-
-
-# The run IDs the remaining activity sites saw as the current run context, by site.
-ambient_sites: dict[str, list[str]] = {}
-
-
-def _record_ambient(site: str) -> None:
-    ctx = get_current_run_context()
-    ambient_sites.setdefault(site, []).append(
-        ctx.run_id if ctx is not None and ctx.run_id is not None else '<no current run context>'
-    )
+    assert set(ambient_sites['model request']) == {run_id}
 
 
 ambient_mcp_server = FastMCP('ambient', instructions='Ambient instructions.')
@@ -2980,6 +2985,31 @@ class AmbientRecordingMCPToolset(MCPToolset[None]):
         return await super().call_tool(name, tool_args, ctx, tool)
 
 
+class AmbientRecordingTestModel(TestModel):
+    """Records the current run context in the model activity that sends its request, streamed or not."""
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        _record_ambient('model request (legacy)')
+        return await super().request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncIterator[StreamedResponse]:
+        _record_ambient('model request_stream')
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            yield stream
+
+
 async def _ambient_event_stream_handler(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
     _record_ambient('event_stream_handler')
     async for _ in stream:
@@ -2988,7 +3018,7 @@ async def _ambient_event_stream_handler(ctx: RunContext[None], stream: AsyncIter
 
 ambient_legacy_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
     Agent(
-        TestModel(call_tools=['ambient_run_id', 'ambient_mcp_tool']),
+        AmbientRecordingTestModel(call_tools=['ambient_run_id', 'ambient_mcp_tool']),
         deps_type=type(None),
         name='ambient_run_context_legacy',
         tools=[ambient_run_id],
@@ -3034,7 +3064,40 @@ async def test_every_activity_of_a_temporal_agent_sees_the_current_run_context(c
         'mcp get_instructions': {run_id},
         'mcp call_tool': {run_id},
         'event_stream_handler': {run_id},
+        'model request_stream': {run_id},
     }
+
+
+# Without an event stream handler, the deprecated `TemporalAgent` sends its requests through the non-streaming activity.
+ambient_legacy_unstreamed_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
+    Agent(AmbientRecordingTestModel(), deps_type=type(None), name='ambient_run_context_legacy_unstreamed'),
+    activity_config=BASE_ACTIVITY_CONFIG,
+)
+
+
+@workflow.defn
+class AmbientRunContextLegacyUnstreamedWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return str((await ambient_legacy_unstreamed_agent.run(prompt)).run_id)
+
+
+async def test_a_temporal_agents_model_request_activity_sees_the_current_run_context(client: Client):
+    ambient_sites.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[AmbientRunContextLegacyUnstreamedWorkflow],
+        plugins=[AgentPlugin(ambient_legacy_unstreamed_agent)],
+    ):
+        run_id = await client.execute_workflow(
+            AmbientRunContextLegacyUnstreamedWorkflow.run,
+            args=['hi'],
+            id=f'ambient-run-context-legacy-unstreamed-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert set(ambient_sites['model request (legacy)']) == {run_id}
 
 
 # --- Leaf toolsets a capability's `get_wrapper_toolset` adds run in activities (#14508) ---
