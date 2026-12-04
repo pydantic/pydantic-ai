@@ -2090,6 +2090,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 params,
                 tool_visibility={t.name: 'visible' for t in params.function_tools},
             )
+        # Checked once tools are resolved: a deferred tool that's withheld or sent through history isn't in `tools`.
+        _check_profile_supports_tools(self.model_name, self.profile, params)
 
         return model_settings, params
 
@@ -5603,6 +5605,12 @@ def _note_if_unsupported(item: object, profile: ModelProfile) -> object:
         return item
     unsupported = unsupported_file_input(item, profile)
     return item if unsupported is None else unsupported_file_note(item, unsupported)
+
+
+def _check_profile_supports_tools(model_name: str, profile: ModelProfile, params: ModelRequestParameters) -> None:
+    """Raise when the resolved request sends function tools and the profile says the model lacks them."""
+    if params.declared_function_tools and not profile.get('supports_tools', True):
+        raise ModelFeatureUnsupportedError(model_name, 'function_tools', 'Tools are not supported by this model.')
 
 
 def _render_append_blocks(params: ModelRequestParameters) -> ModelRequestParameters:
