@@ -152,6 +152,9 @@ completed results from history. This shapes how you write agents for it:
   orchestrator as `durabletask.task.TaskFailedError`. `UserError` keeps its type.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler
   stalls every other activity on that worker.
+- **In-flight work restarts each dispatch.** Work started with `ctx.in_flight` in orchestrator code
+  is started again by each replay and stopped at the end of each dispatch, so a `finally` in it runs
+  once per dispatch. See [Work that outlives a step](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work).
 
 ## Dependencies
 
@@ -197,7 +200,8 @@ def support(
 ```
 
 Inside activities, live run fields such as `ctx.messages` and `ctx.prompt` are unavailable and raise
-`UserError`, and tools cannot emit run events.
+`UserError`. An event a tool emits reaches the run's event stream when its activity completes, except one
+dispatched immediately, which raises `UserError`.
 
 ## Tool arguments
 
@@ -238,6 +242,19 @@ class Room(BaseModel):
     room: str = Field(serialization_alias='roomOut', validation_alias=AliasChoices('room', 'roomOut'))
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
+
+A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so
+the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. The value is stored in the
+orchestration history in plaintext, as the model response that requested the call already is. A secret that isn't in the
+model response, because a hook added it to the arguments or a validator built it, say from a reference the model passed,
+is stored there too. Give the tool secrets your application owns, such as API keys, from the worker's environment rather
+than as tool arguments or [dependencies](#dependencies), which are stored in history as well, so the model never sees or
+chooses them. To keep a secret the model must pass out of history, pass a value that your tool decrypts. A call that an
+earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a
+secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json`
+value, a set, or a list that a serializer of your own may reorder, the tool gets the mask, and a warning says so: see
+[Secrets in tool
+arguments](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments).
 
 ## Approvals and deferred calls
 
@@ -331,8 +348,15 @@ durability = AzureDurableTaskDurability(
 ```
 
 `event_options` and `capability_options` cover event handler activities and other capabilities'
-`@durable_operation` methods. `ModelRetry` and deferred calls
-are agent control flow, not activity failures. `UserError` and serialization failures are not retried.
+`@durable_operation` methods. `ModelRetry` and deferred calls are agent control flow, not activity
+failures. Serialization failures and errors a retry can't fix
+(`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as `UserError` or `UsageLimitExceeded`) are
+not retried: a `RetryPolicy` retries every activity failure, so the activity completes with the
+error instead, and the orchestration raises it again: its class, or the listed class it subclasses,
+with its message. A `FallbackExceptionGroup` whose every error is one of these, an
+`UnsupportedSettingWarning` raised for a `fallback_on` that names it, a `PydanticUserError` or a
+`WorkspaceOutputLimitError` comes back as a `UserError` that names it, and other attributes of the
+error are dropped.
 
 When `model_options` allows retries (`max_number_of_attempts > 1`) and a model error includes a
 `retry_after` delay (such as from a provider's `Retry-After` header), the orchestration waits on a

@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from ... import _utils, usage
 from ..._utils import now_utc as _now_utc, number_to_datetime
+from ..._warnings import alias_deprecated_hooks
 from ...exceptions import ModelConnectionError
 from ...messages import FinishReason, ModelResponseStreamEvent, PartStartEvent, TextPart, ThinkingPart
 from ...profiles import DEFAULT_THINKING_TAGS
@@ -41,10 +42,18 @@ from ._model_names import OpenAIModelName
 from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
 from ._settings import OpenAIChatModelSettings
 
+_DEPRECATED_HOOKS = {'_validate_response': 'validate_chunks'}
+"""The hooks `OpenAIStreamedResponse` renamed from a private name, by their old name."""
+
 
 @dataclass
 class OpenAIStreamedResponse(StreamedResponse):
-    """Implementation of `StreamedResponse` for OpenAI models."""
+    """Implementation of `StreamedResponse` for OpenAI models.
+
+    Subclass it and override [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks]
+    to repair non-conforming chunks from an OpenAI-compatible server, then return the subclass from
+    [`OpenAIChatModel.streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls].
+    """
 
     _model_name: OpenAIModelName
     _model_profile: OpenAIModelProfile
@@ -71,12 +80,16 @@ class OpenAIStreamedResponse(StreamedResponse):
     _pending_raw_annotations: list[object] = field(default_factory=list[object], init=False)
     _unmapped_chunks: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
+
     async def close_stream(self) -> None:
         await self._response.source.close()
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         with map_api_errors(self._model_name, self._model_id_namespace):
-            async for chunk in MapStreamDecodeErrors(self._validate_response(), self._model_name):
+            async for chunk in MapStreamDecodeErrors(self.validate_chunks(), self._model_name):
                 for event in self._map_chunk(chunk):
                     yield event
 
@@ -226,12 +239,15 @@ class OpenAIStreamedResponse(StreamedResponse):
             citations=citations,
         )
 
-    def _validate_response(self) -> AsyncIterable[ChatCompletionChunk]:
-        """Hook that validates incoming chunks.
+    def validate_chunks(self) -> AsyncIterable[ChatCompletionChunk]:
+        """Yield the chunks of the streamed response.
 
-        This method may be overridden by subclasses of `OpenAIStreamedResponse` to apply custom chunk validations.
+        Override this in a subclass to repair chunks from an OpenAI-compatible server that don't match the OpenAI
+        schema, by wrapping `super().validate_chunks()` in an async generator that edits and yields each chunk (or
+        build `ChatCompletionChunk`s from your own validation of the raw payload).
 
-        By default, this is a no-op since `ChatCompletionChunk` is already validated.
+        By default, the chunks pass through unchanged. The OpenAI SDK builds them as `ChatCompletionChunk`s without
+        validating them, so a field that doesn't match the schema arrives as the server sent it, ready to repair here.
         """
         return self._response
 
@@ -449,3 +465,6 @@ class OpenAIStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         """Get the timestamp of the response."""
         return self._timestamp
+
+
+alias_deprecated_hooks(OpenAIStreamedResponse, _DEPRECATED_HOOKS)  # TODO(v3): remove
