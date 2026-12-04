@@ -34,6 +34,8 @@ _RELAUNCH_WORKTREE = 'CLAI_RELAUNCH_WORKTREE'
 """Carries a removable checkout's launch `HEAD` across `/update`; an environment variable, so older builds ignore it."""
 _RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 """Carries across `/update` the directory a terminal session moved to, so the new build's session starts there."""
+_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
+"""Carries across `/update` the plugins a `--minimal` launch may load, one per line, with those enabled since."""
 _RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
 
@@ -101,13 +103,22 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '-a',
         '--agent',
-        metavar='MODULE:ATTR',
+        metavar='MODULE:ATTR|FILE',
         help=(
-            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent; '
-            "loads no plugins for this session and keeps the agent's model unless -m is given"
+            'Chat with an existing Pydantic AI Agent instance, e.g. pydantic_ai.main:my_cool_agent, or with a YAML '
+            'or JSON agent spec file such as agent.yml; '
+            "loads no plugins for this session (with --web, only web) and keeps the agent's model unless -m is given"
         ),
     )
     parser.add_argument('-m', '--model', help='Provider-qualified model name')
+    parser.add_argument(
+        '--minimal',
+        action='store_true',
+        help=(
+            'Load only the coding tools, ask_user, and saved sessions for this launch, whatever plugins are enabled; '
+            '/plugins enable loads more'
+        ),
+    )
     parser.add_argument(
         '-x',
         '--plugin',
@@ -135,7 +146,7 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '--web',
         action='store_true',
-        help='Drive Pax from a local web UI instead of the terminal prompt; prints the address and opens it',
+        help='(alpha) Drive Pax from a local web UI instead of the terminal prompt; prints the address and opens it',
     )
     parser.add_argument(
         '--port',
@@ -187,9 +198,21 @@ def run(*, splash: Splash | None = None) -> None:
     _launch(args, parser, splash)
 
 
+def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> frozenset[str] | None:
+    """The plugins a `--minimal` launch loads, with `web` when it serves the web UI; `None` loads every enabled one.
+
+    `handed_over` is what the build before `/update` let in since its own launch, as `_RELAUNCH_ONLY` holds it.
+    """
+    if not args.minimal:
+        return None
+    from pydantic_ai_pax.config.builtins import MINIMAL_PLUGINS
+
+    only = MINIMAL_PLUGINS | {'web'} if args.web else MINIMAL_PLUGINS
+    return only | {name for name in (handed_over or '').splitlines() if name}
+
+
 def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: Splash | None) -> None:
     """Run the parsed command, or start the session it asks for."""
-    _resolve_paths(args)
     try:
         with _frozen_imports(enabled=splash is not None):
             from pydantic_ai.usage import UsageLimits
@@ -202,10 +225,12 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     finally:
         if splash is not None:
             splash.stop()
+    _resolve_paths(args)
     _held = hold_environment()  # Open until exit, so `/update` elsewhere does not replace the code this one runs.
     relaunched = os.environ.pop(_RELAUNCH_WORKTREE, None)  # Popped so tools and later launches never see it.
     served = _web_handoff(os.environ.pop(_RELAUNCH_WEB, None))  # Likewise, and the model never reads the token.
     moved_to = os.environ.pop(_RELAUNCH_WORKSPACE, None)
+    handed_only = os.environ.pop(_RELAUNCH_ONLY, None)
     worktree = launched = None
     try:
         store = SettingsStore(args.database)
@@ -220,11 +245,11 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                 load_project_settings(Path.cwd(), store=store)
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
-        agent = import_agent(args.agent) if args.agent is not None else None
+        agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
-        model = args.model or os.getenv('CLAI_MODEL')
+        model = args.model or os.getenv('CLAI_MODEL') or spec_model
         settings_for = _settings_for(
             store,
             model=model,
@@ -234,6 +259,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             agent_model=agent is not None and agent.model is not None and not model,
         )
         settings = settings_for(project)
+        only_plugins = _only_plugins(args, handed_over=handed_only)
         if args.prompt is not None:
             from pydantic_ai_pax.cli.headless import run_headless
 
@@ -250,6 +276,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                         agent=agent,
                         session_id=args.session_id,
                         fork_session=args.fork_session,
+                        only_plugins=only_plugins,
                         launch_plugins=args.plugin,
                     )
                 )
@@ -265,6 +292,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     store=store,
                     project=project,
                     console=Console(force_terminal=False, highlight=False),
+                    agent=agent,
                     resume=args.resume,
                     resume_from=args.resume_from,
                     session_id=args.session_id,
@@ -272,6 +300,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     port=args.port,
                     token=None if args.token_file is None else read_token(args.token_file),
                     restart=served,
+                    only_plugins=only_plugins,
                     launch_plugins=args.plugin,
                 )
             )
@@ -297,6 +326,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
                     worktree=worktree,
                     web=served,
                     settings_for=settings_for,
+                    only_plugins=only_plugins,
                     launch_plugins=args.plugin,
                 )
             )
@@ -332,12 +362,17 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:
-    """Resolve `--database` and `--token-file` against the directory Pax was launched in."""
+    """Resolve `--database`, `--token-file`, and a spec-file `--agent` against the launch directory."""
     if args.database is not None:
         # Before `--worktree` changes directory, so a restart after `/update` reopens the same database.
         args.database = args.database.resolve()
     if args.token_file is not None:
         args.token_file = args.token_file.resolve()  # Also before `--worktree` changes directory.
+    if args.agent is not None:
+        from pydantic_ai_pax.cli.agent_import import is_spec_file
+
+        if is_spec_file(args.agent):
+            args.agent = str(Path(args.agent).resolve())
 
 
 def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> bool:
@@ -383,9 +418,12 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
 def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     """Run `pax config` or `pax plugins` with its arguments, returning what to print."""
     from pydantic_ai_pax.commands import config_command, plugins_command, refuse_widening
+    from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+    from pydantic_ai_pax.config.project_settings import load_project_settings
 
     if args.command == 'plugins':
-        return plugins_command(store, args.arguments)
+        project = load_project_settings(Path.cwd(), store=store)
+        return plugins_command(store, args.arguments, builtin=STOCK_PLUGINS, project=project.plugins)
     refuse_widening(store, args.arguments)
     return config_command(store, args.arguments)
 
@@ -406,6 +444,9 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
         os.environ[_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'
+    if relaunch.only_plugins is not None:
+        # Kept through `/update` as through `/reload`: a plugin enabled meanwhile, such as `web` for `/web`.
+        os.environ[_RELAUNCH_ONLY] = '\n'.join(sorted(relaunch.only_plugins))
     sys.stdout.flush()
     os.execv(relaunch.executable, argv)
 
@@ -688,6 +729,8 @@ def relaunch_argv(
             argv += ['--port', str(args.port)]
         if args.token_file is not None:
             argv += ['--token-file', str(args.token_file)]
+    if args.minimal:
+        argv.append('--minimal')
     if args.agent is not None:
         argv += ['--agent', args.agent]
     if args.model is not None:
@@ -814,10 +857,11 @@ def _validate_acp_args(args: argparse.Namespace, parser: argparse.ArgumentParser
         or args.worktree is not None
         or args.agent is not None
         or args.plugin
+        or args.minimal
     ):
         parser.error(
             '`acp` cannot be combined with --prompt, --web, --update, --resume, --continue, --session-id, '
-            '--fork-session, --worktree, --agent, or --plugin'
+            '--fork-session, --worktree, --agent, --plugin, or --minimal'
         )
 
 
@@ -835,10 +879,20 @@ def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         or args.worktree is not None
         or args.agent is not None
         or args.plugin
+        or args.minimal
     ):
         parser.error(
             '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
         )
+
+
+def _validate_plugin_options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """`--minimal` and `-x` choose a launch's plugins, so neither goes with `--agent`, which loads none."""
+    if args.minimal and (args.agent is not None or args.update):
+        parser.error('--minimal cannot be combined with --agent, which loads no plugins, or --update')
+    if args.agent is not None and args.plugin:
+        # `--agent` loads no plugins; giving its agent some needs a check that their tools don't clash with its own.
+        parser.error('--plugin cannot be combined with --agent')
 
 
 def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -852,15 +906,14 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         or args.agent is not None
         or args.session_id is not None
         or args.fork_session
+        or args.minimal
         or args.plugin
     ):
         parser.error(
-            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, and --plugin cannot be combined'
-            ' with config, plugins, or sessions'
+            '--resume, --continue, --session-id, --fork-session, --worktree, --agent, --minimal, and --plugin cannot be'
+            ' combined with config, plugins, or sessions'
         )
-    if args.agent is not None and args.plugin:
-        # `--agent` loads no plugins; giving its agent some needs a check that their tools don't clash with its own.
-        parser.error('--plugin cannot be combined with --agent')
+    _validate_plugin_options(args, parser)
     if args.update and (
         args.command
         or args.prompt is not None
@@ -896,8 +949,8 @@ def _validate_args(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
 
 def _validate_web_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.web:
-        if args.command or args.prompt is not None or args.agent is not None:
-            parser.error('--web cannot be combined with config, plugins, sessions, --prompt, or --agent')
+        if args.command or args.prompt is not None:
+            parser.error('--web cannot be combined with config, plugins, sessions, or --prompt')
         if args.resume == '':
             parser.error('--web requires an explicit --resume SESSION-ID')
     elif args.port is not None or args.token_file is not None:

@@ -46,7 +46,7 @@ result = agent.run_sync('Summarize the coding-assistant setup in this repo.')
 print(result.output)
 ```
 
-`RepoContext` reads from the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots` and `autoload_symlink_roots` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start.
+`RepoContext` reads from the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), starting at its working directory. To point it at a subdirectory, set it on the workspace: `LocalWorkspace('./repo')`. `home_dir`, `asset_roots`, `autoload_symlink_roots` and `extra_sources` are paths in the workspace: relative ones resolve from the working directory, and `~` is not expanded. A run without a workspace fails at its start.
 
 ### 1. Instruction autoload (on by default)
 
@@ -91,13 +91,52 @@ their target-name labels (`CLAUDE.md -> AGENTS.md` is labeled `AGENTS.md`). File
 are still deduplicated by resolved target and content hash, and broken links and
 directories are skipped.
 
+#### Extra sources
+
+Pass `extra_sources` to load additional instruction files or directories at run start alongside the walk-up, such as user-global files (`~/.claude/CLAUDE.md`, `~/.agents/AGENTS.md`, `~/.codex/AGENTS.md`) or sibling repositories in a multi-repo workspace:
+
+```python
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.repo_context import ContextSource, RepoContext
+
+home = Path.home()
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    capabilities=[
+        LocalWorkspace(
+            '.',
+            authority='none',
+            path_authority={str(home / '.claude' / 'CLAUDE.md'): 'operator'},
+        ),
+        RepoContext(
+            walk_up='repo_root',
+            extra_sources=(
+                ContextSource(home / '.claude' / 'CLAUDE.md', label='~/.claude/CLAUDE.md'),
+                ContextSource('packages/app', position='after'),
+            ),
+        ),
+    ],
+)
+```
+
+Each entry is a workspace path (`~` is not expanded) or a `ContextSource(path, position='before' | 'after', label=None)`:
+
+- A file path loads that exact file under its resolved path. A file outside the working directory follows symlinks (for example dotfiles links); a file inside the working directory whose symlink leaves it is skipped unless its target is beneath `autoload_symlink_roots`.
+- A directory path loads the first of `filenames` in that directory (with no walk-up), using the same symlink rules as the walk-up, and Strategy 3 does not repeat that directory.
+- Missing paths are skipped, and files are deduped by resolved target and content hash across extra sources and the walk-up (at the same authority level).
+- Plain paths default to `position='before'`, framed so repository instructions below take precedence where they conflict (when workspace authority is `'operator'`); `position='after'` loads after the walk-up as additional workspace instructions that override earlier ones.
+- Pass `label` (such as `'~/.claude/CLAUDE.md'`) for a stable display label in `<context-file path="...">` and `loaded_files`; when omitted, paths outside the working directory and its ancestors use `extra:<parent>/<name>` so host usernames and directory layouts stay out of the prompt and cannot be mistaken for repository paths.
+
 ### 2. Asset inventory (off by default)
 
 Set `expose_inventory_tool=True` to expose `inventory_agent_context()`, which reports where the repo's
 coding-assistant assets live: the `.claude`/`.agents`/`.codex`/`.grok` roots and, within each,
 the `skills/` (`SKILL.md`), `agents/` (`.md`), and `settings.json` (hooks) it
-contains. It returns a structured `AgentContextInventory`; it locates assets and
-does not parse them.
+contains, plus `loaded_files` listing the display paths of instruction files autoloaded at run start.
+It returns a structured `AgentContextInventory`; it locates assets and does not parse them.
 
 Rename the tool with `inventory_tool_name`, or scope which roots it scans with
 `asset_roots`.
@@ -203,8 +242,8 @@ ancestors' files as before. Only files at `'operator'` go in the instructions:
 - The working directory's own file below `'operator'` is named in the
   instructions, by its configured name, and the model reads it with its file
   tools, so its contents reach it as tool output.
-- An ancestor's file below `'operator'`, which the file tools can't reach, is
-  sent as a `ContextFilePart` with the run's first request: repository data on
+- An ancestor's or extra source's file below `'operator'` is sent as a
+  `ContextFilePart` with the run's first request: repository data on
   the user channel, with a note saying who wrote it. It's sent again when its
   text changed, and put back on the next request when a compaction drops it.
 - When the workspace or a `path_authority` entry puts any file in the working
@@ -314,6 +353,7 @@ RepoContext(
     filenames=('AGENTS.md', 'CLAUDE.md'),  # one per directory: the first that exists
     autoload_instructions=True,     # Strategy 1
     autoload_symlink_roots=(),      # authorized external target roots for Strategy 1 only
+    extra_sources=(),               # extra files or directories (or ContextSource) for Strategy 1
     expose_inventory_tool=False,    # Strategy 2
     inventory_tool_name='inventory_agent_context',
     nested_traversal=True,          # Strategy 3

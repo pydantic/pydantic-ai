@@ -22,6 +22,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
+from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
@@ -104,7 +105,9 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     assert 'Rules from launch.' not in instructions[0]
     captured = capsys.readouterr()
     assert captured.out == ''
-    assert ('is untrusted, as you have not decided whether to trust it' in captured.err) is not trusted
+    assert (
+        'is untrusted. Start Pax there and answer Yes, or enter /trust yes, to trust it.' in captured.err
+    ) is not trusted
     assert 'The MCP servers the client offered are not connected: docs.' in captured.err
 
 
@@ -599,3 +602,90 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
         'c-list-root': ('search', []),
         'c-read': ('read', [str(opened / 'src' / 'app.py')]),
     }
+
+
+async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path) -> None:
+    """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
+    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude.parent.mkdir(parents=True, exist_ok=True)
+    claude.write_text('Global ACP rule.\n')
+    custom = Path.home() / 'dotfiles' / 'AGENTS.md'
+    custom.parent.mkdir(parents=True, exist_ok=True)
+    custom.write_text('Custom ACP rule.\n')
+    opened = tmp_path / 'untrusted-repo'
+    opened.mkdir()
+    (opened / 'AGENTS.md').write_text('Untrusted repo rule.\n')
+
+    async def prompt_acp(store: SettingsStore) -> str:
+        seen: list[str] = []
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            seen.append(info.instructions or '')
+            yield 'done'
+
+        async with open_acp_agent(
+            workspace=tmp_path, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+        ) as adapter:
+            async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+                await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+                session = await conn.new_session(cwd=str(opened), mcp_servers=[])
+                await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hello')])
+        return seen[0]
+
+    store = SettingsStore(tmp_path / 'config.db')
+    default_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' in default_instructions
+    assert 'path="~/.claude/CLAUDE.md"' in default_instructions
+    assert 'Custom ACP rule.' not in default_instructions
+    assert 'Untrusted repo rule.' not in default_instructions
+
+    # A custom `repo_context.global_file_paths` list loads and authorizes those exact files instead of the stock ones.
+    store.set('repo_context.global_file_paths', ['~/dotfiles/AGENTS.md'])
+    custom_instructions = await prompt_acp(store)
+    assert 'Custom ACP rule.' in custom_instructions
+    assert 'path="~/dotfiles/AGENTS.md"' in custom_instructions
+    assert 'Global ACP rule.' not in custom_instructions
+    assert 'Untrusted repo rule.' not in custom_instructions
+
+    # Saving `repo_context.global_file_paths = []` disables global files and their `path_authority` in ACP too.
+    store.set('repo_context.global_file_paths', [])
+    off_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in off_instructions
+    assert 'Custom ACP rule.' not in off_instructions
+    assert 'Untrusted repo rule.' not in off_instructions
+
+    # Saving `global_files: false` or disabling `repo_context` in saved plugin settings also turns them off in ACP,
+    # while unrelated saved `repo_context` settings keep loading configured global files.
+    store.reset('repo_context.global_file_paths')
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            settings={'global_files': False},
+        )
+    )
+    plugin_off_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in plugin_off_instructions
+    assert 'Untrusted repo rule.' not in plugin_off_instructions
+
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            enabled=False,
+        )
+    )
+    disabled_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' not in disabled_instructions
+    assert 'Untrusted repo rule.' not in disabled_instructions
+
+    store.save_plugin(
+        PluginSettings(
+            id='repo_context',
+            factory='pydantic_ai_pax.builtin_plugins.repo_context:RepoContextPlugin',
+            settings={'walk_up': False},
+        )
+    )
+    re_enabled_instructions = await prompt_acp(store)
+    assert 'Global ACP rule.' in re_enabled_instructions
+    assert 'Untrusted repo rule.' not in re_enabled_instructions

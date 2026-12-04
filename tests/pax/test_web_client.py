@@ -18,7 +18,11 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.ask_user import AskUserAnswer
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER
-from pydantic_ai_pax.builtin_plugins.web.client import SessionView, WebClient, _error  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.builtin_plugins.web.client import (  # pyright: ignore[reportPrivateUsage]
+    SessionView,
+    WebClient,
+    _error,
+)
 from pydantic_ai_pax.builtin_plugins.web.protocol import Item, MenuEdited, TitleChanged, TurnEnded, TurnStarted
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
