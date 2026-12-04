@@ -1211,6 +1211,7 @@ def _make_model_request_wrap(
             if not handler.handed_on(e):
                 # The retry keeps the handler's response in history, so it can't have changed it either.
                 _check_handler_responses_unchanged(held, handler.returned)
+                handler.hold_unsent(request_context)
                 hold_feedback(e, held)
             raise
         if not any(response is returned for returned, _ in handler.returned):
@@ -1253,6 +1254,12 @@ class _HeldHandler:
             raise
         self.returned.append((response, copy_said(response)))
         return response
+
+    def hold_unsent(self, request_context: ModelRequestContext) -> None:
+        """Hold what the capability added to the request before raising without calling the handler, which the retry keeps."""
+        if not self.returned and not self._raised:
+            hold_added_messages(request_context.messages, self._snapshot, *self._held)
+            _check_instructions_unchanged(self._held, self._instructions, request_context)
 
     def handed_on(self, error: BaseException) -> bool:
         """Whether `error` is one the handler raised, unchanged."""

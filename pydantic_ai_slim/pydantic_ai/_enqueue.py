@@ -1085,7 +1085,12 @@ def hold_added_messages(
     added = _Added(snapshot)
     for message in messages:
         if added(message):
-            _check_added_message(message, snapshot.instructions, capability_id, ceiling)
+            # Only the message itself: a copy of one the hook received keeps that one's parts and instructions, which
+            # it didn't add, and `_hold_added_parts` holds the parts it did add.
+            if isinstance(message, ModelResponse):
+                _response_within_ceiling(message, capability_id, ceiling)
+            elif message.instructions not in snapshot.instructions:
+                _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
         if isinstance(message, ModelRequest):
             _hold_added_parts(message, added, capability_id, ceiling)
 
@@ -1101,20 +1106,6 @@ def _hold_added_parts(request: ModelRequest, added: _Added, capability_id: str, 
     ]
     if any(new is not old for new, old in zip(parts, request.parts)):
         request.parts = parts
-
-
-def _check_added_message(
-    message: ModelMessage, instructions: set[str | None], capability_id: str, ceiling: Authority
-) -> None:
-    """Raise for an added message a capability below operator authority can't send at all.
-
-    Only the message itself: a copy of one the hook received keeps that one's parts and instructions, which it didn't
-    add, and `hold_added_messages` holds the parts it did add.
-    """
-    if isinstance(message, ModelResponse):
-        _response_within_ceiling(message, capability_id, ceiling)
-    elif message.instructions not in instructions:
-        _request_within_ceiling(replace(message, parts=[]), capability_id, ceiling)
 
 
 def _request_shape(message: ModelRequest) -> tuple[str | None, list[int]]:
