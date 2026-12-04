@@ -3747,6 +3747,33 @@ async def test_output_retries_error_says_when_the_model_wrote_tool_calls_as_text
     )
 
 
+@pytest.mark.parametrize(
+    'profile',
+    [
+        pytest.param(ModelProfile(supports_forced_tool_choice=False), id='no-forcing'),
+        pytest.param(ModelProfile(supports_forced_tool_choice_with_thinking=False), id='no-forcing-while-thinking'),
+        pytest.param(ModelProfile(forced_tool_choice_disables_thinking=True), id='forcing-disables-thinking'),
+    ],
+)
+async def test_output_retries_error_leaves_out_forced_tool_choice_when_the_profile_stops_forcing(
+    profile: ModelProfile,
+):
+    """When the profile keeps an output tool's forced choice from being sent, the request wasn't forced, so the hint
+    doesn't tell the user to set the flag that stops forcing.
+
+    No provider can be made to return its tool calls as text on demand, so this is a unit test, not a VCR test.
+    """
+    model = FunctionModel(lambda _, __: ModelResponse(parts=[TextPart(TEXT_TOOL_CALLS)]), profile=profile)
+    agent = Agent(model, output_type=ToolOutput(int), retries={'output': 1})
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        await agent.run('What is the weather in Paris?')
+
+    assert str(exc_info.value) == snapshot(
+        "Exceeded maximum output retries (1). The model wrote tool calls as text, so the host may not parse this model's tool-call format."
+    )
+
+
 async def test_output_retries_error_leaves_out_forced_tool_choice_when_text_output_is_allowed():
     """With text output allowed, the tool choice isn't forced, so the hint doesn't point at
     `supports_forced_tool_choice`.
