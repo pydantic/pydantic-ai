@@ -28,7 +28,7 @@ from pydantic_ai_harness import (
 )
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.peers import InMemoryPeerNetwork
-from pydantic_ai_harness.sub_agents import SubAgent
+from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks, SubAgent
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
@@ -47,6 +47,10 @@ CASES: dict[str, tuple[Callable[[], list[AbstractCapability[None]]], list[str]]]
     ),
     'SubAgents': (
         lambda: [SubAgents[None](agents=[SubAgent(Agent(TestModel(), name='alpha'))])],
+        ['task_output', 'task_question'],
+    ),
+    'DelegationReports': (
+        lambda: [DelegationReports(DelegationTasks(), conversation_id='c')],
         ['task_output', 'task_question'],
     ),
     'SystemReminders': (

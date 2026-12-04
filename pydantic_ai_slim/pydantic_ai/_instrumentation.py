@@ -1042,7 +1042,10 @@ def _prepare_model_request_span_context(
     if tool_definitions := build_tool_definitions(prepared_parameters):
         attributes['gen_ai.tool.definitions'] = safe_to_json(tool_definitions).decode()
     attributes.update(model_settings_attributes(prepared_settings))
-    if operator_tags := prepared_parameters._lookalike_operator_tags:  # pyright: ignore[reportPrivateUsage]
+    # The tags are found by scanning the application's prompt text, so they follow the content controls.
+    if settings.include_content and (
+        operator_tags := prepared_parameters._lookalike_operator_tags  # pyright: ignore[reportPrivateUsage]
+    ):
         attributes[LOOKALIKE_OPERATOR_TAG_ATTRIBUTE] = list(operator_tags)
     return prepared, attributes
 
