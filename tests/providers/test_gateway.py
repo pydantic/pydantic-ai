@@ -532,6 +532,25 @@ def test_gateway_doubleword_profile_with_gateway_prefix():
 
 
 @pytest.mark.parametrize(
+    'model_name', ['deepseek-ai/DeepSeek-V4.1-Flash', 'Qwen/Qwen3-30B-A3B', 'meta-llama/Llama-4-Scout']
+)
+def test_gateway_doubleword_keeps_the_routes_output_and_system_prompt_flags(model_name: str):
+    """A family profile layers on top of the profile `OpenAIProvider` gives the route, so a family that only says
+    whether the model thinks doesn't turn off the structured output and system prompt flags the route had.
+
+    Unit (not VCR): no request is sent, the claim is the profile the route builds, and there is no Doubleword cassette.
+    """
+    keys = ('supports_json_schema_output', 'supports_json_object_output', 'supports_inline_system_prompts')
+    provider = gateway_provider('doubleword', api_key='gw-key', base_url=GATEWAY_BASE_URL)
+    profile = provider.model_profile(model_name)
+    assert profile is not None
+    route_profile = OpenAIProvider.model_profile(model_name)
+    assert route_profile is not None
+    assert {key: profile.get(key) for key in keys} == {key: route_profile.get(key) for key in keys}
+    assert {key: profile.get(key) for key in keys} == dict.fromkeys(keys, True)
+
+
+@pytest.mark.parametrize(
     'model_name, may_tokenize',
     [('deepseek-ai/DeepSeek-V4.1-Flash', True), ('Qwen/Qwen3-30B-A3B', True), ('gpt-5', False)],
 )
