@@ -69,11 +69,14 @@ Append whenever you make a decision the issue didn't already spell out:
   --title "<short title>" \
   --decision "<one-line decision>" \
   --why "<one-line why>" \
-  --source "<source url — mandatory>" \
+  --source "<source url, or relay:<sender>@<YYYY-MM-DDTHH:MMZ> — mandatory>" \
   [--iter N] [--supersedes "<earlier title>"]
 # Positional compat: title decision why source [iter] [supersedes]
 # — do NOT put iter as the second arg.
 ```
+
+Cite a decision that reached you in chat, with no URL, as `relay:<sender>@<YYYY-MM-DDTHH:MMZ>`: who relayed it, and when, in UTC.
+Never cite a local path in any field: the PR body publishes this log.
 
 Entry shape (script writes this):
 
@@ -81,7 +84,7 @@ Entry shape (script writes this):
 ## YYYY-MM-DD · <short title> · iter <N or "-">
 - Decision: <one line>
 - Why: <one line>
-- Source: <link — mandatory>
+- Source: <link or relay — mandatory>
 - Session: <harness session id, if available>
 - Supersedes: <earlier title, if applicable>
 ```
