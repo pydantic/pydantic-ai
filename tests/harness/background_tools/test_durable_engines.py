@@ -248,7 +248,8 @@ def _assert_cell(scenario: Scenario, engine: Engine, cell: Support, observed: st
         cell.check(EngineRun('', observed))
     elif cell.level == 'refused':
         assert cell.match is not None and re.search(cell.match, observed), observed
-    else:
+    # No engine's `BackgroundTools` scenario cell is `broken` now, but a later cell may be.
+    else:  # pragma: lax no cover
         assert cell.match is not None
         assert re.search(cell.match, observed), (
             f'{scenario} no longer breaks the way #{cell.issue} describes under {engine}: update its cell in '
