@@ -893,7 +893,9 @@ def _build_tool_metadata(
 def _build_construct_in_task(hatchet: Hatchet) -> Scenario:
     """A durable task that constructs its agent itself, too late to register the agent's tasks with the worker."""
 
-    @hatchet.durable_task(name='pydantic_ai_test_construct_in_task', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_construct_in_task', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             Agent(TestModel(), name='too_late', capabilities=[HatchetDurability(hatchet)])
