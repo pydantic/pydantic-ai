@@ -120,6 +120,7 @@ To have `on_cancel` receive that partial run, as a server that stores each turn 
 
 ```py {title="detached_run.py"}
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import TypeVar
 
@@ -132,6 +133,7 @@ from pydantic_ai import Agent, CancellationToken, RunCancelled
 from pydantic_ai.ui.vercel_ai import VercelAIAdapter
 
 EventT = TypeVar('EventT')
+logger = logging.getLogger(__name__)
 
 agent = Agent('{{ openai:medium }}')
 
@@ -175,9 +177,14 @@ async def run(
             if not closed.is_set():
                 await queue.put(event)  # (1)!
     except Exception as exc:
+        if closed.is_set():
+            logger.exception('Detached run failed after disconnect')
+            return
         sentinel = exc
     if not closed.is_set():
         await queue.put(sentinel)
+        if sentinel is not None and closed.is_set():
+            logger.error('Detached run failed after disconnect', exc_info=sentinel)
 
 
 def detach(
@@ -223,7 +230,7 @@ async def chat(request: Request) -> Response:
     )
 ```
 
-1. The queue is bounded (`maxsize=64`), so a slow client applies backpressure while connected, and `closed` stops `run` from blocking on it after `close()` runs. Draining the queue wakes any blocked `put()` so `run` can finish draining `events` and run `on_cancel`; any events still emitted afterwards, including any that `on_cancel` yields, are discarded.
+1. The queue is bounded (`maxsize=64`), so a slow client applies backpressure while connected, and `closed` stops `run` from blocking on it after `close()` runs. Draining the queue wakes any blocked `put()` so `run` can finish draining `events` and run `on_cancel`; any events still emitted afterwards, including any that `on_cancel` yields, are discarded, and any exception escaping `events` after disconnect is logged instead of forwarded to the client.
 2. The event loop only keeps a weak reference to a task, so hold one of your own until the task is done. Don't await the task from the request instead: cancelling the request would then cancel the run with it, as an external cancellation again. Keeping each run's token in `runs` lets your app's lifespan shutdown cancel active tokens and await `runs` so `on_cancel` also persists in-flight turns when the server stops.
 3. Wrapping the response's ASGI `__call__` runs `on_close()` deterministically whenever the response finishes or the request disconnects — even if the disconnect lands mid-`send()`, where neither Starlette's `StreamingResponse` nor [`encode_stream`][pydantic_ai.ui.UIEventStream.encode_stream] forwards `aclose()` to `stream` ([#7115](https://github.com/pydantic/pydantic-ai/issues/7115)). Cancelling the token does nothing after a completed run.
 
