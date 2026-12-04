@@ -50,7 +50,7 @@ from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDef
 from pydantic_ai.toolsets import ExternalToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_graph import End
-from tests.harness.conversation_store._contract import (
+from tests.conversation_store_cases import (
     DeleteTiming,
     Operation,
     delete_around_tip_read,
