@@ -1548,12 +1548,23 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         audio = InputAudio(data=downloaded_item['data'], format=audio_format)
         return ChatCompletionContentPartInputAudioParam(input_audio=audio, type='input_audio')
 
+    def _sends_file_url(self, item: DocumentUrl) -> bool:
+        """Whether `item` goes out as its URL rather than downloaded.
+
+        OpenAI Chat API's FileFile only supports base64-encoded data, not URLs. Some providers (e.g., OpenRouter)
+        support URLs via the profile flag.
+        """
+        return not item.force_download and self.profile.get('openai_chat_supports_file_urls', False)
+
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        if isinstance(item, BinaryContent):
+            return self._is_inlined_as_text(item)
+        return not self._sends_file_url(item) and _is_text_like_media_type(item.media_type)
+
     async def _map_document_url_item(self, item: DocumentUrl) -> ChatCompletionContentPartParam:
         """Map a DocumentUrl to a chat completion content part."""
         profile = self.profile
-        # OpenAI Chat API's FileFile only supports base64-encoded data, not URLs.
-        # Some providers (e.g., OpenRouter) support URLs via the profile flag.
-        if not item.force_download and profile.get('openai_chat_supports_file_urls', False):
+        if self._sends_file_url(item):
             return File(
                 file=FileFile(
                     file_data=item.url,
