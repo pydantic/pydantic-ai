@@ -54,6 +54,7 @@ from tests._conversation_branches import (
     DeleteTiming,
     Operation,
     delete_around_tip_read,
+    delete_race_cases,
     read_a_missing_entry_for_tip,
     return_to_left_branch,
     save_left_branch,
@@ -1547,16 +1548,7 @@ async def test_returning_to_a_left_branch_restores_it(operation: Operation) -> N
     assert user_prompts(returned) == ['first', 'old branch']
 
 
-@pytest.mark.parametrize(
-    'operation, delete, named_suffix',
-    [
-        ('branch', 'before the read', ''),
-        ('branch', 'after the read', ''),
-        ('fork', 'before the read', ''),
-        # The fork read its history before the delete, so writing the new conversation conflicts.
-        ('fork', 'after the read', '-fork'),
-    ],
-)
+@delete_race_cases
 async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
     operation: Operation, delete: DeleteTiming, named_suffix: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -10,6 +10,18 @@ from pydantic_ai.conversation_store import ConversationEntry, ConversationStore
 Operation = Literal['branch', 'fork']
 DeleteTiming = Literal['before the read', 'after the read']
 
+delete_race_cases = pytest.mark.parametrize(
+    'operation, delete, named_suffix',
+    [
+        ('branch', 'before the read', ''),
+        ('branch', 'after the read', ''),
+        ('fork', 'before the read', ''),
+        # The fork read its history before the delete, so writing the new conversation conflicts.
+        ('fork', 'after the read', '-fork'),
+    ],
+)
+"""Each way a delete can race a return to a left branch. The conflict names the conversation id plus `named_suffix`."""
+
 
 async def save_left_branch(store: ConversationStore) -> tuple[Conversation, str]:
     """A saved conversation that has left a branch, and that branch's tip."""
