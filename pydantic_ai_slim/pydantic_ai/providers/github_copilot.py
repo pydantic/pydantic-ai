@@ -169,7 +169,7 @@ class GitHubCopilotProvider(_OpenAISDKProvider):
             'o1': openai_model_profile,
             'o3': openai_model_profile,
             'o4': openai_model_profile,
-            'gemini-': google_model_profile,
+            'gemini-': _copilot_google_model_profile,
             'grok-': grok_model_profile,
             'kimi-': moonshotai_model_profile,
             # GitHub's own models, served on the same OpenAI-shaped surface.
@@ -280,3 +280,11 @@ class GitHubCopilotProvider(_OpenAISDKProvider):
             http_client=http_client,
             default_headers={**_COPILOT_CLIENT_HEADERS, 'copilot-integration-id': integration_id},
         )
+
+
+def _copilot_google_model_profile(model_name: str) -> ModelProfile | None:
+    """Google's profile without TIFF, which is only recorded as read on the Gemini API and Vertex AI."""
+    profile = google_model_profile(model_name)
+    if profile is None or (images := profile.get('supported_image_media_types')) is None:  # pragma: no cover
+        return profile
+    return merge_profile(profile, ModelProfile(supported_image_media_types=images - {'image/tiff'}))

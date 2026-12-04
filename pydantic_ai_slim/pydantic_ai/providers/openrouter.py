@@ -140,7 +140,13 @@ def _openrouter_google_model_profile(model_name: str) -> ModelProfile | None:
     profile = google_model_profile(model_name)
     if profile is None:  # pragma: no cover
         return None
-    return merge_profile(profile, ModelProfile(json_schema_transformer=_OpenRouterGoogleJsonSchemaTransformer))
+    profile = merge_profile(profile, ModelProfile(json_schema_transformer=_OpenRouterGoogleJsonSchemaTransformer))
+    images = profile.get('supported_image_media_types')
+    if images is None:  # pragma: no cover
+        return profile
+    # TIFF is only recorded as read on the Gemini API and Vertex AI, and OpenRouter's Gemini rejected it on 2026-11-04,
+    # so it stays out here until a probe records otherwise.
+    return merge_profile(profile, ModelProfile(supported_image_media_types=images - {'image/tiff'}))
 
 
 _MANDATORY_REASONING_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
