@@ -210,6 +210,7 @@ makes the wait durable on an engine that supports it:
   on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
   result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
   so that isn't emitted; `AskUserAnsweredEvent` is.
+- On [Absurd](absurd.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
 - On DBOS, Prefect and other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the

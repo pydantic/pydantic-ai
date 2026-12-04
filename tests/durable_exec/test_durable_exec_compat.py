@@ -1743,6 +1743,8 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         'kind': 'tool_return_with_raw_content',
         'content_file_digests': ['121350cdb00ce0673d307818fd6600c69b6a889c5329d44defba578cd3e6a849'],
     }
+    # A payload recorded without side effects loads as carrying none.
+    assert JSON_CODEC.load(CallToolResult, payload).side_effects is None
     for codec in (JSON_CODEC, IDENTITY_CODEC):
         recorded = codec.load(
             CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(_mixed_content_tool())))

@@ -3652,7 +3652,11 @@ class InstructionPart:
 
     `'rewrite'` replaces the instruction prefix on each request. `'append'` preserves the initial
     prefix and appends full replacements to trusted message history when this block changes,
-    including withdrawal when it stops contributing content. Requires an addressable `id`;
+    including withdrawal when it stops contributing content. An instruction function registered without
+    `on_change='append'` that returns an empty `'rewrite'` part with an `id` removes the block instead: the next
+    request's instructions are rewritten without it, and no withdrawal is recorded. That rewrite moves the cached
+    prefix, so it's meant for a block whose text depends on the model, as with
+    [`ModelInstructions`][pydantic_ai.capabilities.ModelInstructions]. Requires an addressable `id`;
     otherwise a warning is emitted and the part uses `'rewrite'`. Evaluation frequency is unchanged.
     Since an appending block doesn't change the prefix, it's placed after the static parts but ahead of the
     `dynamic` parts that rewrite it, and providers that take several cache points get one after the appending
@@ -5123,7 +5127,7 @@ class OperatorText(str):
         return text
 
 
-_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'application']
+_ContentAuthor: TypeAlias = Literal['user', 'tool', 'file', 'model', 'imported', 'application']
 """Who wrote content from a `CapabilityPartSource`, as the lookalike note names them: the application writes its own."""
 
 
@@ -5249,6 +5253,27 @@ class ModelSource:
 
 
 @dataclass(frozen=True)
+class ImportedSource:
+    """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose content another agent harness added to a conversation that was then imported, such as Claude Code's `<system-reminder>` blocks or Codex's environment context."""
+
+    harness: str
+    """The harness the conversation was imported from, as the notes about its content name it, such as `'Claude Code'`."""
+
+    _: KW_ONLY
+
+    source_kind: Literal['imported'] = 'imported'
+    """Source type identifier, used as a discriminator."""
+
+    _author: ClassVar[_ContentAuthor] = 'imported'
+    """Who wrote content from this source, for the lookalike note."""
+
+    @property
+    def authority(self) -> Authority:
+        """Always `'none'`: framework-made source for imported content, which came from another harness's session, whose instructions don't apply here."""
+        return 'none'
+
+
+@dataclass(frozen=True)
 class CapabilitySource:
     """A [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] whose source was lowered to its capability's authority ceiling.
 
@@ -5280,14 +5305,14 @@ class CapabilitySource:
 
 
 CapabilityPartSource = Annotated[
-    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | CapabilitySource,
+    OperatorSource | WorkspaceSource | ToolResultSource | UserSource | ModelSource | ImportedSource | CapabilitySource,
     pydantic.Discriminator('source_kind'),
 ]
 """Where a [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]'s content came from, which gives it its [`Authority`][pydantic_ai.messages.Authority].
 
 An [`OperatorSource`][pydantic_ai.messages.OperatorSource] has `'operator'` authority, a
 [`UserSource`][pydantic_ai.messages.UserSource] `'user'`, and a [`ToolResultSource`][pydantic_ai.messages.ToolResultSource]
-or [`ModelSource`][pydantic_ai.messages.ModelSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
+[`ModelSource`][pydantic_ai.messages.ModelSource] or [`ImportedSource`][pydantic_ai.messages.ImportedSource] `'none'`. A [`WorkspaceSource`][pydantic_ai.messages.WorkspaceSource]
 has its file's [authority][pydantic_ai.workspaces.Workspace.authority_of], and a
 [`CapabilitySource`][pydantic_ai.messages.CapabilitySource] its capability's authority ceiling.
 """

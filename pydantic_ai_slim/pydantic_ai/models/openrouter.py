@@ -42,11 +42,11 @@ from ..tools import ToolDefinition
 from . import (
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
-    download_item,
 )
 from ._prompt_cache import (
     excess_cache_points,
@@ -1623,7 +1623,7 @@ class OpenRouterModel(OpenAIChatModel):
         """Map a VideoUrl to a chat completion content part for OpenRouter."""
         video_url: _VideoURL = {'url': item.url}
         if item.force_download:
-            video_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            video_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             video_url['url'] = video_content['data']
         # OpenRouter extends OpenAI's API to support video_url, but it's not in the OpenAI client types.
         # At runtime, the OpenAI client accepts dicts that match the expected structure.

@@ -141,6 +141,7 @@ from .. import (
     OpenAIResponsesCompatibleProvider,
     StreamedResponse,
     ToolVisibility,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -150,7 +151,6 @@ from .. import (
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from .._decode_errors import check_json_response, map_decode_errors
@@ -3819,7 +3819,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if metadata := item.vendor_metadata:
                 detail = metadata.get('detail', 'auto')
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 image_url = downloaded['data']
             return ResponseInputImageContentParam(
                 image_url=image_url,
@@ -3828,7 +3828,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
         elif isinstance(item, (AudioUrl, DocumentUrl)):
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 return ResponseInputFileContentParam(
                     type='input_file',
                     file_data=downloaded['data'],

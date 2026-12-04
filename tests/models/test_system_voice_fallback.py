@@ -58,7 +58,11 @@ from pydantic_ai.messages import (
     OperatorSource,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
 )
-from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models import (
+    Model,
+    ModelRequestParameters,
+    _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -800,16 +804,21 @@ def inlining_model(adapter: str, *, inline: bool) -> OpenAIChatModel | MistralMo
 
 
 async def mapped_texts(model: OpenAIChatModel | MistralModel, prompt: UserPromptPart) -> list[str]:
-    """The texts `model`'s adapter sends user prompt `prompt` as, each item a text chunk."""
+    """The texts `model`'s adapter sends user prompt `prompt` as, each item a text chunk.
+
+    Like a model request, the mapping downloads file URLs within a per-request download budget.
+    """
     texts: list[str] = []
     if isinstance(model, OpenAIChatModel):
-        content = (await model._map_user_prompt(prompt))['content']  # pyright: ignore[reportPrivateUsage]
+        with _open_request_download_budget():
+            content = (await model._map_user_prompt(prompt))['content']  # pyright: ignore[reportPrivateUsage]
         assert not isinstance(content, str)
         for chunk in content:
             assert chunk['type'] == 'text'
             texts.append(chunk['text'])
         return texts
-    content = (await model._map_user_prompt(prompt)).content  # pyright: ignore[reportPrivateUsage]
+    with _open_request_download_budget():
+        content = (await model._map_user_prompt(prompt)).content  # pyright: ignore[reportPrivateUsage]
     assert isinstance(content, list)
     for chunk in content:
         assert isinstance(chunk, MistralTextChunk)
