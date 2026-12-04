@@ -78,6 +78,8 @@ print(result.output)
 #> True
 ```
 
+[Decision Models](https://decisionmodels.io/docs/quickstart?utm_source=github&utm_medium=docs&utm_campaign=integ-pydantic-ai) is a hosted, Jev-compatible `POST /v1/systemone` API with an EU and a Global tier. Set `SYSTEM_ONE_BASE_URL` to `https://api.decisionmodels.io`, `SYSTEM_ONE_API_KEY` to a key from its dashboard, and use a model id from its [model list](https://api.decisionmodels.io/v1/models), such as `system-one:s1-fast`, which takes one question per request, or `system-one:s1-pro`, which takes up to three.
+
 ## `provider` argument
 
 You can provide a custom `Provider` via the `provider` argument:
