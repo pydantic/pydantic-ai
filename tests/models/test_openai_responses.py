@@ -18093,6 +18093,9 @@ async def test_openai_responses_stateless_compaction_counts_the_messages_the_mod
     """`message_count_threshold` counts the messages from the latest compaction on, not the history it keeps.
 
     Compaction keeps the messages it compacted, so counting the whole history would compact again on every request.
+
+    A mock, not a recording: the case needs a hand-built history with a synthetic encrypted compaction item, and it
+    checks the request body sent, which the recordings' default matchers don't compare.
     """
     from pydantic_ai.models.openai import OpenAICompaction
 
@@ -18119,7 +18122,7 @@ async def test_openai_responses_stateless_compaction_counts_the_messages_the_mod
 
     # Seven messages with the new request, over the threshold, but the model is sent four: the compaction on.
     assert result.compactions == []
-    [kwargs] = cast(MockOpenAIResponses, mock_client).response_kwargs
+    [kwargs] = get_mock_responses_kwargs(mock_client)
     assert [item.get('type') for item in kwargs['input']] == ['compaction', None, None, None]
 
 
