@@ -26,6 +26,7 @@ from pydantic_ai_harness.compaction._shared import (
     estimate_token_count,
     get_compaction_reclaim,
     record_compaction_reclaim,
+    strategy_id,
 )
 from pydantic_ai_harness.compaction._sliding_window_compaction import SlidingWindowCompaction
 from pydantic_ai_harness.compaction._summarizing_compaction import SummarizingCompaction
@@ -211,11 +212,14 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
         request_ctx = context_for_request(ctx, request_context)
         compacted = await compact_with_span(
             request_ctx,
-            strategy=type(self.strategy).__name__,
+            strategy=strategy_id(self.strategy),
             messages=messages,
             compact=lambda: self._compact(request_ctx, messages, request.focus),
             tokenizer=self.tokenizer,
-            model_requested=True,
+            reason='model_requested',
+            focus=request.focus,
+            # Dropped like a request core's compaction step drops on a cancel: the model can ask again.
+            on_cancel=lambda _reason: self._uncount(),
         )
         ctx.messages[:] = compacted
         record_compaction_reclaim(
@@ -224,6 +228,10 @@ class CompactOnRequest(AbstractCapability[AgentDepsT]):
             estimate_token_count(compacted, self.tokenizer),
         )
         return replace(request_context, messages=compacted)
+
+    def _uncount(self) -> None:
+        """Take back a request a listener cancelled: it did not run, so it does not count against `max_per_run`."""
+        self._accepted -= 1
 
     @durable_operation('compact')
     async def _compact(

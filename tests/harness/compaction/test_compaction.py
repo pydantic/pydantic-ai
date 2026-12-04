@@ -214,6 +214,8 @@ def _make_ctx(
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
+        # Like a context outside an agent run's event stream, so no compaction events are emitted.
+        _event_stream_buffer: None = None
         # A declared field, like the real `RunContext`: a strategy reached from
         # `before_model_request` sees a context rebuilt for the request's model, and an
         # attribute merely assigned onto the fake would not survive that rebuild.
@@ -4728,7 +4730,7 @@ class TestCompactionSpan:
         assert len(spans) == 1
         attrs = spans[0]['attributes']
         assert attrs['gen_ai.conversation.compacted'] is True
-        assert attrs['compaction.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.strategy'] == 'sliding_window'
         assert attrs['compaction.messages_before'] > attrs['compaction.messages_after']
         assert attrs['compaction.tokens_before'] > attrs['compaction.tokens_after']
 
@@ -4759,7 +4761,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'SummarizingCompaction'
+        assert spans[0]['attributes']['compaction.strategy'] == 'summarizing'
 
     @pytest.mark.usefixtures('instrument_all_agents')
     async def test_summarizer_run_is_named_after_the_capability(self, capfire: CaptureLogfire) -> None:
@@ -4783,7 +4785,7 @@ class TestCompactionSpan:
         await comp.before_model_request(_make_ctx_with_tracer(oversized), _make_request_context(oversized))
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_emits_span_for_oversized_tool_call_args(self, capfire: CaptureLogfire) -> None:
         comp = ClampOversizedMessages(max_part_chars=4, keep_head_chars=1, keep_tail_chars=1, clamp_tool_call_args=True)
@@ -4794,7 +4796,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClampOversizedMessages'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clamp_oversized_messages'
 
     async def test_clamp_no_span_for_non_oversized_or_skipped_parts(self, capfire: CaptureLogfire) -> None:
 
@@ -4830,7 +4832,7 @@ class TestCompactionSpan:
         spans = _compact_spans(capfire)
         # The orchestrator drives each tier's `compact` directly, so only one span is emitted.
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'TieredCompaction'
+        assert spans[0]['attributes']['compaction.strategy'] == 'tiered'
 
     async def test_tiered_reports_a_target_its_tiers_cannot_reach(
         self, capfire: CaptureLogfire, caplog: pytest.LogCaptureFixture
@@ -4909,15 +4911,15 @@ class TestCompactionSpan:
         assert result.messages == messages[-1:]
         skipped, tiered = (span['attributes'] for span in _compact_spans(capfire))
         assert {key: value for key, value in skipped.items() if key.startswith(('compaction.', 'error.'))} == {
-            'compaction.strategy': '_FailingTier',
+            'compaction.strategy': 'failing_tier',
             'compaction.skipped': 'tier_failed',
             'error.type': f'pydantic_ai.exceptions.{type(error).__name__}',
             'compaction.messages_before': 5,
             'compaction.tokens_before': 50,
         }
-        assert tiered['compaction.strategy'] == 'TieredCompaction'
+        assert tiered['compaction.strategy'] == 'tiered'
         assert caplog.messages == [
-            f'`TieredCompaction` skipped its `_FailingTier` tier, which raised {type(error).__name__}'
+            f'`TieredCompaction` skipped its `failing_tier` tier, which raised {type(error).__name__}'
         ]
 
     async def test_direct_tiered_compact_logs_an_unreachable_target_without_a_span_scope(
@@ -4958,7 +4960,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'DeduplicateFileReads'
+        assert spans[0]['attributes']['compaction.strategy'] == 'deduplicate_file_reads'
 
     async def test_clear_tool_results_emits_span(self, capfire: CaptureLogfire) -> None:
         # ClearToolResults is otherwise only exercised inside TieredCompaction, which reports the
@@ -4974,7 +4976,7 @@ class TestCompactionSpan:
 
         spans = _compact_spans(capfire)
         assert len(spans) == 1
-        assert spans[0]['attributes']['compaction.strategy'] == 'ClearToolResults'
+        assert spans[0]['attributes']['compaction.strategy'] == 'clear_tool_results'
 
 
 # ---------------------------------------------------------------------------
@@ -5503,7 +5505,7 @@ class TestReceiptSpanEvent:
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert len(receipt_events) == 1
         attrs = receipt_events[0]['attributes']
-        assert attrs['compaction.receipt.strategy'] == 'SlidingWindowCompaction'
+        assert attrs['compaction.receipt.strategy'] == 'sliding_window'
         assert attrs['compaction.receipt.by'] == 'the harness'
         assert 'compaction.receipt.handle' not in attrs
 
@@ -5520,7 +5522,7 @@ class TestReceiptSpanEvent:
         messages: list[ModelMessage] = [_user('a' * 40), _assistant('b' * 40), _user('c' * 40), _assistant('d')]
         await tiered.before_model_request(_make_ctx_with_tracer(messages), _make_request_context(messages))
 
-        span = next(s for s in _compact_spans(capfire) if s['attributes']['compaction.strategy'] == 'TieredCompaction')
+        span = next(s for s in _compact_spans(capfire) if s['attributes']['compaction.strategy'] == 'tiered')
         assert [event['name'] for event in span['events']].count('compaction.receipt') == 1
 
     async def test_receipt_event_carries_handle(self, capfire: CaptureLogfire) -> None:

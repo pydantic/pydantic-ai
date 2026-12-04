@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from json import dumps
 from typing import (
     TYPE_CHECKING,
+    Generic,
     Literal,
     NamedTuple,
     Protocol,
@@ -25,6 +26,11 @@ from typing import (
     runtime_checkable,
 )
 
+# Core's own record helpers, so the compaction events agree with core's; ruling 203 (A2) removes this use.
+from pydantic_ai._agent_graph import (
+    _default_kept_from,  # pyright: ignore[reportPrivateUsage]
+    _latest_context_tokens,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai._context_size import context_input_tokens, context_tokens
 from pydantic_ai._instructions import instruction_window_start, is_loaded_block, window_boundary_index
 from pydantic_ai._utils import is_str_dict
@@ -32,7 +38,11 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    CompactionEndEvent,
     CompactionPart,
+    CompactionReason,
+    CompactionRecord,
+    CompactionStartEvent,
     DataCapabilityPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -697,28 +707,46 @@ async def compact_with_span(
     messages: list[ModelMessage],
     compact: Callable[[], Awaitable[list[ModelMessage]]],
     tokenizer: Callable[[str], int] | None = None,
-    model_requested: bool = False,
+    reason: CompactionReason | None = 'threshold',
+    focus: str | None = None,
+    on_cancel: Callable[[str | None], None] | None = None,
     background: BackgroundOutcome | None = None,
 ) -> list[ModelMessage]:
-    """Run *compact* and emit a `compact_messages` span when it changes the history.
+    """Run *compact* between core's compaction events, and emit a `compact_messages` span when it changes the history.
 
     *compact* runs before the span so a no-op compaction (a trigger fired but the history is
     returned unchanged) emits nothing. The span is started on `ctx.tracer`, which is a no-op
     tracer unless core's instrumentation is active, so this adds no overhead to a
     non-instrumented run; the before/after attributes are only computed when the span records.
 
+    This is the one place a strategy's compaction emits `CompactionStartEvent` and
+    `CompactionEndEvent` (see `_CompactionEvents`). A composing strategy runs its tiers or
+    candidates through their `compact`, not through this, so a composed compaction emits one pair.
+
     Args:
-        ctx: Run context whose `tracer` the span is started on.
-        strategy: Strategy name recorded in the `compaction.strategy` attribute.
+        ctx: Run context whose `tracer` the span is started on and whose run the events go to.
+        strategy: Strategy identifier recorded in the `compaction.strategy` attribute and as the
+            handler of the end event's record.
         messages: The pre-compaction messages, measured for the `*_before` attributes.
         compact: Zero-argument async callable returning the compacted message list.
         tokenizer: Optional tokenizer for the `compaction.tokens_*` estimates. When `None`,
             uses the same text estimate as `estimate_token_count`.
-        model_requested: Whether the model asked for this compaction, recorded as
-            `compaction.model_requested` (set only when `True`).
+        reason: Why the history is compacted, reported on the events; `'model_requested'` is also
+            recorded as `compaction.model_requested`. `None` emits no events, for a compaction
+            outside an agent run, which has no event stream to dispatch them on.
+        focus: What the compaction should keep, reported on the start event.
+        on_cancel: Called with the listener's `cancel_reason` when a listener cancelled the attempt,
+            which then neither compacts nor records a span.
         background: What became of a background compaction, recorded as `compaction.background`
             when there was one.
     """
+    # Snapshotted so a strategy that edits `messages` in place is still measured against what it was given.
+    before = list(messages)
+    events = _CompactionEvents(ctx=ctx, strategy=strategy, reason=reason, focus=focus, messages=before)
+    if (cancelled := await events.start()) is not None:
+        if on_cancel is not None:
+            on_cancel(cancelled.cancel_reason)
+        return messages
     token = open_receipt_scope()
     recorded_attributes: dict[str, AttributeValue] = {}
     attributes_token = _pending_span_attributes.set(recorded_attributes)
@@ -728,8 +756,9 @@ async def compact_with_span(
     finally:
         _pending_span_attributes.reset(attributes_token)
         reset_receipt_scope(token)
-    if not _history_changed(messages, compacted):
+    if not _history_changed(before, compacted):
         return messages
+    await events.end(compacted)
     with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
         if span.is_recording():
             span.set_attributes(
@@ -737,13 +766,13 @@ async def compact_with_span(
                     # GenAI semconv flag; the convention says set `true` only, never `false`.
                     'gen_ai.conversation.compacted': True,
                     'compaction.strategy': strategy,
-                    'compaction.messages_before': len(messages),
+                    'compaction.messages_before': len(before),
                     'compaction.messages_after': len(compacted),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                    'compaction.tokens_before': estimate_token_count(before, tokenizer),
                     'compaction.tokens_after': estimate_token_count(compacted, tokenizer),
                 }
             )
-            if model_requested:
+            if reason == 'model_requested':
                 span.set_attribute('compaction.model_requested', True)
             if background is not None:
                 span.set_attribute('compaction.background', background)
@@ -759,6 +788,94 @@ async def compact_with_span(
                     attributes['compaction.receipt.handle'] = receipt.handle
                 span.add_event(RECEIPT_EVENT_NAME, attributes)
     return compacted
+
+
+@dataclass(kw_only=True)
+class _CompactionEvents(Generic[AgentDepsT]):
+    """Core's `CompactionStartEvent` and `CompactionEndEvent` for one strategy compaction.
+
+    Core emits these from its own compaction step, for the `compact_history` hooks. Harness strategies
+    compact in `before_model_request` instead, so they emit the same events here, with the fields core
+    sets, through the private `RunContext._publish_event` core uses: the public `RunContext.emit`
+    takes only `CustomEvent`s and `CapabilityEvent`s. Ruling 203 (A2) moves the strategies onto
+    `compact_history`, where core emits these by construction; this goes away then.
+    """
+
+    ctx: RunContext[AgentDepsT]
+    strategy: str
+    reason: CompactionReason | None
+    focus: str | None
+    messages: list[ModelMessage]
+
+    @property
+    def _emits(self) -> bool:
+        # `None` is a compaction outside an agent run (`compact_now`), and a context without an event
+        # buffer is one a strategy is driven with directly: neither has a stream to dispatch on.
+        return self.reason is not None and self.ctx._event_stream_buffer is not None  # pyright: ignore[reportPrivateUsage]
+
+    async def start(self) -> CompactionStartEvent | None:
+        """Emit the start event, dispatched immediately; the event when a listener cancelled it."""
+        if not self._emits:
+            return None
+        assert self.reason is not None
+        model = self.ctx.model
+        event = CompactionStartEvent(
+            reason=self.reason,
+            focus=self.focus,
+            model_name=model.model_name,
+            provider_name=model.system,
+            messages_before=len(self.messages),
+            tokens_before=_latest_context_tokens(self.messages),
+        )
+        await self.ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
+        return event if event.cancelled else None
+
+    async def end(self, compacted: list[ModelMessage]) -> None:
+        """Emit the end event, when *compacted* holds a new `CompactionPart` for its record.
+
+        A `CompactionRecord` is located by its part, so a strategy that only drops or blanks
+        messages has none to report: it emits a start event and no end event, until ruling 203 (A2)
+        gives it a part.
+        """
+        if not self._emits:
+            return
+        assert self.reason is not None
+        position = _new_compaction_part(self.messages, compacted)
+        if position is None:
+            return
+        message_index, part_index, part = position
+        model = self.ctx.model
+        record = CompactionRecord(
+            part=part,
+            handler=self.strategy,
+            reason=self.reason,
+            model_name=model.model_name,
+            provider_name=model.system,
+            messages_before=len(self.messages),
+            messages_after=len(compacted),
+            kept_from=_default_kept_from(compacted, message_index, self.messages),
+            part_message_index=message_index,
+            part_index=part_index,
+            replaced=self.messages,
+        )
+        event = CompactionEndEvent(record=record, tokens_before=_latest_context_tokens(self.messages))
+        await self.ctx._publish_event(event)  # pyright: ignore[reportPrivateUsage]
+
+
+def _new_compaction_part(
+    before: Sequence[ModelMessage], compacted: Sequence[ModelMessage]
+) -> tuple[int, int, CompactionPart] | None:
+    """The position of the last `CompactionPart` in *compacted* that *before* doesn't hold, if any."""
+    existing = [part for message in before for part in message.parts if isinstance(part, CompactionPart)]
+    # A retained part is usually the same object, so identity settles it without scanning `existing`.
+    retained = {id(part) for part in existing}
+    for message_index in range(len(compacted) - 1, -1, -1):
+        parts = compacted[message_index].parts
+        for part_index in range(len(parts) - 1, -1, -1):
+            part = parts[part_index]
+            if isinstance(part, CompactionPart) and id(part) not in retained and part not in existing:
+                return message_index, part_index, part
+    return None
 
 
 def record_failed_compaction(
@@ -868,6 +985,12 @@ class CompactionStrategy(Protocol[AgentDepsT]):
     capability's `before_model_request`).  A strategy that composes others may define its own
     stop condition instead -- `TieredCompaction` escalates only until the history fits its
     target.  Implementations must preserve tool-call / tool-return pairing.
+
+    A strategy may declare a `strategy_id` class attribute: the stable identifier the
+    `compaction.strategy` span attribute, receipts and the `CompactionEndEvent` record's `handler`
+    carry. Without one, the snake-cased class name (minus a `Compaction` suffix) is used, which
+    changes if the class is renamed -- declare an explicit id for anything consumers persist
+    or branch on.
     """
 
     async def compact(
@@ -875,6 +998,15 @@ class CompactionStrategy(Protocol[AgentDepsT]):
         messages: list[ModelMessage],
         ctx: RunContext[AgentDepsT],
     ) -> list[ModelMessage]: ...  # pragma: no cover
+
+
+def strategy_id(strategy: object) -> str:
+    """The stable identifier *strategy*'s span attributes, receipts and compaction records carry."""
+    declared = getattr(strategy, 'strategy_id', None)
+    if isinstance(declared, str) and declared:
+        return declared
+    name = type(strategy).__name__.removesuffix('Compaction') or type(strategy).__name__
+    return ''.join(f'_{c.lower()}' if c.isupper() else c for c in name).lstrip('_')
 
 
 # ---------------------------------------------------------------------------

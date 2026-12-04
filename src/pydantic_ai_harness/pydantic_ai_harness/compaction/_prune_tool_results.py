@@ -65,6 +65,8 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'prune_tool_results'
+
     placeholder: str = '[tool result pruned]'
     """Prefix of the content that replaces a pruned result; the model's summary follows it."""
 
@@ -115,9 +117,18 @@ class PruneToolResults(AbstractCapability[AgentDepsT]):
             step = replace_returns(messages[start:end], {tool_call_id: content})
             return [*messages[:start], *step, *messages[end:]]
 
+        cancelled: list[str | None] = []
         ctx.messages[:] = await compact_with_span(
-            ctx, strategy='PruneToolResults', messages=messages, compact=prune, model_requested=True
+            ctx,
+            strategy=self.strategy_id,
+            messages=messages,
+            compact=prune,
+            reason='model_requested',
+            on_cancel=cancelled.append,
         )
+        if cancelled:
+            [reason] = cancelled
+            return f'Not pruned: {reason}.' if reason else 'Not pruned: pruning was held back for now.'
         return result
 
 

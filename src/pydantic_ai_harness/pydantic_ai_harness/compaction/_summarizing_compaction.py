@@ -691,6 +691,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    strategy_id = 'summarizing'
+
     model: str | Model | None = None
     """Model used to generate summaries.
 
@@ -1096,7 +1098,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         by = summarizer or 'the summarizer model'
         record_receipt(
             ReceiptInfo(
-                strategy='SummarizingCompaction',
+                strategy=self.strategy_id,
                 dropped_messages=len(to_summarize),
                 dropped_tokens=dropped_tokens,
                 by=by,
@@ -1139,7 +1141,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             return request_context
         compacted = await compact_with_span(
             request_ctx,
-            strategy='SummarizingCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self._compact_if_smaller(messages, request_ctx),
             tokenizer=self.tokenizer,
@@ -1163,7 +1165,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         """
         compacted = await compact_if_smaller(
             ctx,
-            strategy='SummarizingCompaction',
+            strategy=self.strategy_id,
             messages=messages,
             compact=lambda: self.compact(messages, ctx),
             tokenizer=self.tokenizer,
