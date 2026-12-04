@@ -184,7 +184,8 @@ async def test_a_scenario_observes_the_same_after_dbos_recovery(scenario: Scenar
     try:
         with SetWorkflowID(workflow_id):
             first = await _SCENARIO_WORKFLOWS[scenario]()
-    except UserError as error:
+    # Only a scenario DBOS refuses gets here, and none does since #15404.
+    except UserError as error:  # pragma: lax no cover
         breaks = [f'the engine refuses: {error}']
     else:
         steps = await dbos.list_workflow_steps_async(workflow_id)
