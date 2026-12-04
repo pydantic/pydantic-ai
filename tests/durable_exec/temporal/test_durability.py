@@ -265,6 +265,7 @@ with workflow.unsafe.imports_passed_through():
     from ..._inline_snapshot import snapshot
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
+    from ...clock_utils import LONG_TIMEOUT, Clock
     from ...conftest import IsDatetime, IsInt, IsList, IsSameStr, IsStr
     from ...models.conftest import scale_download_limits, serve_text_files
     from ...workspace_fakes import FakeWorkspace
@@ -2908,16 +2909,23 @@ async def test_durability_does_not_retry_a_fallback_model_whose_models_all_ignor
 # --- `ModelSettings['first_event_timeout']` runs in the model activity, which sees the stream's events ---
 
 
+# The activity runs on the test's event loop, so the stream functions move its clock past the deadline rather than wait.
+first_event_clock = Clock()
+
+
 async def _stalls_before_first_event_fn(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
     yield {}  # opens the stream without producing an event
+    first_event_clock.advance()
     await asyncio.sleep(3600)
 
 
 async def _pauses_after_first_event_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'partial '
-    await asyncio.sleep(0.1)
+    first_event_clock.advance(2 * LONG_TIMEOUT)
+    # A deadline that has passed cancels this wait before it ends.
+    await asyncio.sleep(0.01)
     yield 'answer'
 
 
@@ -2927,7 +2935,7 @@ def _first_event_timeout_agent(name: str, stream_function: StreamFunctionDef) ->
         name=name,
         deps_type=type(None),
         capabilities=[ProcessEventStream(_drain_events), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-        model_settings={'first_event_timeout': 0.05},
+        model_settings={'first_event_timeout': LONG_TIMEOUT},
     )
 
 
@@ -2953,15 +2961,18 @@ class FirstEventTimeoutWorkflow:
 @pytest.mark.parametrize(
     ('agent', 'expected'),
     [
-        pytest.param(stalled_first_event_agent, 'ModelRequestTimeout first_event_timeout 0.05', id='stalled'),
+        pytest.param(
+            stalled_first_event_agent, f'ModelRequestTimeout first_event_timeout {LONG_TIMEOUT}', id='stalled'
+        ),
         pytest.param(paused_first_event_agent, 'partial answer', id='paused-after-first-event'),
     ],
 )
 async def test_durability_first_event_timeout_runs_in_the_model_activity(
-    client: Client, agent: Agent[None, str], expected: str
+    client: Client, monkeypatch: pytest.MonkeyPatch, agent: Agent[None, str], expected: str
 ):
     """The workflow only gets a streamed response once the activity has consumed it, so the activity enforces the
     deadline: a stream that stalls before its first event times out, and one that pauses after it doesn't."""
+    first_event_clock.install(monkeypatch)
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
