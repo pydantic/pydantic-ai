@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -20,6 +20,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
+from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.step_persistence._context import (
     current_run_id,
     live_run_history,
@@ -54,6 +55,7 @@ def _has_model_response(messages: list[ModelMessage]) -> bool:
     return any(isinstance(message, ModelResponse) for message in messages)
 
 
+@positional_args_deprecated('store', 'agent_name', 'run_id', 'parent_run_id', 'metadata', 'capture_frontier')
 @dataclass
 class StepPersistence(AbstractCapability[AgentDepsT]):
     """Append-only step log + continuable snapshots + tool-effect ledger.
@@ -100,6 +102,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     store: StepStore = field(default_factory=InMemoryStepStore)
     """Backend that records events, snapshots, and tool effects."""
 
+    _: KW_ONLY
     agent_name: str | None = None
     """Logical agent name (e.g. `code_librarian`, `reproducer`).
 

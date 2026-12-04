@@ -834,8 +834,9 @@ class ModelConnectionError(ModelAPIError):
     - `'read'`: receiving the response, including a stream that broke off. The request was sent, so the provider
       may have acted on it.
 
-    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, and for a timeout the
-    provider reports, which is not a transport error.
+    `None` when the transport error doesn't say, e.g. a connection closed at an unknown point, when retrieving
+    credentials fails before the request is sent, and for a timeout the provider reports, which is not a transport
+    error.
     """
 
     def __init__(
@@ -1077,6 +1078,13 @@ class ModelEmptyResponseError(_ModelResponseError):
 
     Some adapters still raise a plain `ModelAPIError` for the same kind of response, so to handle all of them, catch
     `ModelAPIError`.
+
+    Named in the `fallback_on` of [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] or
+    [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], or the `retry_on` of
+    [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors], it also stands for a response the provider
+    ended with `finish_reason='error'` and nothing the agent can act on, which isn't raised as an error; see
+    [empty error responses](../capabilities/model-fallback.md#empty-error-responses). `ModelFallback` and
+    `RetryOnModelErrors` name it by default.
     """
 
 

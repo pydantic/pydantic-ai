@@ -41,6 +41,7 @@ from pydantic_ai import (
     AgentRunResultEvent,
     ApprovalRequired,
     CancellationToken,
+    EndStrategy,
     RunCancelled,
     UserError,
     capture_run_messages,
@@ -190,6 +191,23 @@ async def test_exhaustive_keeps_completed_tool_return_on_cancellation() -> None:
     _assert_interrupted_fast_result(messages[-1])
 
 
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_run_stream_events_break_while_a_tool_runs_keeps_completed_tool_result(end_strategy: EndStrategy) -> None:
+    """A consumer that breaks out of `run_stream_events()` while a tool is still running cancels it, keeps its
+    finished sibling's return in the interrupted request, and leaves no task behind."""
+    agent = _parallel_sibling_tools_agent(lambda: None, end_strategy=end_strategy)
+
+    with no_leaked_tasks():
+        async with agent.run_stream_events('go') as events:
+            async for event in events:
+                # `fast_tool`'s result: `first_tool` is still running, as it only returns after a long wait.
+                if isinstance(event, FunctionToolResultEvent):
+                    break
+
+    assert events.result is None
+    _assert_interrupted_fast_result(events.all_messages()[-1])
+
+
 def _approval_required() -> str:
     raise ApprovalRequired
 
@@ -258,8 +276,46 @@ async def test_exhaustive_sibling_exception_keeps_tool_result_finished_in_same_i
     assert interrupted.parts == interrupted_parts
 
 
+async def test_exhaustive_sibling_cancellation_keeps_tool_result_finished_in_same_iteration() -> None:
+    """Under `'exhaustive'`, a return that finished in the same loop iteration as an earlier-emitted sibling that
+    raised `CancelledError` survives in the interrupted request."""
+    sibling_may_finish = asyncio.Event()
+
+    def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart('first_tool', {}, tool_call_id='call_first'),
+                ToolCallPart('fast_tool', {}, tool_call_id='call_fast'),
+            ]
+        )
+
+    agent = Agent(FunctionModel(call_tools), end_strategy='exhaustive')
+
+    @agent.tool_plain
+    async def first_tool() -> str:
+        sibling_may_finish.set()
+        # `fast_tool` finishes in the next iteration, ahead of this tool, so the run sees both tasks done
+        # at once and takes this one first, in emission order.
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError('stop tools')
+
+    @agent.tool_plain
+    async def fast_tool() -> str:
+        await sibling_may_finish.wait()
+        return 'fast result'
+
+    with capture_run_messages() as messages:
+        with pytest.raises(asyncio.CancelledError):
+            await agent.run('go')
+
+    _assert_interrupted_fast_result(messages[-1])
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
 @pytest.mark.parametrize('message', [None, '', 'stop tools'])
-async def test_tool_cancellation_preserves_sibling_cancellation_message(message: str | None) -> None:
+async def test_tool_cancellation_preserves_sibling_cancellation_message(
+    message: str | None, end_strategy: EndStrategy
+) -> None:
     tool_started = asyncio.Event()
     cancellation_args: list[tuple[object, ...]] = []
     error = asyncio.CancelledError() if message is None else asyncio.CancelledError(message)
@@ -267,7 +323,7 @@ async def test_tool_cancellation_preserves_sibling_cancellation_message(message:
     def call_tools(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart('cancel_tool', {}), ToolCallPart('tool', {})])
 
-    agent = Agent(FunctionModel(call_tools))
+    agent = Agent(FunctionModel(call_tools), end_strategy=end_strategy)
 
     @agent.tool_plain
     async def cancel_tool() -> None:
@@ -1824,6 +1880,51 @@ async def test_run_stream_events_external_cancel_caught_in_task():
     (cancelled,) = recorded
     assert cancelled is not None
     assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse, ModelRequest]
+
+
+@pytest.mark.parametrize(
+    'teardown_aborts',
+    [
+        pytest.param(True, id='teardown-aborts'),
+        # Control: the run's own `CancelledError` already carries the state.
+        pytest.param(False, id='teardown-propagates'),
+    ],
+)
+async def test_run_stream_events_external_cancel_during_teardown(teardown_aborts: bool):
+    """Cancelling the consumer task while a toolset's teardown blocks, after the body exited
+    normally, still attaches the run state. A teardown that lets the cancellation propagate hands
+    back the run's own `CancelledError`, which carries it already. One that turns the cancellation
+    into another error leaves `asyncio` to raise a bare `CancelledError` instead."""
+    in_teardown = asyncio.Event()
+
+    class SlowExitToolset(FunctionToolset[object]):
+        async def __aexit__(self, *args: Any) -> bool | None:
+            in_teardown.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if teardown_aborts:
+                    raise RuntimeError('toolset teardown aborted') from None
+                raise
+
+    agent = Agent(TestModel(), toolsets=[SlowExitToolset()])
+
+    async def consume() -> None:
+        async with agent.run_stream_events('go') as events:
+            await anext(events)
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(in_teardown.wait(), timeout=READINESS_WAIT_TIMEOUT)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await task
+
+    assert task.cancelled()
+    cancelled = RunCancelled.from_cancellation(exc_info.value)
+    assert cancelled is not None
+    # The drain finishes the run before the state is read: the prompt and the interrupted response.
+    assert [type(message) for message in cancelled.all_messages()] == [ModelRequest, ModelResponse]
+    assert cancelled.usage.requests == 1
 
 
 async def test_run_stream_events_external_cancel_before_iteration_attaches_nothing():
