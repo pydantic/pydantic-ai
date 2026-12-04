@@ -8022,8 +8022,14 @@ async def test_stream_skipped_tool_returns_roundtrip(frontend_tool: bool) -> Non
             for part in iter_message_parts(messages, ModelRequest, ToolReturnPart)
         ]
 
-    # The `'skipped'` outcome rides the live stream's `encrypted_value` carrier, so the reloaded history matches.
-    assert tool_returns(reloaded) == tool_returns(server_history)
+    # The `'skipped'` outcome rides the live stream's `encrypted_value` carrier (ag-ui-protocol 0.1.11+), so the
+    # reloaded history matches. Below that there is no carrier and it reloads as `'success'`, which the model is sent
+    # identically, so the prompt prefix still holds.
+    carried = _has_ag_ui('0.1.11')
+    assert tool_returns(reloaded) == [
+        (call_id, content, outcome if carried or outcome != 'skipped' else 'success')
+        for call_id, content, outcome in tool_returns(server_history)
+    ]
     assert tool_returns(server_history) == snapshot(
         [
             ('call-output', 'Final result processed.', 'success'),
