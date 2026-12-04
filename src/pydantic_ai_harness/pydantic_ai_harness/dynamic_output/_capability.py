@@ -50,7 +50,7 @@ _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
 """Schema marker identifying `DynamicOutput.placeholder_output_type()` without relying on tool position."""
 
 _REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
-"""Metadata key placed on rewritten placeholder tool definitions, pinning `(module_file, class_name, mtime_ns, size)`."""
+"""Metadata key placed on rewritten placeholder tool definitions, pinning `(capability_id, module_file, class_name, mtime_ns, size)`."""
 
 _ACTIVE_OUTPUT_MODEL: ContextVar[tuple[type[BaseModel], bool] | None] = ContextVar(
     '_dynamic_output_active_model', default=None
@@ -138,16 +138,21 @@ def _ensure_dependencies() -> None:
         )
 
 
-def _is_placeholder_tool(tool_def: ToolDefinition) -> bool:
-    return tool_def.parameters_json_schema.get(_PLACEHOLDER_SCHEMA_MARKER) is True
+def _is_placeholder_tool(tool_def: ToolDefinition, capability_id: str | None) -> bool:
+    marker = tool_def.parameters_json_schema.get(_PLACEHOLDER_SCHEMA_MARKER)
+    return marker is True or (isinstance(marker, str) and marker == capability_id)
 
 
-def _target_from_output_context(output_context: OutputContext) -> tuple[str, str, int, int] | None:
+def _target_from_output_context(
+    output_context: OutputContext,
+    *,
+    capability_id: str | None,
+) -> tuple[str, str, int, int] | None:
     tool_def = output_context.tool_def
     if tool_def is None or not tool_def.metadata:
         return None
     target = tool_def.metadata.get(_REWRITTEN_OUTPUT_METADATA_KEY)
-    if not is_str_keyed_dict(target):
+    if not is_str_keyed_dict(target) or target.get('capability_id') != capability_id:
         return None
     module_file = target.get('module_file')
     class_name = target.get('class_name')
@@ -238,16 +243,32 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     """Per-run cache of `(module_file, class_name, mtime_ns, size)` already checked and loaded for output validation."""
 
     @staticmethod
-    def placeholder_output_type(*, name: str | None = None) -> ToolOutput[BaseModel]:
+    def placeholder_output_type(
+        *,
+        name: str | None = None,
+        capability_id: str | None = None,
+    ) -> ToolOutput[BaseModel]:
         """Return a `ToolOutput[BaseModel]` slot rewritten by `DynamicOutput` once an output schema is active.
 
         Include it in `Agent(..., output_type=[str, DynamicOutput.placeholder_output_type()])` (or as the
         sole `output_type`). Its static type is `BaseModel`, matching the authored `BaseModel` instance
         returned at runtime, and `ToolOutput` guarantees tool output mode even on providers that default
-        to native structured output.
+        to native structured output. Pass `capability_id` matching a `DynamicOutput(id=...)` instance
+        when attaching multiple `DynamicOutput` capabilities to one agent so each only manages its own slot.
         """
+        placeholder_cls: type[DynamicOutputPlaceholder] = DynamicOutputPlaceholder
+        if capability_id is not None:
+
+            class _BoundDynamicOutputPlaceholder(DynamicOutputPlaceholder):
+                model_config = ConfigDict(
+                    extra='allow',
+                    json_schema_extra={_PLACEHOLDER_SCHEMA_MARKER: capability_id},
+                )
+
+            _BoundDynamicOutputPlaceholder.__name__ = DynamicOutputPlaceholder.__name__
+            placeholder_cls = _BoundDynamicOutputPlaceholder
         return ToolOutput(
-            DynamicOutputPlaceholder,
+            placeholder_cls,
             name=name,
             description='Placeholder output slot rewritten once an output schema is active.',
         )
@@ -294,6 +315,16 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         await self._check_workspace(ctx.workspace)
         await self._ensure_run_record()
 
+    def _tool_kind(self, tool_def: ToolDefinition) -> str | None:
+        if not tool_def.metadata:
+            return None
+        info = tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY)
+        if not is_str_keyed_dict(info) or info.get('capability_id') != self.id:
+            return None
+        kind = info.get('kind')
+        assert isinstance(kind, str)
+        return kind
+
     async def before_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -303,7 +334,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
         """Re-check dependencies and workspace boundary when loaded lazily via `defer_loading=True`."""
-        if tool_def.metadata and tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY):
+        if self._tool_kind(tool_def) is not None:
             _ensure_dependencies()
             await self._check_workspace(ctx.workspace)
         return args
@@ -331,9 +362,11 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         result: Any,
     ) -> Any:
         """Update this run's pinned active model from authoring tools and execute run-scoped deactivation."""
-        kind = tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY) if tool_def.metadata else None
+        kind = self._tool_kind(tool_def)
         if kind == 'deactivate':
-            return await self._handle_deactivate(str(result))
+            name = args['name']
+            assert isinstance(name, str)
+            return await self._handle_deactivate(name)
         if kind != 'author':
             return result
         raw_result: object = result
@@ -395,22 +428,22 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         tool_defs: list[ToolDefinition],
     ) -> list[ToolDefinition]:
         """Hide placeholder output tools until active; rewrite only placeholder tools, leaving all others intact."""
-        if not any(_is_placeholder_tool(td) for td in tool_defs):
+        if not any(_is_placeholder_tool(td, self.id) for td in tool_defs):
             return tool_defs
         await self._check_workspace(ctx.workspace)
         record = await self._ensure_run_record()
         if record is None:
-            return [td for td in tool_defs if not _is_placeholder_tool(td)]
+            return [td for td in tool_defs if not _is_placeholder_tool(td, self.id)]
         await self._check_module_path(ctx.workspace, record.module_file)
         spec = await self._load_output_schema(record)
-        return [self._rewrite_placeholder(td, spec) if _is_placeholder_tool(td) else td for td in tool_defs]
+        return [self._rewrite_placeholder(td, spec) if _is_placeholder_tool(td, self.id) else td for td in tool_defs]
 
-    @staticmethod
-    def _rewrite_placeholder(tool_def: ToolDefinition, spec: _ActiveOutputToolSpec) -> ToolDefinition:
+    def _rewrite_placeholder(self, tool_def: ToolDefinition, spec: _ActiveOutputToolSpec) -> ToolDefinition:
         description = spec.description or f'Return structured output matching `{spec.class_name}`.'
         metadata = {
             **(tool_def.metadata or {}),
             _REWRITTEN_OUTPUT_METADATA_KEY: {
+                'capability_id': self.id,
                 'module_file': spec.module_file,
                 'class_name': spec.class_name,
                 'mtime_ns': spec.mtime_ns,
@@ -435,7 +468,7 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         handler: WrapOutputValidateHandler,
     ) -> Any:
         """Bind the active authored `BaseModel` around core's placeholder validation so all hooks stay intact."""
-        target = _target_from_output_context(output_context)
+        target = _target_from_output_context(output_context, capability_id=self.id)
         if target is None:
             return await handler(output)
         model_cls = self._validated_models.get(target)

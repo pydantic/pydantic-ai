@@ -40,17 +40,17 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
         self.add_function(
             self.author_output_schema,
             name='author_output_schema',
-            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: 'author'},
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: {'kind': 'author', 'capability_id': id}},
         )
         self.add_function(
             self.list_output_schemas,
             name='list_output_schemas',
-            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: 'list'},
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: {'kind': 'list', 'capability_id': id}},
         )
         self.add_function(
             self.deactivate_output_schema,
             name='deactivate_output_schema',
-            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: 'deactivate'},
+            metadata={DYNAMIC_OUTPUT_TOOL_METADATA_KEY: {'kind': 'deactivate', 'capability_id': id}},
         )
 
     async def author_output_schema(self, name: str, json_schema: dict[str, object]) -> ToolReturn[str]:
@@ -99,10 +99,9 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
     async def deactivate_output_schema(self, name: str) -> str:
         """Deactivate this run's active output schema if its name matches `name`.
 
-        The actual run-scoped deactivation runs in `DynamicOutput.after_tool_execute` so it uses
-        the per-run clone's pinned record even when tools execute in a separate Temporal activity.
-
         Args:
             name: Name of this run's active output schema to deactivate.
         """
-        return name
+        # Run-scoped deactivation executes in `DynamicOutput.after_tool_execute` (reading `args['name']`)
+        # so it uses the per-run clone's pinned record even when tools execute in a separate Temporal activity.
+        return ''

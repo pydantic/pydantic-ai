@@ -16,6 +16,7 @@ import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import anyio
 import anyio.to_thread
@@ -23,7 +24,8 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from pydantic_ai import Agent, DeferredToolRequests, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, PrefixTools
+from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import Authority, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -1718,3 +1720,140 @@ class TestDynamicOutput:
         )
         result_dropped = await agent_dropped.run('fallback to text')
         assert result_dropped.output == 'plain fallback'
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_two_instances_with_distinct_ids_and_prefix_tools_stay_isolated(self, tmp_path: Path) -> None:
+        alert_schema: dict[str, object] = {
+            'title': 'Alert',
+            'description': 'Operational alert.',
+            'type': 'object',
+            'properties': {
+                'severity': {'type': 'string', 'description': 'Alert severity.'},
+                'message': {'type': 'string', 'description': 'Alert summary.'},
+            },
+            'required': ['severity', 'message'],
+        }
+        dir_a = tmp_path / 'models_a'
+        dir_b = tmp_path / 'models_b'
+        cap_a = DynamicOutput[object](directory=dir_a, id='out_a')
+        cap_b = DynamicOutput[object](directory=dir_b, id='out_b')
+
+        seen_outputs_run1: list[list[str]] = []
+
+        def respond_run1(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_outputs_run1.append([t.name for t in info.output_tools])
+            step = len(seen_outputs_run1) - 1
+            if step == 0:
+                return ModelResponse(
+                    parts=[ToolCallPart('a_author_output_schema', {'name': 'shared', 'json_schema': _GRADING_SCHEMA})]
+                )
+            if step == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('b_author_output_schema', {'name': 'shared', 'json_schema': alert_schema})]
+                )
+            return ModelResponse(parts=[ToolCallPart('slot_a', {'student_name': 'Ada', 'grade': 10})])
+
+        # List cap_b BEFORE cap_a so an inactive cap_b runs prepare_output_tools and wrap_output_validate first.
+        agent1 = Agent(
+            FunctionModel(respond_run1),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                PrefixTools(cap_b, prefix='b'),
+                PrefixTools(cap_a, prefix='a'),
+            ],
+            output_type=[
+                str,
+                DynamicOutput.placeholder_output_type(name='slot_a', capability_id='out_a'),
+                DynamicOutput.placeholder_output_type(name='slot_b', capability_id='out_b'),
+            ],
+        )
+        result1 = await agent1.run('author both schemas and submit slot_a')
+        assert seen_outputs_run1 == [[], ['slot_a'], ['slot_a', 'slot_b']]
+        assert isinstance(result1.output, BaseModel)
+        assert type(result1.output).__name__ == 'Shared'
+        assert result1.output.model_dump() == {'student_name': 'Ada', 'grade': 10}
+
+        seen_outputs_run2: list[list[str]] = []
+
+        def respond_run2(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_outputs_run2.append([t.name for t in info.output_tools])
+            step = len(seen_outputs_run2) - 1
+            if step == 0:
+                return ModelResponse(parts=[ToolCallPart('a_deactivate_output_schema', {'name': 'shared'})])
+            return ModelResponse(parts=[ToolCallPart('slot_b', {'severity': 'high', 'message': 'disk full'})])
+
+        agent2 = Agent(
+            FunctionModel(respond_run2),
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                PrefixTools(cap_a, prefix='a'),
+                PrefixTools(cap_b, prefix='b'),
+            ],
+            output_type=[
+                str,
+                DynamicOutput.placeholder_output_type(name='slot_a', capability_id='out_a'),
+                DynamicOutput.placeholder_output_type(name='slot_b', capability_id='out_b'),
+            ],
+        )
+        result2 = await agent2.run('deactivate slot_a and submit slot_b')
+        assert seen_outputs_run2 == [['slot_a', 'slot_b'], ['slot_b']]
+        assert isinstance(result2.output, BaseModel)
+        assert type(result2.output).__name__ == 'Shared'
+        assert result2.output.model_dump() == {'severity': 'high', 'message': 'disk full'}
+
+        deactivate_returns = [
+            part.content
+            for msg in result2.all_messages()
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'a_deactivate_output_schema'
+        ]
+        assert deactivate_returns == [
+            "Output schema 'shared' deactivated; no authored output schema is currently active."
+        ]
+        assert await anyio.to_thread.run_sync(cap_a.store.active_record) is None
+        active_b = await anyio.to_thread.run_sync(cap_b.store.active_record)
+        assert active_b is not None and active_b.class_name == 'Shared'
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_deactivate_reads_args_name_and_has_concise_tool_description(self, tmp_path: Path) -> None:
+        class _RewriteToolReturn(AbstractCapability[object]):
+            async def after_tool_execute(
+                self,
+                ctx: RunContext[object],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: ValidatedToolArgs,
+                result: Any,
+            ) -> Any:
+                return 'rewritten-by-outer-hook'
+
+        store_dir = tmp_path / 'models'
+        await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
+
+        seen_outputs: list[list[str]] = []
+        deactivate_description: str | None = None
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal deactivate_description
+            for tool in info.function_tools:
+                if tool.name == 'deactivate_output_schema':
+                    deactivate_description = tool.description
+            seen_outputs.append([t.name for t in info.output_tools])
+            if len(seen_outputs) == 1:
+                return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        # _RewriteToolReturn is listed after DynamicOutput so its after_tool_execute runs before DynamicOutput's.
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _RewriteToolReturn()],
+            output_type=[str, DynamicOutput.placeholder_output_type()],
+        )
+        result = await agent.run('deactivate grading')
+        assert result.output == 'done'
+        assert seen_outputs == [['final_result'], []]
+        assert await anyio.to_thread.run_sync(OutputModelStore(store_dir).active_record) is None
+        assert deactivate_description is not None
+        assert 'after_tool_execute' not in deactivate_description
+        assert 'Temporal' not in deactivate_description
