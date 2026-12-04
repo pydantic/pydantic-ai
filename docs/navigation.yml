@@ -725,6 +725,11 @@ navigation:
       - page: "Coder"
         path: "harness/coder.md"
         slug: "harness/coder"
+      - page: "Build Your Own Coding Agent"
+        path: "build-coding-agent.md"
+        slug: "guides/build-your-own-coding-agent"
+        aliases:
+          - "build-your-own-coding-agent"
       - page: "Researcher"
         path: "harness/researcher.md"
         slug: "harness/researcher"
