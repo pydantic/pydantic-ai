@@ -17,6 +17,7 @@ from pydantic_ai._deferred_capabilities import (
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
@@ -213,8 +214,7 @@ def _describe_error(error: BaseException) -> str:
     """
     # An exception group can't be empty, so each level has a first exception to descend to.
     while isinstance(error, BaseExceptionGroup):
-        group: BaseExceptionGroup[BaseException] = error
-        error = group.exceptions[0]
+        error = error.exceptions[0]
     return type(error).__name__
 
 
