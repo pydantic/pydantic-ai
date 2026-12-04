@@ -261,7 +261,9 @@ def event_family_schema(
     unknown_schema = pydantic_core.core_schema.no_info_before_validator_function(
         _gather_unknown_payload(tag_field, unknown_type, envelope_fields, family),
         handler.generate_schema(unknown_type),
-        serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(_flatten_unknown),
+        serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(
+            _flatten_unknown(unknown_type, envelope_fields)
+        ),
     )
     if late_class is not None and late_registration is not None:
         unknown_schema = _with_late_registration(
@@ -283,21 +285,25 @@ def event_family_schema(
                 stacklevel=2,
             )
     # Only the tags that have a choice: a skipped class's tag goes to the unknown envelope.
-    discriminator = _tag_discriminator(frozenset(choices), tag_field, unknown_type, late_class)
+    discriminator = _tag_discriminator(
+        frozenset(choices), registered_tags - choices.keys(), tag_field, unknown_type, late_class
+    )
     choices[_UNKNOWN_TAG] = unknown_schema
     return pydantic_core.core_schema.tagged_union_schema(choices, discriminator)
 
 
 def _tag_discriminator(
     known_tags: frozenset[str],
+    skipped_tags: frozenset[str],
     tag_field: str,
     unknown_type: type[Any],
     late_class: Callable[[Any], type[Any] | None] | None,
 ) -> Callable[[Any], str | None]:
     """The family union's discriminator: a value's tag when it is one of `known_tags`, else the unknown envelope's.
 
-    A dict with any other tag goes to the unknown envelope, and so does an object that is an `unknown_type` or, with
-    `late_class`, one whose class registered after `known_tags` was taken. Any other object matches no choice.
+    A dict with any other tag goes to the unknown envelope, and so does an object that is an `unknown_type`, one of a
+    class left out of the union because its schema can't be built (`skipped_tags`), or, with `late_class`, one whose
+    class registered after the union was built. Any other object matches no choice.
     """
 
     def discriminator(value: Any) -> str | None:
@@ -309,8 +315,9 @@ def _tag_discriminator(
         tag = getattr(value, tag_field, None)
         if isinstance(tag, str) and tag in known_tags:
             return tag
+        is_skipped = isinstance(tag, str) and tag in skipped_tags
         is_late = late_class is not None and late_class(value) is not None
-        return _UNKNOWN_TAG if isinstance(value, unknown_type) or is_late else None
+        return _UNKNOWN_TAG if isinstance(value, unknown_type) or is_skipped or is_late else None
 
     return discriminator
 
@@ -432,6 +439,8 @@ def _gather_unknown_payload(
     carried_fields = envelope_fields - {'data'}
 
     def gather(value: Any) -> Any:
+        if _is_skipped_class_instance(value, unknown_type):
+            value = _event_fields(value)
         if is_str_dict(value):
             envelope = {k: v for k, v in value.items() if k in carried_fields}
             payload = {k: v for k, v in value.items() if k not in carried_fields}
@@ -450,13 +459,45 @@ def _gather_unknown_payload(
     return gather
 
 
-def _flatten_unknown(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
-    """Serializer for the unknown-event envelope: re-flatten `data` so the typed event can be recovered."""
-    dumped: Any = serializer(value)
-    # The family serializer always produces a dict.
-    if not is_str_dict(dumped):  # pragma: no cover
+def _flatten_unknown(
+    unknown_type: type[Any], envelope_fields: frozenset[str]
+) -> Callable[[Any, pydantic_core.core_schema.SerializerFunctionWrapHandler], Any]:
+    """Serializer for the unknown-event envelope: re-flatten `data` so the typed event can be recovered.
+
+    An instance of a class left out of the union because its schema can't be built is serialized as the envelope it
+    would validate to, so its payload fields reach the wire as the class's own serializer would have put them.
+    """
+    init_fields = frozenset(f.name for f in dataclasses.fields(unknown_type) if f.init) & (envelope_fields - {'data'})
+
+    def flatten(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
+        if _is_skipped_class_instance(value, unknown_type):
+            fields = _event_fields(value)
+            payload = {k: v for k, v in fields.items() if k not in envelope_fields - {'data'}}
+            value = unknown_type(**{k: v for k, v in fields.items() if k in init_fields}, data=payload or None)
+        dumped: Any = serializer(value)
+        # The family serializer always produces a dict.
+        if not is_str_dict(dumped):  # pragma: no cover
+            return dumped
+        if is_str_dict(data := dumped.pop('data', None)):
+            return {**data, **dumped}
+        dumped['data'] = data
         return dumped
-    if is_str_dict(data := dumped.pop('data', None)):
-        return {**data, **dumped}
-    dumped['data'] = data
-    return dumped
+
+    return flatten
+
+
+def _is_skipped_class_instance(value: Any, unknown_type: type[Any]) -> bool:
+    """Whether the unknown envelope's schema got an event object that isn't an envelope.
+
+    The discriminator only routes one here when its class was left out of the union because its schema can't be built.
+    """
+    return dataclasses.is_dataclass(value) and not isinstance(value, type) and not isinstance(value, unknown_type)
+
+
+def _event_fields(value: Any) -> dict[str, Any]:
+    """An event object's fields by name, for an object of a class whose schema can't be built.
+
+    This reads fields off an application-defined class resolved at runtime, the exception to the "no `fields()` +
+    `getattr` copying" rule in `agent_docs/index.md` that `_canonicalize` describes.
+    """
+    return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
 import pydantic
@@ -298,7 +300,7 @@ def test_unbuildable_event_class_degrades_to_unknown():
     Its tag degrades to the unknown envelope as an unregistered one does, and a warning names the class. Durable unit
     results carry the family union, so before this even an empty result failed to decode.
     """
-    with unbuildable_event_registered():
+    with unbuildable_event_registered() as charge_event:
         with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
             adapter = pydantic.TypeAdapter(UnitSideEffects)
         assert adapter.validate_json(b'{"enqueued":[],"emitted":[]}').emitted == []
@@ -312,11 +314,26 @@ def test_unbuildable_event_class_degrades_to_unknown():
             [UnknownCapabilityEvent(kind='unbuildable_test.charge', data={'amount': '1.5'})]
         )
 
+        # A capability can still emit an instance inside a durable unit: it serializes as the unknown envelope it
+        # decodes to, with no serializer warning, and keeps its payload.
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            dumped = adapter.dump_json(UnitSideEffects(emitted=[charge_event(amount=Decimal('1.5'))]))
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
+            assert adapter.validate_json(dumped).emitted == effects.emitted
+
         # The stream event union, which plain runs build, degrades the same way.
         with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
             stream_adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
         event = FileReadEvent(path='a.txt')
         assert stream_adapter.validate_python(stream_adapter.dump_python(event)) == event
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
+            unknown = stream_adapter.validate_python(charge_event(amount=Decimal('1.5'), capability_id='billing'))
+        assert unknown == snapshot(
+            UnknownCapabilityEvent(
+                kind='unbuildable_test.charge', capability_id='billing', data={'amount': Decimal('1.5')}
+            )
+        )
 
 
 def test_mutable_decision_field_serializes():

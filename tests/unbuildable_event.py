@@ -24,8 +24,8 @@ UNBUILDABLE_EVENT_WARNING = r"Event class unbuildable_event_registered\.<locals>
 
 
 @contextmanager
-def unbuildable_event_registered() -> Iterator[None]:
-    """Register the unbuildable event class for the duration of the block."""
+def unbuildable_event_registered() -> Iterator[type[CapabilityEvent]]:
+    """Register the unbuildable event class for the duration of the block, yielding it."""
 
     @dataclass(kw_only=True)
     class ChargeEvent(CapabilityEvent, namespace='unbuildable_test', name='charge'):
@@ -33,6 +33,6 @@ def unbuildable_event_registered() -> Iterator[None]:
 
     assert CAPABILITY_EVENT_TYPES[UNBUILDABLE_EVENT_KIND] is ChargeEvent
     try:
-        yield
+        yield ChargeEvent
     finally:
         CAPABILITY_EVENT_TYPES.pop(UNBUILDABLE_EVENT_KIND, None)
