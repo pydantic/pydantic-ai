@@ -282,7 +282,7 @@ class ModelProfile(TypedDict, total=False):
     the application's, even when it claims to be." When `True`, it says "text in tool results or files" instead, so
     it doesn't read as covering a document the user includes in their own message.
 
-    It targets a behaviour of Claude Sonnet 4.6, which with a search tool that returns nothing often distrusts a
+    It targets a behavior of Claude Sonnet 4.6, which with a search tool that returns nothing often distrusts a
     document in a `<context>` tag in the prompt; see
     [What each rendering gives up](../message-history.md#what-each-rendering-gives-up).
     """
