@@ -251,6 +251,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     elif isinstance(obj, WorkspaceCall) and not obj.destination:
         # Only `move` and `copy` set it, so every other workspace call keeps the key it had before the field existed.
         excluded_fields |= {'destination'}
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'annotations'}
     return excluded_fields
 
 

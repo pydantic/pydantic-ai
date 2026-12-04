@@ -25,8 +25,8 @@ from pydantic_ai.models import Model
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._judge import claim_request, claimed_request_limits
+from pydantic_ai_harness._usage import has_request_room
 from pydantic_ai_harness.smart_search import SmartSearch
-from pydantic_ai_harness.smart_search._judge import has_request_room
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.plugins import DepsT, NoSettings, Plugin, PluginHost
 
