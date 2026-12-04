@@ -1082,6 +1082,9 @@ CASES: dict[str, CapabilityCase] = {
     'ReportRemainingBudget': CapabilityCase(
         Anonymous('only a hook; each reports the run limits and its own `SpendLimits`')
     ),
+    'RestateChangedInstructions': CapabilityCase(
+        Anonymous('only a request hook; two would each enqueue the same restatement')
+    ),
     'ReportStaleFiles': CapabilityCase(Anonymous('only an event listener and a hook; two would send two notices')),
     'ResetCompaction': CapabilityCase(
         Combines(
