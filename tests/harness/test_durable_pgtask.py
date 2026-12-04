@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -135,9 +136,12 @@ class PGTaskEngine:
         raise _Recover
 
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
-        # Enough attempts for the suite to recover the run more than once.
-        handle = await self.client.enqueue(self.definition.request(None, max_attempts=10))
+        # Enough attempts for the suite to recover the run more than once. The task is due only once its run is
+        # registered, so the worker never claims it before the handler can find it.
+        later = datetime.now(UTC) + timedelta(hours=1)
+        handle = await self.client.enqueue(self.definition.request(None, max_attempts=10, run_at=later))
         run = self.runs[handle.id] = _Run(handle.id, agent, prompt)
+        await self._make_due(run)
         await self._attempt(run)
         run.record = await self._checkpoints(run)
         # No step had a checkpoint when the first attempt began, so none of its steps ran again.
@@ -157,13 +161,18 @@ class PGTaskEngine:
                         'DELETE FROM pgtask.checkpoints WHERE task_id = %s AND step_name = %s AND occurrence = %s',
                         (started.task_id, name, occurrence),
                     )
-            await conn.execute(
-                "UPDATE pgtask.tasks SET run_at = statement_timestamp() WHERE id = %s AND state = 'pending'",
-                (started.task_id,),
-            )
         retained = set(await self._checkpoints(started))
+        await self._make_due(started)
         await self._attempt(started)
         return await self._engine_run(started, retained=retained)
+
+    async def _make_due(self, run: _Run) -> None:
+        """Make the task's pending attempt due now, so the worker claims it."""
+        async with await AsyncConnection.connect(self.dsn, autocommit=True) as conn:
+            await conn.execute(
+                "UPDATE pgtask.tasks SET run_at = statement_timestamp() WHERE id = %s AND state = 'pending'",
+                (run.task_id,),
+            )
 
     async def _attempt(self, run: _Run) -> None:
         """Wait for the worker to claim the task and for its next attempt to fail."""
