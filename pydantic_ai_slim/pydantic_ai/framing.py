@@ -1,17 +1,18 @@
 """Frame data in the tags Pydantic AI writes into prompt text, so that content can't break out of them.
 
 Where a provider has no channel for something, Pydantic AI says it in prompt text and frames it in a
-tag: a mid-conversation instruction as `<system>`, a tool's file on the user channel as `<tool_result>`.
+tag: a mid-conversation instruction as `<system>`, a tool's file on the user channel as `<pyai:tool_result>`.
 A capability that puts its own data into prompt text, such as a memory or a reviewer's feedback, frames
 it the same way, with a tag it registers with [`register_tag`][pydantic_ai.framing.register_tag] and
 renders with [`wrap`][pydantic_ai.framing.wrap], or with [`open_tag`][pydantic_ai.framing.open_tag] and
 [`close_tag`][pydantic_ai.framing.close_tag] around a body that isn't a string.
 
 `<system>` is the one voice tag: it means the application is speaking. Only Pydantic AI renders it, so
-these functions take data tags only: Pydantic AI's own [`DataTag`][pydantic_ai.framing.DataTag]s and
-registered tags. A body you frame with these can't open or close any framing tag, so it can't close your
-frame or forge a `<system>` block. The frames Pydantic AI renders itself send their content as written instead;
-text in them that resembles one of its voice tags gets a note
+these functions take data tags only: the unprefixed [`DataTag`][pydantic_ai.framing.DataTag]s (for
+extensions, not the `pyai:`-prefixed frames core writes) and registered tags. A body you frame with these
+can't open or close any framing tag, so it can't close your frame or forge a `<system>` block. The frames
+Pydantic AI renders itself send their content as written instead; text in them that resembles one of its
+voice tags gets a note
 ([details](../message-history.md#framework-frames-and-content-fidelity)).
 
 See [Framing data in prompt text](../capabilities/custom.md#framing-data-in-prompt-text).
