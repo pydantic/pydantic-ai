@@ -8,6 +8,7 @@ disambiguation and checkpoint storage are Absurd's own.
 from __future__ import annotations
 
 from collections.abc import AsyncIterable, AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -37,6 +38,8 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError, ModelRet
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    CustomEvent,
+    EnqueuedMessagesEvent,
     FunctionToolCallEvent,
     ModelMessage,
     ModelRequest,
@@ -46,12 +49,14 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
+    _ENVELOPE_KEY,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
@@ -59,6 +64,11 @@ from tests.harness._rate_limited_model import rate_limited_once
 
 from .._background_job import BackgroundJobModel
 from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
+
+
+@dataclass(kw_only=True)
+class _ToolProgress(CustomEvent, name='absurd_test_tool_progress'):
+    label: str
 
 
 def _make_model(counter: dict[str, int] | None = None, text: str = 'ok') -> FunctionModel:
@@ -85,7 +95,17 @@ def _tool_calling_model(*calls: ToolCallPart, counter: dict[str, int] | None = N
             return ModelResponse(parts=[TextPart(content='done')])
         return ModelResponse(parts=list(calls))
 
-    return FunctionModel(fn, model_name='fn')
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        tally['calls'] += 1
+        if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+            yield 'done'
+            return
+        yield {
+            i: DeltaToolCall(name=c.tool_name, json_args=c.args_as_json_str(), tool_call_id=c.tool_call_id)
+            for i, c in enumerate(calls)
+        }
+
+    return FunctionModel(fn, stream_function=stream_fn, model_name='fn')
 
 
 def _late_toolset(calls: dict[str, int]) -> FunctionToolset[object]:
@@ -751,6 +771,90 @@ class TestToolResults:
 
         assert returned(second.all_messages()) == returned(first.all_messages()) == [value]
         assert calls['calls'] == 1
+
+    async def test_tool_emit_side_effects_survive_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool
+        async def notify(ctx: RunContext[object]) -> str:
+            calls['calls'] += 1
+            await ctx.emit(_ToolProgress(label='event:tool'))
+            return 'ok'
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('notify', {})),
+            name='emit',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        first_events: list[str] = []
+        replayed_events: list[str] = []
+
+        async def collect(sink: list[str], ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, _ToolProgress):
+                    sink.append(event.label)
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go', event_stream_handler=lambda c, s: collect(first_events, c, s))
+        stored = await checkpoints(absurd, ctx.task_id)
+        tool_checkpoint = stored['emit__function_toolset__tools.call_tool:notify']
+        assert isinstance(tool_checkpoint, dict) and set(tool_checkpoint) == {_ENVELOPE_KEY}
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go', event_stream_handler=lambda c, s: collect(replayed_events, c, s))
+
+        assert first.output == second.output == 'done'
+        assert calls['calls'] == 1
+        assert first_events == replayed_events == ['event:tool']
+
+    async def test_tool_enqueue_side_effects_survive_replay(self, absurd: AsyncAbsurd) -> None:
+        calls = {'calls': 0}
+        toolset = FunctionToolset[object](id='tools')
+
+        @toolset.tool
+        def add_note(ctx: RunContext[object]) -> str:
+            calls['calls'] += 1
+            ctx.enqueue('note from the tool')
+            return 'ok'
+
+        agent = Agent(
+            _tool_calling_model(ToolCallPart('add_note', {})),
+            name='enq',
+            toolsets=[toolset],
+            capabilities=[AbsurdDurability()],
+        )
+
+        first_enqueued: list[str] = []
+        replayed_enqueued: list[str] = []
+
+        async def collect(sink: list[str], ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, EnqueuedMessagesEvent):
+                    for message in event.messages:
+                        if isinstance(message, ModelRequest):
+                            for part in message.parts:
+                                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                                    sink.append(part.content)
+
+        async with running_task_context(absurd) as ctx:
+            first = await agent.run('go', event_stream_handler=lambda c, s: collect(first_enqueued, c, s))
+        stored = await checkpoints(absurd, ctx.task_id)
+        tool_checkpoint = stored['enq__function_toolset__tools.call_tool:add_note']
+        assert isinstance(tool_checkpoint, dict) and set(tool_checkpoint) == {_ENVELOPE_KEY}
+        async with reenter_running_task(absurd, ctx.task_id):
+            second = await agent.run('go', event_stream_handler=lambda c, s: collect(replayed_enqueued, c, s))
+
+        assert first.output == second.output == 'done'
+        assert calls['calls'] == 1
+        assert first_enqueued == replayed_enqueued == ['note from the tool']
+        assert any(
+            isinstance(part, UserPromptPart) and part.content == 'note from the tool'
+            for message in second.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+        )
 
 
 class TestCrashMidRun:
