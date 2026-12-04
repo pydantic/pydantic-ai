@@ -8,7 +8,7 @@ from typing import Any, Generic, Literal, TypeVar
 
 import pytest
 from opentelemetry.trace import NoOpTracerProvider
-from pydantic_core import ErrorDetails, from_json, to_json
+from pydantic_core import ErrorDetails, to_json
 
 from pydantic_ai import (
     Agent,
@@ -48,7 +48,6 @@ from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.messages import (
-    AgentInstructionSource,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
     CapabilityPart,
@@ -375,25 +374,33 @@ async def test_system_instructions_one_part_per_source(capfire: CaptureLogfire, 
     assert chat['attributes']['logfire.json_schema']['properties']['pydantic_ai.instructions'] == {'type': 'array'}
 
 
-def test_system_instructions_attributes_skip_blank_parts():
-    settings = InstrumentationSettings()
-    attributes = settings.system_instructions_attributes(
-        [
-            InstructionPart('  \n', id=InstructionId(AgentInstructionSource())),
-            InstructionPart(
-                'Plan.', dynamic=True, id=InstructionId(CapabilityInstructionSource('planning'), name='plan')
-            ),
+async def test_system_instructions_skip_blank_parts(capfire: CaptureLogfire):
+    agent = Agent(TestModel(), instructions='Be brief.', capabilities=[Instrumentation()])
+
+    @agent.instructions
+    def nothing_to_add() -> str:
+        return '  \n'
+
+    @agent.instructions(name='plan')
+    def plan() -> str:
+        return 'Plan first.'
+
+    await agent.run('hi')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    [chat] = [span for span in spans if span['name'].startswith('chat ')]
+    [run] = [span for span in spans if 'pydantic_ai.all_messages' in span['attributes']]
+    for span in (chat, run):
+        attributes = span['attributes']
+        # The blank part is left out of both attributes, so their indexes stay aligned.
+        assert attributes['gen_ai.system_instructions'] == [
+            {'type': 'text', 'content': 'Be brief.'},
+            {'type': 'text', 'content': 'Plan first.'},
         ]
-    )
-    assert {key: from_json(value) for key, value in attributes.items()} == {
-        'gen_ai.system_instructions': [{'type': 'text', 'content': 'Plan.'}],
-        'pydantic_ai.instructions': [
-            {'source': {'kind': 'capability', 'id': 'planning'}, 'name': 'plan', 'dynamic': True}
-        ],
-    }
-    assert settings.system_instructions_attributes([InstructionPart(' ')]) == {}
-    # A plain string, as realtime sessions have, has no parts to identify.
-    assert list(settings.system_instructions_attributes('Be brief.')) == ['gen_ai.system_instructions']
+        assert attributes['pydantic_ai.instructions'] == [
+            {'source': {'kind': 'agent'}, 'name': None, 'dynamic': False},
+            {'source': {'kind': 'agent'}, 'name': 'plan', 'dynamic': True},
+        ]
 
 
 async def test_system_instructions_direct_request_has_null_source(capfire: CaptureLogfire):

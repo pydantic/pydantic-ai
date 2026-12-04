@@ -753,9 +753,13 @@ async def test_combined_mcp_keeps_the_winning_id_provenance(last_explicit: bool)
 
 
 @pytest.mark.skipif(not mcp_installed(), reason='fastmcp not installed')
-async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
+@pytest.mark.parametrize('explicit_id', [None, 'docs'])
+async def test_local_mcp_instruction_id_is_masked_without_tools(explicit_id: str | None) -> None:
+    """A URL-derived MCP id is masked wherever an instruction's source is exported; an id the caller chose is not."""
     server = FastMCP('test', instructions='server guidance')
-    capability = MCP('https://mcp.example.test/private/SENTINEL-path', native=False, local=Client(server))
+    capability = MCP(
+        'https://mcp.example.test/private/SENTINEL-path', id=explicit_id, native=False, local=Client(server)
+    )
     assert capability.id is not None
 
     def respond(_: list[ModelMessage], __: AgentInfo) -> ModelResponse:
@@ -773,8 +777,21 @@ async def test_local_mcp_instruction_id_is_masked_without_tools() -> None:
     assert isinstance(serialized, str)
     exported = json.loads(serialized)
     assert exported['function_tools'] == []
-    assert '[REDACTED]' in json.dumps(exported['instruction_parts'])
-    assert capability.id not in json.dumps(exported['instruction_parts'])
+    exported_id = explicit_id or '[REDACTED]'
+    assert exported_id in json.dumps(exported['instruction_parts'])
+    # The run span records the same identity as the request span, from the run's last request.
+    run = next(
+        span
+        for span in exporter.get_finished_spans()
+        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'invoke_agent'
+    )
+    for span in (chat, run):
+        assert span.attributes is not None
+        assert json.loads(cast(str, span.attributes['pydantic_ai.instructions'])) == [
+            {'source': {'kind': 'toolset', 'id': exported_id}, 'name': None, 'dynamic': False}
+        ]
+    if explicit_id is None:
+        assert capability.id not in json.dumps(exported['instruction_parts'])
 
 
 @pytest.mark.parametrize('explicit_id', [None, 'chosen', 'matching'])
