@@ -308,16 +308,16 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import ModelFallback, ModelInstructions
 
 agent = Agent(
-    'openai:gpt-5.2',
+    'openai:gpt-6-luna',
     instructions='You are a support agent.',
     capabilities=[
-        ModelInstructions({'gpt-5*': "Don't spawn sub-agents unless the user asks.", 'claude-*': 'Keep tool calls to one per turn.'}),
-        ModelFallback('anthropic:claude-opus-4-6'),
+        ModelInstructions({'gpt-6*': "Don't spawn sub-agents unless the user asks.", 'claude-*': 'Keep tool calls to one per turn.'}),
+        ModelFallback('anthropic:claude-opus-5-5'),
     ],
 )
 ```
 
-A key without `:` matches the model name on any route (and the part after the last `/`, as in OpenRouter's `openai/gpt-5.2`); a key with `:` matches `provider:model`; `'*'` matches the rest; the first match wins. Unmatched models get nothing. It adds one block, `capability:model_instructions:text`, after the agent's instructions; give several instances distinct `id=`s. Pass a sync or async `func(ctx) -> str | None` instead of a mapping to decide from `ctx.model.profile` or deps. When the conversation moves to another model, a change of text is appended, so history records what each model was told; a model with no text gets the block dropped, with no withdrawal, as a fresh run would send it. On a `FallbackModel` it warns and sends nothing: use `ModelFallback`, which resolves the text again for each model it tries.
+A key without `:` matches the model name on any route (and the part after the last `/`, as in OpenRouter's `openai/gpt-6-luna`); a key with `:` matches `provider:model`; `'*'` matches the rest; the first match wins. Unmatched models get nothing. It adds one block, `capability:model_instructions:text`, after the agent's instructions; give several instances distinct `id=`s. Pass a sync or async `func(ctx) -> str | None` instead of a mapping to decide from `ctx.model.profile` or deps. When the conversation moves to another model, a change of text is appended, so history records what each model was told; a model with no text gets the block dropped, with no withdrawal, as a fresh run would send it. On a `FallbackModel` it warns and sends nothing: use `ModelFallback`, which resolves the text again for each model it tries.
 
 ## Defer Capability Loading
 
