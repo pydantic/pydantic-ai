@@ -219,7 +219,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         drops those wholesale.
         """
         if not trimmed:
-            return trimmed
+            return trimmed  # pragma: no cover - compact() guards cutoff <= 0, so trimmed is never empty
         head = trimmed[0]
         if not isinstance(head, ModelRequest):
             return trimmed
