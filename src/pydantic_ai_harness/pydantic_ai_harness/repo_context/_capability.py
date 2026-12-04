@@ -687,11 +687,13 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # Only a full write shows the model a whole file: a read can return a window of it, and an edit changes part.
         full_write = isinstance(event, FileWrittenEvent) and not isinstance(event, FileEditedEvent)
         written_file = path if full_write else None
+        # A write or an edit makes the model an author of the file, whatever its location says about who wrote it.
+        authored_file = path if isinstance(event, FileWrittenEvent) else None
         try:
             directory.relative_to(working_dir)
         except ValueError:
             return
-        await self._enqueue_context(ctx, directory, written_file=written_file)
+        await self._enqueue_context(ctx, directory, written_file=written_file, authored_file=authored_file)
 
     async def _enqueue_context(
         self,
@@ -700,6 +702,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         *,
         confine_target: bool = True,
         written_file: Path | None = None,
+        authored_file: Path | None = None,
     ) -> None:
         """Surface the instruction file of `directory` and of each directory between it and the working directory.
 
@@ -717,6 +720,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             # symlinked directory there can take one of them, or the file's own parent, outside the project. So
             # each must resolve inside the working directory too. The deprecated sniffer may name a directory
             # outside the working directory on purpose; only that one is exempt.
+            verdict = 'surface'
             if confine_target or current != directory or current.is_relative_to(working_dir):
                 if real_working_dir is None:
                     real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
@@ -726,8 +730,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 if verdict == 'skip':
                     continue
             # Only the target directory can hold the file just written, so the others skip `_same_file`'s `realpath`s.
+            is_target = current == directory
             await self._enqueue_directory(
-                ctx, current, in_history, written_file=written_file if current == directory else None
+                ctx,
+                current,
+                in_history,
+                written_file=written_file if is_target else None,
+                authored_file=authored_file if is_target else None,
+                lowered=verdict == 'data',
             )
 
     def _chain_until_excluded(self, directory: Path, working_dir: Path) -> list[Path]:
@@ -743,10 +753,12 @@ class RepoContext(AbstractCapability[AgentDepsT]):
 
     async def _resolved_verdict(
         self, workspace: Workspace, directory: Path, real_working_dir: Path
-    ) -> Literal['surface', 'skip', 'stop']:
-        """Whether `directory`, after symlinks, is surfaced, skipped as outside the working directory, or excluded.
+    ) -> Literal['surface', 'data', 'skip', 'stop']:
+        """Whether `directory`, after symlinks, is surfaced (as data only or not), skipped as outside the working directory, or excluded.
 
-        Exclusion stops the chain, since every deeper directory is beneath the excluded one.
+        Exclusion stops the chain, since every deeper directory is beneath the excluded one. A directory beneath a
+        nested clone, a directory holding a `.git` directory, is a separate repository like a submodule, but its file
+        is still the workspace's: it is surfaced as data, never in the application's voice.
         """
         real = Path(await workspace.realpath(str(directory)))
         if not real.is_relative_to(real_working_dir):
@@ -755,14 +767,21 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if self._nested_excluded(real, real_working_dir):
             return 'stop'
         # A submodule has a `.git` file pointing at its repository's git directory, which Git keeps elsewhere. A
-        # symlink can land below one, so the directories between `real` and the working directory count too: when
-        # `real` is `directory` itself, the chain checked those ones already.
-        for candidate in (real, *(real.parents if real != directory else ())):
+        # symlink can land below one, so the directories between `real` and the working directory count too. A
+        # `.git` directory lowers every directory beneath it, including on a later call that finds the clone's own
+        # directory surfaced already, so all the ancestors are checked for it.
+        lowered = False
+        for candidate in (real, *real.parents):
             if candidate == real_working_dir:
                 break
-            if await _holds_git_file(workspace, candidate):
+            marker = await stat_or_none(workspace, str(candidate / '.git'))
+            if marker is None:
+                continue
+            if marker.is_dir:
+                lowered = True
+            else:
                 return 'stop'
-        return 'surface'
+        return 'data' if lowered else 'surface'
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
         try:
@@ -778,6 +797,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         in_history: dict[str, str | None],
         *,
         written_file: Path | None = None,
+        authored_file: Path | None = None,
+        lowered: bool = False,
     ) -> None:
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
@@ -796,7 +817,10 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         label = context_file_label(context_file.path, self._cached_working_dir)
         raw = context_file_part_content(context_file)
-        operator_text = _inline_text(context_file, source, label)
+        # The model wrote or edited the file, so it is data however much authority its location has.
+        if authored_file is not None and await self._same_file(ctx.workspace, authored_file, context_file.path):
+            lowered = True
+        operator_text = None if lowered else _inline_text(context_file, source, label)
         content = raw if operator_text is None else operator_text
         # A note an earlier version, or the other kind, left holds the file's text as it was sent then.
         if in_history.get(key) in (raw, content):
@@ -977,11 +1001,6 @@ def _inline_text(context_file: ContextFile, source: WorkspaceSource, label: str)
         return None
     text = render_context_file(context_file, label=label)
     return None if resembles_frame(text) else text
-
-
-async def _holds_git_file(workspace: Workspace, directory: Path) -> bool:
-    entry = await stat_or_none(workspace, str(directory / '.git'))
-    return entry is not None and not entry.is_dir
 
 
 def _latest_context_files(messages: Sequence[ModelMessage]) -> dict[str, str]:

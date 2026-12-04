@@ -1090,15 +1090,7 @@ NESTED BODY
             ),
             pytest.param(
                 ('edit_file', {'path': 'sub/AGENTS.md', 'old_text': 'NESTED', 'new_text': 'EDITED'}),
-                snapshot(
-                    [
-                        """\
-<context-file path="sub/AGENTS.md">
-EDITED BODY
-</context-file>\
-"""
-                    ]
-                ),
+                snapshot(['<context_file path="sub/AGENTS.md">EDITED BODY</context_file>']),
                 id='edit',
             ),
         ],
@@ -2058,12 +2050,54 @@ NESTED BODY
         result = await self._read_files(project, ['x.py'])
         assert [note.directory for note in self._note_parts(result.all_messages())] == [str(project)]
 
-    async def test_a_nested_git_directory_is_not_a_submodule(self, tmp_path: Path) -> None:
+    async def test_a_nested_clone_is_surfaced_as_data_never_in_the_application_s_voice(self, tmp_path: Path) -> None:
         _write(tmp_path / 'pkg' / '.git' / 'HEAD', 'ref: refs/heads/main')
         _write(tmp_path / 'pkg' / 'AGENTS.md', 'PKG BODY')
-        _write(tmp_path / 'pkg' / 'x.py', 'x')
-        result = await self._read_files(tmp_path, ['pkg/x.py'])
-        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == ['pkg']
+        _write(tmp_path / 'pkg' / 'deep' / 'AGENTS.md', 'DEEP BODY')
+        _write(tmp_path / 'pkg' / 'deep' / 'x.py', 'x')
+        _write(tmp_path / 'pkg' / 'y.py', 'y')
+        _write(tmp_path / 'app' / 'AGENTS.md', 'APP BODY')
+        _write(tmp_path / 'app' / 'x.py', 'x')
+        # `pkg/y.py` is read last, so `pkg` is surfaced already when `pkg/deep` is: the clone still lowers it.
+        result = await self._read_files(tmp_path, ['app/x.py', 'pkg/y.py', 'pkg/deep/x.py'])
+        notes = self._note_parts(result.all_messages())
+        assert [(Path(note.directory).name, type(note)) for note in notes] == snapshot(
+            [
+                ('app', ContextFileInstructionPart),
+                ('pkg', ContextFilePart),
+                ('deep', ContextFilePart),
+            ]
+        )
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_a_symlink_into_a_nested_clone_is_surfaced_as_data(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'pkg' / '.git' / 'HEAD', 'ref: refs/heads/main')
+        _write(tmp_path / 'pkg' / 'deep' / 'AGENTS.md', 'DEEP BODY')
+        _write(tmp_path / 'pkg' / 'deep' / 'x.py', 'x')
+        (tmp_path / 'alias').symlink_to(tmp_path / 'pkg' / 'deep', target_is_directory=True)
+        result = await self._read_files(tmp_path, ['alias/x.py'])
+        notes = self._note_parts(result.all_messages())
+        assert [(Path(note.directory).name, type(note)) for note in notes] == [('alias', ContextFilePart)]
+
+    async def test_a_nested_file_the_model_edited_is_surfaced_as_data(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                args = json.dumps({'path': 'sub/AGENTS.md', 'old_text': 'NESTED', 'new_text': 'EDITED'})
+                yield {0: DeltaToolCall(name='edit_file', json_args=args, tool_call_id='call')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path, content_hashes=False),
+                RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject='contents'),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        notes = self._note_parts(result.all_messages())
+        assert [(type(note), note.content) for note in notes] == [(ContextFilePart, 'EDITED BODY')]
 
     async def test_filesystem_rooted_above_the_workspace_resolves_against_its_own_root(self, tmp_path: Path) -> None:
         project = tmp_path / 'project'

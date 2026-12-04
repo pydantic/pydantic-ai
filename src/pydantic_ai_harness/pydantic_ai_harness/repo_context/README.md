@@ -200,7 +200,10 @@ skipped, while the directories above it are still surfaced. A directory holding
 a `.git` file is skipped as well: that's how Git marks a submodule (and a linked
 worktree), a separate repository whose instruction files aren't the project's.
 The working directory itself is never skipped, and `nested_exclude=()` leaves
-the `.git` check in place.
+the `.git` check in place. A directory holding a `.git` directory, such as a
+repository cloned into the project, is surfaced, but only as data: its files
+are the workspace's, not necessarily the project's, so they never go out in the
+application's voice.
 
 With nested traversal on, the instructions also tell the model how instruction
 files relate: each applies to its own directory and everything below it, the
@@ -272,7 +275,9 @@ vendored directory or a checkout someone else wrote, is sent as a
 `ContextFilePart`: repository data on the user channel. A file at `'operator'`
 whose text looks like one of Pydantic AI's frames, such as a `<system>` tag,
 can't speak in the application's voice, so it is sent as a `ContextFilePart`
-too. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in
+too. So is a file below a nested repository's `.git` directory, and a file the
+conversation wrote or edited itself, since where a file lives says nothing about
+who wrote it. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in
 a `<context_file_path>` tag, with a note in the application's voice asking the
 model to read the file if it's relevant (a system message where the model
 supports one mid-conversation, and `<system>`-tagged user text otherwise). Every
