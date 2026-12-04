@@ -4694,19 +4694,10 @@ async def test_loader_messages_name_the_configured_tool() -> None:
     returns = {
         part.tool_call_id: part for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
     }
-    assert returns['a'].content == {
-        'message': render_loader_text(
-            LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
-            DEFAULT_CAPABILITY_NOUN,
-            capability_id='always-on',
-            tool_name='read_skill',
-        )
-    }
-    assert 'read_skill' in render_loader_text(
-        LOAD_CAPABILITY_ALREADY_ACTIVE_MESSAGE_TEMPLATE,
-        DEFAULT_CAPABILITY_NOUN,
-        capability_id='x',
-        tool_name='read_skill',
+    assert returns['a'].content == snapshot(
+        {
+            'message': "Capability 'always-on' is already active. Use its existing instructions and any tools it provides; do not call `read_skill` for it again."
+        }
     )
     duplicate = returns['c']
     assert duplicate.outcome == 'retried'

@@ -11,7 +11,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._capability_loads import keep_capability_loads
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CapabilityLoader
 from pydantic_ai.messages import (
     CapabilityLoadDeltaPart,
     CompactionPart,
@@ -201,10 +201,10 @@ async def _first_turn_history(*, from_code: bool = False) -> list[ModelMessage]:
 
 
 async def _run_second_turn(
-    compaction: AbstractCapability[None], *, from_code: bool = False
+    compaction: AbstractCapability[None], *extra: AbstractCapability[None], from_code: bool = False
 ) -> tuple[_LaterTurn, list[ModelMessage]]:
     second_turn = _LaterTurn()
-    second = await _agent(FunctionModel(second_turn), Weather(), compaction, from_code=from_code).run(
+    second = await _agent(FunctionModel(second_turn), Weather(), compaction, *extra, from_code=from_code).run(
         'And in Oslo?', message_history=await _first_turn_history(from_code=from_code)
     )
     return second_turn, second.all_messages()
@@ -392,6 +392,19 @@ class TestCapabilityLoadsAcrossCompaction:
         assert STATED_INSTRUCTIONS not in _user_texts(second_turn.requests[0])
         assert UNLOADED_NOTE in _user_texts(second_turn.requests[0])
         assert _shape(messages) == OPT_OUT_SHAPES[name]
+
+    @pytest.mark.parametrize(('name', 'make'), STRATEGIES)
+    async def test_the_opt_out_note_uses_the_loaders_noun_and_tool_name(
+        self, name: str, make: Callable[..., AbstractCapability[None]]
+    ) -> None:
+        loader = CapabilityLoader[None](noun={'singular': 'story', 'plural': 'stories'}, tool_name='load_story')
+        second_turn, _ = await _run_second_turn(make(preserve_loaded_capabilities=False), loader)
+
+        assert second_turn.tools[0] == ['load_story']
+        assert (
+            "Compacting the conversation unloaded these stories: 'weather'. Their instructions and tools are no "
+            'longer available. Call `load_story` for any you still need before using its tools.'
+        ) in _user_texts(second_turn.requests[0])
 
     @pytest.mark.parametrize(
         'compaction',
