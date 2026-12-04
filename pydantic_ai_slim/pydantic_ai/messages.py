@@ -6643,7 +6643,7 @@ compacts in its own hook does, so what's still ahead of it, like a first user me
 """
 
 
-def _as_compaction_marker(request: ModelRequest) -> ModelRequest:
+def _as_compaction_marker(request: ModelRequest) -> ModelRequest:  # pyright: ignore[reportUnusedFunction]
     """A copy of `request`, which holds a summary, stamped as a compaction marker."""
     metadata = dict(request.metadata or {})
     namespace = metadata.get(_PYDANTIC_AI_METADATA_KEY)
@@ -6654,7 +6654,7 @@ def _as_compaction_marker(request: ModelRequest) -> ModelRequest:
     return replace(request, metadata=metadata)
 
 
-def _is_compaction_marker(request: ModelRequest) -> bool:
+def _is_compaction_marker(request: ModelRequest) -> bool:  # pyright: ignore[reportUnusedFunction]
     """Whether `request` was stamped by `_as_compaction_marker`."""
     namespace = (request.metadata or {}).get(_PYDANTIC_AI_METADATA_KEY)
     return _utils.is_str_dict(namespace) and namespace.get(_COMPACTION_MARKER_KEY) is True

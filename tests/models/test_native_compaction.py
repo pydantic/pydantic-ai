@@ -79,6 +79,13 @@ def compaction_part(messages: list[ModelMessage]) -> CompactionPart:
     return part
 
 
+def _first_input_type(body: dict[str, Any]) -> object:
+    """The `type` of a Responses request body's first input item, if it has one."""
+    items = body.get('input')
+    first = items[0] if isinstance(items, list) and items else None
+    return first.get('type') if isinstance(first, dict) else None
+
+
 def compacted_on_the_wire(capture: RequestCapture, model: Model) -> dict[str, Any]:
     """Assert the recorded compaction request went out as the provider's compaction API, and return the follow-up's body.
 
@@ -91,9 +98,7 @@ def compacted_on_the_wire(capture: RequestCapture, model: Model) -> dict[str, An
         # `/responses/compact` answers with one `CompactedResponse`: the SDK's `responses.compact()` takes no `stream`.
         assert 'stream' not in compact
         follow_ups = [
-            body
-            for uri, body in bodies
-            if uri.endswith('/responses') and body['input'] and body['input'][0].get('type') == 'compaction'
+            body for uri, body in bodies if uri.endswith('/responses') and _first_input_type(body) == 'compaction'
         ]
     else:
         [compact] = [body for _, body in bodies if 'compaction' in body]
