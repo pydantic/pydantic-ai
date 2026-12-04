@@ -499,7 +499,25 @@ agent = Agent('{{ openai:medium }}', capabilities=[Instrumentation(settings=inst
 Agent.instrument_all(instrumentation_settings)
 ```
 
-The `gen_ai.tool.definitions` attribute (tool name, description, and parameters) is emitted regardless of this setting, so observability platforms that read the available tools from it are unaffected.
+The `gen_ai.tool.definitions` attribute (tool name, description, and parameters) is emitted regardless of this setting, so observability platforms that read the available tools from it are unaffected. Set `include_tool_definitions=False` to omit it from every model request span:
+
+### Excluding tool definitions
+
+By default, each model request span carries a `gen_ai.tool.definitions` attribute serializing every tool definition offered to the model — name, description, and parameters schema — on every request. With a large tool surface this becomes the biggest thing on the span, big enough to strain span export or to exceed attribute value limits in some observability platforms, which truncate it into invalid JSON. Set `include_tool_definitions=False` to omit it entirely, which also skips the per-request serialization work:
+
+```python {title="excluding_tool_definitions.py"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import Instrumentation
+from pydantic_ai.models.instrumented import InstrumentationSettings
+
+instrumentation_settings = InstrumentationSettings(include_tool_definitions=False)
+
+agent = Agent('{{ openai:medium }}', capabilities=[Instrumentation(settings=instrumentation_settings)])
+# or to instrument all agents:
+Agent.instrument_all(instrumentation_settings)
+```
+
+The capability spec expresses the same option as `include_tool_definitions` under `Instrumentation` in an agent spec.
 
 ### Decision model spans
 

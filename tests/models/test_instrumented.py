@@ -2817,7 +2817,7 @@ async def test_instrumented_model_excludes_request_parameters(capfire: CaptureLo
     """`include_model_request_parameters=False` omits the `model_request_parameters` span attribute.
 
     `gen_ai.tool.definitions` is emitted independently of this setting, so the tools available for a
-    request are still recorded on the span.
+    request are still recorded on the span unless `include_tool_definitions=False` omits it.
     """
     tool_def = ToolDefinition(
         name='get_weather',
@@ -2846,6 +2846,91 @@ async def test_instrumented_model_excludes_request_parameters(capfire: CaptureLo
             }
         ]
     )
+
+
+async def test_tool_definitions_emitted_by_default(capfire: CaptureLogfire):
+    """`gen_ai.tool.definitions` is emitted by default, independently of `include_content`."""
+    tool_def = ToolDefinition(
+        name='get_weather',
+        description='Get the weather',
+        parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}},
+    )
+
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_content=False))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+    await model.request(
+        messages,
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(function_tools=[tool_def]),
+    )
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert attrs['gen_ai.tool.definitions'] == snapshot(
+        [
+            {
+                'type': 'function',
+                'name': 'get_weather',
+                'description': 'Get the weather',
+                'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}},
+            }
+        ]
+    )
+
+
+async def test_include_tool_definitions_false_omits_attribute(capfire: CaptureLogfire):
+    """`include_tool_definitions=False` omits the `gen_ai.tool.definitions` span attribute.
+
+    The model still receives the tools: only the telemetry attribute goes away.
+    """
+    tool_def = ToolDefinition(
+        name='get_weather',
+        description='Get the weather',
+        parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}},
+    )
+
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_tool_definitions=False))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+    await model.request(
+        messages,
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(function_tools=[tool_def]),
+    )
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert 'gen_ai.tool.definitions' not in attrs
+    assert 'model_request_parameters' in attrs
+
+
+async def test_include_tool_definitions_false_with_include_content_false_omits_attribute(capfire: CaptureLogfire):
+    """`include_tool_definitions=False` and `include_content=False` are independent options.
+
+    `include_content=False` redacts message content without touching tool definitions, and
+    `include_tool_definitions=False` omits tool definitions without changing content capture.
+    """
+    tool_def = ToolDefinition(
+        name='get_weather',
+        description='Get the weather',
+        parameters_json_schema={'type': 'object', 'properties': {'city': {'type': 'string'}}},
+    )
+
+    model = InstrumentedModel(MyModel(), InstrumentationSettings(include_tool_definitions=False, include_content=False))
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+    await model.request(
+        messages,
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(function_tools=[tool_def]),
+    )
+
+    attrs = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)[0]['attributes']
+    assert 'gen_ai.tool.definitions' not in attrs
+    assert attrs['gen_ai.input.messages'] == snapshot([{'role': 'user', 'parts': [{'type': 'text'}]}])
+
+
+async def test_instrumentation_capability_spec_include_tool_definitions():
+    """`Instrumentation.from_spec` accepts `include_tool_definitions` like every serializable setting."""
+    capability = Instrumentation.from_spec(include_tool_definitions=False)
+    assert capability.settings.include_tool_definitions is False
+    assert Instrumentation.from_spec().settings.include_tool_definitions is True
 
 
 async def test_instrumented_model_request_error(capfire: CaptureLogfire):
