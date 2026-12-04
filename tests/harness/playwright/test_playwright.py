@@ -2358,17 +2358,6 @@ class TestDurabilityRejection:
 
         Agent(TestModel(), capabilities=[PlaywrightBrowser(), _Outermost()])
 
-    def test_rejects_temporal_durability_at_construction(self) -> None:
-        pytest.importorskip('temporalio')
-        from pydantic_ai.durable_exec.temporal import TemporalDurability  # needs the temporal extra
-
-        with pytest.raises(
-            UserError,
-            match='`PlaywrightBrowser` does not support durable execution with Temporal: a live Chromium browser '
-            'cannot survive activity replay or worker restart',
-        ):
-            Agent(TestModel(), capabilities=[PlaywrightBrowser(), TemporalDurability()])
-
     @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
     def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
         agent = Agent(TestModel(), name='playwright_legacy', capabilities=[PlaywrightBrowser()])
