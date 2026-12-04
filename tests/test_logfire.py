@@ -3523,7 +3523,7 @@ def test_function_instructions_with_history_in_agent_run_span(
             ),
             'pydantic_ai.new_message_index': 2,
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
-            'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":true}]',
+            'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
