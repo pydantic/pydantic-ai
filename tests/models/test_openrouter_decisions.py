@@ -58,20 +58,20 @@ class Handling(BaseModel):
     area: Literal['filesystem', 'network', 'database'] = Field(description='What does the command act on?')
 
 
-class RecordingModel(OpenRouterDecisionsModel):
-    """`OpenRouterDecisionsModel` keeping each `DecisionResponse`, whose `provider_response_id` the run's response doesn't carry."""
-
-    responses: list[DecisionResponse]
-
-    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
-        response = await super().decide(request, model_settings)
-        self.responses.append(response)
-        return response
-
-
 @pytest.mark.vcr
 async def test_agent_run(request_capture: RequestCapture, openrouter_api_key: str):
     """A recorded run on Liquid's d1.2, with OpenRouter's reported cost and generation id."""
+
+    class RecordingModel(OpenRouterDecisionsModel):
+        """`OpenRouterDecisionsModel` keeping each `DecisionResponse`, whose `provider_response_id` the run's response doesn't carry."""
+
+        responses: list[DecisionResponse]
+
+        async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+            response = await super().decide(request, model_settings)
+            self.responses.append(response)
+            return response
+
     provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
     model = RecordingModel('liquid/d1.2', provider=provider)
     model.responses = []
@@ -229,11 +229,12 @@ async def test_app_attribution(env: TestEnv):
 
 @pytest.mark.vcr
 async def test_settings_are_forwarded(request_capture: RequestCapture, openrouter_api_key: str):
-    """`extra_body` and `extra_headers` reach OpenRouter's `/systemone` request."""
+    """`extra_body` and `extra_headers` reach OpenRouter's `/systemone` request, while `temperature` is dropped."""
     provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
     model = OpenRouterDecisionsModel('liquid/d1.2', provider=provider)
     agent = Agent(model, output_type=Handling)
     settings: OpenRouterDecisionsModelSettings = {
+        'temperature': 0.5,
         'extra_body': {'provider': {'order': ['liquid']}},
         'extra_headers': {'X-Title': 'Decisions'},
     }
@@ -267,17 +268,11 @@ async def test_settings_are_forwarded(request_capture: RequestCapture, openroute
             }
         ]
     )
+    assert 'temperature' not in request_capture.bodies('/systemone')[0]
     (headers,) = request_capture.headers
     assert headers['x-title'] == 'Decisions'
     assert headers['user-agent'].startswith('pydantic-ai/')
     assert result.output == snapshot(Handling(irreversible=True, area='filesystem'))
-
-
-async def test_temperature_is_not_forwarded():
-    """`temperature` is not in OpenRouter's `/systemone` schema and is not forwarded even if passed to `decide`."""
-    requests: list[httpx2.Request] = []
-    await mock_model(ok(), requests).decide(REQUEST, {'temperature': 0.5})
-    assert b'temperature' not in requests[0].content
 
 
 async def test_unencodable_extra_body():
