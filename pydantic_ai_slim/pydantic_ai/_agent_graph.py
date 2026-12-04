@@ -1924,6 +1924,7 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
             last_model_response,
             tool_call_results=tool_call_results,
             tool_call_metadata=deferred_tool_results.metadata or None,
+            tool_call_answered_by=deferred_tool_results.answered_by or None,
             user_prompt=self.user_prompt,
         )
 
@@ -5831,6 +5832,8 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     Listed by tool name and ID, once per answered call. A model can give several calls the same ID; ones that
     also share a tool name are matched to their results in order.
     """
+    tool_call_answered_by: dict[str, str] | None = None
+    """Who answered each deferred tool call, keyed by `tool_call_id`."""
 
     _wrapped_events_iterator: AsyncIterator[_messages.AgentStreamEvent] | None = field(
         default=None, init=False, repr=False
@@ -6219,6 +6222,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
                     tool_calls=self._unanswered(tool_calls),
                     tool_call_results=self.tool_call_results,
                     tool_call_metadata=self.tool_call_metadata,
+                    tool_call_answered_by=self.tool_call_answered_by,
                     final_result=final_result,
                     ctx=ctx,
                     output_parts=output_parts,

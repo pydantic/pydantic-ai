@@ -468,6 +468,7 @@ async def process_tool_calls(
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
     output_parts: list[_messages.ModelRequestPart],
     output_final_result: deque[result.FinalResult[NodeRunEndT]] | None = None,
+    tool_call_answered_by: dict[str, str] | None = None,
 ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
     """Process a model response's tool calls, honoring the `end_strategy`.
 
@@ -521,6 +522,7 @@ async def process_tool_calls(
         ctx=ctx,
         output_parts=output_parts,
         final_result=final_result,
+        tool_call_answered_by=dict(tool_call_answered_by or {}),
     )
     async with aclosing(processor.run()) as events:
         async for event in events:
@@ -549,6 +551,8 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     output_parts: list[_messages.ModelRequestPart]
     final_result: result.FinalResult[NodeRunEndT] | None
+    tool_call_answered_by: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    """Who answered each deferred call, keyed by `tool_call_id`, recorded on its `ToolReturnPart.answered_by`."""
 
     # Derived from the inputs in `__post_init__`.
     call_kinds: list[ToolDefinitionKind | Literal['unknown']] = dataclasses.field(init=False)
@@ -960,12 +964,28 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 if self._is_retry_wins_trigger(part, kind=kind):
                     self.retry_wins_triggered = True
 
+    async def _call_tool_stamped(
+        self,
+        tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Run the call, and stamp who answered it, if anyone, on its return so the history and the result event agree."""
+        tool_parts, user_content = await self._call_tool(tool_call, tool_call_result=tool_call_result)
+        call = tool_call.call if isinstance(tool_call, ValidatedToolCall) else tool_call
+        if (answerer := self.tool_call_answered_by.get(call.tool_call_id)) is not None:
+            tool_parts = [
+                dataclasses.replace(part, answered_by=answerer) if isinstance(part, _messages.ToolReturnPart) else part
+                for part in tool_parts
+            ]
+        return tool_parts, user_content
+
     async def _call_tool(
         self,
         tool_call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
         *,
         tool_call_result: DeferredToolResult | None,
-    ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
+    ) -> _FunctionCallResult:
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call
@@ -1196,7 +1216,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         for index in segment:
             call = tool_calls[index]
             tasks_by_index[index] = asyncio.create_task(
-                self._call_tool(
+                self._call_tool_stamped(
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=tool_call_results.get(call.tool_call_id),
                 ),
@@ -1523,6 +1543,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             return
         yield _messages.DeferredToolResultsEvent(handler_results)
         handler_tool_call_results = handler_results.to_tool_call_results()
+        self.tool_call_answered_by.update(handler_results.answered_by)
         resolved_calls = [
             call
             for call in [
@@ -1754,7 +1775,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         if self.call_kinds[index] == 'output':
             return index, await self._run_output_tool_call(call)
         try:
-            return index, await self._call_tool(
+            return index, await self._call_tool_stamped(
                 validated_calls.get(call.tool_call_id, call),
                 tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
             )

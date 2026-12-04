@@ -14,6 +14,7 @@ import os
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
@@ -32,6 +33,7 @@ from pydantic_ai import (
     TextContent,
     TextPart,
     ToolReturn,
+    ToolReturnPart,
     UploadedFile,
     UserContent,
     UserPromptPart,
@@ -970,6 +972,22 @@ def test_ui_visibility_stamp_is_not_digested(part: NativeToolCallPart | NativeTo
         return continuation_digest(history_hasher([request], None), [stamped])
 
     assert digest(replace(part, ui_visibility='redacted')) == digest(part)
+
+
+def test_answered_by_is_not_digested():
+    """A tool return's `answered_by` is metadata for the application, never sent, so it doesn't change the digest.
+
+    A unit test, not a VCR one: the digest is computed locally and no request body differs with the field set.
+    """
+    response = TextPart('Ok')
+    ts = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def digest(answered_by: str | None) -> str:
+        part = ToolReturnPart('look', 'Seen.', tool_call_id='c', answered_by=answered_by, timestamp=ts)
+        request = ModelRequest(parts=[part], timestamp=ts)
+        return continuation_digest(history_hasher([request], None), [response])
+
+    assert digest('alice') == digest(None)
 
 
 @pytest.mark.parametrize('stream', [False, True])

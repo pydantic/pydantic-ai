@@ -9672,7 +9672,9 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
         raise ApprovalRequired()
 
     def deny(ctx: RunContext[Any], requests: DeferredToolRequests) -> DeferredToolResults:
-        return DeferredToolResults(approvals={call.tool_call_id: False for call in requests.approvals})
+        return DeferredToolResults(
+            approvals={call.tool_call_id: False for call in requests.approvals}, answered_by={'tc': 'alice'}
+        )
 
     conn = FakeRealtimeConnection([ToolCall(tool_call_id='tc', tool_name='danger', args='{}'), ResponseDone()])
     model = FakeRealtimeModel(conn)
@@ -9686,11 +9688,12 @@ async def test_agent_realtime_session_denied_tool_returns_denial_message() -> No
                 approvals=[ToolCallPart(tool_name='danger', args='{}', tool_call_id='tc')], validated_args={'tc': {}}
             )
         ),
-        DeferredToolResultsEvent(DeferredToolResults(approvals={'tc': False})),
+        DeferredToolResultsEvent(DeferredToolResults(approvals={'tc': False}, answered_by={'tc': 'alice'})),
     ]
     result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
     assert isinstance(result.part, ToolReturnPart)
     assert result.part.outcome == 'denied'
+    assert result.part.answered_by == 'alice'
     assert 'denied' in str(result.part.content).lower()
 
 
