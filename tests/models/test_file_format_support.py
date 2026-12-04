@@ -373,7 +373,7 @@ def _read_list(formats: list[Format]) -> str:
 def render_support_table(support: dict[str, dict[str, Outcome]]) -> str:
     """The support table in `docs/input.md`: what each model read in a user prompt, and how tool results differ."""
     lines = [
-        f'| Model | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
+        f'| Provider and API | {" | ".join(title for _, title in KIND_COLUMNS)} | In tool results |',
         '|' + '---|' * (len(KIND_COLUMNS) + 2),
     ]
     for provider in sorted(PROBE_MODELS, key=lambda p: CONFIG_LABELS[p]):
