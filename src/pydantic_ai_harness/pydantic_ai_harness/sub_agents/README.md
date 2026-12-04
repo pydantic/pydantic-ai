@@ -708,6 +708,7 @@ When a name appears in more than one source, the higher-precedence one wins and 
 - `SubAgents` is not serializable through the [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/), since it holds live `Agent` instances, so `get_serialization_name()` returns `None`.
 - Sub-agents can have their own `SubAgents`, forming a tree. Each `SubAgents` stops offering delegation at its own `max_depth`, so a delegate with a higher limit can go deeper than its parent's. Share `usage` (the default) and set `usage_limits` on the top-level run to bound the whole tree.
 - Delegations the model issues in parallel run as independent sub-agent runs.
+- A background task's report or question is the sub-agent model's text, so it reaches the parent model as data on the user channel, framed as written by the sub-agent (authority `'none'`).
 
 ## Further reading
 
