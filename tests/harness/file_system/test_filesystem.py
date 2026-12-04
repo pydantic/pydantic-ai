@@ -12,6 +12,7 @@ import socket
 import stat
 import sys
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
@@ -598,15 +599,17 @@ class TestRootDir:
             (tmp_path / name / 'a.txt').write_text(f'{name}\n')
         toolset = FileSystem[None]().get_toolset()
         assert isinstance(toolset, FileSystemToolset)
-        first = CountingWorkspace(tmp_path / 'first')
-        assert 'first' in await toolset.read_file('a.txt', workspace=first)
-        assert 'first' in await toolset.read_file('a.txt', workspace=first)
-        # The second call reuses the bounds, resolving only the file it reads.
-        assert (first.working_dir_calls, first.realpath_calls) == (1, 3)
-        # A second backend, while the first is still alive, resolves its own bounds.
-        second = CountingWorkspace(tmp_path / 'second')
-        assert 'second' in await toolset.read_file('a.txt', workspace=second)
-        assert (second.working_dir_calls, first.working_dir_calls) == (1, 1)
+        # An executor joined on exit, so no worker thread still holds the last call when the backends are collected below.
+        with ThreadPoolExecutor() as executor, Agent.using_thread_executor(executor):
+            first = CountingWorkspace(tmp_path / 'first')
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            assert 'first' in await toolset.read_file('a.txt', workspace=first)
+            # The second call reuses the bounds, resolving only the file it reads.
+            assert (first.working_dir_calls, first.realpath_calls) == (1, 3)
+            # A second backend, while the first is still alive, resolves its own bounds.
+            second = CountingWorkspace(tmp_path / 'second')
+            assert 'second' in await toolset.read_file('a.txt', workspace=second)
+            assert (second.working_dir_calls, first.working_dir_calls) == (1, 1)
         # The toolset holds no bounds for a backend that is gone.
         del first, second
         gc.collect()
@@ -618,9 +621,8 @@ class TestRootDir:
         assert isinstance(toolset, FileSystemToolset)
         inner = CountingWorkspace(tmp_path)
         workspace = SlottedWorkspace(inner)
-        assert await toolset.read_file('a.txt', workspace=workspace) == await toolset.read_file(
-            'a.txt', workspace=workspace
-        )
+        assert (await toolset.read_file('a.txt', workspace=workspace)).endswith('1\ta\n')
+        assert (await toolset.read_file('a.txt', workspace=workspace)).endswith('1\ta\n')
         # Without a weak reference to key a cache, each call resolves the bounds again.
         assert (inner.working_dir_calls, inner.realpath_calls) == (2, 4)
 
