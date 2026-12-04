@@ -1,4 +1,4 @@
-"""Publish the review statuses and the `.github/` change gate from trusted default-branch code."""
+"""Publish the review statuses, and the `.github/` and compliance-lock gates, from trusted default-branch code."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import urlencode
 
+from compliance_lock import LOCKED_PATHS
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
     APPROVAL_BODY,
@@ -24,12 +25,13 @@ from publish_douwebot_review import (
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-ReviewGate = Literal['douwebot', 'github-dir', 'dispositions']
+ReviewGate = Literal['douwebot', 'github-dir', 'compliance', 'dispositions']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
 REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
     'github-dir': 'Gate: .github changes by a maintainer',
+    'compliance': 'Gate: compliance lock',
     'dispositions': 'Gate: review findings dispositioned',
 }
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
@@ -198,12 +200,26 @@ class _SizeResult(BaseModel):
     score: int
 
 
+class IssueEvent(BaseModel):
+    """An event in a pull request's history: a label change or a force push, with when GitHub recorded it."""
+
+    event: str
+    actor: ReviewUser | None = None
+    created_at: datetime
+    label: Label | None = None
+
+
 class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
     def pull_request(self) -> ReviewPullRequest: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
+    def issue_events(self) -> list[IssueEvent]: ...
+    def pushed_at(self, head: str) -> datetime | None:
+        """When GitHub last received `head` for this PR: its newest CI run on it, which every push of it starts."""
+        ...
+
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
     def review_comments(self) -> list[ReviewComment]: ...
@@ -225,7 +241,11 @@ def review_verdicts(
     resolved: set[int],
 ) -> dict[ReviewGate, Verdict]:
     """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
-    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'github-dir': github_dir_change(github, pull)}
+    verdicts: dict[ReviewGate, Verdict] = {
+        'douwebot': Verdict(),
+        'github-dir': github_dir_change(github, pull),
+        'compliance': compliance_lock(github, pull, reviews),
+    }
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
     if not size_labels:
@@ -280,9 +300,7 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
 
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
     """A person with write access, or an allowlisted bot."""
-    return user is not None and (
-        user.login in GITHUB_DIR_BOTS or (user.type == 'User' and github.permission(user.login) in {'write', 'admin'})
-    )
+    return user is not None and (user.login in GITHUB_DIR_BOTS or _maintainer(github, user))
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
@@ -328,6 +346,56 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
         for login, paths in sorted(pushed.items())
         if paths
     ]
+
+
+def compliance_lock(github: ReviewGitHub, pull: ReviewPullRequest, reviews: list[Review]) -> Verdict:
+    """A change to a file in `LOCKED_PATHS` needs an approving review of the head from a maintainer other than its author.
+
+    The review counts when GitHub records it on the current head, from a `User` with write access who didn't open the
+    PR, and after GitHub last received that head: after this PR's newest CI run on it, and after any force push.
+    GitHub records the commit a review approved, so deleting workflow runs can't make an approval of another commit
+    count. The time check stays because GitHub can move an earlier review's `commit_id` to the head on a later push
+    (seen on #12375), and an approval from before the head arrived can't have reviewed it. It's the newest run, since a
+    branch can leave a commit and return to it later, by a force push and then a fast-forward. Both times are GitHub's
+    own; commit dates are the author's, so they aren't read. A fork PR's runs aren't linked to it, so it can't be
+    approved here: a maintainer recreates it as a same-repository PR.
+    """
+    locked = sorted(
+        {path for file in github.changed_files() for path in (file.filename, file.previous_filename) if path}
+        & LOCKED_PATHS
+    )
+    if not locked:
+        return Verdict(summary=['No compliance-locked file changed.'])
+    changes = f'Changes compliance-locked {", ".join(locked)}'
+    # GitHub lists every review, so a maintainer's later request for changes withdraws their earlier approval.
+    decisions = sorted((r for r in reviews if r.state in ('APPROVED', 'CHANGES_REQUESTED')), key=review_order)
+    latest = {review.user.login: review for review in decisions}
+    approvals = [
+        review
+        for review in latest.values()
+        if review.state == 'APPROVED'
+        and review.commit_id == pull.head.sha
+        and review.submitted_at is not None
+        and review.user.login != pull.user.login
+        and _maintainer(github, review.user)
+    ]
+    if not approvals:
+        return Verdict(failures=[f'{changes}: a maintainer other than its author approves this head in a review.'])
+    if (last_push := github.pushed_at(pull.head.sha)) is None:
+        return Verdict(failures=[f'{changes}: no workflow run of this PR shows when its head was pushed.'])
+    events = github.issue_events()
+    pushed = max([last_push, *(event.created_at for event in events if event.event == 'head_ref_force_pushed')])
+    current = [review for review in approvals if review.submitted_at is not None and review.submitted_at > pushed]
+    if not current:
+        return Verdict(
+            failures=[f"{changes}: its approval predates the head's last push; a maintainer approves the head again."]
+        )
+    approver = max(current, key=lambda review: review.submitted_at or pushed).user
+    return Verdict(summary=[f'@{approver.login} approved the compliance-locked changes on this head.'])
+
+
+def _maintainer(github: ReviewGitHub, user: ReviewUser) -> bool:
+    return user.type == 'User' and github.permission(user.login) in {'write', 'admin'}
 
 
 def douwebot_approval(
@@ -633,6 +701,23 @@ class _Tree(BaseModel):
 
 
 _PERMISSION = TypeAdapter(_Permission)
+_ISSUE_EVENT_PAGES = TypeAdapter(list[list[IssueEvent]])
+
+
+class _RunPullRequest(BaseModel):
+    number: int
+
+
+class _WorkflowRun(BaseModel):
+    created_at: datetime
+    pull_requests: list[_RunPullRequest]
+
+
+class _WorkflowRuns(BaseModel):
+    workflow_runs: list[_WorkflowRun]
+
+
+_WORKFLOW_RUN_PAGES = TypeAdapter(list[_WorkflowRuns])
 _ISSUE = TypeAdapter(_Issue)
 _COMMIT_PAGES = TypeAdapter(list[list[Commit]])
 _SIZED_FILE_PAGES = TypeAdapter(list[list[_SizedFile]])
@@ -677,6 +762,30 @@ class ReviewGhCli(GhCli):
             print(f'No repository permission for @{login}: {error}')
             return 'none'
         return permission.permission
+
+    def issue_events(self) -> list[IssueEvent]:
+        """Read every event of the PR's history, label changes and force pushes included."""
+        pages = _ISSUE_EVENT_PAGES.validate_json(
+            self._api('--paginate', '--slurp', f'{self._issue}/events?per_page=100')
+        )
+        return [event for page in pages for event in page]
+
+    def pushed_at(self, head: str) -> datetime | None:
+        """Read this PR's CI runs on `head`; a run started for another branch with the same head isn't one."""
+        pages = _WORKFLOW_RUN_PAGES.validate_json(
+            self._api(
+                '--paginate',
+                '--slurp',
+                f'{self._repo}/actions/workflows/ci.yml/runs?head_sha={head}&event=pull_request&per_page=100',
+            )
+        )
+        runs = [
+            run.created_at
+            for page in pages
+            for run in page.workflow_runs
+            if any(pull.number == self._number for pull in run.pull_requests)
+        ]
+        return max(runs, default=None)
 
     def size(self, pull: ReviewPullRequest) -> Size:
         """Use the same Git-attribute-aware calculation as PR Bots."""

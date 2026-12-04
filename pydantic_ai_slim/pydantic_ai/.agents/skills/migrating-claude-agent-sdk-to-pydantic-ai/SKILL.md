@@ -26,6 +26,7 @@ Read [Research and concept mapping](references/RESEARCH-AND-MAPPING.md) for the 
 - **Core:** use `pydantic_ai.Agent` for model calls, the agent loop, typed dependencies, tools, outputs, normalized messages, generic hooks, streaming, MCP, approvals, usage limits, instrumentation, and durable-runtime integrations.
 - **Harness:** add `pydantic-ai-harness` only for observed reusable policy such as coding filesystem/shell tools, repository context, planning, memory, model-directed subagents, model-agnostic context management, or Agent Skills. Harness capabilities compose through the core agent loop; Harness is not a second runtime.
 - **Application:** retain authentication, service clients, databases, queues, schedulers, deployment, product state, session lookup, tenant policy, and existing transports unless the requested slice includes them.
+- **Model:** if the source uses the Claude Agent SDK only to run on the developer's own Claude subscription, `ClaudeAgentModel` (the `claude-agent:` prefix, with the `claude-agent` extra) keeps that billing path while the agent loop, tools and history move to Pydantic AI. It still needs `claude-agent-sdk` and a Claude Code login. It is for the developer's own use only; anything offered to other people uses `anthropic:` with an API key. See the [Claude Agent guide](https://pydantic.dev/docs/ai/models/claude-agent/).
 - **Gap:** name behavior that no supported public seam preserves, explain its impact, and test a bounded adapter. Do not create a lookalike `ClaudeSDKClient` or emulate Claude transcript files merely to hide a difference.
 
 The normal migration is one reusable `Agent`, application services supplied through typed dependencies, ordinary Pydantic AI tools, a typed output when the caller expects structure, and application-owned storage of `result.all_messages()` when later turns need context. Preserve the existing public request/response/event boundary with a small adapter while callers migrate.
@@ -48,7 +49,7 @@ The normal migration is one reusable `Agent`, application services supplied thro
 2. Start core-only. Add the narrowest Harness capabilities only after a source contract requires them.
 3. Test inputs, typed outputs, errors, event order, tool arguments/results, approval decisions, state across turns, and side effects at that boundary. Use deterministic models and fake application services for offline tests; add a focused recorded/live test only when provider behavior is the contract.
 4. For resume, durability, approvals, concurrent tools, or external effects, test interruption/restart, lineage, authorization, and idempotency at the exact boundary promised by the source.
-5. Remove `claude-agent-sdk` only after no retained path imports it, spawns Claude Code, reads its transcripts, or consumes its event/result types.
+5. Remove `claude-agent-sdk` only after no retained path imports it, spawns Claude Code, reads its transcripts, or consumes its event/result types. `ClaudeAgentModel` is such a path: keep the dependency while the migrated agent runs on it.
 
 Explain any consequential semantic change before implementing it: state the source behavior, target behavior, caller impact, recommended choice, and remaining risk.
 
