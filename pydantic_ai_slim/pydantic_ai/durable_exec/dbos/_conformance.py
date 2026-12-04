@@ -19,8 +19,8 @@ RECOVERY = Recovery()
 
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools.survives_approval_wait': Support(
-        'broken',
-        'a mid-run approval wait raises `UserError` under the engine, so no background task can keep running across it',
+        'refused',
+        'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`',
         match=_WAIT_REFUSED,
         issue=14443,
     ),
