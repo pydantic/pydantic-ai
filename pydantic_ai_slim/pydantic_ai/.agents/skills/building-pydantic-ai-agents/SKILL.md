@@ -458,7 +458,7 @@ Key facts for building realtime agents:
   before exiting. While iteration is running the loop ends cleanly and `session.result` is settled.
 - **Approval**: approval-gated and deferred tools are resolved inline by a `HandleDeferredToolCalls`
   handler (and refused without one); as in a run, `DeferredToolRequestsEvent` is emitted before the
-  handler runs, and `DeferredToolResultsEvent` once it has resolved the call.
+  handler runs, and `DeferredToolResultsEvent` once it has resolved the call; a handler waiting on a resume token also emits `DeferredToolCallsWaitStartEvent` and `DeferredToolCallsWaitEndEvent`.
 - **Late event consumption is bounded**: while nothing is iterating the session, it retains only the
   most recent 512 `PartDeltaEvent`s and the most recent 512 structural events, so a long call that
   nobody iterates cannot grow without bound. Parts are dropped whole, so a late iterator never sees a

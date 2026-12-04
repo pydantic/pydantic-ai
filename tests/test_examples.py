@@ -1274,6 +1274,8 @@ model_routes: dict[str, str] = {
 }
 
 tool_responses: dict[tuple[str, str], str] = {
+    # docs/capabilities/handle-deferred-tool-calls.md: the approved refund ran, in a streamed run
+    ('issue_refund', 'Refunded $50 for order 1234'): "I've refunded $50 for order 1234.",
     (
         'weather_forecast',
         'The forecast in Paris on 2030-01-01 is 24°C and sunny.',

@@ -45,6 +45,7 @@ from .exceptions import ToolFailedError, ToolRetryError
 from .tools import (
     DeferredToolRequests,
     DeferredToolResult,
+    DeferredToolResults,
     ToolApproved,
     ToolDefinitionKind,
     ToolDenied,
@@ -60,7 +61,7 @@ TaskResultT = TypeVar('TaskResultT')
 async def _iter_completed_or_buffered(
     tasks: Sequence[asyncio.Task[TaskResultT]],
     event_stream_buffer: list[_messages.AgentStreamEvent],
-) -> AsyncIterator[_messages.AgentStreamEvent | asyncio.Task[TaskResultT]]:
+) -> AsyncGenerator[_messages.AgentStreamEvent | asyncio.Task[TaskResultT], None]:
     """Yield tasks as they complete, interleaving run events buffered while waiting.
 
     Tasks that complete in the same wakeup are yielded in their order in `tasks`, not in the
@@ -110,6 +111,49 @@ async def _iter_completed_or_buffered(
                 yield task
     finally:
         waiters.remove(signal)
+
+
+async def _iter_buffered_once_waiting(
+    task: asyncio.Task[TaskResultT],
+    event_stream_buffer: list[_messages.AgentStreamEvent],
+) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+    """Yield nothing until `task` announces a wait, then yield the run's buffered events as they land.
+
+    Used for the deferred tool call handler chain. A chain that finishes without a wait leaves the buffer
+    for the caller to drain after it, as when the chain was simply awaited, so the order of events is
+    unchanged for runs that never wait. Once a `DeferredToolCallsWaitStartEvent` lands in the buffer, what
+    was buffered before it is yielded first and the rest follows live, so stream consumers see the wait
+    while the run is suspended in it.
+
+    A buffer that can't signal appends degrades to not yielding anything until `task` finishes.
+    """
+    if not isinstance(event_stream_buffer, EventStreamBuffer):
+        await asyncio.wait({task})  # workflow-nondeterminism-ok: waits on one task, so no completion order exists
+        return
+    waiters = event_stream_buffer.waiters
+    signal = asyncio.Event()  # noqa: TID251  (raced with an asyncio task in `asyncio.wait`)
+    waiters.append(signal)
+    try:
+        while not task.done() and not any(
+            isinstance(event, _messages.DeferredToolCallsWaitStartEvent) for event in event_stream_buffer
+        ):
+            signal.clear()
+            signal_wait: asyncio.Task[Any] = asyncio.ensure_future(signal.wait())
+            try:
+                await asyncio.wait(  # workflow-nondeterminism-ok: discards `done` and checks task and buffer state
+                    {task, signal_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                signal_wait.cancel()
+    finally:
+        waiters.remove(signal)
+    if task.done():
+        return
+    async with aclosing(_iter_completed_or_buffered([task], event_stream_buffer)) as items:
+        async for item in items:
+            if not isinstance(item, asyncio.Task):
+                yield item
 
 
 def cancelled_sub_agent_return(
@@ -1492,36 +1536,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         # The run's `conversation` is built from its own record of the messages it appended, so it gets the copy too.
         self.ctx.state.appended_messages.replace(response, shown)
 
-    async def _resolve_deferred_calls(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
-        """Resolve collected deferred calls via capability handlers, else set the `DeferredToolRequests` result."""
-        self._show_private_deferred_calls_redacted()
-        # Deferred calls are returned to the caller and later matched back to results by `tool_call_id`.
-        # Duplicate ids would make that matching ambiguous, so reject them before handing the requests out.
-        if duplicate_ids := _duplicate_tool_call_ids(
-            [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
-        ):
-            raise exceptions.UnexpectedModelBehavior(
-                f'Deferred tool calls must have unique tool_call_id values; duplicate ids: {duplicate_ids}'
-            )
-
-        deferred_tool_requests: DeferredToolRequests | None = _deferred_tool_requests(
-            self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
-        )
-
-        # Emit the batch of deferred requests so stream consumers can observe the pending
-        # interactions without coupling to the resolution handler. (Each deferred call already
-        # emitted its own `FunctionToolCallEvent`.)
-        yield _messages.DeferredToolRequestsEvent(deferred_tool_requests)
-
-        # Let capability handlers resolve deferred calls inline (one shot).
-        # Results are fed back through the existing tool-execution pipeline so that
-        # approvals, denials, retries, and ToolReturn unwrapping all behave identically
-        # to the UserPromptNode resume path.
-        handler_results = await self.tool_manager.resolve_deferred_tool_calls(deferred_tool_requests)
-        if handler_results is None:
-            self._end_on_deferred_tool_requests(deferred_tool_requests)
-            return
-        yield _messages.DeferredToolResultsEvent(handler_results)
+    async def _run_handler_results(
+        self,
+        handler_results: DeferredToolResults,
+        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]],
+        new_deferred_metadata: dict[str, dict[str, Any]],
+        new_deferred_validated_args: dict[str, dict[str, Any]],
+    ) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        """Execute the calls a handler resolved, filling the `new_deferred_*` mappings with the ones that defer again."""
         handler_tool_call_results = handler_results.to_tool_call_results()
         resolved_calls = [
             call
@@ -1550,9 +1572,6 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
 
-        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
-        new_deferred_metadata: dict[str, dict[str, Any]] = {}
-        new_deferred_validated_args: dict[str, dict[str, Any]] = {}
         async with aclosing(
             self._call_tools(
                 resolved_calls,
@@ -1561,6 +1580,58 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 deferred_calls=new_deferred_calls,
                 deferred_metadata=new_deferred_metadata,
                 deferred_validated_args=new_deferred_validated_args,
+            )
+        ) as events:
+            async for event in events:
+                yield event
+
+    async def _resolve_deferred_calls(self) -> AsyncGenerator[_messages.AgentStreamEvent, None]:
+        """Resolve collected deferred calls via capability handlers, else set the `DeferredToolRequests` result."""
+        self._show_private_deferred_calls_redacted()
+        # Deferred calls are returned to the caller and later matched back to results by `tool_call_id`.
+        # Duplicate ids would make that matching ambiguous, so reject them before handing the requests out.
+        if duplicate_ids := _duplicate_tool_call_ids(
+            [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
+        ):
+            raise exceptions.UnexpectedModelBehavior(
+                f'Deferred tool calls must have unique tool_call_id values; duplicate ids: {duplicate_ids}'
+            )
+
+        deferred_tool_requests: DeferredToolRequests | None = _deferred_tool_requests(
+            self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+        )
+
+        # Emit the batch of deferred requests so stream consumers can observe the pending
+        # interactions without coupling to the resolution handler. (Each deferred call already
+        # emitted its own `FunctionToolCallEvent`.)
+        yield _messages.DeferredToolRequestsEvent(deferred_tool_requests)
+
+        # Let capability handlers resolve deferred calls inline (one shot).
+        # Results are fed back through the existing tool-execution pipeline so that
+        # approvals, denials, retries, and ToolReturn unwrapping all behave identically
+        # to the UserPromptNode resume path.
+        # The chain runs as a task so that, once a handler's wait is announced, events reach stream
+        # consumers while the run is suspended in it. Without a wait they are drained after the chain, as always.
+        resolve = asyncio.create_task(
+            self.tool_manager.resolve_deferred_tool_calls(deferred_tool_requests), name='resolve_deferred_tool_calls'
+        )
+        try:
+            async with aclosing(_iter_buffered_once_waiting(resolve, self.ctx.state.event_stream_buffer)) as items:
+                async for item in items:
+                    yield item
+            handler_results = await resolve
+        finally:
+            await cancel_and_drain(resolve)
+        if handler_results is None:
+            self._end_on_deferred_tool_requests(deferred_tool_requests)
+            return
+        yield _messages.DeferredToolResultsEvent(handler_results)
+        new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
+        new_deferred_metadata: dict[str, dict[str, Any]] = {}
+        new_deferred_validated_args: dict[str, dict[str, Any]] = {}
+        async with aclosing(
+            self._run_handler_results(
+                handler_results, new_deferred_calls, new_deferred_metadata, new_deferred_validated_args
             )
         ) as events:
             async for event in events:

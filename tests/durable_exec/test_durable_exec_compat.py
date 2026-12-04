@@ -87,6 +87,8 @@ from pydantic_ai.messages import (
     CompactionStartEvent,
     CustomEvent,
     DataCapabilityPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -1207,6 +1209,11 @@ def test_every_stream_event_and_message_part_round_trips_through_the_json_codec(
         OutputToolResultEvent(part=ToolReturnPart('final_result', 'done', tool_call_id='output')),
         DeferredToolRequestsEvent(requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')])),
         DeferredToolResultsEvent(results=DeferredToolResults(calls={'call': 'result'})),
+        DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(calls=[ToolCallPart('tool', tool_call_id='call')]),
+            name='deferred_tool_calls',
+        ),
+        DeferredToolCallsWaitEndEvent(name='deferred_tool_calls', tool_call_ids=['call'], error='timed out'),
         ModelResponseRejectedEvent(
             response=ModelResponse(parts=[TextPart('rejected')]),
             reason=RetryFeedbackPart(content='try again', retry=RetryInfo(cause='model_retry')),

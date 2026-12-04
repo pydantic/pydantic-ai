@@ -25,6 +25,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
+    _announce_wait,  # pyright: ignore[reportPrivateUsage]
     _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _to_json,  # pyright: ignore[reportPrivateUsage]
 )
@@ -34,6 +35,9 @@ from ._toolset import non_retryable_subclasses_as_application_errors
 
 _SIGNAL_NAME = 'pydantic_ai__external_event'
 """The signal `resolve_external_event` and `fail_external_event` send, which the waiter handles on every workflow it waits in."""
+
+_DEFERRED_WAIT_EVENTS_PATCH = 'pydantic_ai:deferred_wait_events'
+"""`workflow.patched()` ID marking histories in which a wait for deferred tool calls is announced to the run."""
 
 _EVENT_KEY = re.compile(r'[0-9a-f]{32}')
 """An event key: the hex form of a UUID the workflow draws for each wait, so no two waits share one, even across executions.
@@ -149,6 +153,11 @@ class TemporalExternalEventWaiter(ExternalEventWaiter):
             answer = await self._ask(ask, name=name, token=token, pending_key=pending_key)
             if answer is not None:
                 return answer
+            # A signal that already arrived while `ask` ran settled the wait: there's nothing to announce. A
+            # history recorded before the announcement existed replays without it: announcing flushes the
+            # events the run buffered, which dispatches them to the `event_stream_handler` ahead of the signal.
+            if event_key not in inbox.outcomes and workflow.patched(_DEFERRED_WAIT_EVENTS_PATCH):
+                await _announce_wait(token)
             try:
                 await workflow.wait_condition(
                     lambda: event_key in inbox.outcomes, timeout=timeout, timeout_summary=name

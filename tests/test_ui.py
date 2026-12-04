@@ -19,9 +19,12 @@ from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     BinaryImage,
     CompactionPart,
+    DeferredToolCallsWaitEndEvent,
+    DeferredToolCallsWaitStartEvent,
     DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     DocumentUrl,
@@ -1046,6 +1049,76 @@ async def test_event_stream_deferred_tool_hook_overrides():
             '<stream>',
             "<deferred-tool-requests approvals=['my_tool'] />",
             "<deferred-tool-results approvals=['approval_1'] />",
+            '</stream>',
+        ]
+    )
+
+
+async def test_run_stream_with_a_deferred_tool_call_wait_matches_one_answered_in_place():
+    """A run that waits for a resume token streams the same protocol output as one answered in place: the wait hooks are no-ops by default."""
+
+    async def answer_in_place(ctx: RunContext, requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+        return requests.build_results(approve_all=True)
+
+    async def hand_the_token_on(ctx: RunContext, requests: DeferredToolRequests, token: str) -> None:
+        # Resolved once the run has started waiting, so the wait start and end events do reach the stream.
+        asyncio.get_running_loop().call_soon(resolve_external_event, token, requests.build_results(approve_all=True))
+
+    outputs: list[list[str]] = []
+    for handler in (answer_in_place, hand_the_token_on):
+        agent = Agent(model=TestModel(), capabilities=[HandleDeferredToolCalls(handler=handler)])
+
+        @agent.tool_plain(requires_approval=True)
+        def my_tool(x: int) -> int:
+            return x + 1
+
+        request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+        outputs.append([event async for event in DummyUIAdapter(agent, request).run_stream()])
+
+    assert outputs[0] == outputs[1]
+
+    # The second run did wait: the same events reach a plain stream consumer.
+    async with agent.run_stream_events('Call a tool') as stream:
+        kinds = [event.event_kind async for event in stream]
+    assert [kind for kind in kinds if 'wait' in kind] == snapshot(
+        ['deferred_tool_calls_wait_start', 'deferred_tool_calls_wait_end']
+    )
+
+
+class DeferredWaitAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_deferred_tool_calls_wait_start(self, event: DeferredToolCallsWaitStartEvent) -> AsyncIterator[str]:
+        yield f'<wait-start name={event.name!r} calls={[part.tool_call_id for part in event.requests.approvals]!r} />'
+
+    async def handle_deferred_tool_calls_wait_end(self, event: DeferredToolCallsWaitEndEvent) -> AsyncIterator[str]:
+        yield f'<wait-end calls={event.tool_call_ids!r} error={event.error!r} />'
+
+
+async def test_event_stream_deferred_tool_calls_wait_hook_overrides():
+    """Subclasses can override the wait hooks to show the waiting calls to the frontend and clear them again."""
+
+    async def event_generator():
+        yield DeferredToolCallsWaitStartEvent(
+            requests=DeferredToolRequests(
+                approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='approval_1')]
+            ),
+            name='deferred_tool_calls',
+        )
+        yield DeferredToolCallsWaitEndEvent(
+            name='deferred_tool_calls', tool_call_ids=['approval_1'], error='Timed out.'
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Call a tool')])
+    base_events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+    assert base_events == snapshot(['<stream>', '</stream>'])
+
+    events = [
+        event async for event in DeferredWaitAwareUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert events == snapshot(
+        [
+            '<stream>',
+            "<wait-start name='deferred_tool_calls' calls=['approval_1'] />",
+            "<wait-end calls=['approval_1'] error='Timed out.' />",
             '</stream>',
         ]
     )
