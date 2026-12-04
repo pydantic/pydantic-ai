@@ -1280,7 +1280,8 @@ def test_model_spec_json_schema_imports_no_provider(monkeypatch: pytest.MonkeyPa
         imported.extend([module, *(f'{module}.{item}' for item in fromlist or ())])
         return real_import(name, globals, locals, fromlist, level)
 
-    def record_import_module(name: str, package: str | None = None) -> Any:
+    # Generating the schema calls `importlib.import_module` only to load capability modules a worker hasn't loaded yet.
+    def record_import_module(name: str, package: str | None = None) -> Any:  # pragma: lax no cover
         imported.append(name)
         return real_import_module(name, package)
 
