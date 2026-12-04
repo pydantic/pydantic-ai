@@ -25,6 +25,9 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from .conftest import try_import
 
 with try_import() as vercel_imports_successful:
+    from starlette.requests import Request
+    from starlette.responses import StreamingResponse
+
     from pydantic_ai.ui import UIAdapter, UIEventStream
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
     from pydantic_ai.ui.vercel_ai.request_types import (
@@ -38,7 +41,7 @@ with try_import() as vercel_imports_successful:
 
 with try_import() as ag_ui_imports_successful:
     # `ResumeEntry` and interrupts arrived in ag-ui-protocol 0.1.19.
-    from ag_ui.core import AssistantMessage, FunctionCall, ResumeEntry, RunAgentInput, ToolCall, UserMessage
+    from ag_ui.core import AssistantMessage, FunctionCall, Message, ResumeEntry, RunAgentInput, ToolCall, UserMessage
 
     from pydantic_ai.ui.ag_ui import AGUIAdapter
 
@@ -89,9 +92,7 @@ class DeleteAgent:
             else:
                 yield {0: DeltaToolCall(name='delete_file', json_args='{"path": "a.txt"}', tool_call_id='del-1')}
 
-        self.agent = Agent[None, str | DeferredToolRequests](
-            FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests]
-        )
+        self.agent = Agent(FunctionModel(stream_function=stream_function), output_type=[str, DeferredToolRequests])
 
         @self.agent.tool(requires_approval=True)
         def delete_file(ctx: RunContext[None], path: str) -> str:
@@ -112,7 +113,7 @@ def _user() -> UIMessage:
     return UIMessage(id='u1', role='user', parts=[TextUIPart(text='delete a.txt')])
 
 
-async def _vercel_chunks(adapter: VercelAIAdapter[Any, Any]) -> list[dict[str, Any]]:
+async def _vercel_chunks(adapter: VercelAIAdapter[None, str | DeferredToolRequests]) -> list[dict[str, Any]]:
     return [
         json.loads(encoded.removeprefix('data: '))
         async for encoded in adapter.encode_stream(adapter.run_stream())
@@ -421,7 +422,7 @@ async def test_protocol_without_tickets_rejects_every_approval():
 
         @classmethod
         def load_messages(cls, messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-            return list(messages)
+            raise NotImplementedError
 
         def build_event_stream(self) -> UIEventStream[MessagesInput, str, None, str | DeferredToolRequests]:
             raise NotImplementedError
@@ -450,6 +451,89 @@ async def test_protocol_without_tickets_rejects_every_approval():
     assert agent.executed == []
 
 
+# The HTTP entry points
+
+
+async def _http_body(response: StreamingResponse) -> list[dict[str, Any]]:
+    chunks = [bytes(chunk) if not isinstance(chunk, str) else chunk.encode() async for chunk in response.body_iterator]
+    return [
+        json.loads(line.removeprefix('data: '))
+        for line in b''.join(chunks).decode().splitlines()
+        if line.startswith('data: ') and '[DONE]' not in line
+    ]
+
+
+def _http_request(body: str) -> Request:
+    async def receive() -> dict[str, Any]:
+        return {'type': 'http.request', 'body': body.encode()}
+
+    return Request(
+        scope={'type': 'http', 'method': 'POST', 'headers': [(b'content-type', b'application/json')]}, receive=receive
+    )
+
+
+@requires_vercel
+async def test_vercel_dispatch_request_signs_and_verifies_tickets():
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    kwargs: dict[str, Any] = dict(
+        sdk_version=6, history_signer=signer, conversation_scope='alice', ticket_ttl=timedelta(minutes=1)
+    )
+
+    asked = SubmitMessage(id='chat-1', messages=[_user()])
+    response = await VercelAIAdapter.dispatch_request(
+        _http_request(asked.model_dump_json()), agent=agent.agent, **kwargs
+    )
+    assert isinstance(response, StreamingResponse)
+    request = next(chunk for chunk in await _http_body(response) if chunk['type'] == 'tool-approval-request')
+    ticket = ApprovalTickets(signer, 'alice', None).read(request['signature'])
+    assert ticket is not None
+    assert ticket.exp == ticket.iat + 60
+
+    responded = UIMessage(
+        id='a1',
+        role='assistant',
+        parts=[
+            DynamicToolApprovalRespondedPart(
+                tool_name='delete_file',
+                tool_call_id='del-1',
+                input={'path': 'a.txt'},
+                approval=ToolApprovalResponded(id='approval-1', approved=True, signature=request['signature']),
+            )
+        ],
+    )
+    answered = SubmitMessage(id='chat-1', messages=[_user(), responded])
+    response = await VercelAIAdapter.dispatch_request(
+        _http_request(answered.model_dump_json()), agent=agent.agent, **kwargs
+    )
+    assert isinstance(response, StreamingResponse)
+    assert [chunk for chunk in await _http_body(response) if chunk['type'] == 'error'] == []
+    assert agent.executed == [('a.txt', None)]
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_dispatch_request_signs_and_verifies_tickets():
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    kwargs: dict[str, Any] = dict(
+        ag_ui_version='0.1.19', history_signer=signer, conversation_scope='alice', ticket_ttl=timedelta(minutes=1)
+    )
+
+    response = await AGUIAdapter.dispatch_request(
+        _http_request(_agui_input().model_dump_json(by_alias=True)), agent=agent.agent, **kwargs
+    )
+    assert isinstance(response, StreamingResponse)
+    events = await _http_body(response)
+    interrupt = next(event for event in events if event['type'] == 'RUN_FINISHED')['outcome']['interrupts'][0]
+    assert interrupt['id'] != 'int-del-1'
+
+    answer = _agui_input(_approve(interrupt['id'])).model_dump_json(by_alias=True)
+    response = await AGUIAdapter.dispatch_request(_http_request(answer), agent=agent.agent, **kwargs)
+    assert isinstance(response, StreamingResponse)
+    assert _run_errors(await _http_body(response)) == []
+    assert agent.executed == [('a.txt', None)]
+
+
 # AG-UI
 
 
@@ -457,7 +541,7 @@ def _agui_input(
     *resume: ResumeEntry, thread_id: str = 'thread-1', args: str = '{"path": "a.txt"}', name: str = 'delete_file'
 ) -> RunAgentInput:
     """The first turn, or with `resume`, the turn that answers the `del-1` call."""
-    messages: list[Any] = [UserMessage(id='m1', content='delete a.txt')]
+    messages: list[Message] = [UserMessage(id='m1', content='delete a.txt')]
     if resume:
         call = ToolCall(id='del-1', type='function', function=FunctionCall(name=name, arguments=args))
         messages.append(AssistantMessage(id='m2', tool_calls=[call]))
@@ -657,6 +741,10 @@ async def test_ag_ui_without_a_signer_is_unchanged():
 
 
 # The ticket helpers and the HMAC signer
+#
+# These are unit tests because they pin token, digest and key-handling logic that no provider request reaches
+# (a clock-driven expiry, a canonical digest, signer configuration errors); the adapter tests above cover the
+# end-to-end path through both protocols.
 
 
 def test_expired_ticket_records_who_answered(clock: Clock):
