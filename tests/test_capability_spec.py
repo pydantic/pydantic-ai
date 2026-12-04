@@ -5,11 +5,11 @@ Split out of `test_capabilities.py` per #7304.
 
 from __future__ import annotations
 
+import builtins
 import importlib
 import inspect
 import pkgutil
 import re
-import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
@@ -1259,26 +1259,54 @@ def test_every_spec_provider_api_key_takes_secret_str() -> None:
     )
 
 
-def test_model_spec_json_schema_imports_no_provider() -> None:
+def test_model_spec_json_schema_imports_no_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     """The schema lists the built-in providers from the provider table, so generating it imports none of them."""
-    # Unit (not VCR): this checks which modules generating the schema imports.
-    sdks = [sdk for sdk in ('anthropic', 'groq') if _package_installed(sdk)]
-    if not sdks:  # pragma: lax no cover
-        pytest.skip('neither `anthropic` nor `groq` is installed')
-    modules = (*sdks, *(f'pydantic_ai.providers.{sdk}' for sdk in sdks))
-    with patch.dict(sys.modules):
-        for name in list(sys.modules):
-            if name.startswith(tuple(f'{module}.' for module in modules)) or name in modules:
-                del sys.modules[name]
-        schema = AgentSpec.model_json_schema_with_capabilities()
-        imported = [module for module in modules if module in sys.modules]
-    assert imported == []
+    # Unit (not VCR): this checks which modules generating the schema imports. It records import statements and
+    # `importlib.import_module` calls rather than reading `sys.modules`, since other tests import the providers too.
+    imported: list[str] = []
+    real_import = builtins.__import__
+    real_import_module = importlib.import_module
+
+    def record_import(
+        name: str,
+        globals: dict[str, Any] | None = None,
+        locals: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] | list[str] | None = (),
+        level: int = 0,
+    ) -> Any:
+        module = name
+        if level:  # A relative import, like `from .anthropic import AnthropicProvider` in `pydantic_ai.providers`.
+            package = (globals or {}).get('__package__') or ''
+            module = '.'.join(filter(None, [package.rsplit('.', level - 1)[0], name]))
+        imported.extend([module, *(f'{module}.{item}' for item in fromlist or ())])
+        return real_import(name, globals, locals, fromlist, level)
+
+    def record_import_module(name: str, package: str | None = None) -> Any:
+        imported.append(name)
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(builtins, '__import__', record_import)
+    monkeypatch.setattr(importlib, 'import_module', record_import_module)
+    schema = AgentSpec.model_json_schema_with_capabilities()
+    monkeypatch.undo()
+
+    providers = {spec_provider.module for spec_provider in SPEC_PROVIDERS} | {
+        package for spec_provider in SPEC_PROVIDERS for package in spec_provider.packages
+    }
+    assert (
+        sorted({name for name in imported if name in providers or name.startswith(tuple(f'{p}.' for p in providers))})
+        == []
+    )
     provider_names = {
         name
         for item in schema['$defs']['ModelSpec']['properties']['provider']['anyOf']
         for name in ([item['const']] if 'const' in item else item['properties'])
     }
-    assert {sdk.capitalize() for sdk in sdks} <= provider_names
+    assert {
+        spec_provider.class_key
+        for spec_provider in SPEC_PROVIDERS
+        if all(_package_installed(package) for package in spec_provider.packages)
+    } <= provider_names
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
