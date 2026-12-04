@@ -260,6 +260,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
+    if isinstance(obj, ToolDefinition) and obj.annotations is None:
+        # Left out while unset, so keys stay what they were before the field was added.
+        excluded_fields |= {'annotations'}
     return excluded_fields
 
 

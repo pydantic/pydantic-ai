@@ -2616,21 +2616,33 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             return cast(MetadataT_co, self.metadata)
         return kind._validate_metadata(self.metadata)  # pyright: ignore[reportPrivateUsage]
 
+    @staticmethod
+    def _is_item_sequence(content: object) -> TypeGuard[list[ToolReturnContent] | tuple[ToolReturnContent, ...]]:
+        """Whether a tool's return value is a sequence of items: a list, or a tuple that holds a file.
+
+        A tuple without a file stays one value, rendered as a single JSON array: see
+        https://github.com/pydantic/pydantic-ai/issues/16039.
+        """
+        if isinstance(content, list):
+            return True
+        if not isinstance(content, tuple):
+            return False
+        items: tuple[object, ...] = content  # pyright: ignore[reportUnknownVariableType]
+        return any(is_multi_modal_content(item) for item in items)
+
     def _split_content(self) -> tuple[list[Any], list[MultiModalContent], bool]:
         """Split content into non-file and file parts.
 
         Returns:
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
-            whether the original content was a list.
+            whether the original content was a list, or a tuple that holds a file.
         """
         if is_multi_modal_content(self.content):
             return [], [self.content], False
-        elif isinstance(self.content, list):
+        elif self._is_item_sequence(self.content):
             non_files: list[Any] = []
             files: list[MultiModalContent] = []
-            # ToolReturnContent uses a recursive TypeAliasType at runtime (for Pydantic validation)
-            # but a simpler union at type-check time, so pyright can't infer `p`'s type from the list.
-            for p in self.content:  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+            for p in self.content:
                 if is_multi_modal_content(p):
                     files.append(p)
                 else:
@@ -2692,8 +2704,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
                 content unwrapped.
         """
         items: list[ToolReturnContent]
-        if isinstance(self.content, list):
-            items = self.content  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        if self._is_item_sequence(self.content):
+            items = list(self.content)
             was_list = True
         else:
             items = [self.content]

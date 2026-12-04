@@ -8,6 +8,7 @@ Detailed decision trees, comparison tables, and architecture overview for Pydant
 - [Decision Trees](#decision-trees)
   - [Choosing a Tool Registration Method](#choosing-a-tool-registration-method)
   - [Choosing an Output Mode](#choosing-an-output-mode)
+  - [Choosing How Many Agents](#choosing-how-many-agents)
   - [Choosing a Multi-Agent Pattern](#choosing-a-multi-agent-pattern)
   - [Choosing How to Extend Agent Behavior](#choosing-how-to-extend-agent-behavior)
   - [Choosing What to Load Eagerly](#choosing-what-to-load-eagerly)
@@ -68,9 +69,27 @@ Need structured data with Pydantic validation?
 
 Dynamic schema at runtime?
 ├── Pick one of a set of options built at runtime?
-│   └── Yes → Use Choices({key: description}) [Choice(description, value=...) to pick an action]
+│   └── Yes → Use Choices({key: description}) (2.46+) [Choice(description, value=...) to pick an action]
 └── Otherwise → Use StructuredDict(json_schema) [validate=True to check output against it; needs the jsonschema extra]
 ```
+
+### Choosing How Many Agents
+
+Ask this before choosing a multi-agent pattern. Take the first rung that does the job: each one down adds model calls that can disagree, and state that more than one place writes. Whichever rung you land on, cache model output when the input repeats.
+
+```
+Can plain code decide it (a rule, a lookup, a calculation)?
+├── Yes → Write the code; no model call
+└── No → Is it one call with no tools and no retries?
+    ├── Yes → Use model_request (pydantic_ai.direct)
+    └── No → Can one structured answer cover it?
+        ├── Yes → One agent with output_type=MyModel (field and model validators check it, and a failed check is a retry)
+        └── No → Do the steps need different models, instructions, tools/permissions or budgets?
+            ├── No → One agent with tools
+            └── Yes → Several agents → see Choosing a Multi-Agent Pattern
+```
+
+Several agents that each extract a different fact from the same input is the most common over-split: they disagree, and no one owns the combined decision. Use one agent whose `output_type` holds all the facts. When a later step decides something from them, keep that in code between a typed extraction and the next agent (programmatic hand-off), not in another agent reading the same input.
 
 ### Choosing a Multi-Agent Pattern
 
