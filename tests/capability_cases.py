@@ -859,11 +859,6 @@ selects before any `for_run`."""
 PENDING_CALLS = 'pending: C0 backfill'
 """How an exemption from `declares_calls` starts when the case can have `calls`, but nobody has written them yet."""
 
-_ROUTE = (
-    "a route other tools' calls take, which `tests/harness/test_capability_routes.py` (C1) runs every case's calls "
-    'through'
-)
-
 DECLARES_CALLS = Contract(
     'declares_calls',
     applies=_buildable,
