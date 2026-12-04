@@ -351,10 +351,13 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         state: SnapshotState = 'complete',
         snapshot_index: int,
     ) -> None:
+        store = self.store
         snapshot = ContinuableSnapshot(
             run_id=run_id,
             step_index=step_index,
-            messages=list(messages),
+            # `messages` share their unchanged part with earlier snapshots. A store that serializes at once can
+            # take them as they are; any other may keep what it is given, so each snapshot gets its own copy.
+            messages=list(messages) if isinstance(store, SqliteStepStore) else deepcopy(messages),
             conversation_id=conversation_id,
             parent_run_id=parent_run_id,
             agent_name=agent_name,
@@ -368,10 +371,10 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
             # advances to a key no earlier write has used.
             idempotency_key=f'{snapshot_index}:{step_index}:{state}',
         )
-        if isinstance(self.store, SqliteStepStore):
-            await self.store._save_snapshot_incremental(snapshot, self._unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(store, SqliteStepStore):
+            await store._save_snapshot_incremental(snapshot, self._unchanged_prefix)  # pyright: ignore[reportPrivateUsage]
         else:
-            await self.store.save_snapshot(snapshot)
+            await store.save_snapshot(snapshot)
 
     def _freeze(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         """Copy `messages` so later changes to the live history can't reach the saved one.

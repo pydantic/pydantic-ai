@@ -9,10 +9,19 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
+    InMemoryStepStore,
     SqliteStepStore,
     StepPersistence,
     _messages as messages_module,
@@ -123,6 +132,51 @@ class TestIncrementalSnapshots:
         assert latest is not None
         assert latest.messages == second
 
+    async def test_a_prefix_stored_afresh_is_externalized_and_escaped_like_any_save(self, tmp_path: Path) -> None:
+        """When the previous snapshot is gone, the prefix still goes through `externalize_media`."""
+        db = tmp_path / 'runs.db'
+        store = SqliteStepStore(database=db, media_threshold_bytes=1024)
+        forged = {'__harness_external_media__': True, 'status': 'ok'}
+        big = BinaryContent(data=b'x' * 4096, media_type='application/pdf')
+        first: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content=['look', big]), ToolReturnPart('t', forged, 'c')]),
+            ModelResponse(parts=[TextPart(content='seen')]),
+        ]
+        second = [*first, ModelRequest(parts=[UserPromptPart(content='more')])]
+        await _save_incremental(store, _snapshot(first), 0)
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute('DELETE FROM snapshots')
+            conn.commit()
+        await _save_incremental(store, _snapshot(second, 1), 2)
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None
+        assert latest.messages == second  # the forged marker stays literal; the media comes back
+        _, stored = _rows(db)
+        assert all(len(str(message)) < 2048 for _, message in stored)  # the large part was externalized
+
+    async def test_a_failed_save_leaves_the_next_one_trusting_no_earlier_snapshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The next save's unchanged prefix is relative to the failed one, so it can't borrow the last saved."""
+        store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
+        first, _, third = growing_histories(3)
+        await _save_incremental(store, _snapshot(first), 0)
+        edited = ModelRequest(parts=[UserPromptPart(content='edited')])
+        second = [edited, first[1]]
+        real = store._sync_save_snapshot  # pyright: ignore[reportPrivateUsage]
+
+        def locked(*args: object) -> object:
+            raise sqlite3.OperationalError('database is locked')
+
+        monkeypatch.setattr(store, '_sync_save_snapshot', locked)
+        with pytest.raises(sqlite3.OperationalError):
+            await _save_incremental(store, _snapshot(second, 1), 1)
+        monkeypatch.setattr(store, '_sync_save_snapshot', real)
+        await _save_incremental(store, _snapshot([*second, *third[2:]], 2), 2)
+        latest = await store.latest_snapshot(run_id='r1')
+        assert latest is not None
+        assert latest.messages == [*second, *third[2:]]
+
     async def test_a_snapshot_never_borrows_another_runs_messages(self, tmp_path: Path) -> None:
         store = SqliteStepStore(database=tmp_path / 'runs.db', media_store=None)
         first, second = growing_histories(2)
@@ -187,3 +241,27 @@ class TestIncrementalSnapshots:
         first = latest.messages[0]
         assert isinstance(first, ModelRequest)
         assert first.parts[0].content == ('edited' if edit else 'start')  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+
+
+async def test_in_memory_checkpoints_do_not_share_messages() -> None:
+    """Editing a message of one checkpoint leaves the others as they were saved."""
+    store = InMemoryStepStore()
+    agent = Agent(FunctionModel(lookup_twice), deps_type=type(None), capabilities=[StepPersistence(store=store)])
+
+    @agent.tool
+    def lookup(ctx: RunContext[None], q: str) -> str:
+        return q
+
+    await agent.run('start')
+    runs = await store.list_runs()
+    snapshots = await store.list_snapshots(run_id=runs[0].run_id)
+    assert len(snapshots) > 1
+    for snapshot in snapshots[1:]:
+        first = snapshot.messages[0]
+        assert isinstance(first, ModelRequest)
+        part = first.parts[0]
+        assert isinstance(part, UserPromptPart)
+        part.content = 'edited'
+    first = snapshots[0].messages[0]
+    assert isinstance(first, ModelRequest)
+    assert first.parts[0].content == 'start'  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
