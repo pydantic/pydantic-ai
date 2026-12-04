@@ -23,6 +23,7 @@ from typing import Literal, Protocol, get_args
 from unittest.mock import Mock
 
 import anyio
+import anyio.lowlevel
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -35,10 +36,19 @@ import pydantic_ai_harness._browser_egress as egress_module
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai import Agent, AgentRunResult
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Hooks, ValidatedToolArgs
 from pydantic_ai.capabilities.abstract import CapabilityOrdering
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import BinaryContent, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import (
+    BinaryContent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturn,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings, InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext, ToolDefinition
@@ -63,6 +73,7 @@ from pydantic_ai_harness.playwright import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.harness._legacy_durable_wrappers import (
     LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
     LegacyDurableWrapper,
     wrap_in_legacy_durable_agent,
 )
@@ -2397,17 +2408,23 @@ class TestDurabilityRejection:
         pytest.importorskip('temporalio')
         from pydantic_ai.durable_exec.temporal import TemporalDurability  # needs the temporal extra
 
-        with pytest.raises(UserError, match='does not support durable execution'):
+        with pytest.raises(
+            UserError,
+            match='`PlaywrightBrowser` does not support durable execution with Temporal: a live Chromium browser '
+            'cannot survive activity replay or worker restart',
+        ):
             Agent(TestModel(), capabilities=[PlaywrightBrowser(), TemporalDurability()])
 
     @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
     def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper) -> None:
         agent = Agent(TestModel(), name='playwright_legacy', capabilities=[PlaywrightBrowser()])
+        engine, unit, _ = LEGACY_WRAPPER_NOUNS[wrapper]
         with pytest.raises(
             UserError,
             match=(
-                f'`PlaywrightBrowser` does not support durable execution, so the deprecated `{wrapper}` cannot wrap '
-                'an agent that uses it: a live Chromium browser cannot survive activity replay or worker restart'
+                f'`PlaywrightBrowser` does not support durable execution with {engine}, so the deprecated `{wrapper}` '
+                f'cannot wrap an agent that uses it: a live Chromium browser cannot survive {unit} replay or worker '
+                'restart'
             ),
         ):
             wrap_in_legacy_durable_agent(wrapper, agent)
@@ -5601,6 +5618,150 @@ class TestReviewFollowUps:
         assert f'URL: {redacted}' in await toolset.click('a#next')
         assert f'URL: {redacted}' in await toolset.go_back()
         assert redacted in await toolset.tabs('list')
+
+
+class TestSequentialExecution:
+    """Page-changing tools run in model emission order while read-only tools stay concurrent."""
+
+    async def test_page_changing_tools_are_sequential(self) -> None:
+        tools = await _toolset(_FakePage()).get_tools(_ctx())
+        sequential = {name for name, tool in tools.items() if tool.tool_def.sequential}
+        concurrent = {name for name, tool in tools.items() if not tool.tool_def.sequential}
+        assert sequential == {
+            'navigate',
+            'click',
+            'type_text',
+            'press_key',
+            'select_option',
+            'hover',
+            'scroll',
+            'go_back',
+            'go_forward',
+            'execute_js',
+            'tabs',
+            'handle_next_dialog',
+        }
+        assert concurrent == {
+            'snapshot',
+            'get_text',
+            'screenshot',
+            'wait_for',
+            'console_messages',
+            'network_requests',
+        }
+
+    async def test_click_and_type_text_in_one_response_run_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+
+        class _OrderPage(_FakePage):
+            async def click(self, selector: str, *, timeout: float | None = None) -> None:
+                events.append(f'click:{selector}')
+                await super().click(selector, timeout=timeout)
+
+            async def fill(self, selector: str, value: str, *, timeout: float | None = None) -> None:
+                events.append(f'fill:{selector}={value}')
+                await super().fill(selector, value, timeout=timeout)
+
+        page = _OrderPage()
+        _install_fake_driver(monkeypatch, page)
+
+        # Any async hook (approval, budget, policy) that suspends on the first call lets a
+        # non-sequential sibling grab `_operation_lock` ahead of it.
+        hooks: Hooks[object] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def yield_before_click(
+            ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            if call.tool_name == 'click':
+                await anyio.lowlevel.checkpoint()
+            return args
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('click', {'selector': 'button#open'}),
+                        ToolCallPart('type_text', {'selector': 'input#name', 'text': 'Alice'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser(), hooks])
+        result = await agent.run('open the field and fill it')
+        assert result.output == 'done'
+        assert events == ['click:button#open', 'fill:input#name=Alice']
+
+    async def test_navigate_and_click_in_one_response_run_in_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        events: list[str] = []
+
+        class _OrderPage(_FakePage):
+            async def goto(self, url: str, *, timeout: float | None = None) -> None:
+                events.append(f'goto:{url}')
+                await super().goto(url, timeout=timeout)
+
+            async def click(self, selector: str, *, timeout: float | None = None) -> None:
+                events.append(f'click:{selector}')
+                await super().click(selector, timeout=timeout)
+
+        looked_up: list[str] = []
+
+        async def resolve_async(host: str) -> tuple[str, ...]:
+            looked_up.append(host)
+            await anyio.lowlevel.checkpoint()
+            return ('93.184.216.34',)
+
+        egress_module.resolution_cache.clear()
+        monkeypatch.setattr(egress_module, 'getaddrinfo', resolve_async)
+        page = _OrderPage()
+        _install_fake_driver(monkeypatch, page)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('navigate', {'url': 'https://example.com/'}),
+                        ToolCallPart('click', {'selector': 'button#go'}),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser()])
+        result = await agent.run('open and click')
+        assert result.output == 'done'
+        assert looked_up == ['example.com']
+        assert events == ['goto:https://example.com/', 'click:button#go']
+
+    async def test_read_only_tools_stay_concurrent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        page = _FakePage()
+        _install_fake_driver(monkeypatch, page)
+        snapshot_started = anyio.Event()
+        screenshot_started = anyio.Event()
+
+        hooks: Hooks[object] = Hooks()
+
+        @hooks.on.before_tool_execute
+        async def wait_for_sibling(
+            ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+        ) -> ValidatedToolArgs:
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                if call.tool_name == 'snapshot':
+                    snapshot_started.set()
+                    await screenshot_started.wait()
+                else:
+                    screenshot_started.set()
+                    await snapshot_started.wait()
+            return args
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('snapshot', {}), ToolCallPart('screenshot', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(FunctionModel(respond), capabilities=[PlaywrightBrowser(), hooks])
+        result = await agent.run('inspect page')
+        assert result.output == 'done'
+        assert snapshot_started.is_set() and screenshot_started.is_set()
 
 
 @pytest.mark.parametrize(
