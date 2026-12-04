@@ -18,7 +18,7 @@ from pydantic_ai._instructions import (
     validate_instruction_id_segment,
 )
 from pydantic_ai._utils import aclose_all, gather, replace_no_init
-from pydantic_ai.exceptions import ModelRetry, RetryModelRequest
+from pydantic_ai.exceptions import ModelRetry, RetryModelRequest, UserError
 from pydantic_ai.messages import AgentStreamEvent, Authority, ModelResponse, ToolCallPart
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import (
@@ -788,6 +788,11 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
             if (cap_ctx := _ctx_for_active_cap(capability, ctx)) is not None:
                 messages = request_context.messages
                 request_context = await capability.before_model_request(cap_ctx, request_context)
+                if request_context is None:
+                    raise UserError(
+                        'A `before_model_request` hook returned None instead of a `ModelRequestContext`. '
+                        'Return a `ModelRequestContext`.'
+                    )
                 keep_mirroring(messages, request_context)
         return request_context
 
