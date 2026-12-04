@@ -710,6 +710,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         """
         working_dir = await self._working_dir(ctx.workspace)
         real_working_dir: Path | None = None
+        git_states: dict[Path, _GitState] = {}
         in_history = self._sync_surfaced_dirs(ctx.messages)
         for current in self._chain_until_excluded(directory, working_dir):
             # Already surfaced, so it passed the check below then; skipping it first saves a `realpath`, which is a
@@ -724,7 +725,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
             if confine_target or current != directory or current.is_relative_to(working_dir):
                 if real_working_dir is None:
                     real_working_dir = Path(await ctx.workspace.realpath(str(working_dir)))
-                verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir)
+                verdict = await self._resolved_verdict(ctx.workspace, current, real_working_dir, git_states)
                 if verdict == 'stop':
                     break
                 if verdict == 'skip':
@@ -752,7 +753,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return chain
 
     async def _resolved_verdict(
-        self, workspace: Workspace, directory: Path, real_working_dir: Path
+        self, workspace: Workspace, directory: Path, real_working_dir: Path, git_states: dict[Path, _GitState]
     ) -> Literal['surface', 'data', 'skip', 'stop']:
         """Whether `directory`, after symlinks, is surfaced, surfaced as data only, skipped as outside, or excluded.
 
@@ -766,22 +767,8 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # A symlink such as `libs/dep -> node_modules/dep` reaches an excluded directory under another name.
         if self._nested_excluded(real, real_working_dir):
             return 'stop'
-        # A submodule has a `.git` file pointing at its repository's git directory, which Git keeps elsewhere. A
-        # symlink can land below one, so the directories between `real` and the working directory count too. A
-        # `.git` directory lowers every directory beneath it, including on a later call that finds the clone's own
-        # directory surfaced already, so all the ancestors are checked for it.
-        lowered = False
-        for candidate in (real, *real.parents):
-            if candidate == real_working_dir:
-                break
-            marker = await stat_or_none(workspace, str(candidate / '.git'))
-            if marker is None:
-                continue
-            if marker.is_dir:
-                lowered = True
-            else:
-                return 'stop'
-        return 'data' if lowered else 'surface'
+        state = await _git_state(workspace, real, real_working_dir, git_states)
+        return {'plain': 'surface', 'clone': 'data', 'submodule': 'stop'}[state]
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
         try:
@@ -881,8 +868,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         return in_history
 
     async def _same_file(self, workspace: Workspace, written_file: Path, context_file: Path) -> bool:
-        if written_file.name not in self.filenames:
-            return False
         return await workspace.realpath(str(written_file)) == await workspace.realpath(str(context_file))
 
     async def _resolve_directory(self, workspace: Workspace, raw_path: str) -> Path:
@@ -990,6 +975,37 @@ def _note(
     return ContextFilePart(content=content, source=source, path=label, directory=directory)
 
 
+# What the `.git` entries from a directory up to the working directory say about it. A submodule has a `.git` file
+# pointing at its repository's git directory, which Git keeps elsewhere. A clone has a `.git` directory, which lowers
+# every directory beneath it. A submodule above a directory wins over a clone.
+_GitState = Literal['plain', 'clone', 'submodule']
+
+
+async def _git_state(
+    workspace: Workspace, directory: Path, real_working_dir: Path, states: dict[Path, _GitState]
+) -> _GitState:
+    """The `_GitState` of `directory`, which is inside `real_working_dir`, memoized in `states`.
+
+    A symlink can land below a submodule, so every directory between `directory` and the working directory counts,
+    not only its own. Each is checked once per traversal, however many of its descendants the chain visits, since the
+    chain's directories are each other's ancestors: a traversal costs one `stat` per directory, not one per ancestor
+    of each.
+    """
+    unchecked: list[Path] = []
+    node = directory
+    while node != real_working_dir and node not in states:
+        unchecked.append(node)
+        node = node.parent
+    state = states.get(node, 'plain')
+    for node in reversed(unchecked):
+        if state != 'submodule':
+            marker = await stat_or_none(workspace, str(node / '.git'))
+            if marker is not None:
+                state = 'clone' if marker.is_dir else 'submodule'
+        states[node] = state
+    return state
+
+
 def _inline_text(context_file: ContextFile, source: WorkspaceSource, label: str) -> str | None:
     """What a nested file at `'operator'` authority sends in the application's voice, or `None` to send it as data.
 
@@ -1001,10 +1017,6 @@ def _inline_text(context_file: ContextFile, source: WorkspaceSource, label: str)
         return None
     text = render_context_file(context_file, label=label)
     return None if resembles_frame(text) else text
-
-
-def _latest_context_files(messages: Sequence[ModelMessage]) -> dict[str, str]:
-    """The text of the latest `ContextFilePart` for each directory in the post-compaction window."""
 
 
 def _sync_and_enqueue_data_parts(

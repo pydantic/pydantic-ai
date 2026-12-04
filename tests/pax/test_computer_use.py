@@ -49,11 +49,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.computer_use import ActionsPerformedEvent, Display, SupportsDisplay
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import (  # pyright: ignore[reportPrivateUsage]
-    SandboxPlugin,
-    _Sandbox,
-    history_sandbox,
-)
+from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, _Sandbox, history_sandbox  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai_pax.builtin_plugins.sandbox.computer_use import (
     COMPUTER_USE,
     format_action,

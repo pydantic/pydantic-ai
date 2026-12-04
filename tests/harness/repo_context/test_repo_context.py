@@ -1351,16 +1351,16 @@ WRITTEN DURING THE RUN
         # The budget counts the characters each note sends, which for a file at `'operator'` includes its frame.
         result = await self._read_files(tmp_path, ['a/x.py', 'b/x.py', 'c/x.py'], nested_max_chars=125)
         parts = [
-            (type(part), Path(part.directory).name)
+            (type(part), part.content)
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
             if isinstance(part, ContextFileInstructionPart | ContextFilePathPart)
         ]
         assert parts == [
-            (ContextFileInstructionPart, 'a'),
-            (ContextFilePathPart, 'b'),
-            (ContextFileInstructionPart, 'c'),
+            (ContextFileInstructionPart, '<context-file path="a/AGENTS.md">\nAAAAAAAAAA\n</context-file>'),
+            (ContextFilePathPart, 'b/AGENTS.md'),
+            (ContextFileInstructionPart, '<context-file path="c/AGENTS.md">\nCCCCCCCCCC\n</context-file>'),
         ]
 
     async def test_notes_queued_by_one_read_count_against_the_budget_before_reaching_history(
@@ -2042,6 +2042,7 @@ NESTED BODY
         # The root's file is still surfaced above the submodule, and the rest of the project is unaffected.
         assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == [tmp_path.name, 'app']
 
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_symlink_into_a_submodule_s_descendant_is_not_surfaced(self, tmp_path: Path) -> None:
         _write(tmp_path / 'AGENTS.md', 'ROOT BODY')
         _write(tmp_path / 'lib' / '.git', 'gitdir: ../.git/modules/lib')
@@ -2105,6 +2106,36 @@ NESTED BODY
             capabilities=[
                 FileSystem(root_dir=tmp_path, content_hashes=False),
                 RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject='contents'),
+            ],
+        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+        notes = self._note_parts(result.all_messages())
+        assert [(type(note), note.content) for note in notes] == [(ContextFilePart, 'EDITED BODY')]
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
+    async def test_a_file_the_model_edited_through_a_link_to_the_instruction_file_is_surfaced_as_data(
+        self, tmp_path: Path
+    ) -> None:
+        _write(tmp_path / 'sub' / 'CLAUDE.md', 'NESTED BODY')
+        # Only `AGENTS.md` is configured, so the file the model edits isn't named in `filenames`.
+        (tmp_path / 'sub' / 'AGENTS.md').symlink_to('CLAUDE.md')
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+            if _tool_returns(messages) == 0:
+                args = json.dumps({'path': 'sub/CLAUDE.md', 'old_text': 'NESTED', 'new_text': 'EDITED'})
+                yield {0: DeltaToolCall(name='edit_file', json_args=args, tool_call_id='call')}
+            else:
+                yield 'done'
+
+        result = await Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[
+                FileSystem(root_dir=tmp_path, content_hashes=False),
+                RepoContext(
+                    filenames=['AGENTS.md'],
+                    autoload_instructions=False,
+                    nested_traversal=True,
+                    nested_inject='contents',
+                ),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         notes = self._note_parts(result.all_messages())
