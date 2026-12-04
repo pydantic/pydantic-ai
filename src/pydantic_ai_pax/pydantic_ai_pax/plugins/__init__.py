@@ -43,6 +43,7 @@ from pydantic_ai_pax.runtime.auxiliary_usage import (
     merge_auxiliary_usage,
     usage_from_messages,
 )
+from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.spinners import Spinner
 from pydantic_ai_pax.ui.rendering.status import Status, StatusSegment
 
@@ -1020,6 +1021,8 @@ class PluginHost(Generic[DepsT]):
         requirements: Requirements | None = None,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        wake: Callable[[], bool] | None = None,
+        can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         commands: Commands | None = None,
         sessions: SessionCatalog | None = None,
@@ -1038,8 +1041,9 @@ class PluginHost(Generic[DepsT]):
 
         `settings_database` is the settings store's exact path, if the host has one.
         `save_settings` writes changed settings back to the plugin's declaration; without it they
-        last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, and
-        `send_input` and `interrupt` drive the prompt as the keyboard does; see the methods of the
+        last until the plugin unloads. `submit_prompt` runs a prompt as the next turn, `send_input`
+        and `interrupt` drive the prompt as the keyboard does, and `wake` / `can_wake` trigger and
+        check automated idle wake-up turns with no user prompt; see the methods and properties of the
         same names. `commands` is the shell's registry, which `complete` reads; `sessions` its saved
         conversations; `setting` reads its settings, as the method of the same name does; `plugins`
         is what `/plugins` manages; `tasks` returns what `/tasks` shows, and `workspace` the session's
@@ -1069,6 +1073,8 @@ class PluginHost(Generic[DepsT]):
         self._requirements: Requirements = dict(requirements or {})
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._wake = wake
+        self._can_wake = can_wake
         self._interrupt = interrupt
         self._commands = commands
         self.sessions = sessions
@@ -1087,11 +1093,19 @@ class PluginHost(Generic[DepsT]):
         """Every live session of this Pax, for a plugin with `scope = 'process'`; `None` for any other.
 
         Such a plugin is built once for the whole process. Its host's `session_id`, `workspace`, `tasks`,
-        `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and `ask_in_composer` follow
-        `live.current()`, the session whose moment, command, or run is being handled, else the session that
-        loaded it (once that one has closed, the oldest live session). Its other attributes, such as
-        `conversation` and `status`, always name the session that loaded it.
+        `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
+        `ask_in_composer` follow `live.current()`, the session whose moment, command, or run is being handled,
+        else the session that loaded it (once that one has closed, the oldest live session). Its other
+        attributes, such as `conversation` and `status`, always name the session that loaded it.
         """
+
+    def warn(self, message: str) -> None:
+        """Print a warning to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.WARNING), markup=False)
+
+    def info(self, message: str) -> None:
+        """Print an informational notice to `console`, with Rich markup disabled so untrusted text is safe."""
+        self.console.print(message, style=theme.color(theme.INFO), markup=False)
 
     async def resolve_model(self, name: str) -> Model | str:
         """Resolve a model ID, saved chain, or account through the session's providers.
@@ -1159,6 +1173,20 @@ class PluginHost(Generic[DepsT]):
         if self._send_input is None:
             raise RuntimeError(f'Plugin {self.name!r} has no prompt to enter input at.')
         self._send_input(text, images)
+
+    @property
+    def can_wake(self) -> bool:
+        """Whether this host has an interactive prompt loop that `wake()` can trigger."""
+        return self._wake is not None and (self._can_wake is None or self._can_wake())
+
+    def wake(self) -> bool:
+        """Wake an idle prompt loop to run an automated turn with no user prompt.
+
+        For a plugin whose capability delivers a `DataCapabilityPart` asynchronously (such as a scheduled
+        timer firing between turns). Returns `True` when a wake was signalled, or `False` on a headless run,
+        line-mode prompt, or test host without `wake=`.
+        """
+        return self._wake() if self._wake is not None else False
 
     async def default_model(self) -> Model | str | None:
         """The model a new session starts with: the saved `model` setting, resolved as `/model NAME` does.

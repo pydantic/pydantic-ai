@@ -79,6 +79,7 @@ _HARNESS_DOCS = (
     'sprites_sandbox',
     'step_persistence',
     'sub_agents',
+    'timers',
     'tool_call_judge',
     'warn_on_cache_busts',
     'wrap_up_at_limits',

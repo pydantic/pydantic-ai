@@ -41,8 +41,7 @@ from pydantic_ai_pax.mcp import http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import SUBCOMMANDS, run_subcommand, warn_if_signed_out
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_subcommands, warn_if_signed_out
 
 KEY_NAME = 'LOGFIRE_API_KEY'
 """The conventional `/keys` label, matching the variable `LogfireMCP` reads, so other tools can share one key."""
@@ -92,24 +91,17 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
         return (self._for_run,)
 
     def get_commands(self) -> Sequence[Command]:
-        async def command(args: list[str]) -> str:
-            return await _command(args, settings=self.settings)
-
-        return (
-            Command(
-                name='logfire',
-                description='Sign in to Logfire for its MCP tools through the browser, sign out, or show the sign-in '
-                '(/logfire login|logout|status).',
-                handler=command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
-            ),
-            Command(
-                name='logfire_mcp',
-                description='The old name of /logfire.',
-                handler=command,
-                complete=lambda args: SUBCOMMANDS if len(args) <= 1 else (),
-            ),
+        handlers = {**sign_in_subcommands(_sign_in(self.settings)), 'logout': _logout}
+        usage = 'Usage: /logfire [login | logout | status] (settings and keys: /plugins configure logfire_mcp)'
+        command = Command.subcommands(
+            'logfire',
+            'Sign in to Logfire for its MCP tools through the browser, sign out, or show the sign-in '
+            '(/logfire login|logout|status).',
+            handlers,
+            default='status',
+            usage=usage,
         )
+        return (command, replace(command, name='logfire_mcp', description='The old name of /logfire.'))
 
     def settings_menu(self) -> SettingsMenu:
         source = LogfireMCPSource(self.host)
@@ -135,18 +127,13 @@ class LogfireMCPPlugin(Plugin[LogfireMCPSettings]):
             await warn_if_signed_out(_sign_in(self.settings), self.host.console)
         if missing is not None:
             # Loading anyway keeps the settings menu available; each run fails closed until the key is saved.
-            self.host.console.print(
-                f'Logfire has no credential: {missing} is not in /keys. {SETUP}',
-                style=theme.color(theme.WARNING),
-                markup=False,
-            )
+            self.host.warn(f'Logfire has no credential: {missing} is not in /keys. {SETUP}')
 
     async def _for_run(self, ctx: RunContext[None]) -> LogfireMCP[None] | None:
         capability = self.capability
         if capability is not None and capability.client is not None:
             # Browser sign-in: no tools until `/logfire login`, which applies to the next prompt.
-            signed_in = await anyio.to_thread.run_sync(_sign_in(self.settings).signed_in, abandon_on_cancel=True)
-            return capability if signed_in else None
+            return capability if await is_signed_in(_sign_in(self.settings)) else None
         if capability is None or not isinstance(capability.auth, SavedKey):
             return capability
         # Resolved here, not by `LogfireMCP`: a run would not set up its per-run toolset nested in this factory's.
@@ -193,24 +180,17 @@ def _oauth_client(*, settings: LogfireMCPSettings) -> Client[StreamableHttpTrans
     return Client(transport)
 
 
-async def _command(args: list[str], *, settings: LogfireMCPSettings) -> str:
-    """`login` signs in (or up) now, `status` says whether runs can use it, `logout` forgets every sign-in."""
-    if args == ['logout']:
-        try:
-            forgotten = await anyio.to_thread.run_sync(forget, abandon_on_cancel=True)
-        except (KeyringError, OSError) as exc:
-            raise ValueError(
-                f'Could not delete the saved Logfire browser sign-in ({type(exc).__name__}); run /logfire logout to retry.'
-            ) from None
-        if forgotten:
-            return 'Forgot the Logfire browser sign-in. Keys in /keys are kept.'
-        return 'There was no Logfire browser sign-in to forget.'
-    message = await run_subcommand(_sign_in(settings), args)
-    if message is None:
+async def _logout() -> str:
+    """Forget every saved Logfire browser sign-in."""
+    try:
+        forgotten = await anyio.to_thread.run_sync(forget, abandon_on_cancel=True)
+    except (KeyringError, OSError) as exc:
         raise ValueError(
-            'Usage: /logfire [login | logout | status] (settings and keys: /plugins configure logfire_mcp)'
-        )
-    return message
+            f'Could not delete the saved Logfire browser sign-in ({type(exc).__name__}); run /logfire logout to retry.'
+        ) from None
+    if forgotten:
+        return 'Forgot the Logfire browser sign-in. Keys in /keys are kept.'
+    return 'There was no Logfire browser sign-in to forget.'
 
 
 _KEY = FieldRow(

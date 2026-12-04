@@ -71,7 +71,6 @@ from pydantic_ai_pax.plugins.menus import FieldRow, ModelFieldSource, SettingsMe
 from pydantic_ai_pax.runtime.session import ModelDefaults, SessionModels, resolve_model_name, supports_local_workspace
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import REVIEW_AGENT_NAME, review_workspace
-from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
@@ -672,7 +671,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
 
     async def on_session_start(self, event: SessionStart) -> None:
         for notice in self._skill_notices:
-            self.host.console.print(terminal_text(notice), style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(terminal_text(notice))
 
     async def on_turn_start(self, event: TurnStart) -> None:
         if not event.automated:
