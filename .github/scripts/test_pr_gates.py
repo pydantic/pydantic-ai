@@ -705,7 +705,7 @@ class ReviewGitHub:
             return [push(review_gates.NO_COMMIT, self.head, author)]
         return self.pushes.copy()
 
-    def github_dir_files(self, sha: str) -> dict[str, str]:
+    def protected_files(self, sha: str) -> dict[str, str]:
         return self.trees[sha]
 
     def issue_created_at(self, number: int) -> datetime | None:
@@ -1413,10 +1413,29 @@ def test_gh_cli_answers_disposition_lookups(listed: int):
         (('pydanty[bot]', 'Bot'), 'write', ['.github/scripts/pr_gates.py'], False),
         (('dependabot[bot]', 'Bot'), 'none', ['.github/workflows/ci.yml'], True),
         (('contributor', 'User'), 'read', ['docs/agents.md', 'pydantic_ai_slim/pydantic_ai/agent.py'], True),
+        (('contributor', 'User'), 'read', ['THREAT_MODEL.md'], False),
+        (('contributor', 'User'), 'read', ['SECURITY.md'], False),
+        (('maintainer', 'User'), 'write', ['THREAT_MODEL.md', 'SECURITY.md'], True),
+        (('pydanty[bot]', 'Bot'), 'write', ['THREAT_MODEL.md'], False),
+        # Only the repository-root files define the security boundary.
+        (('contributor', 'User'), 'read', ['docs/THREAT_MODEL.md'], True),
     ],
-    ids=['write', 'admin', 'read', 'none', 'app', 'dependabot', 'nothing-protected'],
+    ids=[
+        'write',
+        'admin',
+        'read',
+        'none',
+        'app',
+        'dependabot',
+        'nothing-protected',
+        'threat-model',
+        'security-policy',
+        'security-docs-by-maintainer',
+        'security-docs-by-app',
+        'nested-namesake',
+    ],
 )
-def test_only_a_maintainer_may_change_the_github_directory(
+def test_only_a_maintainer_may_change_the_github_directory_or_security_docs(
     author: tuple[str, str], permission: str, files: list[str], allowed: bool
 ) -> None:
     """A fork can edit its own copy of `protect-github-dir.yml`, so the default-branch gate decides."""
@@ -1433,7 +1452,7 @@ def test_a_rename_out_of_the_github_directory_needs_a_maintainer() -> None:
         files=[ChangedFile(filename='tools/ci.yml', previous_filename='.github/workflows/ci.yml')],
     )
     assert verdicts(github)['github-dir'].failures == [
-        'Only a maintainer may change `.github/`; this PR changes .github/workflows/ci.yml.'
+        'Only a maintainer may change `.github/`, `SECURITY.md` or `THREAT_MODEL.md`; this PR changes .github/workflows/ci.yml.'
     ]
 
 
@@ -1446,7 +1465,7 @@ APP = review_gates.ReviewUser(id=9, login='helper[bot]', type='Bot')
 DEPENDABOT = review_gates.ReviewUser(id=11, login='dependabot[bot]', type='Bot')
 WRITER = review_gates.ReviewUser(id=13, login='writer', type='User')
 NO_COMMIT = review_gates.NO_COMMIT
-APP_PUSHED = 'Only a maintainer may change `.github/`; @helper[bot] pushed .github/scripts/pr_gates.py.'
+APP_PUSHED = 'Only a maintainer may change `.github/`, `SECURITY.md` or `THREAT_MODEL.md`; @helper[bot] pushed .github/scripts/pr_gates.py.'
 
 
 @pytest.mark.parametrize(
@@ -1478,7 +1497,7 @@ APP_PUSHED = 'Only a maintainer may change `.github/`; @helper[bot] pushed .gith
         (
             [push(BRANCHED, HEAD, None), push(NO_COMMIT, BRANCHED, MAINTAINER)],
             {BRANCHED: {}, HEAD: {SCRIPT: 'v1'}},
-            'Only a maintainer may change `.github/`; @ghost pushed .github/scripts/pr_gates.py.',
+            'Only a maintainer may change `.github/`, `SECURITY.md` or `THREAT_MODEL.md`; @ghost pushed .github/scripts/pr_gates.py.',
         ),
         (
             [push(BRANCHED, HEAD, MAINTAINER)],
@@ -1526,6 +1545,21 @@ def test_every_account_that_pushed_a_github_dir_change_needs_write_access(
     assert verdicts(github)['github-dir'].failures == ([failure] if failure else [])
 
 
+def test_an_app_push_to_the_threat_model_needs_write_access() -> None:
+    """A maintainer's own PR still fails when another account pushed the security-doc change it carries."""
+    github = ReviewGitHub(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        writers={MAINTAINER.login},
+        files=[ChangedFile(filename='THREAT_MODEL.md')],
+        pushes=[push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+        trees={BRANCHED: {'THREAT_MODEL.md': 'v1'}, HEAD: {'THREAT_MODEL.md': 'v2'}},
+    )
+    assert verdicts(github)['github-dir'].failures == [
+        'Only a maintainer may change `.github/`, `SECURITY.md` or `THREAT_MODEL.md`; @helper[bot] pushed THREAT_MODEL.md.'
+    ]
+
+
 def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
     """A fork keeps its own activity log; GitHub serves the fork's commit trees from this repository."""
     tree = 'f' * 40
@@ -1547,6 +1581,8 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
                 case path if path == f'repos/o/r/git/trees/{HEAD}':
                     entries = [
                         {'path': 'docs', 'mode': '040000', 'type': 'tree', 'sha': '1' * 40},
+                        {'path': 'THREAT_MODEL.md', 'mode': '100644', 'type': 'blob', 'sha': '6' * 40},
+                        {'path': 'README.md', 'mode': '100644', 'type': 'blob', 'sha': '7' * 40},
                         {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': tree},
                     ]
                     return json.dumps({'tree': entries, 'truncated': False})
@@ -1570,13 +1606,14 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
     github = Metadata('o/r', 7)
     assert github.head_pushes('fork/r', 'fix/a&b') == [push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, None)]
     assert calls[0][:2] == ('--paginate', '--slurp')
-    assert github.github_dir_files(HEAD) == {
+    assert github.protected_files(HEAD) == {
+        'THREAT_MODEL.md': f'100644 {"6" * 40}',
         SCRIPT: f'100644 {"3" * 40}',
         '.github/scripts/pr_size.sh': f'100755 {"4" * 40}',
     }
-    assert github.github_dir_files(BRANCHED) == {}
+    assert github.protected_files(BRANCHED) == {}
     with pytest.raises(GateError, match='truncated'):
-        github.github_dir_files(OLD_HEAD)
+        github.protected_files(OLD_HEAD)
 
 
 def test_publisher_binds_inline_comments_to_one_marked_review():

@@ -109,6 +109,7 @@ from ._capability_operation import (
     collect_capability_operations,
     recover_capability,
 )
+from ._engine_support import dump_function_call_args
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -1806,6 +1807,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -1820,6 +1822,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config

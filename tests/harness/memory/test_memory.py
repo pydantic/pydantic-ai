@@ -1048,6 +1048,57 @@ class TestReadDeleteMemory:
         with pytest.raises(ModelRetry, match='no memory file'):
             await toolset.read_memory(_ctx(), 'missing')
 
+    async def test_read_missing_main_notebook_returns_empty(self) -> None:
+        store = InMemoryMemoryStore()
+        toolset = MemoryToolset(Memory[None](store=store))
+        await toolset.write_memory(_ctx('write'), 'body', file='topic')
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+        assert await toolset.read_memory(_ctx(tracer=provider.get_tracer('memory-test')), 'MEMORY.md') == ''
+        assert await toolset.read_memory(_ctx(), 'MEMORY') == ''
+        assert await store.read('main/MEMORY.md', max_chars=1_000) is None
+
+        read_span = next(span for span in exporter.get_finished_spans() if span.name == 'memory.read')
+        assert read_span.attributes is not None
+        assert read_span.attributes['memory.outcome'] == 'ok'
+        assert read_span.attributes['memory.chars'] == 0
+
+        with pytest.raises(ModelRetry, match='no memory file'):
+            await toolset.read_memory(_ctx(), 'missing')
+
+        calls = 0
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('read_memory', {'file': 'MEMORY.md'}, tool_call_id='read-main')]
+                )
+            if calls == 2:
+                return ModelResponse(
+                    parts=[ToolCallPart('read_memory', {'file': 'missing.md'}, tool_call_id='read-missing')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(model), capabilities=[Memory(store=store)]).run('check memory')
+        assert result.output == 'done'
+        returns = {
+            part.tool_call_id: part
+            for msg in result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        assert returns['read-main'].outcome == 'success'
+        assert returns['read-main'].content == ''
+        assert returns['read-missing'].outcome == 'retried'
+        assert isinstance(returns['read-missing'].content, str)
+        assert 'no memory file' in returns['read-missing'].content
+
     async def test_oversized_external_file_is_bounded_and_not_tool_editable(self) -> None:
         store = DelegatingStore()
         oversized = 'prefix-' + 'x' * 100

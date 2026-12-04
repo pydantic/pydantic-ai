@@ -2781,7 +2781,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 sealed=source != 'tool' and self._seals_system_blocks,
                 tool_name=naming.get('tool_name', tool_name),
                 tool_call_id=naming.get('tool_call_id', tool_call_id),
-                model_name=naming.get('model_name'),
+                author_name=naming.get('author_name'),
                 frame_tag=naming.get('frame_tag'),
             ),
             timestamp=request.timestamp or _utils.now_utc(),
