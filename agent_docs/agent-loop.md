@@ -6,11 +6,11 @@ last checked: 2026-12-03 @ aca91ff2c1d4e9cb87acbcb84810c7de396186e3
 
 ## What the area is for
 
-The loop turns one call to `Agent.run()` / `run_sync()` / `run_stream()` / `run_stream_events()` / `iter()` into a sequence of model requests and tool executions that ends in exactly one of: a validated output, a `DeferredToolRequests` or `PendingModelResponse` pause, or an exception that carries the run's state. Every other feature (capabilities, toolsets, durable execution, UI adapters) observes or steers this loop through hooks; none of them reimplements it.
+The loop turns one call to `Agent.run()` / `run_sync()` / `run_stream()` / `run_stream_sync()` / `run_stream_events()` / `iter()` into a sequence of model requests and tool executions that ends in exactly one of: a validated output, a `DeferredToolRequests` or `PendingModelResponse` pause, or an exception that carries the run's state. Every other feature (capabilities, toolsets, durable execution, UI adapters) observes or steers this loop through hooks; none of them reimplements it.
 
 ## How it's built
 
-- **Entry.** `Agent.iter()` is the one real run method; `run()`, `run_sync()`, `run_stream()` and `run_stream_events()` drive it. `_prepare_run()` resolves per-run inputs into a private `_PreparedAgentRun`, whose `open()` owns resource entry, capability lifecycle (`wrap_run`, `before_run`, `after_run`, `on_run_error`), recovery and cleanup.
+- **Entry.** `Agent.iter()` is the one real run method; `run()`, `run_sync()`, `run_stream()`, `run_stream_sync()` and `run_stream_events()` drive it. `_prepare_run()` resolves per-run inputs into a private `_PreparedAgentRun`, whose `open()` owns resource entry, capability lifecycle (`wrap_run`, `before_run`, `after_run`, `on_run_error`), recovery and cleanup.
 - **Graph.** `_agent_graph.py` builds a `pydantic_graph` graph of three nodes over `GraphAgentState` (persisted, run-scoped state: history, usage, retry counters, ids) and `GraphAgentDeps` (per-run configuration and live objects):
   - `UserPromptNode` cleans the given history, repairs an interrupted tail, handles `deferred_tool_results`, and decides whether the run starts with a new request, a trailing request, a resumed suspended response, or a `CallToolsNode` for an unanswered response.
   - `ModelRequestNode` is one **step**: it prepares the request once (instructions, settings, tools, `before_model_request`), then makes one or more **attempts** (per-attempt `prepare_model_request`, wrapper model, token count, usage checks, the request itself, `on_model_request_error` / `after_model_request`), and commits exactly one response.
