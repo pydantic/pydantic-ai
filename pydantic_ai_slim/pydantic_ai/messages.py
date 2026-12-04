@@ -5487,6 +5487,8 @@ class CapabilityPart:
             # A kind defined after a message schema was built still loads as itself, so code that finds its parts by
             # type finds them whatever the import order. Dumped with `ModelMessagesTypeAdapter`'s config.
             late_registration=pydantic.ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'),
+            # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
+            skip_unbuildable=False,
         )
 
 

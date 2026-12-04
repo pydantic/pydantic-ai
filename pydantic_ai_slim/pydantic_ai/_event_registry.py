@@ -239,6 +239,7 @@ def event_family_schema(
     envelope_fields: frozenset[str],
     family: str = 'event',
     late_registration: pydantic.ConfigDict | None = None,
+    skip_unbuildable: bool = True,
 ) -> pydantic_core.core_schema.CoreSchema:
     """Build the tagged union over an event registry, degrading unregistered tags to `unknown_type`.
 
@@ -247,7 +248,10 @@ def event_family_schema(
     A registered class whose schema can't be built, e.g. because a postponed annotation names something only
     imported under `TYPE_CHECKING`, is left out of the union with a warning, so its tag degrades to the unknown
     envelope like an unregistered one. Otherwise that one class would fail every schema that includes the
-    family, including decoding values that never contain it.
+    family, including decoding values that never contain it. Without `skip_unbuildable`, for a family whose
+    values are persisted like message history, the error is raised instead: a live instance of a skipped class
+    can only be carried without its payload, and pydantic-core turns an error raised while serializing a union
+    member into a warning, so there's no way to fail loudly once the instance is being saved.
 
     With `late_registration`, a class registered after this schema was built still validates to, and serializes
     as, itself rather than the unknown envelope, through an adapter of its own built with that config. Without it,
@@ -279,6 +283,8 @@ def event_family_schema(
         try:
             choices[tag] = _canonicalizing_schema(handler, event_cls)
         except (pydantic.PydanticUndefinedAnnotation, pydantic.PydanticUserError) as e:
+            if not skip_unbuildable:
+                raise
             warnings.warn(
                 f"{family.capitalize()} class {event_cls.__qualname__} (registered as {tag!r}) can't be built, "
                 f'so its {family}s validate as {unknown_type.__name__}: {e}',

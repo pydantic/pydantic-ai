@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Generic, Literal, LiteralString, TypeVar, cast, get_args, get_origin
 
 import pytest
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._capability_parts import (
@@ -30,7 +30,7 @@ from pydantic_ai._capability_parts import (
     render_capability_parts_for_live_channel,
 )
 from pydantic_ai._deferred_capabilities import LoadCapabilityReturnPart
-from pydantic_ai._enqueue import PendingMessage, stamp_capability_parts
+from pydantic_ai._enqueue import PendingMessage, UnitSideEffects, stamp_capability_parts
 from pydantic_ai._event_registry import set_replay_isolation_guard
 from pydantic_ai._tool_search import ToolSearchReturnPart
 from pydantic_ai.agent import AbstractAgent
@@ -112,6 +112,10 @@ with try_import() as anthropic_available:
 with try_import() as ui_imports_successful:
     from pydantic_ai.ui.ag_ui import AGUIAdapter
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+if typing.TYPE_CHECKING:
+    # Imported only for type checkers, so the postponed annotation naming it can't be resolved at runtime.
+    from decimal import Decimal as UnbuildablePartAmount
 
 
 @dataclass(kw_only=True)
@@ -302,6 +306,31 @@ def test_a_redefinition_during_replay_keeps_the_registered_kind() -> None:
     finally:
         set_replay_isolation_guard(lambda: False)
         CAPABILITY_PART_TYPES.pop('test_replay.replayed', None)
+
+
+def test_a_part_class_that_cant_be_built_fails_the_message_schema() -> None:
+    """Unlike an event class (#16264), a part class whose schema can't be built isn't left out of the union.
+
+    A live instance of a left-out class could only be saved without its fields, and pydantic-core turns an error raised
+    while serializing a union member into a warning, so the class fails every schema that includes message history,
+    durable unit results among them, as it always did.
+    """
+
+    @dataclass(kw_only=True)
+    class UnbuildablePart(DataCapabilityPart, namespace='test_unbuildable', tag='unbuildable'):
+        amount: UnbuildablePartAmount | None = None
+
+    assert CAPABILITY_PART_TYPES['test_unbuildable.unbuildable'] is UnbuildablePart
+    try:
+        adapter = TypeAdapter(list[ModelMessage])
+        with pytest.raises(PydanticUserError, match='is not fully defined'):
+            adapter.validate_json(b'[]')
+        with pytest.raises(PydanticUserError, match='is not fully defined'):
+            adapter.dump_json([ModelRequest(parts=[UnbuildablePart(content='x', source=OperatorSource())])])
+        with pytest.raises(PydanticUserError, match='is not fully defined'):
+            TypeAdapter(UnitSideEffects).validate_json(b'{"enqueued":[],"emitted":[]}')
+    finally:
+        CAPABILITY_PART_TYPES.pop('test_unbuildable.unbuildable', None)
 
 
 _MixinT = TypeVar('_MixinT')
