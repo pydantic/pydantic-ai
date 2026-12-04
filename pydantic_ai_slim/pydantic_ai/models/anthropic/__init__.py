@@ -71,6 +71,7 @@ from ...native_tools._tool_search import ToolSearchTool
 from ...output import StructuredOutputMode
 from ...profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ...profiles.anthropic import (
+    _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
     ANTHROPIC_SAMPLING_PARAMS,
     ANTHROPIC_THINKING_BUDGET_MAP,
     AnthropicCodeExecutionToolVersion,
@@ -1488,6 +1489,42 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 cast(AnthropicModelSettings, settings or {}), params
             )[0].values(),
         )
+
+    def customize_request_parameters(self, model_request_parameters: ModelRequestParameters) -> ModelRequestParameters:
+        customized = super().customize_request_parameters(model_request_parameters)
+        self._warn_on_lossy_strict_tools(model_request_parameters)
+        return customized
+
+    def _warn_on_lossy_strict_tools(self, model_request_parameters: ModelRequestParameters) -> None:
+        """Warn about each tool sent with an explicit `strict=True` whose constraints `transform_schema()` removes.
+
+        Only tools warn: native output is always sent strict, and strictness the profile chose isn't the user's.
+        """
+        transformer = self.profile.get('json_schema_transformer')
+        if (
+            _COUNTING_STRICT_SCHEMAS.get()
+            or transformer is None
+            or not issubclass(transformer, AnthropicJsonSchemaTransformer)
+        ):
+            return
+        for tool in (*model_request_parameters.function_tools, *model_request_parameters.output_tools):
+            if tool.strict is not True:
+                continue
+            # A second walk of the schema the request just walked, with schema counting on so that it doesn't repeat
+            # that walk's other warnings.
+            schema_transformer = transformer(tool.parameters_json_schema, strict=True)
+            token = _COUNTING_STRICT_SCHEMAS.set(True)
+            try:
+                schema_transformer.walk()
+            finally:
+                _COUNTING_STRICT_SCHEMAS.reset(token)
+            if removed := schema_transformer.removed_keywords:
+                keywords = ', '.join(f'`{keyword}`' for keyword in removed)
+                warnings.warn(
+                    f'Tool {tool.name!r}: the schema keywords {keywords} were removed or moved into the description by '
+                    "Anthropic's strict-schema transformation, so the model may not enforce them.",
+                    UserWarning,
+                )
 
     def prepare_request(
         self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
