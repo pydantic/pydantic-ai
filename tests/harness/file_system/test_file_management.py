@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import anyio
+import anyio.to_thread
 import pytest
 
 from pydantic_ai import Agent, RunContext
@@ -101,6 +102,28 @@ class Recorder(AbstractCapability[None]):
         self.notifications.append((type(event).__name__, event.path, source))
 
 
+@dataclass
+class Meddler(AbstractCapability[None]):
+    """Runs `change` while the change to `path` is announced, as another writer could during a slow approval."""
+
+    path: str
+    change: Callable[[], object]
+
+    @on_event(FileChangeRequestedEvent)
+    async def _on_request(self, ctx: RunContext[None], event: FileChangeRequestedEvent) -> None:
+        if event.path == self.path:
+            await anyio.to_thread.run_sync(self.change)
+
+
+class Unreadable(LocalWorkspaceBackend):
+    """Refuses to read a file whose name starts with `unreadable`, as a workspace can for a file it may not open."""
+
+    async def read_bytes(self, path: str) -> bytes:
+        if Path(path).name.startswith('unreadable'):
+            raise PermissionError(path)
+        return await super().read_bytes(path)
+
+
 def _requests(recorder: Recorder) -> list[tuple[str, str, str | None, str]]:
     return [(event.operation, event.path, event.source, event.diff) for event in recorder.requests]
 
@@ -116,10 +139,7 @@ class TestToolSelection:
         assert not set(FILE_MANAGEMENT_TOOL_NAMES) & set(DEFAULT_TOOL_NAMES)
         assert not set(FILE_MANAGEMENT_TOOL_NAMES) & READ_ONLY_TOOL_NAMES
 
-    @pytest.mark.parametrize('anyio_backend', ['asyncio'])  # Agent.run needs asyncio
-    async def test_named_tools_are_offered_except_on_a_read_only_workspace(
-        self, root: Path, anyio_backend: object
-    ) -> None:
+    async def test_named_tools_are_offered_except_on_a_read_only_workspace(self, root: Path) -> None:
         for capabilities, offered in [
             ([FileSystem[None](root_dir=root), LocalWorkspace[None](root)], False),
             ([_capability(root), LocalWorkspace[None](root)], True),
@@ -181,6 +201,25 @@ class TestDeleteFile:
         ]
         assert (root / 'a.txt').read_text() == 'alpha\n'
         assert recorder.notifications == []
+
+    async def test_a_directory_swapped_in_during_approval_is_not_removed(self, root: Path) -> None:
+        """An unreadable file has no hash to guard its delete, so only the file check keeps the directory."""
+        unreadable = root / 'unreadable.txt'
+        unreadable.write_text('u')
+
+        def swap() -> None:
+            unreadable.unlink()
+            unreadable.mkdir()
+            (unreadable / 'kept.txt').write_text('kept')
+
+        results = await call_tools(
+            [_capability(root), Meddler('unreadable.txt', swap)],
+            [('delete_file', {'path': 'unreadable.txt'})],
+            workspace=Unreadable(root),
+        )
+
+        assert 'is a directory; delete_file only works on files' in results[0]
+        assert (unreadable / 'kept.txt').read_text() == 'kept'
 
 
 class TestMoveFile:
@@ -328,6 +367,60 @@ class Relinker(AbstractCapability[None]):
         await anyio.Path(link).symlink_to(self.target)
 
 
+class TestTransferGuardedAfterApproval:
+    @pytest.mark.parametrize(
+        ('name', 'destination', 'meddled', 'content'),
+        [
+            ('copy_file', 'b.txt', 'b.txt', 'changed\n'),
+            ('copy_file', 'c.txt', 'c.txt', 'appeared\n'),
+            ('move_file', 'c.txt', 'a.txt', 'edited\n'),
+        ],
+    )
+    async def test_a_source_or_destination_changed_during_approval_is_a_conflict(
+        self, root: Path, name: str, destination: str, meddled: str, content: str
+    ) -> None:
+        before = {path.name: path.read_text() for path in root.iterdir() if path.is_file()}
+
+        results = await call_tools(
+            [_capability(root), Meddler(destination, lambda: (root / meddled).write_text(content))],
+            [(name, {'source': 'a.txt', 'destination': destination})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert 'Conflict' in results[0]
+        assert {path.name: path.read_text() for path in root.iterdir() if path.is_file()} == {
+            **before,
+            meddled: content,
+        }
+
+    async def test_an_unreadable_destination_is_replaced_unguarded(self, root: Path) -> None:
+        """As `write_file` replaces a file it can't read: there is no hash to guard it with."""
+        (root / 'unreadable.txt').write_text('old\n')
+        results = await call_tools(
+            [_capability(root)],
+            [('copy_file', {'source': 'a.txt', 'destination': 'unreadable.txt'})],
+            workspace=Unreadable(root),
+        )
+        assert results[0] == 'Copied a.txt to unreadable.txt.'
+        assert (root / 'unreadable.txt').read_text() == 'alpha\n'
+
+
+class TestSymlinkSource:
+    @pytest.mark.parametrize('name', ['move_file', 'copy_file'])
+    async def test_a_symlink_source_is_refused(self, root: Path, ws: LocalWorkspaceBackend, name: str) -> None:
+        """Moved or copied as a link, `sub/link -> ../a.txt` would lead outside the root from `link`."""
+        (root / 'sub').mkdir()
+        (root / 'sub' / 'link').symlink_to('../a.txt')
+        toolset = _toolset(root)
+        transfer = toolset.move_file if name == 'move_file' else toolset.copy_file
+
+        with pytest.raises(ModelRetry, match=f"Path 'sub/link' is a symlink; {name} only works on regular files"):
+            await transfer('sub/link', 'link', workspace=ws)
+
+        assert (root / 'sub' / 'link').is_symlink()
+        assert not (root / 'link').is_symlink()
+
+
 class TestSourceRecheckedAfterApproval:
     @pytest.mark.parametrize(
         ('name', 'target', 'message'),
@@ -416,20 +509,52 @@ class TestCreateParents:
         ]
 
     @pytest.mark.parametrize(
-        ('name', 'arguments', 'refusal'),
+        ('name', 'arguments'),
         [
-            ('write_file', {'path': 'out/file.txt', 'content': 'x'}, 'was not created'),
-            ('move_file', {'source': 'a.txt', 'destination': 'out/a.txt'}, 'was not created'),
-            ('copy_file', {'source': 'a.txt', 'destination': 'out/a.txt'}, 'was not created'),
+            ('write_file', {'path': 'out/file.txt', 'content': 'x'}),
+            ('move_file', {'source': 'a.txt', 'destination': 'out/a.txt'}),
+            ('copy_file', {'source': 'a.txt', 'destination': 'out/a.txt'}),
         ],
     )
     async def test_a_cancelled_parent_stops_the_change(
-        self, root: Path, name: str, arguments: dict[str, object], refusal: str
+        self, root: Path, name: str, arguments: dict[str, object]
     ) -> None:
         recorder = Recorder(cancel=frozenset({'create_directory'}))
-        assert await _run(root, [(name, arguments)], recorder, create_parents=True) == [f"['out' {refusal}: not today]"]
+        assert await _run(root, [(name, arguments)], recorder, create_parents=True) == [
+            "['out' was not created: not today]"
+        ]
+        # Refused at the parent: the file's own write, move or copy is never announced.
+        assert [event.operation for event in recorder.requests] == ['create_directory']
         assert not (root / 'out').exists()
         assert (root / 'a.txt').exists()
+
+    async def test_a_parent_that_appeared_during_its_announcement_is_used(self, root: Path) -> None:
+        recorder = Recorder()
+        results = await call_tools(
+            [_capability(root, create_parents=True), recorder, Meddler('out', (root / 'out').mkdir)],
+            [('write_file', {'path': 'out/charts/sales.csv', 'content': 'x\n'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+        assert results[0].startswith('Wrote 2 chars')
+        # `out` was not created by this call, so only `out/charts` is reported.
+        assert recorder.notifications == [('DirectoryCreatedEvent', 'out/charts', None)]
+
+    @pytest.mark.parametrize('announced', ['out', 'out/charts'])
+    async def test_a_file_in_the_way_of_a_parent_during_its_announcement_is_refused(
+        self, root: Path, announced: str
+    ) -> None:
+        def block() -> None:
+            if (root / 'out').is_dir():
+                (root / 'out').rmdir()
+            (root / 'out').write_text('in the way')
+
+        results = await call_tools(
+            [_capability(root, create_parents=True), Meddler(announced, block)],
+            [('write_file', {'path': 'out/charts/sales.csv', 'content': 'x\n'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+        assert "Path 'out/charts/sales.csv' has a parent that is not a directory." in results[0]
+        assert (root / 'out').read_text() == 'in the way'
 
     async def test_off_by_default(self, root: Path) -> None:
         result = await call_tool(

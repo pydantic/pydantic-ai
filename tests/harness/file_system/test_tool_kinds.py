@@ -54,6 +54,7 @@ from pydantic_ai_harness.file_system import (
     SearchFilesCallPart,
     WriteFileCallPart,
 )
+from pydantic_ai_harness.file_system._tool_kinds import written_paths
 
 KINDS: dict[str, ToolKind] = {
     'read_file': READ_FILE_KIND,
@@ -130,6 +131,21 @@ class TestFileSystemToolKinds:
         assert isinstance(loaded, ModelResponse)
         assert type(loaded.parts[0]) is part_type
         assert loaded.parts[0] == part
+
+    @pytest.mark.parametrize(
+        ('kind', 'args', 'paths'),
+        [
+            (WRITE_FILE_KIND.id, {'path': 'a.txt', 'content': 'x'}, ('a.txt',)),
+            (DELETE_FILE_KIND.id, {'path': 'a.txt'}, ('a.txt',)),
+            (MOVE_FILE_KIND.id, {'source': 'a.txt', 'destination': 'b.txt'}, ('a.txt', 'b.txt')),
+            (COPY_FILE_KIND.id, {'source': 'a.txt', 'destination': 'b.txt'}, ('b.txt',)),
+            (MOVE_FILE_KIND.id, {'source': 'a.txt'}, None),
+            (READ_FILE_KIND.id, {'path': 'a.txt'}, None),
+            (None, {'path': 'a.txt'}, None),
+        ],
+    )
+    def test_written_paths(self, kind: str | None, args: dict[str, object], paths: tuple[str, ...] | None) -> None:
+        assert written_paths(kind, args) == paths
 
     def test_call_part_without_its_required_args_stays_a_plain_call(self) -> None:
         part = ModelResponse(parts=[ToolCallPart('read_file', {'offset': 3}, tool_kind=READ_FILE_KIND.id)]).parts[0]

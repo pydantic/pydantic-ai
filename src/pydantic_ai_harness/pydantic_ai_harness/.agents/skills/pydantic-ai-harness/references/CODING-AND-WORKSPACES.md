@@ -209,7 +209,7 @@ Path-scoped file tools. `tools=` defaults to `read_file`, `write_file`, `edit_fi
 `grep` must be named in `tools` (a sandbox image needs its own `rg`, else a POSIX git/grep/find
 fallback runs). So must `delete_file`, `move_file` and `copy_file` (`FILE_MANAGEMENT_TOOL_NAMES`): files only,
 with `write_file`'s path checks (a read-only or denied source can't be deleted or moved, a copy may read a
-read-only source, and every destination is checked as a write). `create_parents=True` lets `write_file`,
+read-only source, every destination is checked as a write, and a symlink source is refused). `create_parents=True` lets `write_file`,
 `move_file` and `copy_file` create a missing parent directory, announced as a `create_directory` change.
 
 ```python

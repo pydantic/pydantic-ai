@@ -2422,6 +2422,23 @@ class TestDefaultCodingPresenter:
         assert presentation.kind == 'other'
         assert [loc.path for loc in presentation.locations] == ['pkg']
 
+    @pytest.mark.parametrize(
+        ('name', 'args', 'kind', 'paths'),
+        [
+            ('delete_file', {'path': 'a.py'}, 'delete', ['a.py']),
+            ('move_file', {'source': 'a.py', 'destination': 'b.py'}, 'move', ['a.py', 'b.py']),
+            ('copy_file', {'source': 'a.py', 'destination': 'b.py'}, 'edit', ['a.py', 'b.py']),
+        ],
+    )
+    def test_file_management_tools_yield_their_kind_and_paths(
+        self, name: str, args: dict[str, Any], kind: str, paths: list[str]
+    ) -> None:
+        presentation = default_coding_presenter(_tool_call(name, args))
+        assert presentation is not None
+        assert presentation.kind == kind
+        assert [loc.path for loc in presentation.locations] == paths
+        assert default_coding_presenter(_tool_call(name, {})) is None
+
     def test_run_command_yields_execute_kind_without_location(self) -> None:
         presentation = default_coding_presenter(_tool_call('run_command', {'command': 'ls'}))
         assert presentation is not None

@@ -26,7 +26,7 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
-from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS
+from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS, written_paths
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict, decide
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -122,7 +122,7 @@ class PermissionRequest:
     """Whether the call runs a command or writes a file."""
 
     subject: str
-    """The command, or the path written."""
+    """The command, or the path written: `'source -> destination'` for a move, which removes its source."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -160,8 +160,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     holds it, and `'deny'` refuses it with a `ToolReturnPart` whose `outcome` is `'denied'`, even when it was
     approved. Calls no rule matches follow the mode.
 
-    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, and `create_directory`,
-    recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
+    The mode checks file writes, the `FileSystem` tools `write_file`, `edit_file`, `create_directory`, and the
+    opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind whatever they are named, and commands, the tools whose metadata declares
     `code_arg_language='shell'` and a `code_arg_name`, as the `Shell` tools that take a command do. Sub-agents'
     runs this capability does not reach are not checked: pass it in `SubAgents(shared_capabilities=[...])`.
 
@@ -322,9 +322,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return None
         if tool_def.tool_kind in WRITE_TOOL_KINDS:
             # The file tools only reach files inside their root, so `'auto'` lets them write.
-            path = args.get('path')
-            if mode == 'read-only' and not allowed and isinstance(path, str):
-                return _Asked(action='write', subject=path, reason='Read-only mode asks before every file write.')
+            subject = _written(tool_def, args)
+            if mode == 'read-only' and not allowed and subject is not None:
+                return _Asked(action='write', subject=subject, reason='Read-only mode asks before every file write.')
             return None
         if command is None:
             return None
@@ -346,10 +346,15 @@ def _subject(
     """Whether a call runs a command or writes a file, and which; `None` for any other call."""
     if command is not None:
         return 'command', command
-    path = args.get('path')
-    if tool_def.tool_kind in WRITE_TOOL_KINDS and isinstance(path, str):
-        return 'write', path
+    if (written := _written(tool_def, args)) is not None:
+        return 'write', written
     return None
+
+
+def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
+    """The path a file write changes, or `'source -> destination'` for a move; `None` for any other call."""
+    paths = written_paths(tool_def.tool_kind, args)
+    return None if paths is None else ' -> '.join(paths)
 
 
 def _rule_asks(rule: PermissionRule[Any], subject: tuple[PermissionAction, str] | None) -> _Asked | None:

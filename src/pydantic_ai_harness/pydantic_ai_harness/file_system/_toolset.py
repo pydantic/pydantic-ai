@@ -1237,12 +1237,29 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         for directory in missing:
             await self._safe_resolve(scope, directory, write=True)
         for directory in reversed(missing):
-            change = Change.propose(**self._event_location(scope, directory), operation='create_directory')
-            if (refusal := await self._request(scope, ctx, change, path=directory, resolved=directory)) is not None:
+            if (refusal := await self._create_parent(scope, ctx, directory, path)) is not None:
                 return refusal
+        return None
+
+    async def _create_parent(
+        self, scope: _Scope, ctx: RunContext[AgentDepsT] | None, directory: str, path: str
+    ) -> str | None:
+        """Announce and create one missing parent `directory` of `path`; return a listener's refusal, or `None`."""
+        change = Change.propose(**self._event_location(scope, directory), operation='create_directory')
+        if (refusal := await self._request(scope, ctx, change, path=directory, resolved=directory)) is not None:
+            return refusal
+        # As in `create_directory`, the path may have changed while the change was announced. A directory that
+        # appeared meanwhile was not created here, so it is not reported.
+        if (appeared := await self._stat(scope, directory)) is not None:
+            if appeared.is_dir:
+                return None
+            raise ModelRetry(f'Path {path!r} has a parent that is not a directory.')
+        try:
             await scope.workspace.make_dir(directory)
-            if ctx is not None:
-                await ctx.emit(DirectoryCreatedEvent(**self._event_location(scope, directory)))
+        except (FileExistsError, NotADirectoryError) as exc:
+            raise ModelRetry(f'Path {path!r} has a parent that is not a directory.') from exc
+        if ctx is not None:
+            await ctx.emit(DirectoryCreatedEvent(**self._event_location(scope, directory)))
         return None
 
     async def _request(
@@ -2375,6 +2392,8 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 change = Change.propose(**self._event_location(scope, resolved), operation='delete', old=old)
                 if (refusal := await self._request(scope, ctx, change, path=path, resolved=resolved)) is not None:
                     return refusal
+                # Without a hash to guard it, only this keeps a directory swapped in meanwhile from being removed.
+                await self._require_file(scope, resolved, path, tool='delete_file')
             if guard is not None:
                 await self._check_guard(scope, resolved, path, guard)
             await scope.workspace.remove(resolved)
@@ -2478,24 +2497,31 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         resolved, real = await self._safe_resolve_real(scope, destination, write=True)
         async with self._changing(scope, source_real, real):
             source_entry = await self._require_file(scope, source_resolved, source, tool=tool)
+            await self._refuse_symlink(scope, source_resolved, source, tool=tool)
             if expected_hash is not None:
                 await self._check_guard(scope, source_resolved, source, expected_hash)
             if (
                 refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
             ) is not None:
                 return refusal
-            if ctx is not None:
-                change = await self._transfer_change(scope, operation, source_entry, source_resolved, resolved)
-                if (
-                    refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)
-                ) is not None:
-                    return refusal
-                # A listener may take a while: the source must still be the file that was checked and announced.
-                if await self._safe_resolve_real(scope, source, write=moving) != (source_resolved, source_real):
-                    raise ModelRetry(f'Path {source!r} was replaced while the change was announced. Retry.')
-                await self._require_file(scope, source_resolved, source, tool=tool)
-                if expected_hash is not None:
-                    await self._check_guard(scope, source_resolved, source, expected_hash)
+            if (
+                ctx is not None
+                and (
+                    refusal := await self._request_transfer(
+                        scope,
+                        ctx,
+                        operation,
+                        source,
+                        destination,
+                        source_entry,
+                        (source_resolved, source_real),
+                        resolved,
+                        expected_hash=expected_hash,
+                    )
+                )
+                is not None
+            ):
+                return refusal
             if moving:
                 await scope.workspace.move(source_resolved, resolved)
             else:
@@ -2509,6 +2535,40 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             )
         return None
 
+    async def _request_transfer(
+        self,
+        scope: _Scope,
+        ctx: RunContext[AgentDepsT],
+        operation: Literal['move', 'copy'],
+        source: str,
+        destination: str,
+        source_entry: FileEntry,
+        source_resolution: tuple[str, str],
+        resolved: str,
+        *,
+        expected_hash: str | None,
+    ) -> str | None:
+        """Announce a move or copy, then recheck it once approved; return a listener's refusal, or `None`."""
+        moving = operation == 'move'
+        tool = f'{operation}_file'
+        source_resolved = source_resolution[0]
+        change, source_guard, destination_guard = await self._transfer_change(
+            scope, operation, source_entry, source_resolved, resolved
+        )
+        if (refusal := await self._request(scope, ctx, change, path=destination, resolved=resolved)) is not None:
+            return refusal
+        # A listener may take a while: the source must still be the file that was checked and announced, and the
+        # destination must still hold what the diff was made from.
+        if await self._safe_resolve_real(scope, source, write=moving) != source_resolution:
+            raise ModelRetry(f'Path {source!r} was replaced while the change was announced. Retry.')
+        await self._require_file(scope, source_resolved, source, tool=tool)
+        await self._refuse_symlink(scope, source_resolved, source, tool=tool)
+        if (source_guard := source_guard or expected_hash) is not None:
+            await self._check_guard(scope, source_resolved, source, source_guard)
+        if destination_guard is not None:
+            await self._check_guard(scope, resolved, destination, destination_guard)
+        return None
+
     async def _transfer_change(
         self,
         scope: _Scope,
@@ -2516,26 +2576,46 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         source_entry: FileEntry,
         source_resolved: str,
         resolved: str,
-    ) -> Change:
-        """A move or copy announced as the write it makes: a diff from what the destination holds to the source.
+    ) -> tuple[Change, str | None, str | None]:
+        """A move or copy announced as the write it makes, and the source's and destination's hashes that guard it.
 
-        A source that is binary or past the diff bound is announced as headers alone, like a large write.
+        The diff runs from what the destination holds to the source. A source that is binary or past the diff
+        bound is announced as headers alone, like a large write, and only a source that was read is guarded. The
+        destination is guarded as `write_file` guards its file: a missing one as absent, and an unreadable one not
+        at all.
         """
+        exists = await self._stat(scope, resolved) is not None
+        current, destination_guard = await self._announced_state(
+            scope, resolved, resolved, exists=exists, expected_hash=None
+        )
         old: str | None = None
         new = ''
+        source_guard: str | None = None
         if source_entry.size is not None and source_entry.size <= _DIFF_SOURCE_BYTES:
             raw = await scope.workspace.read_bytes(source_resolved)
+            source_guard = bytes_hash(raw)
             if not is_binary(raw):
                 new = raw.decode('utf-8', errors='replace')
-                exists = await self._stat(scope, resolved) is not None
-                old, _ = await self._announced_state(scope, resolved, resolved, exists=exists, expected_hash=None)
-        return Change.propose(
+                old = current
+        change = Change.propose(
             **self._event_location(scope, resolved),
             operation=operation,
             old=old,
             new=new,
             source=self._event_location(scope, source_resolved)['path'],
         )
+        return change, source_guard, destination_guard
+
+    async def _refuse_symlink(self, scope: _Scope, resolved: str, path: str, *, tool: str) -> None:
+        """Refuse a `move_file` or `copy_file` source that is itself a symlink.
+
+        The workspace moves or copies the link, not its target, and a relative link can lead somewhere else from
+        its new place, outside the root included, so the checks made on its target would not hold there.
+        """
+        paths = scope.paths
+        parent = await scope.workspace.realpath(paths.dirname(resolved))
+        if paths.join(parent, paths.basename(resolved)) != await scope.workspace.realpath(resolved):
+            raise ModelRetry(f'Path {path!r} is a symlink; {tool} only works on regular files.')
 
     async def file_info(self, path: str, *, workspace: WorkspaceBackend) -> str:
         """Get metadata about a file or directory in `workspace` directly, outside an agent run."""

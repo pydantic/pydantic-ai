@@ -13,6 +13,7 @@ for the model, not a format to parse; the capability events carry their outcome 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, NotRequired
 
@@ -288,8 +289,34 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
 }
 """The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
 
-WRITE_TOOL_KINDS: frozenset[str] = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
-"""Tool kind IDs for `FileSystem` tools that create or modify workspace files or directories."""
+WRITE_TOOL_KINDS: frozenset[str] = frozenset(
+    {
+        WRITE_FILE_KIND.id,
+        EDIT_FILE_KIND.id,
+        CREATE_DIRECTORY_KIND.id,
+        DELETE_FILE_KIND.id,
+        MOVE_FILE_KIND.id,
+        COPY_FILE_KIND.id,
+    }
+)
+"""Tool kind IDs for `FileSystem` tools that create, modify or delete workspace files or directories."""
+
+
+def written_paths(tool_kind: str | None, args: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """The paths a call to a `FileSystem` write tool changes, or `None` for another tool or arguments without them.
+
+    A move changes both its source, which it removes, and its destination; a copy changes its destination.
+    """
+    if tool_kind not in WRITE_TOOL_KINDS:
+        return None
+    if tool_kind == MOVE_FILE_KIND.id:
+        names = ('source', 'destination')
+    elif tool_kind == COPY_FILE_KIND.id:
+        names = ('destination',)
+    else:
+        names = ('path',)
+    paths = tuple(path for name in names if isinstance(path := args.get(name), str))
+    return paths if len(paths) == len(names) else None
 
 
 def step_aside_for_read_file(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:

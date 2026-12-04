@@ -156,7 +156,10 @@ They go through the same path checks as `write_file`. A source that is read-only
 moved, and the destination of a move or copy is checked as a write. A copy only reads its source, so a
 read-only file can be copied somewhere writable, but not a denied one. They work on files, not directories, so a
 file in a directory can't be moved past the patterns with the directory. A file at the destination is replaced, as
-`write_file` replaces one, and a move or copy onto its own source is refused. They call the workspace's
+`write_file` replaces one, and a move or copy onto its own source is refused. So is a source that is
+itself a symlink: the workspace would move or copy the link, which can lead somewhere else from its new
+place. A move or copy that a listener approves is refused as a conflict if its source or destination
+changed while the listener decided. They call the workspace's
 [`remove`][pydantic_ai.workspaces.Workspace.remove], [`move`][pydantic_ai.workspaces.Workspace.move] and
 [`copy`][pydantic_ai.workspaces.Workspace.copy], so on a local workspace a move is an atomic rename within one
 filesystem and a copy replaces the destination at once.
