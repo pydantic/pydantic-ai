@@ -247,8 +247,8 @@ class GoogleInteractionsModel(Model[Client]):
     def profile(self) -> GoogleModelProfile:
         """The model profile.
 
-        On the Gemini API, `gemini-3.1-flash-image` and `gemini-4-neon` get the thinking levels that API enforces for
-        them, as on `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
+        On the Gemini API, `gemini-3.1-flash-image` gets the thinking levels that API enforces for it, as on
+        `GoogleModel`, unless the provider or the `profile=` argument sets `google_thinking_levels`.
         `ImageGenerationTool` is only supported when `supports_image_output` is true.
         """
         profile = GoogleModelProfile(**super().profile)
