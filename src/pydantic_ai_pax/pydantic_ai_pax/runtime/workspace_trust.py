@@ -26,20 +26,25 @@ from typing import Self
 
 from pydantic_ai.messages import Authority
 from pydantic_ai_pax.config import TrustLevel
-from pydantic_ai_pax.config.project_settings import PROJECT_FILE, repository_directories
+from pydantic_ai_pax.config.project_settings import PROJECT_FILES, repository_directories
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PAX_MCP_FILES
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _INSTRUCTION_FILES = ('AGENTS.md', 'CLAUDE.md')
 """What `repo_context` loads from each folder: the first of these it finds there."""
 _SKILL_FOLDERS = (Path('.agents') / 'skills', Path('.claude') / 'skills')
 _AGENT_FOLDERS = (Path('.agents') / 'agents', Path('.claude') / 'agents', Path('.codex') / 'agents')
-_APPROVED_SEPARATELY = (
-    (PROJECT_FILE, '/project approve, /plugins enable', PROJECT_FILE.as_posix()),
-    (Path('.clai') / 'mcp_servers.json', '/mcp trust', 'MCP servers'),
-    (Path('.mcp.json'), '/mcp trust', 'MCP servers'),
+_APPROVED_SEPARATELY: tuple[tuple[tuple[Path, ...], str, str | None], ...] = (
+    (PROJECT_FILES, '/project approve, /plugins enable', None),
+    (PAX_MCP_FILES, '/mcp trust', 'MCP servers'),
+    ((CLAUDE_MCP_FILE,), '/mcp trust', 'MCP servers'),
 )
-"""Repository files that wait for their own approval, trusted or not: `(path, command, prompt label)`."""
+"""Repository files that wait for their own approval, trusted or not: `(candidates, command, prompt label)`.
+
+When `prompt label` is `None`, the matched candidate's POSIX path is shown.
+"""
+_PROJECT_FILE_LABELS = frozenset(path.as_posix() for path in PROJECT_FILES)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,6 +79,85 @@ def _repository_root_for_trust(start: Path) -> Path | None:
     return None  # pragma: no cover -- every resolved path reaches `/`, which is session-only.
 
 
+@dataclass(frozen=True, kw_only=True)
+class RepositoryGitDirs:
+    """Verified Git metadata of a `TrustScope`, for matching saved checkouts against the active repository."""
+
+    repository: Path | None
+    """Resolved Git common directory of `scope.key`, including verified `.git`-file layouts."""
+    common_git: Path | None
+    """Verified common Git directory when `scope.key` is a main checkout or back-pointer-verified worktree."""
+    worktree_roots: frozenset[Path]
+    """Checkout roots listed in `common_git/worktrees/*/gitdir` (verified back-pointers recorded by Git)."""
+
+
+_NO_GIT_DIRS = RepositoryGitDirs(repository=None, common_git=None, worktree_roots=frozenset())
+
+
+def _git_file_dirs(root: Path, dot_git: Path) -> RepositoryGitDirs:
+    """Resolve Git directories for a `.git` file (submodule, separate git-dir, or verified bare worktree)."""
+    target = _gitdir_target(dot_git)
+    if target is None:
+        return _NO_GIT_DIRS
+    gitdir = (root / target).resolve()
+    if (gitdir / 'commondir').is_file():
+        common = _verified_worktree_common(root, gitdir)
+        if common is None or not common.is_dir():
+            return _NO_GIT_DIRS
+        return RepositoryGitDirs(repository=common, common_git=common, worktree_roots=_worktree_roots(common))
+    return RepositoryGitDirs(
+        repository=gitdir if gitdir.is_dir() else None, common_git=None, worktree_roots=frozenset()
+    )
+
+
+def repository_git_dirs(scope: TrustScope) -> RepositoryGitDirs:
+    """Resolve verified Git directory metadata for `scope` without trusting unverified worktree links."""
+    if not scope.repository:
+        return _NO_GIT_DIRS
+    dot_git = scope.key / '.git'
+    if dot_git.is_symlink():
+        return _NO_GIT_DIRS
+    if dot_git.is_dir():
+        common = dot_git.resolve()
+        return RepositoryGitDirs(repository=common, common_git=common, worktree_roots=_worktree_roots(common))
+    if dot_git.is_file():
+        return _git_file_dirs(scope.key, dot_git)
+    return _NO_GIT_DIRS
+
+
+def _worktree_roots(common_git: Path) -> frozenset[Path]:
+    """Checkout roots named by `common_git/worktrees/*/gitdir` back-pointers."""
+    worktrees_dir = common_git / 'worktrees'
+    if not worktrees_dir.is_dir():
+        return frozenset()
+    roots: set[Path] = set()
+    for entry in worktrees_dir.iterdir():
+        raw = _read_first_line(entry / 'gitdir')
+        if raw is None:
+            continue
+        target = Path(raw)
+        if not target.is_absolute():
+            target = entry / target
+        if target.name == '.git':
+            roots.add(target.parent.resolve())
+    return frozenset(roots)
+
+
+def _verified_worktree_common(root: Path, wt_gitdir: Path) -> Path | None:
+    """Common Git directory for linked worktree `root` if `wt_gitdir` points back to `root / '.git'`."""
+    back = _read_first_line(wt_gitdir / 'gitdir')
+    common_raw = _read_first_line(wt_gitdir / 'commondir')
+    if back is None or common_raw is None:
+        return None
+    back_path = wt_gitdir / back
+    if back_path.name != '.git' or back_path.parent.resolve() != root:
+        return None
+    common = (wt_gitdir / common_raw).resolve()
+    if wt_gitdir.parent != (common / 'worktrees').resolve():
+        return None
+    return common
+
+
 def _main_checkout(root: Path) -> Path:
     """The main checkout of the repository at `root`, for a linked worktree; otherwise `root` itself.
 
@@ -88,18 +172,8 @@ def _main_checkout(root: Path) -> Path:
     target = _gitdir_target(dot_git)
     if target is None:
         return root
-    wt_gitdir = (root / target).resolve()
-    back = _read_first_line(wt_gitdir / 'gitdir')
-    common_raw = _read_first_line(wt_gitdir / 'commondir')
-    if back is None or common_raw is None:
-        return root
-    back_path = wt_gitdir / back
-    if back_path.name != '.git' or back_path.parent.resolve() != root:
-        return root
-    common = (wt_gitdir / common_raw).resolve()
-    if wt_gitdir.parent != (common / 'worktrees').resolve():
-        return root
-    return common.parent if _is_main_git_dir(common) else root
+    common = _verified_worktree_common(root, (root / target).resolve())
+    return common.parent if common is not None and _is_main_git_dir(common) else root
 
 
 def _gitdir_target(dot_git: Path) -> str | None:
@@ -243,10 +317,9 @@ def _scan_repository_files(directory: Path) -> tuple[RepositoryFiles, tuple[str,
         found_agents = _folders(folder, _AGENT_FOLDERS, start)
         trusted += [*skills, *found_agents]
         agents += found_agents
-        for sub, how, label in _APPROVED_SEPARATELY:
-            if os.path.isfile(folder / sub):
-                approved.append((_label(folder / sub, start), how))
-                prompt_separate.append(label)
+        for entry, prompt_label in _approved_in_folder(folder, start):
+            approved.append(entry)
+            prompt_separate.append(prompt_label)
     return (
         RepositoryFiles(trusted=tuple(trusted), approved_separately=tuple(approved), agent_folders=bool(agents)),
         tuple(dict.fromkeys(prompt_found)),
@@ -260,6 +333,15 @@ def repository_files(directory: Path) -> RepositoryFiles:
     Only names are checked, never contents.
     """
     return _scan_repository_files(directory)[0]
+
+
+def _approved_in_folder(folder: Path, start: Path) -> list[tuple[tuple[str, str], str]]:
+    found: list[tuple[tuple[str, str], str]] = []
+    for candidates, how, label in _APPROVED_SEPARATELY:
+        match = next((sub for sub in candidates if os.path.isfile(folder / sub)), None)
+        if match is not None:
+            found.append(((_label(folder / match, start), how), match.as_posix() if label is None else label))
+    return found
 
 
 def _folders(folder: Path, names: tuple[Path, ...], start: Path) -> list[str]:
@@ -289,7 +371,7 @@ def prompt_detail(trust: WorkspaceTrust, directory: Path) -> str:
     _, found, separately = _scan_repository_files(directory)
     parts = [f'No keeps its {_join_list(found)} untrusted' if found else 'No keeps this folder untrusted']
     if separately:
-        verb = 'needs' if separately == (PROJECT_FILE.as_posix(),) else 'need'
+        verb = 'needs' if len(separately) == 1 and separately[0] in _PROJECT_FILE_LABELS else 'need'
         parts.append(f'{_join_list(separately)} still {verb} approval')
     if not trust.scope.remembered:
         parts.append('asked again next session')
