@@ -807,7 +807,9 @@ class SpritesSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesyst
         if unconfirmed is not None:
             await self._check_working_dir(sandbox, unconfirmed, result, timeout=timeout, deadline=deadline.deadline)
         # Without the marker the wrapper was killed or never ran; a working-directory check that ran since shows
-        # the Sprite was still there, so only an unexplained missing marker is looked up again.
+        # the Sprite was still there, so only an unexplained missing marker is looked up again. A wrapper that
+        # could not create its stderr capture (a full disk, a read-only `/tmp`) also exits 125 without the
+        # marker, so in that state every command waits out `_DELETION_WAIT` before it returns.
         finished = unconfirmed is not None or marker.encode() in exec_command.get_stdout()
         await _check_sprite_deleted(sandbox, deadline=deadline.deadline, finished=finished)
         return result
