@@ -236,6 +236,23 @@ class ModelProfile(TypedDict, total=False):
     only place that knows the `<system>...</system>` fallback.
     """
 
+    supports_system_prompts_before_user_turn: bool
+    """Whether the provider's API takes a mid-conversation `SystemPromptPart` as a system message directly before a user turn, and nowhere else. Default: `False`.
+
+    Only meaningful where `supports_inline_system_prompts` is `False`. When `True`, `Model.prepare_messages` leaves the
+    application's own mid-conversation `SystemPromptPart`s that sit before the user's words in a request without tool
+    results as `SystemPromptPart`s, for the adapter to send as native system messages, and renders every other one
+    as a `<system>` block like any profile without a system role does, with the system prompt's announcement and the
+    lookalike notes. So a rule change that lands next to a tool result is delivered on the next model call, as a block;
+    one that lands with a user turn is delivered natively. The announcement joins the system prompt only for the
+    blocks, so a conversation that only has native messages keeps its cached prefix.
+
+    Set for `gemini-4-carbon`, `gemini-4-neon` and `gemini-4-hydrogen` on the Interactions API, which takes a
+    `system_input` step only directly before a `user_input` step. Measured 2026-12-04 on `gemini-4-hydrogen` and
+    `gemini-4-neon` (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and
+    on steering after a tool result; sending native steps keeps the prompt cache.
+    """
+
     needs_sealed_system_blocks: bool
     """Whether the model follows the fallback's `<system>` blocks better sealed and after the user's words. Default: `False`.
 
