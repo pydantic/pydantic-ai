@@ -581,6 +581,68 @@ def search(*, query: str, limit: int | None = None) -> Any:
 ''')
 
 
+def test_ref_with_escaped_defs_name_renders_decoded_type():
+    async def handler(**kwargs: typing.Any) -> typing.Any:  # pragma: no cover
+        return kwargs
+
+    tool = Tool.from_schema(
+        handler,
+        name='search',
+        description=None,
+        json_schema={
+            'type': 'object',
+            'properties': {'item': {'$ref': '#/$defs/X%20Y'}},
+            'required': ['item'],
+            '$defs': {
+                'X Y': {
+                    'type': 'object',
+                    'properties': {'value': {'type': 'integer'}},
+                    'required': ['value'],
+                }
+            },
+        },
+    )
+    tool_def = tool.tool_def
+    signature = tool_def.function_signature
+
+    assert signature.params['item'].type is signature.referenced_types[0]
+    assert tool_def.render_signature('...') == snapshot("""\
+def search(*, item: X Y) -> Any:
+    ...\
+""")
+
+
+def test_schema_tool_signature_decodes_tilde_escaped_defs_ref():
+    async def handler(**kwargs: typing.Any) -> typing.Any:  # pragma: no cover
+        return kwargs
+
+    tool = Tool.from_schema(
+        handler,
+        name='search',
+        description=None,
+        json_schema={
+            'type': 'object',
+            'properties': {'item': {'$ref': '#/$defs/X~1Y'}},
+            'required': ['item'],
+            '$defs': {
+                'X/Y': {
+                    'type': 'object',
+                    'properties': {'value': {'type': 'integer'}},
+                    'required': ['value'],
+                }
+            },
+        },
+    )
+    tool_def = tool.tool_def
+    signature = tool_def.function_signature
+
+    assert signature.params['item'].type is signature.referenced_types[0]
+    assert tool_def.render_signature('...') == snapshot("""\
+def search(*, item: X/Y) -> Any:
+    ...\
+""")
+
+
 def test_tool_signature_renders_parameter_descriptions():
     def multiply(left: float, right: float) -> float:
         """Multiply two numbers.
