@@ -244,12 +244,17 @@ def test_chat_app_configure_preserves_chat_vs_responses(monkeypatch: pytest.Monk
         assert len([m for m in model_ids if 'gpt-4o' in m]) == 2
 
 
-def _stub_cdn_fetch(monkeypatch: pytest.MonkeyPatch, content: bytes) -> list[int]:
+def _stub_cdn_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+    content: bytes,
+    fetched_urls: list[str] | None = None,
+) -> list[int]:
     """Stub `httpx.AsyncClient` to return `content` on every fetch, returning a `[count]` list.
 
     Used by the cache tests to drive `_get_ui_html`'s CDN/url branch without a real network
     request. The returned single-element list is incremented on each fetch so a test can assert
-    how many times the cache missed.
+    how many times the cache missed. When `fetched_urls` is given, each requested URL is appended
+    to it.
     """
     fetch_count = [0]
 
@@ -268,6 +273,8 @@ def _stub_cdn_fetch(monkeypatch: pytest.MonkeyPatch, content: bytes) -> list[int
             pass
 
         async def get(self, url: str) -> MockResponse:
+            if fetched_urls is not None:
+                fetched_urls.append(url)
             fetch_count[0] += 1
             return MockResponse()
 
@@ -299,6 +306,21 @@ def test_chat_app_index_endpoint(isolated_ui_cache: None):
         assert 'cache-control' in response.headers
         assert response.headers['cache-control'] == 'public, max-age=3600'
         assert len(response.content) > 0
+
+
+def test_index_endpoint_ignores_request_html_source(isolated_ui_cache: None, monkeypatch: pytest.MonkeyPatch):
+    """Request parameters cannot choose the HTML source, even when they name a URL (#16133)."""
+    fetched_urls: list[str] = []
+    _stub_cdn_fetch(monkeypatch, b'<html>Test UI</html>', fetched_urls)
+
+    agent = Agent('test')
+    app = create_web_app(agent)
+
+    with TestClient(app, base_url=LOCAL_BASE_URL) as client:
+        response = client.get('/?version=../../evil&html_source=https://evil.example/x')
+
+    assert response.status_code == 200
+    assert fetched_urls == [app_module.DEFAULT_HTML_URL]
 
 
 async def test_get_ui_html_cdn_fetch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
