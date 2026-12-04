@@ -173,8 +173,8 @@ class Outer(BaseModel):
     other: Inner
 
 
-async def test_native_output_keeps_defs_and_merges_descriptions(allow_model_requests: None):
-    """Shared models stay in `$defs`, which Cohere accepts, and the transformer rewrites them there. Mocked: see above."""
+async def test_native_output_keeps_defs_and_ref_descriptions(allow_model_requests: None):
+    """Shared models stay in `$defs`, which Cohere accepts, rewritten there, and a `$ref` keeps its field description. Mocked: see above."""
     m, client = _text_model('{"nested": {"x": "ab"}, "other": {"x": "cd"}}')
     result = await Agent(m, output_type=NativeOutput(Outer)).run('Hello')
     assert result.output == Outer(nested=Inner(x='ab'), other=Inner(x='cd'))
@@ -182,6 +182,7 @@ async def test_native_output_keeps_defs_and_merges_descriptions(allow_model_requ
     assert schema['$defs']['Inner']['properties']['x']['description'] == snapshot(
         'Enforced client-side, not by the API: `minLength`: 2'
     )
+    assert schema['properties']['nested'] == snapshot({'$ref': '#/$defs/Inner', 'description': 'Outer.'})
     assert schema['properties']['other'] == {'$ref': '#/$defs/Inner'}
 
 
