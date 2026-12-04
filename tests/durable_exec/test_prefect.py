@@ -118,6 +118,7 @@ from pydantic_ai.exceptions import (
     ModelRequestTimeout,
     ModelRetry,
     RunCancelled,
+    SkipModelRequest,
     SuspendedResponseExpired,
     ToolFailed,
     UnexpectedModelBehavior,
@@ -1412,6 +1413,70 @@ async def test_prefect_flow_retry_after_the_rejection_dispatch_appears_replays_t
     assert [kind for kind in handled if not kind.startswith('part_') and kind != 'final_result'] == snapshot(
         ['function_tool_call', 'function_tool_result', 'model_response_rejected']
     )
+
+
+async def test_prefect_flow_retry_past_a_cut_short_stream_replays_the_rejection_handler(
+    allow_model_requests: None,
+) -> None:
+    """A flow retry past a stream `wrap_model_request` cut short replays the handler run for its rejection (#15349).
+
+    The model task streams to completion, so the cut happens while the flow replays the completed stream. The
+    rejection's attempt is timed by the model task, whose cached result the retry hands over, so the rejection's
+    handler task gets the same cache key.
+    """
+    # Per flow attempt: the first part was seen, and the stream was cut short.
+    attempts: list[tuple[asyncio.Event, asyncio.Event]] = []
+    handled: list[str] = []
+
+    class CutShort(AbstractCapability[object]):
+        async def wrap_model_request(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, handler: Any
+        ) -> ModelResponse:
+            first_part_seen, stream_cut = attempts[-1]
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_part_seen.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            stream_cut.set()
+            raise SkipModelRequest(ModelResponse(parts=[TextPart(content='Blocked.')]))
+
+        async def wrap_run_event_stream(
+            self, ctx: RunContext[object], *, stream: AsyncIterable[AgentStreamEvent]
+        ) -> AsyncIterable[AgentStreamEvent]:
+            first_part_seen, stream_cut = attempts[-1]
+            async for event in stream:
+                yield event
+                if isinstance(event, PartStartEvent) and not first_part_seen.is_set():
+                    first_part_seen.set()
+                    # Before the next part, as the cut leaves it unsent.
+                    await stream_cut.wait()
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Leaked '
+        yield 'answer.'
+
+    async def handler(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in stream:
+            if isinstance(event, ModelResponseRejectedEvent):
+                handled.append(repr(event.reason))
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_function),
+        name='cut_short_retry_agent',
+        capabilities=[CutShort(), PrefectDurability[object](event_stream_handler=handler)],
+    )
+
+    @flow(retries=1, name='test_prefect_flow_retry_past_a_cut_short_stream')
+    async def retried_after_the_cut() -> str:
+        attempts.append((asyncio.Event(), asyncio.Event()))
+        result = await agent.run('When does the store open?')
+        if len(attempts) == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await retried_after_the_cut() == 'Blocked.'
+    assert len(attempts) == 2
+    assert len(handled) == 1
 
 
 async def test_event_stream_handler_property_outside_flow() -> None:
