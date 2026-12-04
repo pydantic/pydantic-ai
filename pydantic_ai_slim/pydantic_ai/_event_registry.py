@@ -506,7 +506,7 @@ def _envelope_of(value: Any, fields: frozenset[str], unknown_type: type[Any]) ->
     lets out into a durable journal, so the payload is dropped, with a warning once per class. The envelope fields are
     the family's own, which a subclass can't redeclare, so they're read as declared.
     """
-    cls = type(value)
+    cls: type[Any] = type(value)
     if cls not in _payload_dropped_classes:
         _payload_dropped_classes.add(cls)
         warnings.warn(

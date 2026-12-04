@@ -7,7 +7,7 @@ so their registrations don't outlive the test.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
@@ -36,14 +36,15 @@ SECRET = 'sk-unbuildable-secret'
 
 @dataclass
 class UnbuildableEvents:
-    charge: type[CapabilityEvent]
+    # Constructors rather than `type[CapabilityEvent]`, so a test can pass the classes' own fields.
+    charge: Callable[..., CapabilityEvent]
     """Has `api_key`, excluded from serialization."""
-    refund: type[CapabilityEvent]
+    refund: Callable[..., CapabilityEvent]
     """Has `token`, redacted by a `PlainSerializer`."""
 
 
 @contextmanager
-def unbuildable_event_registered() -> Iterator[UnbuildableEvents]:
+def unbuildable_event_registered() -> Generator[UnbuildableEvents]:
     """Register the unbuildable event classes for the duration of the block, yielding them."""
 
     @dataclass(kw_only=True)
