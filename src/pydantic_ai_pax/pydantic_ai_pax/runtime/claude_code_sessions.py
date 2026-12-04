@@ -9,7 +9,7 @@ latest messages from before it that Claude Code kept, and sent after the summary
 Besides the user's and the model's messages, the chain holds what Claude Code's harness added to the
 conversation: `attachment` entries with the text it `rendered` for the model (files, reminders, and
 messages queued while the model worked), and `isMeta` user messages (skill bodies, command output,
-sub-agent reports). Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
+sub-agent reports). Listings of Claude Code's own setup, such as its skills and tools, become a one-line note. Each sub-agent keeps its own transcript in `<session-id>/subagents/`.
 """
 
 from __future__ import annotations
@@ -68,6 +68,21 @@ _TASK_NAMESPACE = UUID('0b6f3c52-8d1e-4c0a-9f7b-2e5d4a1c6b93')
 
 _EPHEMERAL = frozenset({'total_tokens_reminder', 'silent_turn_reminder'})
 """Attachments that only nudged the request they came with: the tokens left, a prompt to update the user."""
+
+_CONFIGURATION = {
+    'skill_listing': 'its skills',
+    'agent_listing_delta': 'its sub-agent types',
+    'deferred_tools_delta': 'its deferred tools',
+    'mcp_instructions_delta': "its MCP servers' instructions",
+    'environment': 'its environment (working directory, platform)',
+    'model': 'the model it ran',
+    'session_context': 'its session context',
+}
+"""Attachments that only described Claude Code's own setup, by what they listed.
+
+Pax has its own tools, skills, and environment, so the listings would only cost tokens and mislead the
+model; each becomes a one-line note. Its `instructions` (the user's `CLAUDE.md` files) stay in full.
+"""
 
 _HAND_BACK = re.compile(
     r'<agent-message from="([^"]+)">\n\[Subagent hand-back\].*?The report follows:\n(.*)', re.DOTALL
@@ -500,6 +515,10 @@ def _attachment(history: HistoryBuilder, entry: JsonObject, *, at: datetime) -> 
     elif kind in _EPHEMERAL:
         return
     # Attachments with nothing rendered were Claude Code's own bookkeeping, never sent to the model.
+    if rendered and kind in _CONFIGURATION:
+        rendered = (
+            f"Claude Code's harness listed {_CONFIGURATION[kind]} here, for its own setup; none of it applies in Pax."
+        )
     if rendered:
         history.request(imported_context(rendered, source=SOURCE, kind=kind, at=at), at=at)
 
