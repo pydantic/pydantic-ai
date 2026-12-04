@@ -1028,11 +1028,10 @@ jobs:
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
-  # is none. Keep the shard counts in step with `SPLITS` in the jobs below (3.11's is briefly
-  # behind; see the fetch step). It runs alongside `classify`, not after it, to stay off the
-  # critical path, so it also runs (and its result goes unused) on content-only and clai2-only
-  # changes, where the sharded jobs are skipped. That costs a few API calls; don't add
-  # `needs: classify` to save them.
+  # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
+  # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
+  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs
+  # a few API calls; don't add `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
