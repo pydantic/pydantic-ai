@@ -6248,6 +6248,80 @@ class TestStructuralFeaturesThroughAgent:
         await agent.run('two', message_history=first.all_messages())
         assert len(_receipt_parts(seen[1])) == 1
 
+    async def test_second_compaction_drops_receipt_merged_into_preserved_first_request(self):
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(
+            _recording_model(seen),
+            capabilities=[SlidingWindowCompaction(max_messages=4, keep_messages=2, receipts=True)],
+        )
+        history: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
+        first = await agent.run('one', message_history=history)
+        assert len(_receipt_parts(seen[0])) == 1
+
+        # Core stores the merged request view, so after the second compaction the receipt
+        # added by run one sits in the same request as the preserved opening prompt 'a'.
+        second = await agent.run('two', message_history=first.all_messages())
+        merged = second.all_messages()
+        assert any(
+            isinstance(message, ModelRequest)
+            and any(isinstance(part, CompactionReceiptPart) for part in message.parts)
+            and any(isinstance(part, UserPromptPart) and _part_text(part) == 'a' for part in message.parts)
+            for message in merged
+        )
+
+        await agent.run('three', message_history=merged)
+        # The merged receipt is dropped instead of riding along beside the new one.
+        assert len(_receipt_parts(seen[2])) == 1
+        assert 'a' in _user_texts(seen[2])
+
+    async def test_second_compaction_drops_legacy_user_prompt_receipt_merged_into_preserved_first_request(self):
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(
+            _recording_model(seen),
+            capabilities=[SlidingWindowCompaction(max_messages=4, keep_messages=2, receipts=True)],
+        )
+        legacy = UserPromptPart(
+            [
+                TextContent(
+                    '(3 messages, ~40 tokens) was dropped by the harness. That context is no longer in the window.',
+                    metadata='pydantic-ai-harness.compaction.receipt.v1',
+                )
+            ]
+        )
+        # A history whose opening request already carries a legacy receipt, the layout core
+        # merging produces when a receipt was stored inside the first user request.
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('a'), legacy]),
+            _assistant('b'),
+            _user('c'),
+            _assistant('d'),
+        ]
+        first = await agent.run('one', message_history=history)
+        # Only the new receipt reaches the model; the legacy one was stripped from the head.
+        assert len(_receipt_parts(seen[0])) == 1
+        assert 'a' in _user_texts(seen[0])
+
+        second = await agent.run('two', message_history=first.all_messages())
+        await agent.run('three', message_history=second.all_messages())
+        assert len(_receipt_parts(seen[2])) == 1
+        assert 'a' in _user_texts(seen[2])
+
+    async def test_repeated_compactions_keep_single_receipt_over_many_runs(self):
+        seen: list[list[ModelMessage]] = []
+        agent = Agent(
+            _recording_model(seen),
+            capabilities=[SlidingWindowCompaction(max_messages=4, keep_messages=2, receipts=True)],
+        )
+        history: list[ModelMessage] = [_user('a'), _assistant('b'), _user('c'), _assistant('d')]
+        messages: list[ModelMessage] = history
+        for prompt in ('one', 'two', 'three', 'four', 'five'):
+            result = await agent.run(prompt, message_history=messages)
+            messages = result.all_messages()
+        for view in seen:
+            assert len(_receipt_parts(view)) == 1
+        # The user's opening prompt survives every compaction.
+        assert all('a' in _user_texts(view) for view in seen)
+
     async def test_receipt_is_not_mistaken_for_the_first_user_turn(self):
         seen: list[list[ModelMessage]] = []
         agent = Agent(
