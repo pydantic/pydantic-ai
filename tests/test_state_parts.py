@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from pydantic import BaseModel, field_serializer
 from typing_extensions import TypeIs
 
 from pydantic_ai import Agent, RunContext
@@ -1853,3 +1854,33 @@ def test_sets_nested_in_models_and_dataclasses_are_stated_in_sorted_order():
     """A set inside a model or dataclass is sorted too, so a replay in another process (another hash seed) states the
     same content."""
     assert _nested_sets_content(3) == _nested_sets_content(5) == _nested_sets_content(0)
+
+
+def test_a_json_only_serializer_applies_to_a_model_in_a_stated_value():
+    """A model's JSON-only serializer, such as one that redacts a field, applies to the stated content."""
+
+    class Account(BaseModel):
+        password: str
+        tags: set[str]
+
+        @field_serializer('password', when_used='json')
+        def redact(self, value: str) -> str:
+            return '[redacted]'
+
+    content = statement_content({'account': Account(password='hunter2', tags={'b', 'a'})})
+    assert isinstance(content, StructuredContent)
+    assert content.value == {'account': {'password': '[redacted]', 'tags': ['a', 'b']}}
+    assert 'hunter2' not in content.content
+
+
+def test_a_json_only_serializer_may_change_the_shape_of_a_list():
+    class Report(BaseModel):
+        rows: list[int]
+
+        @field_serializer('rows', when_used='json')
+        def summarize(self, value: list[int]) -> list[int]:
+            return value[:1]
+
+    content = statement_content({'report': Report(rows=[1, 2, 3])})
+    assert isinstance(content, StructuredContent)
+    assert content.value == {'report': {'rows': [1]}}

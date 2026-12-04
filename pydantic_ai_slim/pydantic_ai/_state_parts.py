@@ -115,9 +115,32 @@ def _sorted_sets(value: Any) -> Any:
         return [_sorted_sets(item) for item in cast('Sequence[Any]', value)]
     if isinstance(value, BaseModel) or is_dataclass(value) and not isinstance(value, type):
         # Not a walk over the fields, which would skip the model's aliases, exclusions and custom serializers: Pydantic
-        # serializes it to dicts, lists and sets in `python` mode (keeping the sets as sets), which is then sorted.
-        return _sorted_sets(_ANY_ADAPTER.dump_python(value, by_alias=True))
+        # serializes it in `json` mode, so a JSON-only serializer (say one that redacts a field) applies as it will
+        # when the state is stored. The `python` mode form keeps the sets as sets, to find the lists to sort.
+        return _sorted_like(
+            _ANY_ADAPTER.dump_python(value, by_alias=True), _ANY_ADAPTER.dump_python(value, mode='json', by_alias=True)
+        )
     return value
+
+
+def _sorted_like(python_form: Any, json_form: Any) -> Any:
+    """`json_form`, with the lists that are sets in the matching place of `python_form` sorted by their elements' JSON."""
+    if isinstance(python_form, set | frozenset) and isinstance(json_form, list):
+        return sorted(cast('list[Any]', json_form), key=_state.json_text)
+    if isinstance(python_form, dict) and isinstance(json_form, dict):
+        python_items = cast('dict[Any, Any]', python_form)
+        return {
+            key: _sorted_like(python_items.get(key), item) for key, item in cast('dict[Any, Any]', json_form).items()
+        }
+    if isinstance(python_form, list | tuple) and isinstance(json_form, list):
+        python_list = cast('Sequence[Any]', python_form)
+        json_list = cast('list[Any]', json_form)
+        return (
+            [_sorted_like(a, b) for a, b in zip(python_list, json_list)]
+            if len(python_list) == len(json_list)
+            else json_list
+        )
+    return json_form
 
 
 def capability_statements(
