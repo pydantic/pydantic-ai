@@ -8003,9 +8003,17 @@ async def test_dbos_child_workflow_usage_rolls_up_into_the_parent(
     _child_usage_crash_armed.set()
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
         await child_usage_workflow(total_tokens_limit)
+    children = [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')]
+    assert len(children) == 1
+    steps = await dbos.list_workflow_steps_async(workflow_id)
 
     handle = await DBOS.resume_workflow_async(workflow_id)
     assert await handle.get_result() == expected
+    assert [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')] == children
+    recovered_steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [(s['function_name'], s['child_workflow_id']) for s in recovered_steps] == [
+        (s['function_name'], s['child_workflow_id']) for s in steps
+    ]
 
 
 @pytest.mark.parametrize('probe', ['recorded before the patch', 'probe interrupted'])

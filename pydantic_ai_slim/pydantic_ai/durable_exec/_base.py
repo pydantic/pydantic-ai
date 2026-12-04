@@ -1641,7 +1641,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         Engines with child workflows override this with their patch marker, so a history recorded before the
         roll-up replays without it.
         """
-        return False
+        # Only the engines with child workflows record a usage delta, and they override this.
+        return False  # pragma: no cover
 
     @contextmanager
     def _tool_call_payload_errors(self, tool_name: str) -> Generator[None]:
