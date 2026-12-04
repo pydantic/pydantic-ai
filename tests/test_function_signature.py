@@ -665,14 +665,14 @@ def no_annot(*, x: Any) -> Any:
 
 
 def test_from_function_kwargs_and_varargs():
-    """Schema path skips **kwargs and wraps *args as list[T]."""
+    """Schema path renders **kwargs variadic and wraps *args as list[T]."""
 
     def with_kwargs(x: int, **kwargs: str) -> str:
         return ''  # pragma: no cover
 
     sig = Tool(with_kwargs).tool_def.function_signature
     assert sig is not None
-    assert 'kwargs' not in sig.params
+    assert 'kwargs' in sig.params
     assert 'x' in sig.params
 
     def with_args(*args: int) -> str:
@@ -2206,3 +2206,45 @@ Event = TypedDict('Event', {
 })\
 """)
     ast.parse(rendered)
+
+
+@pytest.mark.parametrize(
+    ('additional_properties', 'expected'),
+    [
+        pytest.param(True, 'def search(*, a: str | None = None, **kwargs: Any) -> Any:', id='true'),
+        pytest.param({}, 'def search(*, a: str | None = None, **kwargs: Any) -> Any:', id='empty-dict'),
+        pytest.param({'type': 'integer'}, 'def search(*, a: str | None = None, **kwargs: int) -> Any:', id='typed'),
+        pytest.param(False, 'def search(*, a: str | None = None) -> Any:', id='false'),
+        pytest.param(None, 'def search(*, a: str | None = None) -> Any:', id='absent'),
+    ],
+)
+def test_from_schema_top_level_additional_properties(additional_properties: Any, expected: str) -> None:
+    schema: dict[str, Any] = {'type': 'object', 'properties': {'a': {'type': 'string'}}}
+    if additional_properties is not None:
+        schema['additionalProperties'] = additional_properties
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    rendered = signature.render('...', name='search')
+    assert rendered == expected + '\n    ...'
+
+
+def test_from_schema_top_level_additional_properties_ref_target() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'a': {'type': 'string'}},
+        'additionalProperties': {'$ref': '#/$defs/Item'},
+        '$defs': {'Item': {'type': 'object', 'properties': {'q': {'type': 'string'}}}},
+    }
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    rendered = signature.render('...', name='search')
+    assert rendered == 'def search(*, a: str | None = None, **kwargs: Item) -> Any:\n    ...'
+    assert [t.name for t in signature.referenced_types] == ['Item']
+
+
+def test_from_schema_nested_open_object_unchanged() -> None:
+    schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {'a': {'type': 'object', 'additionalProperties': True}},
+    }
+    signature = FunctionSignature.from_schema(name='search', parameters_schema=schema)
+    rendered = signature.render('...', name='search')
+    assert rendered == 'def search(*, a: dict[str, Any] | None = None) -> Any:\n    ...'
