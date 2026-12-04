@@ -501,7 +501,7 @@ agent = Agent(model, model_settings={'max_retries': 0})
 
 5. **Log Retry Attempts**: Add logging to monitor retry behavior in production. (This will be picked up by Logfire automatically if you instrument `httpx2`.)
 
-6. **Consider Circuit Breakers**: For high-traffic applications, consider implementing circuit breaker patterns.
+6. **Consider Circuit Breakers**: For high-traffic applications, consider implementing circuit breaker patterns, like the [circuit breaker](capabilities/custom.md#circuit-breaker) capability example.
 
 !!! tip "Monitoring Retries in Production"
     Excessive retries can indicate underlying issues and increase costs. [Logfire](logfire.md) helps you track retry patterns:
