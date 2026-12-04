@@ -92,7 +92,7 @@ def build_agent(recorder: Recorder) -> Agent[None, str]:
         recorder.record('history_processor')
         return messages
 
-    agent = Agent(TestModel(), capabilities=[recorder, ProcessHistory(processor)])
+    agent = Agent(TestModel(), capabilities=[recorder, ProcessHistory[None](processor)])
 
     @agent.tool_plain
     async def tool() -> str:
