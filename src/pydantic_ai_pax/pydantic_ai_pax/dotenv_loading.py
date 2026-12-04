@@ -28,7 +28,7 @@ Reading is bounded, and the variables are found line by line without parsing val
 startup before you can reject the folder.
 """
 
-_NAME = re.compile(r'(?:export\s+)?([^\s=#\'"]+)')
+_NAME = re.compile(r'(?:export\s+)?(?:\'([^\']*)\'|([^\s=#\'"]+))')
 
 
 def untrusted_notice() -> str | None:
@@ -77,20 +77,22 @@ def _preview_names(path: str) -> tuple[list[str], bool]:
         head, newline, _ = data[:PREVIEW_BYTES].rpartition(b'\n')
         data = head if newline else data[:PREVIEW_BYTES]  # Drop the line the budget cut off, unless it is the only one.
     text = data.decode(errors='ignore' if truncated else 'strict')
+    return list(dict.fromkeys(_names(text))), truncated
+
+
+def _names(text: str) -> list[str]:
+    """The names assigned in `text`, skipping the lines a quoted multi-line value runs over."""
     names: list[str] = []
     open_quote = ''
     for line in text.splitlines():
         if open_quote:  # Inside a quoted multi-line value: not a name, whatever it looks like.
-            if not _closes(line, open_quote):
-                continue
-            open_quote = ''
-            continue
-        if match := _NAME.match(line.lstrip()):
-            names.append(match.group(1))
-            value = line.lstrip()[match.end() :].lstrip().removeprefix('=').lstrip()
+            open_quote = '' if _closes(line, open_quote) else open_quote
+        elif match := _NAME.match(line := line.lstrip()):
+            names.append(match.group(1) or match.group(2))
+            value = line[match.end() :].lstrip().removeprefix('=').lstrip()
             if value[:1] in ('"', "'") and not _closes(value[1:], value[0]):
                 open_quote = value[0]
-    return list(dict.fromkeys(names)), truncated
+    return names
 
 
 def _closes(text: str, quote: str) -> bool:

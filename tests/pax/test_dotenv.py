@@ -349,6 +349,9 @@ def test_pending_variables_do_not_list_what_a_multiline_value_holds(
     monkeypatch.chdir(tmp_path)
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['A', 'B', 'C', 'D']
     assert pending_variables() == '`.env` sets A, B, C, D. Answering Yes applies them to this session.'
+    (tmp_path / '.env').write_text('\'QUOTED KEY\'="\nmy-secret-token\n"\nE=5\n')
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['QUOTED KEY', 'E']
+    assert pending_variables() == '`.env` sets QUOTED KEY, E. Answering Yes applies them to this session.'
 
 
 async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
