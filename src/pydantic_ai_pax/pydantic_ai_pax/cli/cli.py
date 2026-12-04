@@ -6,6 +6,7 @@ import difflib
 import gc
 import os
 import re
+import shlex
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
@@ -39,6 +40,14 @@ _LEGACY_RELAUNCH_WORKSPACE = 'CLAI_RELAUNCH_WORKSPACE'
 _RELAUNCH_ONLY = 'PAX_RELAUNCH_ONLY'
 _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` launch may load, one per line, with those enabled since."""
+_RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
+"""The directory Pax was launched in, kept when `/update` restarts it in another one."""
+
+_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'")
+"""Characters cmd or PowerShell reads as syntax outside double quotes."""
+_EXPANDED_IN_QUOTES = frozenset('"%$`!')
+"""Characters cmd or PowerShell still interprets inside double quotes."""
+
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
 _LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
 """Carries the web UI's port and token across `/update`, so its open pages reconnect.
@@ -247,7 +256,8 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     served = _web_handoff(_pop_env(_RELAUNCH_WEB, _LEGACY_RELAUNCH_WEB))
     moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     handed_only = _pop_env(_RELAUNCH_ONLY, _LEGACY_RELAUNCH_ONLY)
-    worktree = launched = None
+    worktree = launched = launch_folder = None
+    resumable: list[tuple[str, Path]] = []
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
@@ -262,6 +272,8 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
             )
             raise SystemExit(asyncio.run(_update(settings.update_channel)))
         agent, spec_model = import_agent(args.agent) if args.agent is not None else (None, None)
+        # Where the shell that runs the resume command is, also after `/update` restarted Pax elsewhere.
+        launch_folder = os.environ.pop(_RELAUNCH_LAUNCH_FOLDER, str(Path.cwd().resolve()))
         worktree = _enter_launch_directory(args, store=store, moved_to=moved_to)
         project = load_project_settings(Path.cwd(), store=store)
         _continue_session(args, store)
@@ -325,36 +337,83 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
         with relay_stderr():
             # Before the session, so commits made during it count as changes on exit.
             launched = worktree or _launched_worktree(relaunched=relaunched)
-            asyncio.run(
-                chat(
-                    create_agent() if agent is None else agent,
-                    deps=None,
-                    usage_limits=UsageLimits(request_limit=settings.request_limit),
-                    settings=settings,
-                    store=store,
-                    builtin_plugins=DEFAULT_PLUGINS if args.agent else STOCK_PLUGINS,
-                    project=project,
-                    resume=args.resume,
-                    resume_from=args.resume_from,
-                    load_plugins=agent is None,
-                    session_id=args.session_id,
-                    fork_session=args.fork_session,
-                    worktree=worktree,
-                    web=served,
-                    settings_for=settings_for,
-                    only_plugins=only_plugins,
-                    launch_plugins=args.plugin,
+            try:
+                asyncio.run(
+                    chat(
+                        create_agent() if agent is None else agent,
+                        deps=None,
+                        usage_limits=UsageLimits(request_limit=settings.request_limit),
+                        settings=settings,
+                        store=store,
+                        builtin_plugins=DEFAULT_PLUGINS if args.agent else STOCK_PLUGINS,
+                        project=project,
+                        resume=args.resume,
+                        resume_from=args.resume_from,
+                        load_plugins=agent is None,
+                        session_id=args.session_id,
+                        fork_session=args.fork_session,
+                        worktree=worktree,
+                        web=served,
+                        settings_for=settings_for,
+                        only_plugins=only_plugins,
+                        launch_plugins=args.plugin,
+                        on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
+                    )
                 )
-            )
-            offer_worktree_cleanup(worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store)
+                offer_worktree_cleanup(
+                    worktree=launched, read_remove_commands=store.worktree_remove_commands, store=store
+                )
+            finally:
+                # Last, once cleanup settled whether the session's folder is still there.
+                _print_resume_commands(resumable, launch_folder=launch_folder, database=store.path, agent=args.agent)
     except Relaunch as relaunch:
-        _relaunch(args, relaunch, launched=launched)
+        _relaunch(args, relaunch, launched=launched, launch_folder=launch_folder)
     except (ValueError, TypeError, ImportError, AttributeError, LookupError, OSError) as exc:
         _report_kept_worktree(worktree)
         parser.error(str(exc))
     except KeyboardInterrupt:
         if _interrupt_fails(args):
             raise SystemExit(130) from None
+
+
+def _print_resume_commands(
+    sessions: 'Sequence[tuple[str, Path]]', *, launch_folder: str | None, database: Path, agent: str | None
+) -> None:
+    """Print the command that resumes each of `sessions`, an ID and the directory it worked in, for this platform."""
+    from pydantic_ai_pax.cli.install import resume_argv
+    from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+
+    for session_id, folder in sessions:
+        removed = not folder.is_dir()
+        # `--resume ID` refuses a session from a folder that is gone; the browser can continue it elsewhere.
+        argv = resume_argv(None if removed else session_id, database=database)
+        if agent is not None:
+            argv += ['--agent', agent]
+        if (command := _shell_command(argv)) is None:
+            continue
+        shown = terminal_text(str(folder), keep='')
+        if removed:
+            heading = f'The folder of session {session_id}, {shown}, was removed. Select the session in the browser:'
+        elif str(folder) != launch_folder:
+            heading = f'Resume this session from {shown} with:'
+        else:
+            heading = 'Resume this session with:'
+        print(f'{heading}\n{command}')
+
+
+def _shell_command(argv: 'Sequence[str]') -> str | None:
+    """`argv` as a line to paste into this platform's shell; `None` when no quoting carries an argument intact."""
+    if not all(argument.isprintable() for argument in argv):
+        return None
+    if sys.platform != 'win32':
+        return shlex.join(argv)
+    # The line is pasted into cmd or PowerShell. Inside double quotes, one of the two still expands these.
+    if any(character in _EXPANDED_IN_QUOTES for argument in argv for character in argument):
+        return None
+    return ' '.join(
+        f'"{argument}"' if any(c.isspace() or c in _WINDOWS_SHELL_SYNTAX for c in argument) else argument
+        for argument in argv
+    )
 
 
 @contextmanager
@@ -444,7 +503,9 @@ def _run_command(args: argparse.Namespace, store: 'SettingsStore') -> str:
     return config_command(store, args.arguments)
 
 
-def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None') -> None:
+def _relaunch(
+    args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Worktree | None', launch_folder: str | None
+) -> None:
     """Replace this process with the new build; the working directory, a worktree included, carries over."""
     from pydantic_ai_pax.cli.self_update import moved_notice
 
@@ -458,6 +519,8 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
         launch_plugins=relaunch.launch_plugins,
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
+    if launch_folder not in (None, str(Path.cwd().resolve())):
+        os.environ[_RELAUNCH_LAUNCH_FOLDER] = launch_folder
     if relaunch.web is not None:
         # Written under the legacy name so downgrading via `/update` hands off cleanly without leaving an unpopped token.
         os.environ[_LEGACY_RELAUNCH_WEB] = f'{relaunch.web.port} {relaunch.web.token}'

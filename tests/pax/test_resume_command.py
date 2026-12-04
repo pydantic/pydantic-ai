@@ -1,0 +1,265 @@
+"""When a terminal session ends, Pax prints the command that resumes it.
+
+The runs use `TestModel` rather than a cassette: nothing printed depends on a provider's response.
+"""
+
+import asyncio
+import os
+import sys
+from collections.abc import Callable, Sequence
+from io import StringIO
+from pathlib import Path
+from typing import ClassVar
+
+import pytest
+from rich.console import Console
+
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
+from pydantic_ai_pax import app, chat
+from pydantic_ai_pax.cli import cli
+from pydantic_ai_pax.cli.self_update import Relaunch
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.config import PluginSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.plugins import Plugin
+
+from .test_app_edges import inputs
+from .test_live_runtimes import until
+
+agent = Agent(TestModel())
+AGENT = 'tests.pax.test_resume_command:agent'
+
+
+def saved_ids(folder: Path) -> list[str]:
+    async def read() -> list[str]:
+        return [entry.id for entry in await SqliteSessionStore(database=folder / 'sessions.db').listing()]
+
+    return asyncio.run(read())
+
+
+@pytest.mark.parametrize(
+    'ending',
+    [['/exit'], [EOFError()], [KeyboardInterrupt(), KeyboardInterrupt()]],
+    ids=['exit', 'ctrl-d', 'ctrl-c-twice'],
+)
+def test_exit_prints_the_resume_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    ending: list[str | BaseException],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / 'config.db'
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database), '--agent', AGENT])
+    inputs(monkeypatch, ['hello', *ending])
+    cli.run()
+    [session_id] = saved_ids(tmp_path)
+    assert capsys.readouterr().out.endswith(
+        f'Resume this session with:\npax --resume {session_id} --database {database} --agent {AGENT}\n'
+    )
+
+
+def test_a_session_never_saved_prints_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', AGENT])
+    inputs(monkeypatch, ['/exit'])
+    cli.run()
+    assert 'Resume this session' not in capsys.readouterr().out
+
+
+def test_an_exception_prints_the_resume_command_and_still_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', AGENT])
+    inputs(monkeypatch, ['hello', RuntimeError('the read loop broke')])
+    with pytest.raises(RuntimeError, match='the read loop broke'):
+        cli.run()
+    [session_id] = saved_ids(tmp_path)
+    assert f'Resume this session with:\npax --resume {session_id} ' in capsys.readouterr().out
+
+
+def test_a_cleanup_failure_still_prints_the_resume_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def fail(*args: object) -> None:
+        raise RuntimeError('cleanup broke')
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('pydantic_ai_pax.plugins.loader.SessionPlugins.close', fail)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', AGENT])
+    inputs(monkeypatch, ['hello', '/exit'])
+    with pytest.raises(RuntimeError, match='cleanup broke'):
+        cli.run()
+    [session_id] = saved_ids(tmp_path)
+    assert f'Resume this session with:\npax --resume {session_id} ' in capsys.readouterr().out
+
+
+def test_a_headless_run_prints_no_resume_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', AGENT, '-p', 'hello'])
+    with pytest.raises(SystemExit) as exited:
+        cli.run()
+    assert exited.value.code == 0
+    assert saved_ids(tmp_path)
+    assert 'pax --resume' not in capsys.readouterr().out
+
+
+class Spawn(Plugin):
+    """`/spawn` saves a session beside the home one, then has the terminal `/resume` it."""
+
+    scope = 'process'  # Only such a plugin gets `host.live`.
+    entered: ClassVar[list[str | BaseException]]
+
+    def get_commands(self) -> Sequence[Command]:
+        return (Command(name='spawn', description='Open another session', handler=self.spawn),)
+
+    async def spawn(self, args: list[str]) -> str:
+        live = self.host.live
+        assert live is not None
+        session = await live.new()
+        session.send_input('go')
+        await until(live, lambda: bool(session.conversation.messages) and not session.running)
+        self.entered.insert(0, f'/resume {session.conversation.conversation_id}')
+        return ''
+
+
+async def test_a_shown_session_that_fails_alone_is_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing session shown beside the home one ends Pax with reason `'error'`, but no exception leaves `chat`."""
+    values: list[str | BaseException] = ['/spawn', RuntimeError('the shown session broke')]
+    Spawn.entered = values
+    inputs(monkeypatch, values)
+    resumable: list[str] = []
+    await chat(
+        Agent(TestModel()),
+        deps=None,
+        console=Console(file=StringIO()),
+        store=SettingsStore(tmp_path / 'config.db'),
+        builtin_plugins=[PluginSettings(id='spawn', factory='tests.pax.test_resume_command:Spawn')],
+        on_resumable_exit=lambda session_id, folder: resumable.append(session_id),
+    )
+    assert values == []
+    assert len(resumable) == 1
+
+
+def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
+    """Replace `chat` with one that ends a saved session `abc` working in `folder`, then runs on `platform`."""
+
+    async def chat(*args: object, on_resumable_exit: Callable[[str, Path], None], **kwargs: object) -> None:
+        monkeypatch.setattr(sys, 'platform', platform)
+        on_resumable_exit('abc', folder)
+
+    monkeypatch.setattr(app, 'chat', chat)
+
+
+@pytest.mark.parametrize(('platform', 'quote'), [('linux', "'"), ('win32', '"')])
+def test_the_command_is_quoted_for_the_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], platform: str, quote: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / 'my settings' / 'config.db'
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database)])
+    ending_in(monkeypatch, tmp_path, platform=platform)
+    cli.run()
+    assert f'pax --resume abc --database {quote}{database}{quote}\n' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ('platform', 'name', 'quoted'),
+    [
+        ('win32', 'R&D', '"{}"'),
+        ('win32', 'plain', '{}'),
+        ('win32', '100%', None),
+        ('win32', 'a$b', None),
+        ('win32', 'wow!', None),
+        ('linux', 'new\nline', None),
+        ('win32', 'esc\x1b', None),
+    ],
+)
+def test_a_command_a_shell_would_misread_is_quoted_or_left_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+    name: str,
+    quoted: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / name / 'config.db'
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database)])
+    ending_in(monkeypatch, tmp_path, platform=platform)
+    cli.run()
+    output = capsys.readouterr().out
+    if quoted is None:
+        assert 'Resume this session' not in output
+    else:
+        assert output.endswith(f'pax --resume abc --database {quoted.format(database)}\n')
+
+
+def test_control_characters_in_the_named_folder_are_escaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / 'esc\x1b'
+    folder.mkdir()
+    monkeypatch.setattr('sys.argv', ['pax'])
+    ending_in(monkeypatch, folder)
+    cli.run()
+    assert capsys.readouterr().out.endswith(f'Resume this session from {tmp_path}/esc\\x1b with:\npax --resume abc\n')
+
+
+def test_the_default_database_is_left_out_and_another_folder_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / 'elsewhere'
+    folder.mkdir()
+    monkeypatch.setattr('sys.argv', ['pax'])
+    ending_in(monkeypatch, folder)
+    cli.run()
+    assert capsys.readouterr().out.endswith(f'Resume this session from {folder} with:\npax --resume abc\n')
+
+
+def test_a_removed_folder_points_to_the_session_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / 'removed'
+    monkeypatch.setattr('sys.argv', ['pax'])
+    ending_in(monkeypatch, folder)
+    cli.run()
+    assert capsys.readouterr().out.endswith(
+        f'The folder of session abc, {folder}, was removed. Select the session in the browser:\npax --resume\n'
+    )
+
+
+def test_an_update_restart_keeps_the_launch_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`/update` restarts Pax where the session worked, while the user's shell stays where Pax was launched."""
+    moved = tmp_path / 'moved'
+    moved.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax'])
+    # Registers the variable `run` sets for the new build, so it is restored after the test.
+    monkeypatch.setenv('PAX_RELAUNCH_LAUNCH_FOLDER', '')
+    monkeypatch.delenv('PAX_RELAUNCH_LAUNCH_FOLDER')
+
+    async def restart(*args: object, **kwargs: object) -> None:
+        os.chdir(moved)
+        raise Relaunch(executable='/b/pax', session_id='abc')
+
+    def execv(path: str, argv: list[str]) -> None:
+        pass
+
+    monkeypatch.setattr(app, 'chat', restart)
+    monkeypatch.setattr(os, 'execv', execv)
+    cli.run()
+    ending_in(monkeypatch, moved)
+    cli.run()
+    assert capsys.readouterr().out.endswith(f'Resume this session from {moved} with:\npax --resume abc\n')
