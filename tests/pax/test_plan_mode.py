@@ -387,10 +387,12 @@ async def test_browser_answerer_and_web_plugin_plan_approval(tmp_path: Path) -> 
     web_answerer = plugin.plugin.service.answerer
 
     async def answer_web(choice: str | None = None, custom: str | None = None) -> None:
-        await anyio.sleep(0)
-        req_id = web_answerer.questions[0].id
+        await anyio.wait_all_tasks_blocked()
+        [question] = web_answerer.questions
         selected = (choice,) if choice is not None else ()
-        web_answerer.reply(req_id, [AskUserAnswer(header='Approve plan?', selected=selected, custom_answer=custom)])
+        web_answerer.reply(
+            question.id, [AskUserAnswer(header='Approve plan?', selected=selected, custom_answer=custom)]
+        )
 
     ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
     approved_results: DeferredToolResults | None = None
@@ -557,8 +559,32 @@ async def test_unsaved_session_plan_mode_uses_memory_store_and_renders_panel(tmp
     assert len(rendered) == 1
 
     # Other conversation IDs (e.g. delegated tasks) get isolated in-memory stores without tracking panels.
-    await agent.run('plan', conversation_id='other-conv')
+    calls.append(ToolCallPart('write_plan', {'items': [{'id': '1', 'content': 'Other conv step'}]}))
+    await agent.run('plan', conversation_id='other-conv', event_stream_handler=capture)
+    assert len(rendered) == 1
+
+    def _plan_return(messages: Sequence[ModelMessage]) -> str:
+        returns = [
+            str(part.content)
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        assert len(returns) == 1
+        return returns[0]
+
+    calls.append(ToolCallPart('read_plan', {}))
+    before_clear = await agent.run('read', conversation_id='conv-1')
+    before_text = _plan_return(before_clear.all_messages())
+    assert 'In-memory step' in before_text
+    assert 'Other conv step' not in before_text
+
+    # Clearing the conversation drops its in-memory plan.
     await plan_mode.clear_conversation('conv-1')
+    calls.append(ToolCallPart('read_plan', {}))
+    after_clear = await agent.run('read', conversation_id='conv-1')
+    assert 'In-memory step' not in _plan_return(after_clear.all_messages())
 
 
 async def test_mid_turn_toggle_drops_permissions_to_read_only(tmp_path: Path) -> None:
