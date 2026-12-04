@@ -1831,8 +1831,9 @@ async def test_openrouter_native_mid_conversation_system_prompt(
 ) -> None:
     """A mid-conversation system prompt goes out as a `system` message, and the model acts on it.
 
-    The withdrawal is one both models ignore when the same text arrives as a user message. On the Anthropic route the
-    message moves past the user prompt that follows it, as on Anthropic's own API.
+    The withdrawal is one both models ignore when the same text arrives as a user message (0 of 4 on each, measured
+    through OpenRouter). On the Anthropic route the message moves past the user prompt that follows it, as on
+    Anthropic's own API.
     """
     provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
     model = OpenRouterModel(model_name, provider=provider)
