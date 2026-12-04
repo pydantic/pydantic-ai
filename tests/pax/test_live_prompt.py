@@ -276,6 +276,17 @@ async def test_working_rule_counts_the_turn_and_names_esc() -> None:
             live.console.width = 50
             rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
             assert rule == '─ Working ⠋ Enter to queue · Alt+Enter to steer ──'
+            # With room, a queued prompt adds Ctrl+N, the first hint to give way when the row is full.
+            live.console.width = 100
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            assert (
+                rule
+                == '─ Working ⠋ 1m 12s · Esc to interrupt · Enter to queue · Alt+Enter to steer · Ctrl+N to steer next ─'
+            )
+            live.console.width = 90
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            # One hint too many for the row: Ctrl+N gives way and the rest of the row is unchanged.
+            assert rule == '─ Working ⠋ 1m 12s · Esc to interrupt · Enter to queue · Alt+Enter to steer ──────────────'
             pipe.send_text('\x1b')
             await done.wait()
         assert not live.interrupts.exit_requested
@@ -351,6 +362,24 @@ async def test_image_paste_and_failure_notice(monkeypatch: pytest.MonkeyPatch) -
         assert 'clipboard unavailable' in live.images.notice
         live.feed('paste', 'plain\r\ntext')
         assert live.buffer.text.endswith('plain\ntext')
+
+
+async def test_empty_paste_reads_the_clipboard_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows Terminal sends an empty bracketed paste when its clipboard holds only an image."""
+    async with editor() as (live, _, _):
+        image = BinaryContent(data=b'png', media_type='image/png')
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', lambda: [image])
+        live.feed('paste', '')
+        assert live.images.resolve(live.buffer.text) == ('', [image])
+
+        def fail() -> list[BinaryContent]:
+            raise ValueError('No image in the clipboard')
+
+        live.buffer.replace('')
+        monkeypatch.setattr('pydantic_ai_pax.ui.prompt.live_prompt.clipboard_images', fail)
+        live.feed('paste', '')
+        assert live.buffer.text == ''
+        assert 'No image in the clipboard' in live.images.notice
 
 
 @pytest.mark.parametrize('replacement', ['none', 'error', 'success', 'unrelated'])

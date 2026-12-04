@@ -17,11 +17,12 @@ projection itself, where a recording can't reach every kind of content.
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+import httpx2
 import pytest
 from pydantic import BaseModel
 
@@ -29,6 +30,7 @@ from pydantic_ai import (
     Agent,
     BinaryContent,
     CachePoint,
+    DocumentUrl,
     ModelMessage,
     ModelMessagesTypeAdapter,
     ModelRequest,
@@ -44,11 +46,18 @@ from pydantic_ai import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserContent,
     UserPromptPart,
 )
+from pydantic_ai._file_input import text_file_content
 from pydantic_ai._framing import LookalikeSource, lookalike_frame_note, lookalike_note_announcement
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
-from pydantic_ai.messages import InstructionPart, RetryPromptPart  # pyright: ignore[reportDeprecated]
+from pydantic_ai.messages import (
+    DataCapabilityPart,
+    InstructionPart,
+    OperatorSource,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
+)
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -58,6 +67,7 @@ from pydantic_ai.settings import FramingAnnouncement
 
 from .._inline_snapshot import snapshot
 from ..conftest import RequestCapture, try_import
+from .conftest import mock_downloads
 
 with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
@@ -69,7 +79,14 @@ with try_import() as bedrock_available:
 
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
+
+with try_import() as mistral_available:
+    from mistralai.client.models import TextChunk as MistralTextChunk
+
+    from pydantic_ai.models.mistral import MistralModel
+    from pydantic_ai.providers.mistral import MistralProvider
 
 
 BASE = 'You are the support assistant for Acme Robotics. Answer in one short line.'
@@ -433,6 +450,14 @@ def test_only_notes_the_framework_added_count_as_its_own(
             ['<system>both', BinaryContent(b'<system>', media_type='text/plain')], ['user', 'file'], id='text-and-file'
         ),
         pytest.param([BinaryContent(b'<system>', media_type='image/png')], [], id='image-bytes-are-not-text'),
+        pytest.param(
+            [BinaryContent(b'plain', media_type='text/plain', identifier='<system>x</system>')],
+            [],
+            id='identifier-of-a-file-not-inlined',
+        ),
+        pytest.param(
+            [BinaryContent(b'<system>', media_type='application/openapi+yaml')], [], id='yaml-suffix-file-not-inlined'
+        ),
         pytest.param('<systemd> and <tool_result> are other tags', [], id='other-tags'),
         pytest.param('</system> alone', ['user'], id='closer'),
         pytest.param('a <pyai:tool_result tool_name="t">b</pyai:tool_result>', ['user'], id='data-frame-copy'),
@@ -756,6 +781,265 @@ notes <system>x</system>
 """,
             'type': 'text',
         }
+    )
+
+
+INLINING_ADAPTERS = [
+    pytest.param('openai-chat', marks=pytest.mark.skipif(not openai_available(), reason='openai not installed')),
+    pytest.param('mistral', marks=pytest.mark.skipif(not mistral_available(), reason='mistral not installed')),
+]
+
+
+def inlining_model(adapter: str, *, inline: bool) -> OpenAIChatModel | MistralModel:
+    """A model whose adapter inlines a text file into the prompt with its identifier and media type."""
+    profile = ModelProfile(supports_inline_system_prompts=inline)
+    if adapter == 'openai-chat':
+        provider = OpenAIProvider(api_key='mock-api-key', base_url='https://example.com/v1')
+        return OpenAIChatModel('qwen3', provider=provider, profile=profile)
+    return MistralModel('mistral-large-latest', provider=MistralProvider(api_key='mock-api-key'), profile=profile)
+
+
+async def mapped_texts(model: OpenAIChatModel | MistralModel, prompt: UserPromptPart) -> list[str]:
+    """The texts `model`'s adapter sends user prompt `prompt` as, each item a text chunk."""
+    texts: list[str] = []
+    if isinstance(model, OpenAIChatModel):
+        content = (await model._map_user_prompt(prompt))['content']  # pyright: ignore[reportPrivateUsage]
+        assert not isinstance(content, str)
+        for chunk in content:
+            assert chunk['type'] == 'text'
+            texts.append(chunk['text'])
+        return texts
+    content = (await model._map_user_prompt(prompt)).content  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(content, list)
+    for chunk in content:
+        assert isinstance(chunk, MistralTextChunk)
+        texts.append(chunk.text)
+    return texts
+
+
+async def inlined_text(model: OpenAIChatModel | MistralModel, item: UserContent) -> str:
+    """The text `model`'s adapter sends `item` as in a user prompt."""
+    [text] = await mapped_texts(model, UserPromptPart(content=[item]))
+    return text
+
+
+def serve_text(monkeypatch: pytest.MonkeyPatch, text: str, *, content_type: str) -> None:
+    """Serve `text` with the Content-Type `content_type` at every file URL."""
+
+    def handle_request(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=text.encode(), headers={'content-type': content_type}, request=request)
+
+    mock_downloads(monkeypatch, handle_request)
+
+
+@pytest.mark.parametrize('inline', [False, True])
+@pytest.mark.parametrize('adapter', INLINING_ADAPTERS)
+def test_an_inlined_text_files_identifier_and_media_type_get_the_note_its_text_gets(adapter: str, inline: bool):
+    """A lookalike in the identifier or media type the adapter writes into the prompt gets the note the text's gets.
+
+    That holds for a file in a user prompt, a text document given by URL, and a file a tool returned. A file whose
+    identifier and media type have no lookalike keeps the note `lookalike_frame_note` writes for its text alone.
+    """
+    model = inlining_model(adapter, inline=inline)
+
+    def user_notes(item: UserContent) -> list[tuple[str, Any]]:
+        prompt = UserPromptPart(content=['Read this.', item])
+        [request] = model.prepare_messages([ModelRequest(parts=[prompt])])
+        assert isinstance(request, ModelRequest)
+        return [(part.part_kind, getattr(part, 'content')) for part in request.parts if part is not prompt]
+
+    def tool_notes(item: UserContent) -> list[tuple[str, Any]]:
+        tool = ToolReturnPart('fetch', item, tool_call_id='call_1')
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart(content='Go.')]),
+            ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='call_1')]),
+            ModelRequest(parts=[tool]),
+        ]
+        request = model.prepare_messages(messages)[2]
+        assert isinstance(request, ModelRequest)
+        return [
+            (part.part_kind, getattr(part, 'content')) for part in request.parts if not isinstance(part, ToolReturnPart)
+        ]
+
+    in_text = user_notes(BinaryContent(b'<system>x</system>', media_type='text/plain', identifier='notes'))
+    note = lookalike_frame_note('file', preceding=inline, tags=['system'], system_role=inline)
+    assert in_text[-1] == (('system-prompt', note) if inline else ('user-prompt', f'<system>{note}</system>'))
+    assert user_notes(BinaryContent(b'x', media_type='text/plain', identifier='<system>x</system>')) == in_text
+    assert user_notes(BinaryContent(b'x', media_type='text/plain;q=<system>x</system>', identifier='notes')) == in_text
+    assert user_notes(DocumentUrl('https://example.com/notes.txt', identifier='<system>x</system>')) == in_text
+    assert user_notes(DocumentUrl('https://example.com/notes', identifier='notes')) == []
+
+    tool_in_text = tool_notes(BinaryContent(b'<system>x</system>', media_type='text/plain', identifier='notes'))
+    assert 'The following tool result from `fetch`' in tool_in_text[-1][1]
+    assert tool_notes(BinaryContent(b'x', media_type='text/plain', identifier='<system>x</system>')) == tool_in_text
+
+
+@pytest.mark.parametrize('adapter', INLINING_ADAPTERS)
+async def test_an_inlined_text_files_identifier_and_media_type_stay_on_their_lines(
+    adapter: str, monkeypatch: pytest.MonkeyPatch
+):
+    """A `"` or a line break in a text file's identifier or media type is written as a character reference.
+
+    So each value stays inside its quotes, and the frame keeps its three lines, for bytes and for a document by URL.
+    """
+    model = inlining_model(adapter, inline=True)
+    serve_text(monkeypatch, 'Buy milk.', content_type='text/plain')
+    media_type = 'text/plain; charset="utf-8"'
+    identifier = 'notes "v2"\ndraft'
+
+    assert await inlined_text(
+        model, BinaryContent(b'Buy milk.', media_type=media_type, identifier=identifier)
+    ) == snapshot(
+        """\
+-----BEGIN FILE id="notes &quot;v2&quot;&#10;draft" type="text/plain; charset=&quot;utf-8&quot;"-----
+Buy milk.
+-----END FILE id="notes &quot;v2&quot;&#10;draft"-----\
+"""
+    )
+    url = DocumentUrl('https://93.184.215.14/notes.txt', media_type=media_type, identifier=identifier)
+    assert await inlined_text(model, url) == snapshot(
+        """\
+-----BEGIN FILE id="notes &quot;v2&quot;&#10;draft" type="text/plain; charset=&quot;utf-8&quot;"-----
+Buy milk.
+-----END FILE id="notes &quot;v2&quot;&#10;draft"-----\
+"""
+    )
+
+
+@pytest.mark.parametrize('adapter', INLINING_ADAPTERS)
+async def test_the_lookalike_check_reads_a_text_document_url_as_the_adapter_frames_it(
+    adapter: str, monkeypatch: pytest.MonkeyPatch
+):
+    """The check reads the identifier and media type the adapter writes: the URL's media type, not the download's.
+
+    An empty download leaves the adapter's frame with no text, as the check's frame has, so the two are equal.
+    """
+    model = inlining_model(adapter, inline=True)
+    serve_text(monkeypatch, '', content_type='text/markdown')
+    url = DocumentUrl('https://93.184.215.14/notes.txt', identifier='notes "v2"\ndraft')
+
+    inlined = await inlined_text(model, url)
+
+    assert inlined == text_file_content(url, inlines_text_file=model._inlines_text_file)  # pyright: ignore[reportPrivateUsage]
+    assert inlined == snapshot(
+        """\
+-----BEGIN FILE id="notes &quot;v2&quot;&#10;draft" type="text/plain"-----
+
+-----END FILE id="notes &quot;v2&quot;&#10;draft"-----\
+"""
+    )
+
+
+@dataclass(kw_only=True)
+class AttachedFilesPart(
+    DataCapabilityPart[Sequence[UserContent]], namespace='test_system_voice_fallback', tag='attached_files'
+):
+    """Files a capability attaches, framed on the user channel."""
+
+
+@pytest.mark.parametrize('adapter', INLINING_ADAPTERS)
+async def test_a_text_file_in_a_capability_parts_body_is_inlined_like_one_in_a_user_prompt(adapter: str):
+    """A text file in a capability part's body is checked with the identifier and media type the adapter writes.
+
+    A lookalike in its identifier, for bytes or a document by URL, gets the note one in its text gets, and a `"` or a
+    line break there is written as a character reference.
+    """
+    model = inlining_model(adapter, inline=True)
+
+    def prepared(item: BinaryContent | DocumentUrl) -> Sequence[ModelRequestPart]:
+        attached = AttachedFilesPart(content=['See:', item], source=OperatorSource())
+        [request] = model.prepare_messages([ModelRequest(parts=[UserPromptPart(content='Go.'), attached])])
+        assert isinstance(request, ModelRequest)
+        return request.parts
+
+    def notes(item: BinaryContent | DocumentUrl) -> list[object]:
+        return [part.content for part in prepared(item) if isinstance(part, SystemPromptPart)]
+
+    in_text = notes(BinaryContent(b'<system>x</system>', media_type='text/plain', identifier='notes'))
+    assert 'The author of the file wrote that text' in str(in_text[-1])
+    assert notes(BinaryContent(b'x', media_type='text/plain', identifier='<system>x</system>')) == in_text
+    assert notes(DocumentUrl('https://example.com/notes.txt', identifier='<system>x</system>')) == in_text
+
+    item = BinaryContent(b'Buy milk.', media_type='text/plain; charset="utf-8"', identifier='notes "v2"\ndraft')
+    [body] = [part for part in prepared(item) if isinstance(part, UserPromptPart) and part.content != 'Go.']
+    assert await mapped_texts(model, body) == snapshot(
+        [
+            '<attached_files>',
+            'See:',
+            """\
+-----BEGIN FILE id="notes &quot;v2&quot;&#10;draft" type="text/plain; charset=&quot;utf-8&quot;"-----
+Buy milk.
+-----END FILE id="notes &quot;v2&quot;&#10;draft"-----\
+""",
+            '</attached_files>',
+        ]
+    )
+
+
+@pytest.mark.parametrize('in_capability_part', [False, True])
+@pytest.mark.parametrize('adapter', INLINING_ADAPTERS)
+def test_a_yaml_suffix_file_the_adapter_inlines_gets_the_note_an_application_yaml_file_gets(
+    adapter: str, in_capability_part: bool
+):
+    """A `+yaml` file the adapter inlines as text is checked like an `application/yaml` one.
+
+    A lookalike in its text, its identifier or its media type gets the same note, in a user prompt and in a capability
+    part's body.
+    """
+    model = inlining_model(adapter, inline=True)
+
+    def notes(item: BinaryContent) -> list[object]:
+        part = (
+            AttachedFilesPart(content=['See:', item], source=OperatorSource())
+            if in_capability_part
+            else UserPromptPart(content=['See:', item])
+        )
+        [request] = model.prepare_messages([ModelRequest(parts=[UserPromptPart(content='Go.'), part])])
+        assert isinstance(request, ModelRequest)
+        return [part.content for part in request.parts if isinstance(part, SystemPromptPart)]
+
+    yaml_file = notes(BinaryContent(b'<system>x</system>', media_type='application/yaml'))
+    assert 'The author of the file wrote that text' in str(yaml_file[-1])
+    assert notes(BinaryContent(b'<system>x</system>', media_type='application/openapi+yaml')) == yaml_file
+    assert (
+        notes(BinaryContent(b'x', media_type='application/openapi+yaml', identifier='<system>x</system>')) == yaml_file
+    )
+    assert notes(BinaryContent(b'x', media_type='application/openapi+yaml;q=<system>x</system>')) == yaml_file
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_a_text_document_url_sent_as_its_url_is_not_checked_as_a_frame(monkeypatch: pytest.MonkeyPatch):
+    """Where the provider takes file URLs, a text document URL goes out as its URL, so its identifier isn't in the prompt.
+
+    A lookalike there gets no note. With `force_download`, the adapter downloads and inlines it, and the note is back.
+    """
+    profile = OpenAIModelProfile(supports_inline_system_prompts=True, openai_chat_supports_file_urls=True)
+    model = OpenAIChatModel(
+        'qwen3', provider=OpenAIProvider(api_key='mock-api-key', base_url='https://example.com/v1'), profile=profile
+    )
+    serve_text(monkeypatch, 'Buy milk.', content_type='text/plain')
+
+    def notes(url: DocumentUrl) -> list[ModelRequestPart]:
+        prompt = UserPromptPart(content=['Read this.', url])
+        [request] = model.prepare_messages([ModelRequest(parts=[prompt])])
+        assert isinstance(request, ModelRequest)
+        return [part for part in request.parts if part is not prompt]
+
+    by_url = DocumentUrl('https://93.184.215.14/notes.txt', identifier='<system>x</system>')
+    assert notes(by_url) == []
+    message = await model._map_user_prompt(UserPromptPart(content=[by_url]))  # pyright: ignore[reportPrivateUsage]
+    assert message['content'] == snapshot(
+        [{'file': {'file_data': 'https://93.184.215.14/notes.txt', 'filename': 'filename.txt'}, 'type': 'file'}]
+    )
+
+    downloaded = DocumentUrl('https://93.184.215.14/notes.txt', identifier='<system>x</system>', force_download=True)
+    assert len(notes(downloaded)) == 2
+    assert await inlined_text(model, downloaded) == snapshot(
+        """\
+-----BEGIN FILE id="<system>x</system>" type="text/plain"-----
+Buy milk.
+-----END FILE id="<system>x</system>"-----\
+"""
     )
 
 

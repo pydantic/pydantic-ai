@@ -18,6 +18,8 @@ AWS [recommends the `bedrock-runtime` endpoint for new applications](https://doc
 | [Converse](#bedrock-converse) | `bedrock:` | Anthropic, Amazon, Cohere, Meta, Mistral, selected OpenAI models, and [more][pydantic_ai.models.bedrock.BedrockModelName] | `bedrock` | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] |
 | [Mantle](#bedrock-mantle) | `bedrock-mantle:` | OpenAI GPT-5.x, GPT-6, and GPT-OSS | `bedrock-mantle` | [`BedrockMantleResponsesModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleResponsesModel], [`BedrockMantleChatModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleChatModel] |
 
+To choose between the models Bedrock serves, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?provider=aws). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## OpenAI model routes {#bedrock-openai-model-routes}
 
 GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
