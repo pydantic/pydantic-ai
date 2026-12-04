@@ -393,6 +393,12 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   completes, so there is no channel to stream tokens to a caller while it runs. An
   `event_stream_handler` works: model events are handled live inside the model step and each
   agent-level event is checkpointed in its own step.
+- **A retried model step reports its attempt.** A model step the SDK retries, including after a `retry_after` wait,
+  streams its events again with a higher
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on their
+  [`origin`](../agent.md#replaced-responses), so an `event_stream_handler` can drop the earlier run's events. The
+  attempt comes from the SDK's `StepContext.attempt`, which older versions of `aws-durable-execution-sdk-python`
+  don't have; on those, it stays `1`.
 - **A checkpointed tool's `ctx.enqueue()` is carried by its checkpoint**: the message is queued
   when the tool step returns, on the first invocation and on resume alike. Other durable steps,
   such as an `event_stream_handler` (which runs inside the model step for model events and its own

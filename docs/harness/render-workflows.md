@@ -483,6 +483,9 @@ arguments](../durable_execution/overview.md#secrets-in-tool-arguments).
 - **Streaming and cancellation:** Model responses and events are buffered until the chained task run finishes;
   provider tokens do not stream live to the caller. Pydantic AI cancellation tokens are unsupported inside a
   workflow, so use Render's native task cancellation. Cancellation does not undo external tool side effects.
+- **Execution attempts:** The Render SDK doesn't tell a running task which attempt it is, so the
+  [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of a retried model request's events stays `1`.
 - **Waits between checks:** Render Workflows has no durable timer, so the waits between checks of a background
   response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are plain sleeps in the entry task: it has to stay up for as
   long as the batch takes, within its timeout, and a retried entry task submits a waiting request again in a new

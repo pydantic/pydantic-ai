@@ -53,6 +53,8 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     ModelMessage,
     ModelResponse,
+    ModelResponseOrigin,
+    PartStartEvent,
     TextPart,
     ToolCallPart,
     ToolReturn,
@@ -2073,3 +2075,65 @@ class TestDurableSleep:
         assert len(contexts) == 1
         tool_steps = ['a__function_toolset__<agent>.call_tool:act'] if checkpointed else []
         assert contexts[0].step_names == ['a__model.request', *tool_steps, 'a__model.request']
+
+
+class TestExecutionAttempt:
+    """A model step the SDK runs again reports the SDK's attempt as its events' `execution_attempt`.
+
+    The fake context stands in for the SDK, so there is no provider traffic to record: a `FunctionModel` fails its
+    stream on purpose, the one thing that makes the SDK run the step again.
+    """
+
+    @staticmethod
+    def _run(step_attempts: list[int | None], *, retry: bool) -> list[ModelResponseOrigin | None]:
+        calls = 0
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            nonlocal calls
+            calls += 1
+            if calls == 1 and retry:
+                yield 'Hel'
+                raise RuntimeError('connection lost')
+            yield 'Hello'
+
+        origins: list[ModelResponseOrigin | None] = []
+
+        async def handler(ctx: RunContext[object], events: Any) -> None:
+            async for event in events:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        agent = Agent(
+            FunctionModel(stream_function=stream),
+            name='a',
+            capabilities=[AWSLambdaDurability(event_stream_handler=handler)],
+        )
+
+        class RetryingContext(FakeDurableContext):
+            """Runs a failed model step again as the SDK's retry does, with the next attempt."""
+
+            def step(self, func, name=None, config=None):  # type: ignore[no-untyped-def]
+                self.step_attempt = step_attempts[0]
+                try:
+                    return super().step(func, name=name, config=config)
+                except RuntimeError:
+                    self.step_attempt = step_attempts[1]
+                    return super().step(func, name=name, config=config)
+
+        run_durable(lambda: agent.run('go'), context=RetryingContext())
+        return origins
+
+    def test_retried_step_streams_a_later_execution(self) -> None:
+        first, second = self._run([1, 2], retry=True)
+
+        assert first is not None and second is not None
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    def test_step_context_without_an_attempt_is_the_first_execution(self) -> None:
+        """An SDK whose step context has no `attempt` can't report one."""
+        [origin] = self._run([None, None], retry=False)
+
+        assert origin is not None
+        assert origin.execution_attempt == 1

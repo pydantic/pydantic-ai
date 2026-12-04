@@ -8355,8 +8355,9 @@ class ModelResponseOrigin:
     execution_attempt: int = 1
     """Which execution of the attempt's durable unit streamed the response, starting at `1`.
 
-    It goes up when the durable execution engine runs the same attempt again, like a retried Temporal activity.
-    Outside durable execution, and for engines that don't report it, it's `1`.
+    It goes up each time the durable execution engine runs the same attempt again, like a retried Temporal activity.
+    An engine that counts the attempts of a whole task may skip numbers. Outside durable execution, and for engines
+    that don't report it, it's `1`.
     """
 
     @property
