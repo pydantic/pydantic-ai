@@ -148,10 +148,10 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
             return f'Cancelled timer {target}.'
         raise ValueError('Usage: /timers [cancel <id|all>]')
 
-    def _for_run(self, _ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
-        if not self.host.can_wake or not self.timers.is_open:
-            return None
+    def _for_run(self, ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
         conversation_id = self.host.conversation.conversation_id
+        if not self.host.can_wake or not self.timers.is_open or ctx.conversation_id != conversation_id:
+            return None
         return Timers[DepsT](
             registry=self.timers,
             conversation_id=conversation_id,

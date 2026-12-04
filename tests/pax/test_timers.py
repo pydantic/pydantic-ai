@@ -165,7 +165,9 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
 
     # Before session start (registry not yet opened), the plugin exposes no timer tools.
     unopened_model = TestModel(call_tools=[])
-    await Agent(unopened_model, deps_type=None, capabilities=plugin.get_capabilities()).run('hello')
+    await Agent(unopened_model, deps_type=None, capabilities=plugin.get_capabilities()).run(
+        'hello', conversation_id=host.conversation.conversation_id
+    )
     assert unopened_model.last_model_request_parameters is not None
     assert unopened_model.last_model_request_parameters.function_tools == []
 
@@ -173,6 +175,25 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     await plugin.on_session_start(start_event)
     await plugin.on_session_start(start_event)
     assert plugin.timers.is_open
+
+    # Foreground conversation gets timer tools; forked/other conversations do not.
+    fg_model = TestModel(call_tools=[])
+    await Agent(fg_model, deps_type=None, capabilities=plugin.get_capabilities()).run(
+        'hello', conversation_id=host.conversation.conversation_id
+    )
+    assert fg_model.last_model_request_parameters is not None
+    assert {t.name for t in fg_model.last_model_request_parameters.function_tools} == {
+        'schedule_timer',
+        'list_timers',
+        'cancel_timer',
+    }
+
+    fork_model = TestModel(call_tools=[])
+    await Agent(fork_model, deps_type=None, capabilities=plugin.get_capabilities()).run(
+        'hello', conversation_id='fork-conv'
+    )
+    assert fork_model.last_model_request_parameters is not None
+    assert fork_model.last_model_request_parameters.function_tools == []
 
     cmd = plugin.get_commands()[0]
     status_fn = plugin.get_status_segments()[0]
@@ -292,7 +313,7 @@ async def test_timers_plugin_disabled_in_line_mode(tmp_path: Path) -> None:
 
     model = TestModel(call_tools=[])
     probe_agent = Agent(model, deps_type=None, capabilities=shell.run_plugins())
-    await probe_agent.run('hello')
+    await probe_agent.run('hello', conversation_id=shell.session.summary.id)
     assert model.last_model_request_parameters is not None
     assert model.last_model_request_parameters.function_tools == []
     await shell.close('exit')

@@ -509,7 +509,8 @@ timers survive between turns within the active conversation, the status row show
 count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
 to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
 `/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
-timers keep running for off-screen conversations. In headless `-p` runs or non-TTY line-mode sessions
+timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
+use their own conversation IDs and receive no foreground timer tools. In headless `-p` runs or non-TTY line-mode sessions
 (`host.can_wake` is `False`), the plugin exposes no timer tools so prompts that cannot be woken never
 promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurring_fires`
 (default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`).
