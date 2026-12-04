@@ -253,6 +253,19 @@ class GoogleModelProfile(ModelProfile, total=False):
     Set it with `profile=` for a model you have checked.
     """
 
+    google_stream_function_call_arguments: bool
+    """Whether to stream tool-call arguments incrementally on Vertex AI.
+
+    `GoogleModel` sends Vertex's `stream_function_call_arguments` option only on streamed
+    generate-content requests when this is `True`: the provider validates it for streaming only,
+    and the Gemini API does not support it at all, so `GoogleModel.profile` turns the flag off on
+    non-Vertex clients. Default: `False`.
+
+    When enabled, streamed function calls arrive as `FunctionCall.partial_args` fragments -- a
+    JSONPath like `$.tags[0]` plus a typed value each -- which `GoogleModel` decodes into
+    incremental `ToolCallPartDelta` events and then into the final tool-call arguments.
+    """
+
 
 _COMPUTER_USE_MODEL_PREFIXES = ('gemini-4-', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview')
 """The models Google lists for computer use: https://ai.google.dev/gemini-api/docs/computer-use#model-versions."""
