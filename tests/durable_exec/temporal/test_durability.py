@@ -520,10 +520,18 @@ async def test_durability_activity_tool_runs_inherit_user_id(client: Client):
 model_request_user_ids: list[str | None] = []
 
 
-def _record_model_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    from pydantic_ai import _run_user
+_user_id_recorder: Agent[object, str] = Agent(TestModel(), name='durability_user_id_recorder')
 
-    model_request_user_ids.append(_run_user.resolve_user_id(None))
+
+@_user_id_recorder.instructions
+def _record_recorder_user_id(ctx: RunContext[object]) -> str:
+    model_request_user_ids.append(ctx.user_id)
+    return ''
+
+
+async def _record_model_request_user_id(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # A run started inside the model request activity inherits the user the activity bound.
+    await _user_id_recorder.run('inside the model request')
     return ModelResponse(parts=[TextPart('ok')])
 
 
