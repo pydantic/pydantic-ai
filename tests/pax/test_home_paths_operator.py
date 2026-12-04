@@ -154,7 +154,7 @@ async def test_the_shell_reads_the_loaded_coder_settings(tmp_path: Path, home: P
     try:
         assert shell.session.operator_paths() == [f'{home}/skills', f'{home}/AGENTS.md', f'{home}/CLAUDE.md']
     finally:
-        await shell.loader.close('exit')
+        await shell.close('exit')
 
 
 @pytest.fixture
