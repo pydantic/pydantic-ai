@@ -291,9 +291,15 @@ def _find_whitespace_span(existing: str, old_text: str) -> tuple[tuple[int, int]
     start = orig_starts[start_idx] + (norm_start - norm_starts[start_idx])
     end = orig_starts[end_idx] + (norm_end - norm_starts[end_idx])
     if leading:
-        start = _expand_leading(existing, start, leading)
+        expanded_start = _expand_leading(existing, start, leading)
+        if expanded_start is None:
+            return None, 0
+        start = expanded_start
     if trailing:
-        end = _expand_trailing(existing, end, trailing)
+        expanded_end = _expand_trailing(existing, end, trailing)
+        if expanded_end is None:
+            return None, 0
+        end = expanded_end
     return (start, end), 1
 
 
@@ -303,24 +309,32 @@ def _skip_horiz_back(text: str, pos: int) -> int:
     return pos
 
 
-def _expand_leading(existing: str, start: int, leading: str) -> int:
+def _expand_leading(existing: str, start: int, leading: str) -> int | None:
     if leading[-1] not in '\r\n':
         start = _skip_horiz_back(existing, start)
-    for _ in _LINE_BREAK_RE.finditer(leading):
+    for index, _ in enumerate(_LINE_BREAK_RE.finditer(leading)):
         probe = _skip_horiz_back(existing, start)
         if existing.endswith('\r\n', 0, probe):
             start = probe - 2
         elif probe > 0 and existing[probe - 1] in '\r\n':
             start = probe - 1
+        elif index == 0 and probe > 0:
+            return None
         else:
             break
     return start
 
 
-def _expand_trailing(existing: str, end: int, trailing: str) -> int:
-    for _ in _LINE_BREAK_RE.finditer(trailing):
+def _expand_trailing(existing: str, end: int, trailing: str) -> int | None:
+    for index, _ in enumerate(_LINE_BREAK_RE.finditer(trailing)):
         match = _TRAILING_BREAK_RE.match(existing, end)
         if match is None:
+            if index == 0:
+                horiz = _TRAILING_HORIZ_RE.match(existing, end)
+                assert horiz is not None
+                if horiz.end() < len(existing):
+                    return None
+                end = horiz.end()
             break
         end = match.end()
     if trailing[-1] not in '\r\n':

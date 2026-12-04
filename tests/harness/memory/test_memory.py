@@ -831,6 +831,13 @@ class TestWriteMemory:
                 id='leading-newline-at-start-of-file',
             ),
             pytest.param(
+                '- likes   pip  ',
+                '- likes pip\n',
+                '- likes uv\n',
+                '- likes uv\n',
+                id='trailing-newline-at-end-of-file',
+            ),
+            pytest.param(
                 'foo\tbar\n',
                 'foo ',
                 'baz ',
@@ -878,6 +885,10 @@ class TestWriteMemory:
             pytest.param('   \n', '- likes pip', 'was not found', id='whitespace-only-file'),
             pytest.param('- likes pip-tools\n', '- likes pip\n', 'was not found', id='trailing-boundary-not-mid-token'),
             pytest.param('foobar   baz\n', ' bar baz', 'was not found', id='leading-boundary-not-mid-token'),
+            pytest.param(
+                '- likes pip tools\n', '- likes pip\n', 'was not found', id='trailing-newline-requires-line-break'
+            ),
+            pytest.param('x - b\n', '\n- b', 'was not found', id='leading-newline-requires-line-break'),
         ],
     )
     async def test_edit_whitespace_tolerant_errors_do_not_mutate(
