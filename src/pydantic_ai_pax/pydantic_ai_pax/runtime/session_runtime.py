@@ -120,6 +120,7 @@ from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
+from pydantic_ai_pax.ui.menus.fork import fork_conversation
 from pydantic_ai_pax.ui.menus.input_menu import input_menu
 from pydantic_ai_pax.ui.menus.key_menu import keys_command, keys_menu
 from pydantic_ai_pax.ui.menus.menu_worker import without_terminal
@@ -723,7 +724,7 @@ def create_shell(
     commands.register(
         Command(
             name='fork',
-            description='Run a copy of this conversation in the background: /fork [@model] PROMPT',
+            description='Fork this session from a chosen point, or run a copy in the background: /fork [@model] PROMPT',
             handler=shell.forks.fork_command,
             complete=shell.forks.complete,
             raw=True,
@@ -1110,6 +1111,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             spawn=self.fork_session,
             fire=self.loader.fire,
             models=self.context.store.models,
+            branch=lambda: fork_conversation(self.session),
         )
         self.sessions.quiet = self.forks.quiet
         self.session.on_setup_error = self.capability_failed

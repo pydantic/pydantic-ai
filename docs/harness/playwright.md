@@ -107,6 +107,14 @@ manages the Chromium lifecycle for the run.
 | `handle_next_dialog` | `(accept, prompt_text=None)` | a confirmation of how the next `alert`/`confirm`/`prompt` will be answered |
 | `network_requests` | `(url_contains=None, errors_only=False)` | requests the page made with their status, including ones the egress policy refused |
 
+Tools that change page or session state (`navigate`, `click`, `type_text`,
+`press_key`, `select_option`, `hover`, `scroll`, `go_back`, `go_forward`,
+`execute_js`, `tabs`, `handle_next_dialog`) are registered as
+[sequential tools](../tools-advanced.md#parallel-tool-calls-concurrency), so
+batched calls in one response run in the order the model emitted them, while
+read-only tools (`snapshot`, `get_text`, `screenshot`, `wait_for`,
+`console_messages`, `network_requests`) stay concurrent.
+
 Every page action accepts an optional `timeout_ms` to override both defaults for
 that one call. An override has to be greater than 0: `0` disables the deadline
 entirely, which stays available as a capability default but not as an argument

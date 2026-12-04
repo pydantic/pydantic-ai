@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -20,11 +20,18 @@ def delegate_once(agent_name: str, calls: list[str]) -> FunctionModel:
     A run started with `TASK`, such as the nested run a delegation to `self` starts, answers `'from the child'`.
     Each request appends `'lead'` or `'child'` to `calls`, so a test can tell which requests a replay made again.
     """
-    return FunctionModel(delegating(agent_name, calls))
+    return delegate_each((agent_name,), calls)
 
 
-def delegating(agent_name: str, calls: list[str]) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
-    """The function behind `delegate_once`, for a test that wraps it."""
+def delegate_each(agent_names: Sequence[str], calls: list[str]) -> FunctionModel:
+    """A model that delegates `TASK` to each name in `agent_names` in turn, then answers with all results."""
+    return FunctionModel(delegating_each(agent_names, calls))
+
+
+def delegating_each(
+    agent_names: Sequence[str], calls: list[str]
+) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    """The function behind `delegate_each`, for a test that wraps it."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if sent_texts(messages[:1]) == [TASK]:
@@ -32,9 +39,12 @@ def delegating(agent_name: str, calls: list[str]) -> Callable[[list[ModelMessage
             return ModelResponse(parts=[TextPart('from the child')])
         calls.append('lead')
         returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
-        if returns:
-            return ModelResponse(parts=[TextPart(f'lead got: {returns[-1].model_response_str()}')])
-        return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': agent_name, 'task': TASK})])
+        if len(returns) < len(agent_names):
+            return ModelResponse(
+                parts=[ToolCallPart('delegate_task', {'agent_name': agent_names[len(returns)], 'task': TASK})]
+            )
+        joined = ', '.join(part.model_response_str() for part in returns)
+        return ModelResponse(parts=[TextPart(f'lead got: {joined}')])
 
     return respond
 

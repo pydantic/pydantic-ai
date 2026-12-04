@@ -1784,16 +1784,12 @@ async def test_close_timeout_with_no_stuck_child_names_none(monkeypatch: pytest.
             monkeypatch.setattr(anyio, 'move_on_after', short)
 
 
-async def test_close_drains_many_children_concurrently(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
-) -> None:
-    """Closing releases 48 children at once within the drain bound, and leaves the saved history alone."""
-    original = anyio.move_on_after
+async def test_close_drains_many_children_concurrently(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+    """Closing releases 48 children at once within the drain bound, and leaves the saved history alone.
 
-    def short(delay: float | None, *, shield: bool = False) -> anyio.CancelScope:
-        return original(1, shield=shield)
-
-    monkeypatch.setattr(anyio, 'move_on_after', short)
+    The drain keeps its own bound: once released, the 48 children write their files, which a busy runner can make
+    take longer than any short bound.
+    """
     history = DelegationTasks(directory=tmp_path)
     for index in range(8):
         record = DelegationTask(

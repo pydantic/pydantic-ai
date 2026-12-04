@@ -11,9 +11,9 @@ judge_calls: list[str] = []
 
 
 def judge_respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    prompt = str(messages[-1])
+    prompt = str(messages[-1].parts)
     judge_calls.append(prompt)
-    if 'steered' in prompt:
+    if 'judge_steered' in prompt:
         return ModelResponse(parts=[ToolCallPart('final_result_AllGood', {})])
     return ModelResponse(parts=[ToolCallPart('final_result_Steer', {'message': 'Cite the file you read.'})])
 

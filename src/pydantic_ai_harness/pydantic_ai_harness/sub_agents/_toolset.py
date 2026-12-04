@@ -667,15 +667,16 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         # Run-scoped delegation counts, keyed by run_id then sub-agent name.
         # Shared with the capability, which clears each run's entry in wrap_run.
         self._call_counts = call_counts
-        # A delegation to the running agent alone, on its own model or a menu option, runs the child on the same
-        # durable agent, so on every engine it runs outside a durable unit, in the workflow, where the child's model
-        # requests and tools become units of their own. Inside a unit, the child would have no parent run's model
-        # (`ctx.model` is unavailable there), and its units would nest in the delegation's, which Lambda refuses and
-        # Absurd and pgtask replay out of order. Any other delegate would make its model requests in workflow code,
-        # so it stays in a unit. With `dynamic_agents`, the roster and the tools that read it stay in the workflow,
-        # and a delegation to any other agent runs in the `delegate` operation's activity, which carries the parent
-        # run's model across. With `task_control`, the tasks and the tools that read them stay in the workflow too.
-        in_workflow = (include_self and not self._agents) or dynamic_agents is not None or task_control is not None
+        # A delegation to the running agent runs the child on the same durable agent, so with `include_self`,
+        # `delegate_task` runs outside a durable unit, in the workflow, where the child's model requests and tools
+        # become units of their own. Inside a unit, the child would have no parent run's model (`ctx.model` is
+        # unavailable there), and its units would nest in the delegation's, which Lambda refuses and Absurd and
+        # pgtask replay out of order. Any delegation to another agent runs in the `delegate` capability operation's
+        # unit, which carries the parent run's model across. Without `include_self`, `dynamic_agents`, or
+        # `task_control`, `delegate_task` itself stays in a unit so other delegates don't make model requests in
+        # workflow code. With `dynamic_agents` or `task_control`, the roster, tasks, and the tools that read them
+        # stay in the workflow too.
+        in_workflow = include_self or dynamic_agents is not None or task_control is not None
         self.add_function(
             self.delegate_task,
             name=tool_name,
