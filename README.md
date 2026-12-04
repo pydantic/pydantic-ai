@@ -53,7 +53,7 @@ from pydantic_ai_harness import Advisor, Coder
 agent = Agent(
     'anthropic:claude-fable-5-2',
     capabilities=[
-        LocalWorkspace('.'),  # where the agent works: without it the run fails at its start
+        LocalWorkspace('.'),  # or a sandbox: DockerContainer(), E2BSandbox(), ModalSandbox(), ...
         Coder(),  # files, shell, repo context, sub-agents, context management
         WebSearch(),  # look up docs and error messages on the web
         Advisor('openai:gpt-6.1-sol'),  # a second opinion from another model when stuck
@@ -61,6 +61,11 @@ agent = Agent(
 )
 agent.to_cli_sync()
 ```
+
+The agent needs a workspace: without one a run fails at its start. `LocalWorkspace` works in a directory on this
+machine; swap it for any of the [supported workspaces](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces),
+from a local Docker container or micro-VM to a Modal, E2B, Daytona or Render sandbox, and the agent's commands run
+there instead.
 
 [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) is a regular [combined capability](https://pydantic.dev/docs/ai/capabilities/custom/#composition-and-middleware-semantics), not a black box: use it whole, or use the blocks it bundles directly; the two are equivalent:
 
