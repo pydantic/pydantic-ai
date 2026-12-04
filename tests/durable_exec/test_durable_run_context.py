@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import copy
 import warnings
 from collections.abc import Callable
@@ -98,6 +100,63 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
     assert effects.emitted == [progress]
     assert progress.tool_name == 'capture'
+
+
+async def test_restore_carries_user_id():
+    payloads: list[dict[str, Any]] = []
+    agent = Agent(TestModel(), name='example')
+
+    @agent.tool
+    def capture(ctx: RunContext[object]) -> str:
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello', user_id='u-42')
+    await agent.run('hello')
+    with_user, without_user = payloads
+    # Carried only when set, so the payload of a run without one is unchanged.
+    assert 'user_id' not in without_user
+
+    assert DurableRunContext.restore(with_user, deps=None, agent=agent, engine_spec=SPEC).user_id == 'u-42'
+    assert DurableRunContext.restore(without_user, deps=None, agent=agent, engine_spec=SPEC).user_id is None
+
+
+async def test_tool_run_context_scope_provides_user_id_to_nested_runs():
+    """A unit outside the run's own context (a recovered DBOS child workflow, a Hatchet child task) restores `user_id`.
+
+    The scope runs in a fresh context with nothing bound, as such a unit does, so an agent a tool runs inside
+    it can only inherit `user_id` from the serialized run context.
+    """
+    pytest.importorskip('dbos')
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+
+    seen: list[str | None] = []
+    inner = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    payloads: list[dict[str, Any]] = []
+    outer = Agent(TestModel(), name='outer')
+
+    @outer.instructions
+    def capture(ctx: RunContext[object]) -> str:
+        payloads.append(_round_trip(ctx))
+        return ''
+
+    await outer.run('hi', user_id='u-9')
+    [payload] = payloads
+    ctx = DurableRunContext.restore(payload, deps=None, agent=outer, engine_spec=SPEC)
+    durability = DBOSDurability()
+
+    async def nested() -> None:
+        with durability._tool_run_context_scope(ctx):  # pyright: ignore[reportPrivateUsage]
+            await inner.run('hi')
+
+    await contextvars.Context().run(asyncio.ensure_future, nested())
+    assert seen == ['u-9']
 
 
 async def test_subclass_carries_extra_fields():

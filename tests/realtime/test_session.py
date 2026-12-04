@@ -11243,6 +11243,97 @@ async def test_agent_realtime_session_metadata_and_conversation_id() -> None:
     assert 'gold' in str(result.part.content)
 
 
+async def test_agent_realtime_session_user_id() -> None:
+    agent: Agent[object, str] = Agent()
+
+    @agent.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'user={ctx.user_id}'
+
+    for user_id in ('u-1', None):
+        conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='whoami', args='{}'), ResponseDone()])
+        async with agent.realtime(FakeRealtimeModel(conn), user_id=user_id).session() as session:
+            events = [e async for e in session]
+        result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+        assert result.part.content == f'user={user_id}'
+
+
+async def test_run_started_from_a_realtime_run_hook_inherits_the_session_user_id() -> None:
+    seen: list[str | None] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append(ctx.user_id)
+        return ''
+
+    @dataclass
+    class StartsRun(AbstractCapability[object]):
+        async def before_run(self, ctx: RunContext[object]) -> None:
+            await inner.run('from before_run')
+
+    agent: Agent[object, str] = Agent(capabilities=[StartsRun()])
+    conn = FakeRealtimeConnection([ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn), user_id='u-rt').session() as session:
+        _ = [e async for e in session]
+    assert seen == ['u-rt']
+
+
+async def test_runs_started_by_realtime_setup_hooks_are_for_the_session_user_not_the_caller() -> None:
+    """A session opened from another user's run sets up as its own user: its `for_run` hooks run before it's handed out."""
+    seen: list[tuple[str, str | None]] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append((str(ctx.prompt), ctx.user_id))
+        return ''
+
+    @dataclass
+    class StartsRun(AbstractCapability[object]):
+        async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+            await inner.run('capability for_run')
+            return self
+
+    class StartsRunToolset(FunctionToolset[object]):
+        async def for_run(self, ctx: RunContext[object]) -> FunctionToolset[object]:
+            await inner.run('toolset for_run')
+            return self
+
+    session_agent: Agent[object, str] = Agent(capabilities=[StartsRun()], toolsets=[StartsRunToolset()])
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    assert sorted(seen) == [('capability for_run', 'alice'), ('toolset for_run', 'alice')]
+
+
+async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
+    inner: Agent[object, str] = Agent(TestModel(call_tools=['whoami']))
+
+    @inner.tool
+    def whoami(ctx: RunContext) -> str:
+        return f'inner user={ctx.user_id}'
+
+    agent: Agent[object, str] = Agent()
+
+    @agent.tool
+    async def delegate(ctx: RunContext) -> str:
+        return (await inner.run('who?')).output
+
+    conn = FakeRealtimeConnection([ToolCall(tool_call_id='t1', tool_name='delegate', args='{}'), ResponseDone()])
+    async with agent.realtime(FakeRealtimeModel(conn), user_id='u-rt').session() as session:
+        events = [e async for e in session]
+    result = next(e for e in events if isinstance(e, FunctionToolResultEvent))
+    assert 'inner user=u-rt' in str(result.part.content)
+
+
 async def test_session_stamps_conversation_id_and_classic_resume_resolves_it() -> None:
     seeded = [ModelRequest(parts=[UserPromptPart(content='seed')])]
     conn = FakeRealtimeConnection(

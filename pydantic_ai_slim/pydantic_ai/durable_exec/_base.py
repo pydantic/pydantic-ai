@@ -32,7 +32,7 @@ import anyio
 from opentelemetry.trace import get_current_span
 from pydantic_core import PydanticSerializationError
 
-from pydantic_ai import FunctionToolset, ToolsetTool
+from pydantic_ai import FunctionToolset, ToolsetTool, _run_user
 from pydantic_ai._agent_graph import set_agent_graph_sleep
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
@@ -1415,6 +1415,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """
         with (
             self._durable_run_context_scope(run_context) as ctx,
+            # The unit may run outside the run's own context, so a request it makes (say, through a
+            # Gateway-backed model) reads the run's `user_id` from the serialized run context.
+            _run_user.bind_user_id(ctx.user_id),
             self._request_policy_scope(ctx),
             durable_unit_scope(),
         ):
@@ -1632,7 +1635,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @contextmanager
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
         """Install the durable run-context policy used by common tool handlers."""
-        with self._durable_run_context_scope(ctx) as durable_ctx:
+        # A unit doesn't share the run's context, so an agent a tool runs here inherits the run's
+        # `user_id` from the serialized context instead.
+        with self._durable_run_context_scope(ctx) as durable_ctx, _run_user.bind_user_id(ctx.user_id):
             yield durable_ctx
 
     def _bind_validate_tool_arguments_operation(

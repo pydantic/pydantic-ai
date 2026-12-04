@@ -4276,6 +4276,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             'tool_name',
             'usage',
             'usage_limits',
+            'user_id',
             'workspace',
         ]
     )

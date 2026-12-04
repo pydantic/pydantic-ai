@@ -122,6 +122,8 @@ assert result1.run_id != result2.run_id  # never inherited from history
 assert result1.conversation_id == result2.conversation_id  # inherited from history
 ```
 
+Pass `user_id='...'` (from your own auth, never client input) to name the end user a run is for: it is `ctx.user_id`, carried into durable activities, inherited by runs a tool or sub-agent starts without their own `user_id`, and never read from history or metadata.
+
 Rules of thumb:
 
 - Pass `run_id=` when your app mints an id before the run starts (e.g. one created, stored, or handed out to a client first) and you want `ctx.run_id` / stamps / OTel to match it.
