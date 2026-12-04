@@ -1090,7 +1090,7 @@ async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_
     outcome = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened?')
     result = await Agent(model, output_type=outcome).run('The page loaded.')
 
-    assert result.output in (200, 404)
+    assert result.output == 200
     question = model.requests[0].questions['response']
     assert isinstance(question, ChoiceQuestion)
     assert question.criteria == {'200': 'It worked.', '404': 'There is nothing there.'}
