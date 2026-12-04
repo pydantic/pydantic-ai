@@ -47,10 +47,12 @@ from .test_multimodal_tool_returns import (
     vertex_provider,  # pyright: ignore[reportUnusedImport]  # noqa: F401 (fixture)
 )
 
-with try_import() as xai_available:
+with try_import():
     from pydantic_ai.providers.xai import XaiProvider
 
-pytestmark = [pytest.mark.vcr]
+# A recording run rewrites `file_format_support.json` from each probe case and renders the docs table from it, so the
+# whole module runs on one xdist worker.
+pytestmark = [pytest.mark.vcr, pytest.mark.xdist_group('file_format_support')]
 
 FORMATS_DIR = Path(__file__).parents[1] / 'assets/formats'
 
