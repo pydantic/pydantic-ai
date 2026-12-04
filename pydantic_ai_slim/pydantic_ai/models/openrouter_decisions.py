@@ -1,5 +1,6 @@
 from __future__ import annotations as _annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Annotated, ClassVar, Literal
 
@@ -149,14 +150,15 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
         options: RequestOptions = {'headers': _with_default_user_agent(model_settings.get('extra_headers', {}))}
         if (timeout := model_settings.get('timeout')) is not None:
             options['timeout'] = to_httpx2_timeout(timeout)
+        try:
+            json.dumps(body)
+        except TypeError as e:
+            # An `extra_body` that will not encode as JSON is the caller's to fix, not the model's.
+            raise UserError(f'Could not send this request to OpenRouter: {e}') from e
         with map_api_errors(self._model_name, self._provider.model_id_namespace):
-            try:
-                response = await with_max_retries(self.client, model_settings).post(
-                    '/systemone', cast_to=httpx2.Response, body=body, options=options
-                )
-            except TypeError as e:
-                # An `extra_body` that will not encode as JSON is the caller's to fix, not the model's.
-                raise UserError(f'Could not send this request to OpenRouter: {e}') from e
+            response = await with_max_retries(self.client, model_settings).post(
+                '/systemone', cast_to=httpx2.Response, body=body, options=options
+            )
         try:
             parsed = _response_adapter.validate_json(response.content)
         except ValidationError as e:
