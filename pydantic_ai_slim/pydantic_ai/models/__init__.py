@@ -3982,10 +3982,11 @@ def infer_model_profile(model: str) -> ModelProfile:
 
     try:
         # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, `GoogleProvider` a Gemini
-        # model for `generateContent` and `CloudflareProvider` a Workers AI chat model, so each decisions endpoint's
-        # model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
-        # `GoogleDecisionsModel._provider_model_profile` and `CloudflareDecisionsModel._provider_model_profile` do.
-        if provider in ('openai-decisions', 'google-decisions'):
+        # model for `generateContent`, and `CloudflareProvider` and `OpenRouterProvider` a chat model, so each decisions
+        # endpoint's model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
+        # `GoogleDecisionsModel._provider_model_profile`, `CloudflareDecisionsModel._provider_model_profile` and
+        # `OpenRouterDecisionsModel._provider_model_profile` do.
+        if provider in ('openai-decisions', 'google-decisions', 'openrouter-decisions'):
             provider_profile = decision_model_profile(model_name)
         elif provider == 'cloudflare-decisions':
             from ..profiles.cloudflare import cloudflare_decisions_model_profile
@@ -4010,7 +4011,9 @@ def infer_model_profile(model: str) -> ModelProfile:
 
 
 def _decisions_model(
-    model_kind: Literal['system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'],
+    model_kind: Literal[
+        'system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions', 'openrouter-decisions'
+    ],
     model_name: str,
     provider: Provider[object],
 ) -> Model:
@@ -4044,6 +4047,13 @@ def _decisions_model(
             if not isinstance(provider, CloudflareProvider):
                 raise UserError('Cloudflare Decisions models require a `CloudflareProvider`.')
             return CloudflareDecisionsModel(model_name, provider=provider)
+        case 'openrouter-decisions':
+            from ..providers.openrouter import OpenRouterProvider
+            from .openrouter_decisions import OpenRouterDecisionsModel
+
+            if not isinstance(provider, OpenRouterProvider):
+                raise UserError('OpenRouter Decisions models require an `OpenRouterProvider`.')
+            return OpenRouterDecisionsModel(model_name, provider=provider)
         case _:
             assert_never(model_kind)
 
@@ -4173,7 +4183,13 @@ def infer_model(  # noqa: C901
         if not isinstance(provider, CloudflareProvider):
             raise UserError('Cloudflare models require a `CloudflareProvider`.')
         return CloudflareChatModel(model_name, provider=provider)
-    elif model_kind in ('system-one', 'openai-decisions', 'google-decisions', 'cloudflare-decisions'):
+    elif model_kind in (
+        'system-one',
+        'openai-decisions',
+        'google-decisions',
+        'cloudflare-decisions',
+        'openrouter-decisions',
+    ):
         return _decisions_model(model_kind, model_name, provider)
     elif model_kind == 'anthropic':
         from .anthropic import AnthropicModel

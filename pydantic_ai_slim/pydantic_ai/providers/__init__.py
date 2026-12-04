@@ -283,7 +283,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .deepseek import DeepSeekProvider
 
             return DeepSeekProvider
-        case 'openrouter':
+        case 'openrouter' | 'openrouter-decisions':
             from .openrouter import OpenRouterProvider
 
             return OpenRouterProvider
