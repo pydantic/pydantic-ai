@@ -3986,6 +3986,7 @@ async def test_dbos_child_workflow_tool_enqueue_with_non_user_content_reaches_th
 
     async def notify(ctx: RunContext[object]) -> ToolReturn:
         ctx.enqueue('later')
+        # Deliberately not `UserContent`: only the `repair` hook above lets the run accept the result.
         return ToolReturn('ok', content=[cast(Any, {'not': 'user content'})])
 
     def build(name: str, *capabilities: AbstractCapability[object]) -> Agent[object, str]:
