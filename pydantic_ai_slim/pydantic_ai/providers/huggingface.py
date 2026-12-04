@@ -6,6 +6,8 @@ from functools import partial
 from types import TracebackType
 from typing import overload
 
+import anyio
+
 from pydantic_ai import ModelProfile
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.profiles import merge_profile
@@ -52,12 +54,10 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
     def base_url(self) -> str:
         if self._client.model is not None:
             return self._client.model
-        if self._client.provider is not None:
+        if self._client.provider is not None and self._client.provider != 'auto':
             return INFERENCE_PROXY_TEMPLATE.format(provider=self._client.provider)
-        raise UserError(
-            'Unable to determine base URL for HuggingFace provider. '
-            'Please provide `base_url`, `provider_name`, or a pre-configured `hf_client`.'
-        )
+        # With no provider, or `'auto'`, the request goes to the router's own endpoint, which picks the provider.
+        return INFERENCE_PROXY_TEMPLATE.format(provider='').rstrip('/')
 
     @property
     def client(self) -> AsyncInferenceClient:
@@ -182,9 +182,11 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
     ) -> bool | None:
         if self._entered_count == 0:
             return
-        async with self._enter_lock:
-            self._entered_count -= 1
-            if self._entered_count == 0 and self._client_factory is not None:
-                # Close the client this provider built, but never one that was passed in.
-                await self._client.close()
-                self._client_closed = True
+        # Shielded so an exit inside a cancelled scope still releases its entry and closes the client.
+        with anyio.CancelScope(shield=True):
+            async with self._enter_lock:
+                self._entered_count -= 1
+                if self._entered_count == 0 and self._client_factory is not None:
+                    # Close the client this provider built, but never one that was passed in.
+                    await self._client.close()
+                    self._client_closed = True

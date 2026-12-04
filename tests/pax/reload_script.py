@@ -23,7 +23,7 @@ from pydantic_ai import Agent, ModelRequestContext, RunContext, models
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat, warm_imports
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.config import PluginSettings
@@ -76,7 +76,7 @@ async def main(root: Path, mode: str) -> None:
         'class Example(Plugin):\n'
         '    async def on_session_start(self, event):\n'
         '        assert isinstance(event, SessionStart)\n'
-        '        self.host.console.print(f"plugin start {event.settings.model} {event.settings.thinking}")\n'
+        "        self.host.console.print(f\"plugin start {self.host.setting('model')} {self.host.setting('display.thinking')}\")\n"
         '    async def on_session_end(self, event):\n'
         '        self.host.console.print("plugin end")\n'
         '    async def on_turn_start(self, event):\n'
@@ -210,7 +210,7 @@ async def main(root: Path, mode: str) -> None:
             else DEFAULT_PLUGINS,
             project=ProjectSettings(plugins=(PluginSettings(id='unapproved', factory='unapproved', enabled=False),)),
         )
-    conversations = SqliteConversationStore(database=root / 'sessions.db')
+    conversations = SqliteSessionStore(database=root / 'sessions.db')
     summaries = await conversations.listing()
     assert len(summaries) == 1, summaries
     saved = await conversations.get(conversation_id=summaries[0].id)

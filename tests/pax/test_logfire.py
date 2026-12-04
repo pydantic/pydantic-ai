@@ -211,11 +211,11 @@ async def test_included_content_images_tools_and_usage_are_traced(recorder: Reco
         {
             'local': True,
             'send_to_logfire': 'if-token-present',
-            'service_name': 'pydantic-clai2',
+            'service_name': 'pydantic-ai-pax',
             'console': False,
             'inspect_arguments': False,
-            'config_dir': tmp_path / 'config/pydantic-clai2/logfire',
-            'data_dir': tmp_path / 'config/pydantic-clai2/logfire',
+            'config_dir': tmp_path / 'config/pydantic-ai-pax/logfire',
+            'data_dir': tmp_path / 'config/pydantic-ai-pax/logfire',
             'base_url': None,
         }
     ]
@@ -224,6 +224,14 @@ async def test_included_content_images_tools_and_usage_are_traced(recorder: Reco
     assert metrics.get_meter_provider() is meter
     assert propagate.get_global_textmap() is propagator
     assert agent.instrument is None
+
+
+@pytest.mark.parametrize('saved', [{}, {'service_name': 'my-clai'}])
+async def test_service_name_defaults_to_the_package_name(recorder: Recorder, saved: dict[str, JsonValue]) -> None:
+    """A saved `pydantic-clai2`, the old default, is migrated in the settings store; see `test_settings_compatibility`."""
+    plugin = load_logfire(make_host(**saved))
+    await close(plugin)
+    assert [options['service_name'] for options in recorder.options] == [saved.get('service_name', 'pydantic-ai-pax')]
 
 
 async def test_agents_built_elsewhere_are_traced_while_loaded(recorder: Recorder) -> None:
@@ -244,7 +252,7 @@ async def test_agents_built_elsewhere_are_traced_while_loaded(recorder: Recorder
 
 async def start_logfire() -> LoadedPlugin[None]:
     plugin = load_logfire(make_host())
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     return plugin
 
 
@@ -315,7 +323,7 @@ async def test_httpx_opt_in_traces_requests_and_unloads(
 
     monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', respond)
     plugin = load_logfire(make_host(httpx=True, include_content=content, ui_events=False))
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     assert HTTPXClientInstrumentor().is_instrumented_by_opentelemetry
     assert HTTPX2ClientInstrumentor().is_instrumented_by_opentelemetry
     try:
@@ -339,7 +347,7 @@ async def test_httpx_moves_to_remaining_plugin_on_unload(recorder: Recorder, mon
     first = load_logfire(make_host(httpx=True, ui_events=False))
     second = load_logfire(make_host(httpx=True, ui_events=False))
     try:
-        start = SessionStart(agent=Agent(TestModel()), settings=Settings())
+        start = SessionStart(agent=Agent(TestModel()))
         await first.dispatch(start)
         await second.dispatch(start)
         await close(first)
@@ -360,7 +368,7 @@ async def test_httpx_does_not_uninstrument_an_existing_owner(recorder: Recorder)
     existing.instrument()
     plugin = load_logfire(make_host(httpx=True, ui_events=False))
     try:
-        await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     finally:
         await close(plugin)
         assert existing.is_instrumented_by_opentelemetry
@@ -390,7 +398,7 @@ async def test_disable_reload_and_existing_agent_instrumentation(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=agent, settings=store.load()),
+        session_start=lambda: SessionStart(agent=agent),
         builtin=(builtin,),
     )
     try:
@@ -563,7 +571,7 @@ async def test_logging_never_inspects_caller_source(monkeypatch: pytest.MonkeyPa
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         try:
-            await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+            await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
             await plugin.dispatch(TurnEnd(text='hello', outcome='completed'))
             telemetry.record('setting {setting} changed', setting='display.theme')
         finally:
@@ -624,7 +632,7 @@ async def test_a_failure_inside_the_run_is_not_logged_again_by_a_second_copy(rec
 
     try:
         for plugin in (first, second):
-            await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+            await plugin.dispatch(SessionStart(agent=agent))
         with pytest.raises(RuntimeError) as in_run:
             await agent.run('run the tool', capabilities=[*first.capabilities, *second.capabilities])
         for plugin in (first, second):
@@ -650,7 +658,7 @@ async def test_turn_failures_outside_the_run_are_recorded_with_their_traceback(
         raise UserError('No Claude Code login. Run /login claude-code.')
 
     try:
-        await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+        await plugin.dispatch(SessionStart(agent=agent))
         with pytest.raises(RuntimeError) as in_run:
             await agent.run('run the tool', capabilities=plugin.capabilities)
         with pytest.raises(UserError) as before_run:
@@ -708,7 +716,7 @@ async def test_relative_config_home_does_not_read_the_checkout(
     host = make_host()
     plugin = load_logfire(host)
     await close(plugin)
-    assert recorder.options[0]['config_dir'] == tmp_path / 'home/.config/pydantic-clai2/logfire'
+    assert recorder.options[0]['config_dir'] == tmp_path / 'home/.config/pydantic-ai-pax/logfire'
     assert recorder.options[0]['data_dir'] == recorder.options[0]['config_dir']
 
 
@@ -729,7 +737,7 @@ async def test_repository_cannot_select_telemetry_destination(
     host = make_host()
     plugin = load_logfire(host)
     await close(plugin)
-    assert recorder.options[0]['config_dir'] == tmp_path / 'config/pydantic-clai2/logfire'
+    assert recorder.options[0]['config_dir'] == tmp_path / 'config/pydantic-ai-pax/logfire'
     assert recorder.options[0]['data_dir'] == recorder.options[0]['config_dir']
     assert recorder.instances[0].config.token is None
 
@@ -753,7 +761,7 @@ async def test_interrupted_startup_shuts_down_plugin_providers(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'observability'),),
     )
     if cancel:
@@ -777,7 +785,7 @@ def messages(recorder: Recorder) -> list[object]:
 async def test_ui_events_can_be_explicitly_disabled(recorder: Recorder) -> None:
     plugin = load_logfire(make_host(ui_events=False))
     try:
-        await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
         await plugin.dispatch(TurnEnd(text='a private prompt', outcome='cancelled'))
         telemetry.record('setting {setting} changed', setting='display.theme', value='default')
     finally:
@@ -791,10 +799,16 @@ async def test_ui_events_can_be_explicitly_disabled(recorder: Recorder) -> None:
 async def test_ui_events_follow_the_plugin_and_keep_setting_names(
     recorder: Recorder, model: str | None, settings: dict[str, JsonValue]
 ) -> None:
-    plugin = load_logfire(make_host(**settings))
+    host = PluginHost(
+        name='observability',
+        console=Console(file=io.StringIO()),
+        settings=settings,
+        setting=lambda key: model if key == 'model' else None,
+    )
+    plugin = load_logfire(host)
     try:
         for event in (
-            SessionStart(agent=Agent(TestModel()), settings=Settings(model=model)),
+            SessionStart(agent=Agent(TestModel())),
             TurnEnd(text='a private prompt', outcome='cancelled'),
         ):
             await plugin.dispatch(event)
@@ -824,7 +838,7 @@ async def test_ui_events_follow_the_plugin_and_keep_setting_names(
 async def test_ui_events_carry_typed_text_only_with_message_content(recorder: Recorder, content: bool) -> None:
     plugin = load_logfire(make_host(ui_events=True, include_content=content))
     try:
-        await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+        await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
         telemetry.record('prompt submitted', kind='prompt', **telemetry.prompt_text('fix the session bug'))
     finally:
         await close(plugin)
@@ -930,7 +944,7 @@ def observability_loader(tmp_path: Path) -> tuple[PluginLoader[None], SettingsSt
         # A terminal without colours, so the settings menu opens in it.
         console=Console(file=io.StringIO(), force_terminal=True, color_system=None),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'observability'),),
     )
     return loader, store
@@ -984,7 +998,7 @@ async def test_menu_saves_every_option_and_reloads_with_them(
             'httpx': ['logfire-httpx'],
             'variables_key': ['logfire-variables-key'],
         }
-        assert [options['service_name'] for options in recorder.options] == ['pydantic-clai2', 'my-clai']
+        assert [options['service_name'] for options in recorder.options] == ['pydantic-ai-pax', 'my-clai']
         assert recorder.api_keys == [None, 'lf-read-variables-key']
         assert recorder.options[-1]['send_to_logfire'] is False
         assert recorder.exporters[0].closed
@@ -1028,7 +1042,7 @@ def test_menu_validates_resets_and_notes_credentials(monkeypatch: pytest.MonkeyP
     assert source.problem(rows['send_to_logfire'], 'always') is not None
     assert source.problem(rows['service_name'], 'true') is None
     assert source.reset(rows['service_name']) == 'Reset Service name.'
-    assert source.current(rows['service_name']) == 'pydantic-clai2'
+    assert source.current(rows['service_name']) == 'pydantic-ai-pax'
     assert source.current(rows['include_content']) == 'false'
     variables_key = rows['variables_key']
     assert source.current(variables_key) == 'LOGFIRE_API_KEY, if set'
@@ -1080,7 +1094,7 @@ async def test_one_configuration_serves_every_live_session_with_a_root_each(tmp_
             process=process,
             console=Console(file=io.StringIO()),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             session_id=lambda: f'conversation-{name}',
             live_id=name,
         )

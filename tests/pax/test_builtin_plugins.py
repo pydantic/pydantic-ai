@@ -28,9 +28,14 @@ CURATED = {
     'repo_context',
     'compaction',
     'refinement',
+    'system_one',
+    'detect_loops',
+    'planning',
     'persistence',
+    'timers',
     'observability',
     'notifications',
+    'terminal_status',
     'hooks',
     'herdr',
     'aoe',
@@ -60,6 +65,7 @@ OPT_IN = {
     'logfire_mcp',
     'notion',
     'ordinal',
+    'planning',
     'posthog',
     'pylon',
     'slack',
@@ -80,7 +86,7 @@ def _loader(
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=builtin,
         project=project,
     )
@@ -152,7 +158,7 @@ async def test_compaction_is_on_beside_coder_with_one_chain(tmp_path: Path) -> N
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder, compaction),
     )
 
@@ -191,7 +197,7 @@ async def test_coder_binding_history_compaction_keeps_compaction_off(
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(coder, compaction),
     )
     try:

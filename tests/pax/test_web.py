@@ -2175,7 +2175,7 @@ def test_stopping_the_web_ui_backs_out_of_open_dialogs(make_web: 'MakeWeb', tmp_
 
 def follow_workspaces(
     web_: Web, settings: Callable[[ProjectSettings], Settings] = lambda project: resolve_settings(project.overrides)
-) -> SessionWorkspace:
+) -> SessionWorkspace[None, str]:
     """Wire the shell as `pax --web` does, so each session runs in its own directory."""
     shell = web_.shell
     workspace = SessionWorkspace(
@@ -2255,7 +2255,9 @@ def test_sessions_continue_in_their_own_directories(
         assert (shell.context.settings.instructions, shell.session.model) == ('', resolve_settings({}).model), (
             "the other project's settings are gone"
         )
-        assert receive_until(socket, Notice)[1].text == f'New session in {launch.resolve()}.'
+        assert receive_until(socket, Notice)[1].text == (
+            f'New session in {launch.resolve()}. This folder is untrusted: /trust shows why.'
+        )
 
         (tmp_path / 'file').touch()
         for workspace, problem in (

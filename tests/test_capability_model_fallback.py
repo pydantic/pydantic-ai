@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import warnings
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
@@ -48,7 +49,7 @@ from pydantic_ai import (
     exceptions,
     messages as _messages,
 )
-from pydantic_ai._fallback import SpecModelError
+from pydantic_ai._fallback import FALLBACK_MODEL_PIN_KEY, SpecModelError, stamp_continuation_pin
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -58,10 +59,12 @@ from pydantic_ai.capabilities import (
     ModelFallback,
     NativeTool,
     ResolveModelId,
+    RetryOnModelErrors,
     SelectModel,
     WrapModelRequestHandler,
     WrapperCapability,
 )
+from pydantic_ai.capabilities.model_fallback import _SpecFallbackError  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
@@ -75,6 +78,7 @@ from pydantic_ai.exceptions import (
     RunCancelled,
     RunTimedOut,
     UnexpectedModelBehavior,
+    UnsupportedSettingWarning,
     UsageLimitExceeded,
     UserError,
 )
@@ -86,8 +90,16 @@ from pydantic_ai.models import (
     ModelResolutionContext,
     StreamedResponse,
 )
-from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.batch import BatchRequest, EncodedBatchRequest
+from pydantic_ai.models.fallback import FallbackModel, FallbackOn
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingCalls,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -1131,6 +1143,28 @@ async def test_token_limits_apply_to_rejected_attempts():
         await agent.run('x', usage_limits=UsageLimits(input_tokens_limit=15))
 
 
+@pytest.mark.parametrize(
+    ('usage_limits', 'match'),
+    [
+        pytest.param(UsageLimits(input_tokens_limit=50), 'Exceeded the input_tokens_limit of 50', id='tokens'),
+        pytest.param(UsageLimits(cost_limit=Decimal('0.0005')), r'Exceeded the `cost_limit` of 0\.0005', id='cost'),
+    ],
+)
+async def test_a_rejected_attempt_over_a_limit_ends_the_run_before_the_next_attempt(
+    usage_limits: UsageLimits, match: str
+):
+    """The limits are checked again before the next attempt, so the backup model isn't called."""
+
+    def backup(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('the backup model should not be called')  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(_billed_rejection), capabilities=[ModelFallback(FunctionModel(backup), fallback_on=reject_nope)]
+    )
+    with pytest.raises(UsageLimitExceeded, match=match):
+        await agent.run('x', usage_limits=usage_limits)
+
+
 async def test_tokens_are_counted_for_each_candidate():
     counted: list[str] = []
 
@@ -1319,7 +1353,7 @@ async def test_stream_error_before_first_event_falls_back():
     response = stream.all_messages()[-1]
     assert isinstance(response, ModelResponse)
     assert _described(response.failed_attempts) == snapshot(
-        [('failure', 'function', 'error', 'ModelAPIError: overloaded', None)]
+        [('failure', 'function', 'error', 'ModelAPIError: overloaded', RequestUsage(input_tokens=50))]
     )
 
 
@@ -1464,11 +1498,18 @@ async def test_exhausted_chain_lists_its_attempts_like_fallback_model():
 
 
 async def test_exhausted_chain_raises_the_limit_its_attempts_exceeded():
-    """As under `FallbackModel`, the limit the rejected responses exceeded is raised, caused by the group."""
+    """As under `FallbackModel`, the limit the rejected responses exceeded is raised, caused by the group.
+
+    The rejected responses stay out of history, though billed, so a run resumed from it doesn't act on them.
+    """
     agent = _capability_agent(_billed_rejection, _billed_rejection)
-    with pytest.raises(UsageLimitExceeded, match='input_tokens_limit of 150') as exc_info:
+    with (
+        capture_run_messages() as messages,
+        pytest.raises(UsageLimitExceeded, match='input_tokens_limit of 150') as exc_info,
+    ):
         await agent.run('x', usage_limits=UsageLimits(input_tokens_limit=150))
     assert isinstance(exc_info.value.__cause__, FallbackExceptionGroup)
+    assert [type(message) for message in messages] == [ModelRequest]
 
 
 async def test_a_fallback_model_candidates_own_group_keeps_its_attempts():
@@ -2590,11 +2631,17 @@ async def test_spec_fallback_on_names_only_fall_back_on_those_errors(fallback_on
 
 
 def test_spec_fallback_on_names_every_public_model_api_error():
-    """Every public `ModelAPIError` class, `ContentFilterError` and `OutputTokenLimitExceeded` can be named in a spec."""
+    """Every public `ModelAPIError` class, `ContentFilterError`, `OutputTokenLimitExceeded` and `UnsupportedSettingWarning`
+    can be named in a spec."""
     public_errors = {
         name
         for name in exceptions.__all__
         if isinstance(cls := getattr(exceptions, name), type) and issubclass(cls, ModelAPIError)
+    }
+    assert set(get_args(_SpecFallbackError)) == public_errors | {
+        'ContentFilterError',
+        'OutputTokenLimitExceeded',
+        'UnsupportedSettingWarning',
     }
     assert set(get_args(SpecModelError)) == public_errors | {'ContentFilterError', 'OutputTokenLimitExceeded'}
 
@@ -2605,7 +2652,8 @@ def test_spec_fallback_on_names_every_public_model_api_error():
         pytest.param(
             {'ModelFallback': {'models': ['working'], 'fallback_on': ['ModelRateLimitError', 'UserError']}},
             '`ModelFallback` `fallback_on` in an agent spec takes names of `ModelAPIError` classes, '
-            "`ContentFilterError` and `OutputTokenLimitExceeded`, got ['UserError']. Valid names: ModelAPIError, ",
+            "`ContentFilterError`, `OutputTokenLimitExceeded` and `UnsupportedSettingWarning`, got ['UserError']. "
+            'Valid names: ModelAPIError, ',
             id='not-a-model-api-error',
         ),
         pytest.param(
@@ -2820,6 +2868,215 @@ async def test_spec_falls_back_on_refusals_by_default_and_can_opt_out():
     assert (await agent.run('x')).output == 'backup answered'
 
 
+# --- Empty error responses ---
+
+
+def _ends_with_error(name: str, calls: list[str], parts: Sequence[ModelResponsePart] = ()) -> FunctionModel:
+    """A model whose provider ends its first response with an error, as Gemini's `MALFORMED_FUNCTION_CALL` does.
+
+    It answers the request after that, so the retry prompt the agent sends without a fallback recovers.
+    """
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(name)
+        if calls.count(name) == 1:
+            return ModelResponse(
+                parts=list(parts), finish_reason='error', usage=RequestUsage(input_tokens=10, output_tokens=2)
+            )
+        return ModelResponse(parts=[TextPart(f'{name} answered')])
+
+    return FunctionModel(respond, model_name=name)
+
+
+@pytest.mark.parametrize(
+    'parts',
+    [
+        pytest.param([], id='no-parts'),
+        pytest.param([TextPart('')], id='empty-text'),
+        pytest.param([_messages.ThinkingPart('Let me call the tool.')], id='thinking-only'),
+    ],
+)
+async def test_falls_back_on_an_empty_error_response_by_default(parts: list[ModelResponsePart]):
+    """An empty response the provider ended with an error falls back to the next model, instead of the retry prompt."""
+    calls: list[str] = []
+    agent = Agent(_ends_with_error('primary', calls, parts), capabilities=[ModelFallback(_answering('backup', calls))])
+    result = await agent.run('x')
+    assert result.output == 'backup answered'
+    assert calls == ['primary', 'backup']
+    assert [(a.model_name, a.outcome) for a in result.response.failed_attempts or []] == [('primary', 'rejected')]
+    # The rejected response was billed.
+    assert result.usage.input_tokens == 10 + 51
+
+
+async def test_a_chain_of_empty_error_responses_raises_instead_of_the_retry_prompt():
+    """When every model returns an empty error response, the run raises, where without the fallback it re-prompts.
+
+    `RetryOnModelErrors` resends the request to each model before falling back, so with it the resent request recovers.
+    Leaving `ModelEmptyResponseError` out of `fallback_on` keeps the retry prompt itself.
+    """
+    calls: list[str] = []
+    agent = Agent(_ends_with_error('primary', calls), capabilities=[ModelFallback(_ends_with_error('backup', calls))])
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        await agent.run('x')
+    assert [repr(error) for error in exc_info.value.exceptions] == snapshot(
+        ["ResponseRejected('2 model response(s) rejected by fallback_on handler')"]
+    )
+    assert calls == ['primary', 'backup']
+
+    calls.clear()
+    slept: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    agent = Agent(
+        _ends_with_error('primary', calls),
+        capabilities=[ModelFallback(_ends_with_error('backup', calls)), RetryOnModelErrors()],
+    )
+    with Agent.using_sleep(record_sleep):
+        result = await agent.run('x')
+    assert result.output == 'primary answered'
+    assert calls == ['primary', 'primary']
+
+    calls.clear()
+    agent = Agent(
+        _ends_with_error('primary', calls),
+        capabilities=[ModelFallback(_ends_with_error('backup', calls), fallback_on=(ModelAPIError,))],
+    )
+    result = await agent.run('x')
+    assert result.output == 'primary answered'
+    assert calls == ['primary', 'primary']
+    retry_request = result.all_messages()[2]
+    assert isinstance(retry_request, ModelRequest)
+    assert [type(part) for part in retry_request.parts] == [_messages.RetryFeedbackPart]
+
+
+async def test_an_error_response_with_text_is_the_output():
+    """A response the provider ended with an error but that has text is the run's output, as without `ModelFallback`."""
+    calls: list[str] = []
+    agent = Agent(
+        _ends_with_error('primary', calls, [TextPart('partial answer')]),
+        capabilities=[ModelFallback(_answering('backup', calls))],
+    )
+    assert (await agent.run('x')).output == 'partial answer'
+    assert calls == ['primary']
+
+
+async def test_a_plain_agent_sends_an_empty_error_response_the_retry_prompt():
+    """Without a fallback, the agent keeps sending an empty error response the retry prompt, which often recovers."""
+    calls: list[str] = []
+    result = await Agent(_ends_with_error('primary', calls)).run('x')
+    assert result.output == 'primary answered'
+    assert calls == ['primary', 'primary']
+    retry_request = result.all_messages()[2]
+    assert isinstance(retry_request, ModelRequest)
+    assert [type(part) for part in retry_request.parts] == [_messages.RetryFeedbackPart]
+
+
+async def test_an_empty_error_response_falls_back_when_the_output_type_allows_none():
+    """With an output type that allows `None`, a plain agent accepts an empty error response as `None`.
+
+    `ModelFallback` falls back from it all the same, as it's a failure the provider reported, not a model with nothing
+    to say. The responses are scripted with `FunctionModel`, not recorded, as providers don't end a response with
+    `finish_reason='error'` on demand.
+    """
+    calls: list[str] = []
+    result = await Agent(_ends_with_error('primary', calls), output_type=str | None).run('x')
+    assert result.output is None
+    assert calls == ['primary']
+
+    calls.clear()
+    agent = Agent(
+        _ends_with_error('primary', calls),
+        output_type=str | None,
+        capabilities=[ModelFallback(_answering('backup', calls))],
+    )
+    result = await agent.run('x')
+    assert result.output == 'backup answered'
+    assert calls == ['primary', 'backup']
+
+
+async def test_only_model_empty_response_error_names_empty_error_responses():
+    """A supertype of `ModelEmptyResponseError`, like `ModelAPIError`, doesn't name empty error responses."""
+    calls: list[str] = []
+    agent = Agent(
+        _ends_with_error('primary', calls),
+        capabilities=[ModelFallback(_answering('backup', calls), fallback_on=(ModelAPIError,))],
+    )
+    assert (await agent.run('x')).output == 'primary answered'
+    assert calls == ['primary', 'primary']
+
+
+async def test_fallback_model_does_not_fall_back_on_empty_error_responses_by_default():
+    """`FallbackModel` keeps its `(ModelAPIError,)` default, so the agent sends the retry prompt as before."""
+    calls: list[str] = []
+    result = await Agent(FallbackModel(_ends_with_error('primary', calls), _answering('backup', calls))).run('x')
+    assert result.output == 'primary answered'
+    assert calls == ['primary', 'primary']
+
+
+async def test_fallback_model_falls_back_on_empty_error_responses_when_named():
+    calls: list[str] = []
+    model = FallbackModel(
+        _ends_with_error('primary', calls),
+        _answering('backup', calls),
+        fallback_on=(ModelAPIError, ModelEmptyResponseError),
+    )
+    result = await Agent(model).run('x')
+    assert result.output == 'backup answered'
+    assert calls == ['primary', 'backup']
+
+
+async def test_spec_falls_back_on_empty_error_responses_by_default():
+    calls: list[str] = []
+    models = {'primary': _ends_with_error('primary', calls), 'backup': _answering('backup', calls)}
+    resolve = ResolveModelId(lambda ctx, model_id: models.get(model_id))
+    agent = Agent.from_spec({'capabilities': [{'ModelFallback': ['backup']}]}, model='primary', capabilities=[resolve])
+    assert (await agent.run('x')).output == 'backup answered'
+    assert calls == ['primary', 'backup']
+
+
+class _StreamEndsWithError(WrapperModel):
+    """Ends the wrapped model's streamed responses with `finish_reason='error'`, as a provider can."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+            stream.finish_reason = 'error'
+            yield stream
+
+
+async def test_a_streamed_empty_error_response_is_not_fallen_back_from():
+    """A stream's finish reason is only known once it was streamed, so an empty error response gets the retry prompt.
+
+    There's no warning, as for a streamed refusal: there's no response handler to warn about.
+    """
+    calls: list[str] = []
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaThinkingCalls]:
+        calls.append('primary')
+        if len(calls) == 1:
+            yield {0: DeltaThinkingPart(content='Let me call the tool.')}
+        else:
+            yield 'primary answered'
+
+    agent = Agent(
+        _StreamEndsWithError(FunctionModel(stream_function=stream, model_name='primary')),
+        capabilities=[ModelFallback(_answering('backup', calls))],
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        async with agent.run_stream('x') as result:
+            assert await result.get_output() == 'primary answered'
+    assert calls == ['primary', 'primary']
+
+
 async def test_sticky_stays_on_the_model_that_answered_a_refusal():
     """A refusal that fell back makes the conversation sticky, like any other fallback."""
     calls: list[str] = []
@@ -2840,8 +3097,8 @@ async def test_sticky_stays_on_the_model_that_answered_a_refusal():
         pytest.param(
             lambda: ModelFallback(FunctionModel(success), fallback_on=[]),
             '`ModelFallback` created with an empty `fallback_on`: all exceptions will propagate and all responses '
-            'will be accepted. Use `fallback_on=(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)` for the '
-            'default behavior.',
+            'will be accepted. Use `fallback_on=(ModelAPIError, ModelEmptyResponseError, ContentFilterError, '
+            'OutputTokenLimitExceeded)` for the default behavior.',
             id='ModelFallback',
         ),
         pytest.param(
@@ -2987,6 +3244,240 @@ async def test_spec_falls_back_on_cut_off_responses_by_default_and_can_opt_out()
         capabilities=[resolve],
     )
     assert (await agent.run('x')).output == 'backup answered'
+
+
+# --- Settings a model would ignore ---
+
+
+class _IgnoresStopSequences(FunctionModel):
+    """A model that ignores `stop_sequences`, so a request setting them warns with `UnsupportedSettingWarning`."""
+
+    unsupported_settings = frozenset({'stop_sequences'})
+
+
+def _ignoring_stop(name: str, calls: list[str]) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(name)  # pragma: no cover
+        return ModelResponse(parts=[TextPart(f'{name} answered')])  # pragma: no cover
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        calls.append(name)  # pragma: no cover
+        yield f'{name} answered'  # pragma: no cover
+
+    return _IgnoresStopSequences(respond, stream_function=stream, model_name=name)
+
+
+def _answering_streams(name: str, calls: list[str]) -> FunctionModel:
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append(name)
+        return ModelResponse(parts=[TextPart(f'{name} answered')])
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        calls.append(name)
+        yield f'{name} answered'
+
+    return FunctionModel(respond, stream_function=stream, model_name=name)
+
+
+_SKIPS_IGNORING = (ModelAPIError, UnsupportedSettingWarning)
+
+
+def _skipping_agent(
+    owner: str, primary: Model, backup: Model, fallback_on: FallbackOn = _SKIPS_IGNORING
+) -> Agent[None, str]:
+    if owner == 'ModelFallback':
+        return Agent(primary, capabilities=[ModelFallback(backup, fallback_on=fallback_on)])
+    return Agent(FallbackModel(primary, backup, fallback_on=fallback_on))
+
+
+_OWNERS = pytest.mark.parametrize('owner', ['ModelFallback', 'FallbackModel'])
+
+_STOP = ModelSettings(stop_sequences=['STOP'])
+
+_IGNORED_STOP = "The `stop_sequences` setting is not supported by model 'function:primary' and will be ignored."
+
+
+@_OWNERS
+async def test_unsupported_setting_warning_moves_on_from_a_model_that_would_ignore_a_setting(owner: str):
+    """Named in `fallback_on`, the warning is raised as the attempt's error instead, before anything is sent."""
+    calls: list[str] = []
+    agent = _skipping_agent(owner, _ignoring_stop('primary', calls), _answering_streams('backup', calls))
+
+    result = await agent.run('x', model_settings=_STOP)
+
+    assert result.output == 'backup answered'
+    assert calls == ['backup']
+    assert [(a.model_name, a.outcome, a.error) for a in result.response.failed_attempts or []] == [
+        ('primary', 'error', f'UnsupportedSettingWarning: {_IGNORED_STOP}')
+    ]
+
+
+@_OWNERS
+async def test_unsupported_setting_warning_moves_on_from_a_streamed_request(owner: str):
+    calls: list[str] = []
+    agent = _skipping_agent(owner, _ignoring_stop('primary', calls), _answering_streams('backup', calls))
+
+    async with agent.run_stream('x', model_settings=_STOP) as result:
+        assert await result.get_output() == 'backup answered'
+
+    assert calls == ['backup']
+
+
+@_OWNERS
+async def test_a_model_that_honors_the_settings_is_not_moved_on_from(owner: str):
+    calls: list[str] = []
+    agent = _skipping_agent(owner, _answering_streams('primary', calls), _ignoring_stop('backup', calls))
+
+    assert (await agent.run('x', model_settings=_STOP)).output == 'primary answered'
+    assert calls == ['primary']
+
+
+def _pinned_history(owner: str, model: Model) -> list[ModelMessage]:
+    """A suspended response pinned to `model` the way `owner` pins it: `FallbackModel` in the response's metadata."""
+    history = _suspended_history(model.model_id)
+    if owner == 'FallbackModel':
+        response = history[-1]
+        assert isinstance(response, ModelResponse)
+        stamp_continuation_pin(response, model.model_id, key=FALLBACK_MODEL_PIN_KEY)
+    return history
+
+
+@_OWNERS
+async def test_a_continuation_pinned_to_a_model_that_would_ignore_a_setting_moves_on(owner: str):
+    """Resuming a suspended response doesn't send it to the pinned model without a setting it would ignore."""
+    calls: list[str] = []
+    primary = _ignoring_stop('primary', calls)
+    agent = _skipping_agent(owner, primary, _answering_streams('backup', calls))
+
+    result = await agent.run(message_history=_pinned_history(owner, primary), model_settings=_STOP)
+
+    assert result.output == 'backup answered'
+    assert calls == ['backup']
+
+
+@_OWNERS
+async def test_a_streamed_continuation_pinned_to_a_model_that_would_ignore_a_setting_moves_on(owner: str):
+    calls: list[str] = []
+    primary = _ignoring_stop('primary', calls)
+    agent = _skipping_agent(owner, primary, _answering_streams('backup', calls))
+
+    async with agent.run_stream(message_history=_pinned_history(owner, primary), model_settings=_STOP) as result:
+        assert await result.get_output() == 'backup answered'
+
+    assert calls == ['backup']
+
+
+class _IgnoresStopSequencesInBatches(SlowBatchTestModel):
+    """A batch model that ignores `stop_sequences`, preparing each request when it's encoded, as providers do."""
+
+    unsupported_settings = frozenset({'stop_sequences'})
+
+    async def batch_encode(self, request: BatchRequest) -> EncodedBatchRequest:
+        self.prepare_request(request.model_settings, request.model_request_parameters)
+        return await super().batch_encode(request)  # pragma: no cover
+
+
+async def test_a_batched_request_moves_on_from_a_model_that_would_ignore_a_setting():
+    """Under `BatchModelRequests`, the warning is raised when the request is encoded, so nothing is submitted."""
+    primary = _IgnoresStopSequencesInBatches(model_name='primary')
+    backup = SlowBatchTestModel(model_name='backup')
+    agent = Agent(
+        primary,
+        capabilities=[ModelFallback(backup, fallback_on=_SKIPS_IGNORING), BatchModelRequests(**FAST_BATCH_SETTINGS)],
+    )
+
+    # The suite's `error` warnings filter would raise the warning even without `ModelFallback`, hiding the gap.
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', UnsupportedSettingWarning)
+        result = await agent.run('x', model_settings=_STOP)
+
+    assert (len(primary.created), len(backup.created)) == (0, 1)
+    assert [(a.model_name, a.outcome, a.error) for a in result.response.failed_attempts or []] == [
+        (
+            'primary',
+            'error',
+            "UnsupportedSettingWarning: The `stop_sequences` setting is not supported by model 'test:primary' and will be ignored.",
+        )
+    ]
+
+
+@_OWNERS
+async def test_every_model_ignoring_a_setting_raises_the_group(owner: str):
+    calls: list[str] = []
+    agent = _skipping_agent(owner, _ignoring_stop('primary', calls), _ignoring_stop('backup', calls))
+
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        await agent.run('x', model_settings=_STOP)
+
+    assert calls == []
+    assert [type(error) for error in exc_info.value.exceptions] == [UnsupportedSettingWarning] * 2
+    assert [(a.model_name, a.outcome) for a in exc_info.value.attempts] == [('primary', 'error'), ('backup', 'error')]
+
+
+@_OWNERS
+@pytest.mark.parametrize('fallback_on', [(ModelAPIError,), (Exception,)], ids=['default', 'supertype'])
+async def test_a_model_that_would_ignore_a_setting_still_answers_unless_named(owner: str, fallback_on: FallbackOn):
+    """Without `UnsupportedSettingWarning` itself in `fallback_on`, the model answers and warns, as before."""
+    calls: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('primary')
+        return ModelResponse(parts=[TextPart('primary answered')])
+
+    agent = _skipping_agent(
+        owner,
+        _IgnoresStopSequences(respond, model_name='primary'),
+        _answering_streams('backup', calls),
+        fallback_on=fallback_on,
+    )
+
+    with pytest.warns(UnsupportedSettingWarning, match=re.escape(_IGNORED_STOP)):
+        result = await agent.run('x', model_settings=_STOP)
+
+    assert result.output == 'primary answered'
+    assert calls == ['primary']
+
+
+async def test_a_nested_fallback_model_is_moved_on_from_as_a_whole():
+    """The outer `fallback_on` applies to the whole nested chain, whose own `fallback_on` doesn't name the warning."""
+    calls: list[str] = []
+    nested = FallbackModel(_ignoring_stop('primary', calls), _answering_streams('honors', calls))
+    agent = Agent(
+        nested, capabilities=[ModelFallback(_answering_streams('backup', calls), fallback_on=_SKIPS_IGNORING)]
+    )
+
+    result = await agent.run('x', model_settings=_STOP)
+
+    assert result.output == 'backup answered'
+    assert calls == ['backup']
+
+
+@_OWNERS
+def test_a_subclass_of_unsupported_setting_warning_in_fallback_on_is_refused(owner: str):
+    """A model raises `UnsupportedSettingWarning` itself, so a subclass in `fallback_on` could never match."""
+
+    class CustomWarning(UnsupportedSettingWarning):
+        pass
+
+    with pytest.raises(UserError, match='not its subclass `CustomWarning`'):
+        _skipping_agent(owner, TestModel(), TestModel(), fallback_on=(CustomWarning,))
+
+
+async def test_spec_fallback_on_names_unsupported_setting_warning():
+    calls: list[str] = []
+    models = {'primary': _ignoring_stop('primary', calls), 'backup': _answering_streams('backup', calls)}
+    agent = Agent.from_spec(
+        {
+            'model': 'primary',
+            'capabilities': [
+                {'ModelFallback': {'models': ['backup'], 'fallback_on': ['ModelAPIError', 'UnsupportedSettingWarning']}}
+            ],
+        },
+        capabilities=[ResolveModelId(lambda ctx, model_id: models.get(model_id))],
+    )
+
+    assert (await agent.run('x', model_settings=_STOP)).output == 'backup answered'
+    assert calls == ['backup']
 
 
 @dataclass

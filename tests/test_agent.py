@@ -1,26 +1,30 @@
 import asyncio
+import inspect
 import json
 import re
 import sys
+import threading
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, TypeVar, Union
+from types import FrameType, SimpleNamespace
+from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewType, Optional, Self, TypeVar, Union
 
 import anyio
 import pytest
 from dirty_equals import IsJson
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, field_validator
+from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import ErrorDetails, to_json
-from typing_extensions import TypedDict
+from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import (
     AbstractToolset,
     Agent,
     AgentRetries,
+    AgentRun,
     AgentRunResultEvent,
     AgentSpec,
     AudioUrl,
@@ -29,6 +33,7 @@ from pydantic_ai import (
     CallDeferred,
     CombinedToolset,
     DocumentUrl,
+    EndStrategy,
     ExternalToolset,
     FilePart,
     FunctionToolset,
@@ -51,6 +56,7 @@ from pydantic_ai import (
     RetryFeedbackPart,
     RetryInfo,
     RunContext,
+    SpeechPart,
     SystemPromptPart,
     TemplateStr,
     TextPart,
@@ -98,18 +104,20 @@ from pydantic_ai.native_tools import (
     WebSearchTool,
     WebSearchUserLocation,
 )
-from pydantic_ai.output import OutputObjectDefinition, StructuredDict, ToolOutput
+from pydantic_ai.output import OutputContext, OutputObjectDefinition, StructuredDict, ToolOutput
 from pydantic_ai.providers import Provider
 from pydantic_ai.realtime import RealtimeModelSettings
-from pydantic_ai.result import RunUsage
+from pydantic_ai.result import RunUsage, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolDenied
 from pydantic_ai.workspaces import WorkspaceUnavailableError
 from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.canonical_system_utils import StampedModel
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 if TYPE_CHECKING:
+    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.alibaba import AlibabaProvider
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.azure import AzureProvider
@@ -139,6 +147,7 @@ if TYPE_CHECKING:
     from pydantic_ai.providers.vllm import VLLMProvider
 else:
     try:
+        from pydantic_ai.models.openai import OpenAIChatModel
         from pydantic_ai.providers.alibaba import AlibabaProvider
         from pydantic_ai.providers.azure import AzureProvider
         from pydantic_ai.providers.cerebras import CerebrasProvider
@@ -164,6 +173,7 @@ else:
         AlibabaProvider = AzureProvider = CerebrasProvider = DeepSeekProvider = None
         CrusoeProvider = FireworksProvider = GitHubProvider = HerokuProvider = None
         MetaProvider = MoonshotAIProvider = NebiusProvider = OllamaProvider = OpenAIProvider = None
+        OpenAIChatModel = None
         OpenRouterProvider = OtariProvider = OVHcloudProvider = SambaNovaProvider = StavProvider = None
         TogetherProvider = VercelProvider = VLLMProvider = None
 
@@ -212,6 +222,7 @@ from .conftest import (
     no_leaked_tasks,
 )
 from .continuation_utils import ScriptedContinuationModel, scripted_response
+from .model_lifecycle_utils import CheckpointingLifecycleModel, LifecycleTrackingModel
 
 requires_openai = pytest.mark.skipif(OpenAIProvider is None, reason='openai not installed')  # pyright: ignore[reportUnnecessaryComparison]
 requires_anthropic = pytest.mark.skipif(AnthropicProvider is None, reason='anthropic not installed')  # pyright: ignore[reportUnnecessaryComparison]
@@ -269,7 +280,14 @@ def test_result_tuple():
     assert result.output == ('foo', 'bar')
     assert result.response == snapshot(
         ModelResponse(
-            parts=[ToolCallPart(tool_name='final_result', args='{"response": ["foo", "bar"]}', tool_call_id=IsStr())],
+            parts=[
+                ToolCallPart(
+                    tool_name='final_result',
+                    args='{"response": ["foo", "bar"]}',
+                    tool_call_id=IsStr(),
+                    tool_kind='output',
+                )
+            ],
             usage=RequestUsage(input_tokens=51, output_tokens=7),
             model_name='function:return_tuple:',
             model_id='function:function:return_tuple:',
@@ -370,7 +388,14 @@ def test_result_pydantic_model_retry():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args='{"a": "wrong", "b": "foo"}', tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"a": "wrong", "b": "foo"}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
+                ],
                 usage=RequestUsage(input_tokens=51, output_tokens=7),
                 model_name='function:return_model:',
                 model_id='function:function:return_model:',
@@ -391,6 +416,7 @@ def test_result_pydantic_model_retry():
                             }
                         ],
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                         outcome='retried',
                         retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
@@ -401,7 +427,11 @@ def test_result_pydantic_model_retry():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args='{"a": 42, "b": "foo"}', tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args='{"a": 42, "b": "foo"}', tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(input_tokens=77, output_tokens=14),
                 model_name='function:return_model:',
                 model_id='function:function:return_model:',
@@ -415,6 +445,7 @@ def test_result_pydantic_model_retry():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -500,7 +531,11 @@ def test_output_validator():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args='{"a": 41, "b": "foo"}', tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args='{"a": 41, "b": "foo"}', tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(input_tokens=51, output_tokens=7),
                 model_name='function:return_model:',
                 model_id='function:function:return_model:',
@@ -514,6 +549,7 @@ def test_output_validator():
                         content='"a" should be 42',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -524,7 +560,11 @@ def test_output_validator():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args='{"a": 42, "b": "foo"}', tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(
+                        tool_name='final_result', args='{"a": 42, "b": "foo"}', tool_call_id=IsStr(), tool_kind='output'
+                    )
+                ],
                 usage=RequestUsage(input_tokens=59, output_tokens=14),
                 model_name='function:return_model:',
                 model_id='function:function:return_model:',
@@ -538,6 +578,7 @@ def test_output_validator():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -549,7 +590,8 @@ def test_output_validator():
     )
 
 
-def test_output_validator_retries():
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+def test_output_validator_retries(end_strategy: EndStrategy):
     """Test that ctx.retry and ctx.max_retries are correctly tracked in RunContext for output validators."""
     retries_log: list[int] = []
     max_retries_log: list[int] = []
@@ -561,7 +603,9 @@ def test_output_validator_retries():
         args_json = '{"a": 1, "b": "foo"}'
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args_json)])
 
-    agent = Agent(FunctionModel(return_model), output_type=Foo, retries={'output': target_retries})
+    agent = Agent(
+        FunctionModel(return_model), output_type=Foo, retries={'output': target_retries}, end_strategy=end_strategy
+    )
 
     @agent.output_validator
     def validate_output(ctx: RunContext, o: Foo) -> Foo:
@@ -681,6 +725,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=6),
@@ -696,6 +741,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         content='Retry 0',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=1, max_retries=5),
@@ -711,6 +757,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=12),
@@ -726,6 +773,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         content='Retry 1',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=2, max_retries=5),
@@ -741,6 +789,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=61, output_tokens=18),
@@ -756,6 +805,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         content='Retry 2',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=3, max_retries=5),
@@ -771,6 +821,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=66, output_tokens=24),
@@ -786,6 +837,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         content='Retry 3',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=4, max_retries=5),
@@ -801,6 +853,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=71, output_tokens=30),
@@ -816,6 +869,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         content='Retry 4',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=5, max_retries=5),
@@ -831,6 +885,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=76, output_tokens=36),
@@ -846,6 +901,7 @@ def test_tool_output_max_retries_overrides_agent_retries():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -919,6 +975,7 @@ def test_tool_output_max_retries_per_tool():
                         tool_name='final_result_output_b',
                         args='{"value": "x"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=51, output_tokens=5),
@@ -934,6 +991,7 @@ def test_tool_output_max_retries_per_tool():
                         content='Retry B 0',
                         tool_name='final_result_output_b',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -949,6 +1007,7 @@ def test_tool_output_max_retries_per_tool():
                         tool_name='final_result_output_a',
                         args='{"value": "hello"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=57, output_tokens=10),
@@ -964,6 +1023,7 @@ def test_tool_output_max_retries_per_tool():
                         content='Retry A 0',
                         tool_name='final_result_output_a',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=1, max_retries=3),
@@ -979,6 +1039,7 @@ def test_tool_output_max_retries_per_tool():
                         tool_name='final_result_output_a',
                         args='{"value": "hello"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=63, output_tokens=15),
@@ -994,6 +1055,7 @@ def test_tool_output_max_retries_per_tool():
                         content='Retry A 1',
                         tool_name='final_result_output_a',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=2, max_retries=3),
@@ -1009,6 +1071,7 @@ def test_tool_output_max_retries_per_tool():
                         tool_name='final_result_output_a',
                         args='{"value": "hello"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=69, output_tokens=20),
@@ -1024,6 +1087,7 @@ def test_tool_output_max_retries_per_tool():
                         content='Retry A 2',
                         tool_name='final_result_output_a',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=3, max_retries=3),
@@ -1039,6 +1103,7 @@ def test_tool_output_max_retries_per_tool():
                         tool_name='final_result_output_a',
                         args='{"value": "hello"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=75, output_tokens=25),
@@ -1054,6 +1119,7 @@ def test_tool_output_max_retries_per_tool():
                         tool_name='final_result_output_a',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1299,7 +1365,12 @@ def test_plain_response_then_tuple():
             ),
             ModelResponse(
                 parts=[
-                    ToolCallPart(tool_name='final_result', args='{"response": ["foo", "bar"]}', tool_call_id=IsStr())
+                    ToolCallPart(
+                        tool_name='final_result',
+                        args='{"response": ["foo", "bar"]}',
+                        tool_call_id=IsStr(),
+                        tool_kind='output',
+                    )
                 ],
                 usage=RequestUsage(input_tokens=60, output_tokens=8),
                 model_name='function:return_tuple:',
@@ -1314,6 +1385,7 @@ def test_plain_response_then_tuple():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -1328,7 +1400,11 @@ def test_plain_response_then_tuple():
         ModelRequest(
             parts=[
                 ToolReturnPart(
-                    tool_name='final_result', content='foobar', tool_call_id=IsStr(), timestamp=IsNow(tz=UTC)
+                    tool_name='final_result',
+                    content='foobar',
+                    tool_call_id=IsStr(),
+                    tool_kind='output',
+                    timestamp=IsNow(tz=UTC),
                 )
             ],
             timestamp=IsNow(tz=UTC),
@@ -1343,6 +1419,7 @@ def test_plain_response_then_tuple():
                     tool_name='final_result',
                     content='Final result processed.',
                     tool_call_id=IsStr(),
+                    tool_kind='output',
                     timestamp=IsNow(tz=UTC),
                 )
             ],
@@ -1907,6 +1984,7 @@ def test_output_type_function_with_retry():
                         tool_name='final_result',
                         args='{"city": "New York City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=53, output_tokens=7),
@@ -1922,6 +2000,7 @@ def test_output_type_function_with_retry():
                         content='City not found, I only know Mexico City',
                         tool_name='final_result',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                         outcome='retried',
                         retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -1937,6 +2016,7 @@ def test_output_type_function_with_retry():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=64, output_tokens=13),
@@ -1952,6 +2032,7 @@ def test_output_type_function_with_retry():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -2558,6 +2639,7 @@ def test_output_type_handoff_to_agent():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=52, output_tokens=6),
@@ -2573,6 +2655,7 @@ def test_output_type_handoff_to_agent():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -2602,6 +2685,7 @@ def test_output_type_handoff_to_agent():
                         tool_name='final_result',
                         args='{"city": "Mexico City"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=57, output_tokens=6),
@@ -2617,6 +2701,7 @@ def test_output_type_handoff_to_agent():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -2789,6 +2874,641 @@ def test_output_type_union_text_fallback():
     agent = Agent(FunctionModel(return_apple_as_text), output_type=[Apple, Banana])
     result = agent.run_sync('What fruit is it?')
     assert result.output == snapshot(Apple(color='red'))
+
+
+@pytest.mark.parametrize(
+    'output_type',
+    [
+        pytest.param(NativeOutput([Literal['red', 'green'], Banana]), id='native'),
+        pytest.param(PromptedOutput([Literal['red', 'green'], Banana]), id='prompted'),
+        pytest.param([Literal['red', 'green'], Banana], id='tool-text-fallback'),
+    ],
+)
+def test_output_type_union_literal_member(output_type: OutputSpec[Literal['red', 'green'] | Banana]):
+    """A union output picking its `Literal` member returns the value instead of raising `TypeError`
+    from `isinstance`, which can't check a `Literal`.
+    """
+
+    def return_literal(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = '{"result": {"kind": "Literal", "data": {"response": "green"}}}'
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(FunctionModel(return_literal), output_type=output_type)
+    result = agent.run_sync('What color is it?')
+    assert result.output == 'green'
+
+
+# The union output tests below use `FunctionModel`: union resolution runs on the response after it's parsed, so a
+# recorded provider response would exercise nothing more.
+class UnionPoint(TypedDict):
+    x: int
+    y: int
+
+
+UnionUserId = NewType('UnionUserId', int)
+
+
+def union_point_to_str(point: UnionPoint) -> str:
+    return f'point {point["x"]},{point["y"]}'
+
+
+def union_user_id_to_str(user_id: UnionUserId) -> str:
+    return f'user {user_id}'
+
+
+def union_counts_to_str(counts: dict[str, int]) -> str:
+    return f'counts {len(counts)}'
+
+
+def union_int_to_str(number: int) -> str:
+    return f'int {number}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'reversed_order',
+    [
+        pytest.param(False, id='as-listed'),
+        pytest.param(True, id='reversed'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_functions,picks',
+    [
+        pytest.param(
+            [union_point_to_str, union_counts_to_str],
+            [
+                ('UnionPoint', {'x': 1, 'y': 2}, 'point 1,2'),
+                ('union_counts_to_str', {'counts': {'x': 1, 'y': 2}}, 'counts 2'),
+            ],
+            id='typed-dict-arg-next-to-dict-arg',
+        ),
+        pytest.param(
+            [union_user_id_to_str, union_int_to_str],
+            [
+                ('union_user_id_to_str', {'user_id': 5}, 'user 5'),
+                ('union_int_to_str', {'number': 5}, 'int 5'),
+            ],
+            id='new-type-arg-next-to-wrapped-type-arg',
+        ),
+    ],
+)
+def test_output_type_union_function_member_next_to_same_runtime_type_member(
+    output_type_factory: Callable[[Any], Any],
+    output_functions: list[Callable[..., str]],
+    picks: list[tuple[str, dict[str, Any], str]],
+    reversed_order: bool,
+):
+    """A `TypedDict` or `NewType` argument's function runs when the model picks it, and a sibling function whose
+    argument takes the same runtime value (a plain `dict`, the type the `NewType` wraps) runs when the model picks that,
+    in either union order.
+    """
+    responses = iter(json.dumps({'result': {'kind': kind, 'data': data}}) for kind, data, _ in picks)
+
+    def return_next_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=next(responses))])
+
+    members = output_functions[::-1] if reversed_order else output_functions
+    agent = Agent(FunctionModel(return_next_member), output_type=output_type_factory(members))
+    assert [agent.run_sync('Hello').output for _ in picks] == [expected for _, _, expected in picks]
+
+
+class UnionGenericPoint(TypedDict, Generic[T]):
+    x: T
+
+
+def union_generic_point_to_str(point: UnionGenericPoint[int]) -> str:
+    return f'generic point {point["x"]}'
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'member,kind,data,expected',
+    [
+        pytest.param(UnionGenericPoint[int], 'UnionGenericPoint', {'response': {'x': 1}}, {'x': 1}, id='type'),
+        pytest.param(
+            union_generic_point_to_str,
+            'union_generic_point_to_str',
+            {'point': {'x': 1}},
+            'generic point 1',
+            id='function-arg',
+        ),
+    ],
+)
+def test_output_type_union_generic_typed_dict_member(
+    output_type_factory: Callable[[Any], Any],
+    member: Any,
+    kind: str,
+    data: dict[str, Any],
+    expected: Any,
+):
+    """A union picking a parametrized generic `TypedDict` member, or an output function whose argument is one,
+    returns the dict or runs the function, instead of raising `TypeError` because `isinstance` can't check a
+    `TypedDict`.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory([member, Banana]))
+    assert agent.run_sync('Hello').output == expected
+
+
+def replace_output_with_union_point(
+    ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any
+) -> UnionPoint:
+    return {'x': 1, 'y': 2}
+
+
+def replace_output_with_banana(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> Banana:
+    return Banana(length=1)
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'kind,data,capabilities,expected',
+    [
+        pytest.param('UnionPoint', {'x': 1, 'y': 2}, [], {'x': 1, 'y': 2}, id='picked'),
+        pytest.param(
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_union_point)],
+            {'x': 1, 'y': 2},
+            id='replaced-by-hook',
+        ),
+        pytest.param(
+            'UnionPoint',
+            {'x': 1, 'y': 2},
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='replaced-by-hook-with-other-member',
+        ),
+    ],
+)
+def test_output_type_union_typed_dict_member_next_to_dict_arg_function(
+    output_type_factory: Callable[[Any], Any],
+    kind: str,
+    data: dict[str, Any],
+    capabilities: list[AbstractCapability[Any]],
+    expected: Any,
+):
+    """A union's `TypedDict` member returns its dict instead of a sibling output function, whose argument is a plain
+    `dict`, running on it. That holds when the model picks the member, and when a hook replaces the output with a
+    dict: resolving a value takes the first member in union order whose type matches it, as it does for a
+    `dict[str, int]` member. A value that isn't a dict goes past the `TypedDict` member to the member it matches.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([UnionPoint, union_counts_to_str, Banana]),
+        capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == expected
+
+
+UnionIntsAlias = TypeAliasType('UnionIntsAlias', list[T], type_params=(T,))
+UnionAliasedIds = NewType('UnionAliasedIds', UnionIntsAlias[int])
+
+
+def union_aliased_ids_to_str(ids: UnionAliasedIds) -> str:
+    return f'ids {ids}'
+
+
+UnionFinalId = NewType('UnionFinalId', Final[int])
+
+
+def union_final_id_to_str(final_id: UnionFinalId) -> str:
+    # The union never runs this function: its argument's type matches no value.
+    return f'final id {final_id}'  # pragma: no cover
+
+
+def recover_output_with_banana(
+    ctx: RunContext[Any],
+    /,
+    *,
+    output_context: OutputContext,
+    output: str | dict[str, Any],
+    error: ValidationError | ModelRetry,
+) -> Banana:
+    return Banana(length=1)
+
+
+UNION_ALIASED_IDS_PICKED = json.dumps({'result': {'kind': 'union_aliased_ids_to_str', 'data': {'ids': [1, 2]}}})
+UNION_FINAL_ID_PICKED = json.dumps({'result': {'kind': 'union_final_id_to_str', 'data': {'final_id': 5}}})
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,text,capabilities,expected',
+    [
+        pytest.param(union_aliased_ids_to_str, UNION_ALIASED_IDS_PICKED, [], 'ids [1, 2]', id='generic-alias-picked'),
+        pytest.param(
+            union_aliased_ids_to_str,
+            'not json',
+            [Hooks(output_validate_error=recover_output_with_banana)],
+            Banana(length=1),
+            id='generic-alias-recovered',
+        ),
+        pytest.param(
+            union_aliased_ids_to_str,
+            UNION_ALIASED_IDS_PICKED,
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='generic-alias-replaced-by-hook',
+        ),
+        pytest.param(union_final_id_to_str, UNION_FINAL_ID_PICKED, [], 5, id='uncheckable-picked'),
+        pytest.param(
+            union_final_id_to_str,
+            'not json',
+            [Hooks(output_validate_error=recover_output_with_banana)],
+            Banana(length=1),
+            id='uncheckable-recovered',
+        ),
+        pytest.param(
+            union_final_id_to_str,
+            UNION_FINAL_ID_PICKED,
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='uncheckable-replaced-by-hook',
+        ),
+    ],
+)
+def test_output_type_union_new_type_member_over_alias_or_uncheckable_type(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    text: str,
+    capabilities: list[AbstractCapability[Any]],
+    expected: Any,
+):
+    """A union member whose `NewType` argument wraps a generic type alias matches the values of the type it aliases:
+    picking it runs the function. One that wraps a type neither `isinstance` nor its origin can check, such as
+    `Final[int]`, matches no value instead of raising `TypeError`: picking it returns the validated argument without
+    running the function. Either way, error recovery or a hook replacing the output with another member returns that
+    member.
+
+    The `uncheckable-*` cases cover the `NewType` guard that turns the wrapped type's `TypeError` into no match.
+    """
+
+    def return_text(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_text),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=capabilities,
+    )
+    assert agent.run_sync('Hello').output == expected
+
+
+UnionGenericPointAlias = TypeAliasType('UnionGenericPointAlias', UnionGenericPoint[T], type_params=(T,))
+UnionPointAlias = TypeAliasType('UnionPointAlias', UnionPoint)
+UnionMaybe = TypeAliasType('UnionMaybe', T | None, type_params=(T,))
+
+
+class UnionGenericBox(BaseModel, Generic[T]):
+    value: T
+
+
+UnionGenericBoxAlias = TypeAliasType('UnionGenericBoxAlias', UnionGenericBox[T], type_params=(T,))
+
+
+def union_optional_point_to_str(point: Optional[UnionPoint]) -> str:  # noqa: UP045
+    return f'optional point {point}'
+
+
+def union_point_or_none_to_str(point: UnionPoint | None) -> str:
+    return f'point or none {point}'
+
+
+def union_optional_ints_to_str(ints: Optional[list[int]]) -> str:  # noqa: UP045
+    return f'optional ints {ints}'
+
+
+def union_optional_color_to_str(color: Optional[Literal['red', 'green']]) -> str:  # noqa: UP045
+    return f'optional color {color}'
+
+
+def union_optional_user_id_to_str(user_id: Optional[UnionUserId]) -> str:  # noqa: UP045
+    return f'optional user {user_id}'
+
+
+def union_generic_point_alias_to_str(point: UnionGenericPointAlias[int]) -> str:
+    return f'generic point alias {point}'
+
+
+def union_ints_alias_to_str(ids: UnionIntsAlias[int]) -> str:
+    return f'ints alias {ids}'
+
+
+def union_generic_box_alias_to_str(box: UnionGenericBoxAlias[int]) -> str:
+    return f'generic box alias {box}'
+
+
+def union_maybe_to_str(number: UnionMaybe[int]) -> str:
+    return f'maybe {number}'
+
+
+def union_point_alias_to_str(point: UnionPointAlias) -> str:
+    return f'point alias {point}'
+
+
+@pytest.mark.parametrize(
+    'replaced_by_hook',
+    [
+        pytest.param(False, id='picked'),
+        pytest.param(True, id='replaced-by-hook'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,kind,data,argument,expected',
+    [
+        pytest.param(
+            union_point_to_str, 'UnionPoint', {'x': 1, 'y': 2}, {'x': 1, 'y': 2}, 'point 1,2', id='typed-dict-arg'
+        ),
+        pytest.param(union_user_id_to_str, 'union_user_id_to_str', {'user_id': 5}, 5, 'user 5', id='new-type-arg'),
+        pytest.param(
+            union_optional_point_to_str,
+            'union_optional_point_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            "optional point {'x': 1, 'y': 2}",
+            id='optional-typed-dict-arg',
+        ),
+        pytest.param(
+            union_point_or_none_to_str,
+            'union_point_or_none_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            "point or none {'x': 1, 'y': 2}",
+            id='typed-dict-or-none-arg',
+        ),
+        pytest.param(
+            union_point_or_none_to_str,
+            'union_point_or_none_to_str',
+            {'point': None},
+            None,
+            'point or none None',
+            id='typed-dict-or-none-arg-none',
+        ),
+        pytest.param(
+            union_optional_ints_to_str,
+            'union_optional_ints_to_str',
+            {'ints': [1, 2]},
+            [1, 2],
+            'optional ints [1, 2]',
+            id='optional-list-arg',
+        ),
+        pytest.param(
+            union_optional_color_to_str,
+            'union_optional_color_to_str',
+            {'color': 'red'},
+            'red',
+            'optional color red',
+            id='optional-literal-arg',
+        ),
+        pytest.param(
+            union_optional_user_id_to_str,
+            'union_optional_user_id_to_str',
+            {'user_id': 5},
+            5,
+            'optional user 5',
+            id='optional-new-type-arg',
+        ),
+        pytest.param(
+            union_generic_point_alias_to_str,
+            'union_generic_point_alias_to_str',
+            {'point': {'x': 1}},
+            {'x': 1},
+            "generic point alias {'x': 1}",
+            id='generic-typed-dict-alias-arg',
+        ),
+        pytest.param(
+            union_ints_alias_to_str,
+            'union_ints_alias_to_str',
+            {'ids': [1, 2]},
+            [1, 2],
+            'ints alias [1, 2]',
+            id='generic-list-alias-arg',
+        ),
+        pytest.param(
+            union_generic_box_alias_to_str,
+            'union_generic_box_alias_to_str',
+            {'box': {'value': 1}},
+            UnionGenericBox[int](value=1),
+            'generic box alias value=1',
+            id='generic-model-alias-arg',
+        ),
+        pytest.param(
+            union_maybe_to_str, 'union_maybe_to_str', {'number': 5}, 5, 'maybe 5', id='generic-optional-alias-arg'
+        ),
+        pytest.param(
+            union_point_alias_to_str,
+            'union_point_alias_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            {'x': 1, 'y': 2},
+            "point alias {'x': 1, 'y': 2}",
+            id='alias-arg',
+        ),
+    ],
+)
+def test_output_type_union_function_member_runtime_uncheckable_arg(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    kind: str,
+    data: dict[str, object],
+    argument: object,
+    expected: str,
+    replaced_by_hook: bool,
+):
+    """A union output picking an output function whose argument is a `TypedDict`, a `NewType`, optional
+    (`Optional[X]` or `X | None`) or a type alias, generic or not, runs the function, instead of returning its validated
+    argument or raising `TypeError` because `isinstance` can't check those types.
+
+    The function also runs when the model picks another member and a hook replaces that output with the function's
+    argument, which makes the union resolve the member by value.
+    """
+
+    def replace_output_with_argument(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> object:
+        return argument
+
+    sent_kind, sent_data = ('Banana', {'length': 1.0}) if replaced_by_hook else (kind, data)
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        text = json.dumps({'result': {'kind': sent_kind, 'data': sent_data}})
+        return ModelResponse(parts=[TextPart(content=text)])
+
+    agent = Agent(
+        FunctionModel(return_member),
+        output_type=output_type_factory([output_function, Banana]),
+        capabilities=[Hooks(before_output_process=replace_output_with_argument)] if replaced_by_hook else [],
+    )
+    result = agent.run_sync('Hello')
+    assert result.output == expected
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'output_function,data,expected',
+    [
+        pytest.param(
+            union_point_or_none_to_str,
+            {'point': {'x': 1, 'y': 2}},
+            "point or none {'x': 1, 'y': 2}",
+            id='typed-dict-or-none-arg',
+        ),
+        pytest.param(union_ints_alias_to_str, {'ids': [1, 2]}, 'ints alias [1, 2]', id='generic-list-alias-arg'),
+    ],
+)
+async def test_output_type_union_function_member_optional_or_alias_arg_streamed(
+    output_type_factory: Callable[[Any], Any],
+    output_function: Callable[..., str],
+    data: dict[str, object],
+    expected: str,
+):
+    """When streaming, a union output function whose argument is optional or a type alias runs on every partial
+    output and on the final one, instead of the partial argument passing through or `TypeError` being raised.
+    """
+    text = json.dumps({'result': {'kind': output_function.__name__, 'data': data}})
+
+    async def stream_member(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        for start in range(0, len(text), 8):
+            yield text[start : start + 8]
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_member), output_type=output_type_factory([output_function, Banana])
+    )
+    async with agent.run_stream('Hello') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+    assert outputs[-1] == expected
+    assert all(isinstance(output, str) for output in outputs)
+
+
+UnionIntsListAlias = TypeAliasType('UnionIntsListAlias', list[int])
+UnionFinalAlias = TypeAliasType('UnionFinalAlias', Final[int])
+
+
+def union_ints_to_str(ids: list[int]) -> str:
+    return f'ints {ids}'
+
+
+def union_final_alias_to_str(final_id: UnionFinalAlias) -> str:
+    # The union never runs this function: its argument's type matches no value.
+    return f'final alias {final_id}'  # pragma: no cover
+
+
+def replace_output_with_ints(ctx: RunContext[Any], /, *, output_context: OutputContext, output: Any) -> list[int]:
+    return [1, 2]
+
+
+@pytest.mark.parametrize(
+    'output_type_factory',
+    [
+        pytest.param(NativeOutput, id='native'),
+        pytest.param(PromptedOutput, id='prompted'),
+    ],
+)
+@pytest.mark.parametrize(
+    'members,kind,data,capabilities,expected',
+    [
+        pytest.param(
+            [UnionIntsAlias[int], Banana], 'UnionIntsAlias', {'response': [1, 2]}, [], [1, 2], id='generic-alias-picked'
+        ),
+        pytest.param(
+            [UnionIntsListAlias, union_ints_to_str, Banana],
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_ints)],
+            [1, 2],
+            id='alias-before-function-replaced-by-hook',
+        ),
+        pytest.param(
+            [union_ints_to_str, UnionIntsListAlias, Banana],
+            'Banana',
+            {'length': 1.0},
+            [Hooks(before_output_process=replace_output_with_ints)],
+            'ints [1, 2]',
+            id='function-before-alias-replaced-by-hook',
+        ),
+        pytest.param(
+            [union_point_or_none_to_str, Banana],
+            'union_point_or_none_to_str',
+            {'point': {'x': 1, 'y': 2}},
+            [Hooks(before_output_process=replace_output_with_banana)],
+            Banana(length=1),
+            id='optional-function-replaced-by-other-member',
+        ),
+        pytest.param(
+            [union_final_alias_to_str, Banana],
+            'union_final_alias_to_str',
+            {'final_id': 5},
+            [],
+            5,
+            id='uncheckable-alias',
+        ),
+    ],
+)
+def test_output_type_union_alias_or_optional_member(
+    output_type_factory: Callable[[Any], Any],
+    members: list[object],
+    kind: str,
+    data: dict[str, object],
+    capabilities: list[AbstractCapability[Any]],
+    expected: object,
+):
+    """A union's type alias member matches what the type it aliases matches. Picking a generic alias member returns
+    its value instead of raising `TypeError`, and a value a hook returns goes to the first member in union order that
+    matches it, an alias member included, as it would for the type the alias stands for. An optional argument's
+    function doesn't take a value of another member's type.
+
+    An alias over a type neither `isinstance` nor its origin can check, such as `Final[int]`, matches no value instead
+    of raising `TypeError`: picking its function returns the validated argument, as for a `NewType` over such a type.
+    """
+
+    def return_member(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content=json.dumps({'result': {'kind': kind, 'data': data}}))])
+
+    agent = Agent(FunctionModel(return_member), output_type=output_type_factory(members), capabilities=capabilities)
+    assert agent.run_sync('Hello').output == expected
 
 
 def test_output_type_union_text_fallback_invalid_data_retries():
@@ -2993,6 +3713,447 @@ def test_output_type_union_text_fallback_invalid_kind_exhausts_retries():
     # means the bad `kind` was routed through retry exhaustion, not the old crash path.
     with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
         agent.run_sync('What fruit is it?')
+
+
+def test_output_type_structured_dict_validates_against_schema():
+    """Output that doesn't match the `StructuredDict` schema is sent back to the model, which can then fix it.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Verdict = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {
+                'verdict': {'enum': ['pass', 'fail']},
+                'findings': {'type': 'array', 'items': {'type': 'object', 'properties': {'line': {'type': 'integer'}}}},
+            },
+            'required': ['verdict'],
+            'additionalProperties': False,
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'totally': 'wrong', 'findings': [{'line': '7'}]}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'verdict': 'pass', 'findings': [{'line': 7}]}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    agent = Agent(FunctionModel(call_tool), output_type=Verdict)
+    result = agent.run_sync('Review this')
+
+    assert result.output == snapshot({'verdict': 'pass', 'findings': [{'line': 7}]})
+    assert retry_messages == snapshot(
+        [
+            '{"error":[{"type":"json_schema_mismatch","loc":[],"msg":"Output does not match the JSON schema: \'verdict\' is a required property; Additional properties are not allowed (\'totally\' was unexpected); at `findings.0.line`: \'7\' is not of type \'integer\'","input":{"totally":"wrong","findings":[{"line":"7"}]}}]}'
+        ]
+    )
+
+
+def test_output_type_structured_dict_does_not_convert_values():
+    """`StructuredDict` returns the JSON the model sent, so a string where the schema wants an integer is an error.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Count = StructuredDict(
+        {'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']}, validate=True
+    )
+    agent = Agent(TestModel(custom_output_args={'count': '42'}), output_type=Count, retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Count')
+
+
+def test_output_type_structured_dict_is_not_validated_by_default():
+    """Without `validate=True`, `StructuredDict` accepts any object, as it always has.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Count = StructuredDict({'type': 'object', 'properties': {'count': {'type': 'integer'}}, 'required': ['count']})
+    agent = Agent(TestModel(custom_output_args={'total': 'many'}), output_type=Count)
+
+    assert agent.run_sync('Count').output == snapshot({'total': 'many'})
+
+
+def test_structured_dict_validate_requires_jsonschema(monkeypatch: pytest.MonkeyPatch):
+    """`validate=True` without the `jsonschema` extra names the extra to install.
+
+    It simulates a missing optional dependency, which a recorded request can't, so this is a unit test.
+    """
+    monkeypatch.setitem(sys.modules, 'jsonschema.validators', None)
+
+    with pytest.raises(UserError, match=r'requires the `jsonschema` package'):
+        StructuredDict({'type': 'object'}, validate=True)
+
+
+def test_output_type_structured_dict_validates_ref_siblings():
+    """A `$ref`'s sibling keywords still apply when validating, though the schema sent to the model inlines `$defs`.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Payment = StructuredDict(
+        {
+            'type': 'object',
+            '$defs': {'Limit': {'type': 'integer', 'maximum': 100}},
+            'properties': {'amount': {'$ref': '#/$defs/Limit', 'maximum': 10}},
+            'required': ['amount'],
+        },
+        validate=True,
+    )
+    agent = Agent(TestModel(custom_output_args={'amount': 50}), output_type=Payment, retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Pay')
+
+
+def test_output_type_structured_dict_refuses_non_finite_numbers():
+    """NaN passes `minimum` and `maximum` checks, so `validate=True` refuses non-finite numbers itself.
+
+    No provider can be made to send output that breaks the schema on demand, so this is a unit test, not a VCR test.
+    """
+    Score = StructuredDict(
+        {'type': 'object', 'properties': {'score': {'type': 'number', 'minimum': 0, 'maximum': 1}}}, validate=True
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'score': float('nan')}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'score': 0.5}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    result = Agent(FunctionModel(call_tool), output_type=Score).run_sync('Score')
+
+    assert result.output == snapshot({'score': 0.5})
+    assert retry_messages == snapshot(
+        [
+            '{"error":[{"type":"json_schema_mismatch","loc":[],"msg":"Output does not match the JSON schema: at `score`: nan is not a finite number","input":{"score":null}}]}'
+        ]
+    )
+
+
+def test_structured_dict_validate_checks_patterns_in_linear_time(monkeypatch: pytest.MonkeyPatch):
+    """Pattern keywords never reach Python's backtracking `re`, so crafted output can't stall the run.
+
+    `jsonschema` calls `re.search` for `pattern`, `patternProperties` and `additionalProperties`; with that replaced by
+    a function that fails the test, the output is still checked, and refused. It feeds deliberately crafted output,
+    which no provider sends on demand, so this is a unit test.
+    """
+
+    def backtracking_search(pattern: str, string: str) -> None:  # pragma: no cover
+        raise AssertionError(f'`jsonschema` matched {pattern!r} with Python `re`')
+
+    for module in ('jsonschema._keywords', 'jsonschema._utils'):
+        monkeypatch.setattr(f'{module}.re', SimpleNamespace(search=backtracking_search))
+
+    Code = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'code': {'type': 'string', 'pattern': '^(a+)+$'}, 'default': {'pattern': '^(b+)+$'}},
+            'patternProperties': {'^(x+)+$': {'type': 'integer'}},
+            'additionalProperties': False,
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args = {'code': 'aaa!', 'default': 'bbb!', 'xxx!': 1}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'code': 'aaa', 'default': 'bbb', 'xxx': 1}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    result = Agent(FunctionModel(call_tool), output_type=Code).run_sync('Code')
+
+    assert result.output == snapshot({'code': 'aaa', 'default': 'bbb', 'xxx': 1})
+    assert retry_messages == snapshot(
+        [
+            '{"error":[{"type":"json_schema_mismatch","loc":[],"msg":"Output does not match the JSON schema: Additional properties are not allowed (\'xxx!\' was unexpected); at `code`: \'aaa!\' does not match \'^(a+)+$\'; at `default`: \'bbb!\' does not match \'^(b+)+$\'","input":{"code":"aaa!","default":"bbb!","xxx!":1}}]}'
+        ]
+    )
+
+
+def test_output_type_structured_dict_accepts_output_matching_patterns():
+    """Pattern keywords pass values they don't apply to, and descend into the subschemas of matching keys.
+
+    It feeds output shaped to reach each keyword's branches, which no provider sends on demand, so this is a unit test.
+    """
+    Record = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {
+                'count': {'pattern': '^a'},
+                'labels': {
+                    'patternProperties': {'^a': {'type': 'integer'}},
+                    'additionalProperties': {'type': 'string'},
+                },
+                'items': {'patternProperties': {'^a': True}, 'additionalProperties': False},
+            },
+        },
+        validate=True,
+    )
+    output = {'count': 5, 'labels': {'ab': 1, 'z': 'ok'}, 'items': [1]}
+    agent = Agent(TestModel(custom_output_args=output), output_type=Record)
+
+    assert agent.run_sync('Record').output == output
+
+
+def test_output_type_structured_dict_checks_patterns_with_unevaluated_properties():
+    """A plain `pattern` with `unevaluatedProperties` is allowed and still checked; only `patternProperties` is refused.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Code = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'code': {'type': 'string', 'pattern': '^[A-Z]+$'}},
+            'unevaluatedProperties': False,
+        },
+        validate=True,
+    )
+    agent = Agent(TestModel(custom_output_args={'code': 'abc'}), output_type=Code, retries=0)
+
+    with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
+        agent.run_sync('Code')
+
+
+@pytest.mark.parametrize(
+    ('schema', 'match'),
+    [
+        pytest.param(
+            {'type': 'object', 'properties': {'code': {'type': 'string', 'pattern': '(?=a)a'}}},
+            r"does not support the pattern '\(\?=a\)a'",
+            id='lookaround',
+        ),
+        pytest.param(
+            {'type': 'object', 'patternProperties': {'^x+$': True}, 'unevaluatedProperties': False},
+            'does not support `unevaluatedProperties` together with `patternProperties`',
+            id='unevaluated-properties-with-patterns',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'a': {'type': 'strng'}}},
+            'got an invalid JSON schema',
+            id='invalid-schema',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {
+                    'tags': {
+                        '$schema': 'https://json-schema.org/draft/2019-09/schema',
+                        'patternProperties': {'^(a+)+$': True},
+                    }
+                },
+            },
+            'supports `\\$schema` only at the top level',
+            id='nested-dialect',
+        ),
+    ],
+)
+def test_structured_dict_validate_refuses_schemas_it_cannot_check_safely(schema: dict[str, Any], match: str):
+    """Schemas that `validate=True` can't check correctly, or in linear time, are refused when it's created.
+
+    A lookaround can't be compiled by the linear-time engine; `jsonschema` matches `patternProperties` with Python's
+    `re` for `unevaluatedProperties`, and switches to its stock validator for a nested `$schema`. Each is a
+    configuration error raised before any request, so this is a unit test.
+    """
+    with pytest.raises(UserError, match=match):
+        StructuredDict(schema, validate=True)
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {
+                '$schema': 'http://json-schema.org/draft-07/schema#',
+                'type': 'object',
+                'dependencies': {'$schema': {'required': ['version']}},
+            },
+            id='draft-7-dependencies',
+        ),
+        pytest.param({'type': 'object', 'dependentRequired': {'$schema': ['other']}}, id='dependent-required'),
+    ],
+)
+def test_structured_dict_validate_allows_property_names_that_look_like_keywords(schema: dict[str, Any]):
+    """Property-name maps like `dependencies` and `dependentRequired` aren't mistaken for nested dialects.
+
+    It checks configurations that must not raise, before any request, so this is a unit test.
+    """
+    StructuredDict(schema, validate=True)
+
+
+def test_output_type_structured_dict_explains_any_of_mismatches():
+    """For an `anyOf` mismatch, the retry message names the closest branch's error, so the model can fix it.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Contact = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {
+                'contact': {
+                    'anyOf': [
+                        {'type': 'object', 'properties': {'email': {'type': 'string'}}, 'required': ['email']},
+                        {'type': 'string', 'pattern': '^[0-9]+$'},
+                    ]
+                }
+            },
+        },
+        validate=True,
+    )
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            args: dict[str, Any] = {'contact': {'mail': 'a@b.c'}}
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            args = {'contact': {'email': 'a@b.c'}}
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+    Agent(FunctionModel(call_tool), output_type=Contact).run_sync('Contact')
+
+    assert len(retry_messages) == 1
+    assert 'is not valid under any of the given schemas (closest: at `contact`:' in retry_messages[0]
+
+
+def test_output_type_structured_dict_refuses_nan_under_multiple_of():
+    """NaN is refused before keywords like `multipleOf`, which would raise on it, are evaluated.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Step = StructuredDict({'type': 'object', 'properties': {'step': {'multipleOf': 0.5}}}, validate=True)
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            step = float('nan')
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            step = 1.5
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'step': step})])
+
+    result = Agent(FunctionModel(call_tool), output_type=Step).run_sync('Step')
+
+    assert result.output == snapshot({'step': 1.5})
+    assert len(retry_messages) == 1
+    assert 'nan is not a finite number' in retry_messages[0]
+
+
+def test_output_type_structured_dict_refuses_numbers_too_large_to_check():
+    """An integer beyond the float range under `multipleOf` is reported back to the model instead of crashing the run.
+
+    It feeds deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Step = StructuredDict({'type': 'object', 'properties': {'step': {'multipleOf': 0.5}}}, validate=True)
+    retry_messages: list[str] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert info.output_tools is not None
+        if len(messages) == 1:
+            step = 10**400
+        else:
+            retry = messages[-1].parts[-1]
+            assert isinstance(retry, ToolReturnPart)
+            retry_messages.append(retry.model_response_str())
+            step = 2
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'step': step})])
+
+    result = Agent(FunctionModel(call_tool), output_type=Step).run_sync('Step')
+
+    assert result.output == snapshot({'step': 2})
+    assert len(retry_messages) == 1
+    assert 'a number is too large to check against the schema' in retry_messages[0]
+
+
+async def test_structured_dict_validate_streams_partial_output():
+    """Partial outputs aren't schema-checked, so `stream_output()` yields them; the final output still is.
+
+    It streams deliberately incomplete output, which no provider sends on demand, so this is a unit test.
+    """
+    Person = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}, 'age': {'type': 'integer'}},
+            'required': ['name', 'age'],
+        },
+        validate=True,
+    )
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Ada"')}
+        yield {0: DeltaToolCall(json_args=', "age": 36}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=Person)
+    async with agent.run_stream('Who?') as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+
+    assert outputs[0] == snapshot({'name': 'Ada'})
+    assert outputs[-1] == snapshot({'name': 'Ada', 'age': 36})
+
+
+async def test_structured_dict_validate_still_checks_the_final_streamed_output():
+    """After partials skip the schema check, the complete streamed output is still checked.
+
+    It streams deliberately invalid output, which no provider sends on demand, so this is a unit test.
+    """
+    Person = StructuredDict(
+        {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}, 'age': {'type': 'integer'}},
+            'required': ['name', 'age'],
+        },
+        validate=True,
+    )
+
+    async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        assert info.output_tools is not None
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"name": "Ada"')}
+        yield {0: DeltaToolCall(json_args=', "age": "36"}')}
+
+    agent = Agent(FunctionModel(stream_function=stream_function), output_type=Person)
+    with pytest.raises(UnexpectedModelBehavior, match='Output validation failed during streaming'):
+        async with agent.run_stream('Who?') as result:
+            async for _ in result.stream_output(debounce_by=None):
+                pass
+
+
+def test_structured_dict_validate_does_not_fetch_remote_refs():
+    """A reference to a remote schema is never fetched; validating against one is a configuration error.
+
+    It checks that no request is made, which a recorded request can't show, so this is a unit test.
+    """
+    Remote = StructuredDict(
+        {'type': 'object', 'properties': {'item': {'$ref': 'http://127.0.0.1:9/private.json'}}}, validate=True
+    )
+    agent = Agent(TestModel(custom_output_args={'item': {}}), output_type=Remote)
+
+    with pytest.raises(UserError, match='can only resolve references inside the schema'):
+        agent.run_sync('Fetch')
 
 
 def test_output_type_structured_dict_nested():
@@ -3766,13 +4927,7 @@ def test_run_with_history_new_structured():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        tool_name='final_result',
-                        args={'a': 0},
-                        tool_call_id=IsStr(),
-                    )
-                ],
+                parts=[ToolCallPart(tool_name='final_result', args={'a': 0}, tool_call_id=IsStr(), tool_kind='output')],
                 usage=RequestUsage(input_tokens=53, output_tokens=9),
                 model_name='test',
                 model_id='test:test',
@@ -3787,6 +4942,7 @@ def test_run_with_history_new_structured():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     )
                 ],
@@ -3828,7 +4984,7 @@ def test_run_with_history_new_structured():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'a': 0}, tool_call_id=IsStr())],
+                parts=[ToolCallPart(tool_name='final_result', args={'a': 0}, tool_call_id=IsStr(), tool_kind='output')],
                 usage=RequestUsage(input_tokens=53, output_tokens=9),
                 model_name='test',
                 model_id='test:test',
@@ -3843,6 +4999,7 @@ def test_run_with_history_new_structured():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     ),
                 ],
@@ -3860,7 +5017,7 @@ def test_run_with_history_new_structured():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'a': 0}, tool_call_id=IsStr())],
+                parts=[ToolCallPart(tool_name='final_result', args={'a': 0}, tool_call_id=IsStr(), tool_kind='output')],
                 usage=RequestUsage(input_tokens=59, output_tokens=13),
                 model_name='test',
                 model_id='test:test',
@@ -3875,6 +5032,7 @@ def test_run_with_history_new_structured():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsNow(tz=UTC),
                     ),
                 ],
@@ -4027,6 +5185,51 @@ def test_run_with_history_ending_on_model_response_with_tool_calls_and_no_user_p
     )
 
     assert result.new_messages() == result.all_messages()[-2:]
+
+
+def test_run_with_history_ending_on_model_response_with_tool_calls_no_user_prompt_and_instructions():
+    """Instructions don't make a promptless run skip the history's pending tool calls: they run first."""
+
+    def simple_response(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='Final response')])
+
+    agent = Agent(FunctionModel(simple_response), instructions='Be helpful.')
+
+    @agent.tool_plain
+    def test_tool() -> str:
+        return 'Test response'
+
+    message_history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='Hello')]),
+        ModelResponse(parts=[ToolCallPart(tool_name='test_tool', args='{}', tool_call_id='call_123')]),
+    ]
+
+    result = agent.run_sync(message_history=message_history)
+
+    assert result.new_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='test_tool', content='Test response', tool_call_id='call_123', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsNow(tz=UTC),
+                instructions='Be helpful.',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[TextPart(content='Final response')],
+                usage=RequestUsage(input_tokens=53, output_tokens=4),
+                model_name='function:simple_response:',
+                model_id='function:function:simple_response:',
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
 
 
 def test_run_with_history_ending_on_model_response_with_tool_calls_and_user_prompt():
@@ -5192,6 +6395,34 @@ def test_tool_exceeds_token_limit_error():
         agent.run_sync('Hello')
 
 
+def test_tool_exceeds_token_limit_with_empty_args():
+    """A function tool call with no arguments at the token limit was cut off: Anthropic sends `{}` for one.
+
+    `FunctionModel` scripts the cut-off response: what's under test is how the agent graph handles a function tool
+    call like that, while `test_anthropic_tool_output_cut_off_by_max_tokens` records what Anthropic sends.
+    """
+    requests = 0
+
+    def return_empty_args(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal requests
+        requests += 1
+        return ModelResponse(parts=[ToolCallPart('dummy_tool', args={})], finish_reason='length')
+
+    agent = Agent(FunctionModel(return_empty_args), output_type=str)
+
+    @agent.tool_plain
+    def dummy_tool(foo: str) -> str:
+        return 'tool-ok'  # pragma: no cover
+
+    with pytest.raises(
+        IncompleteToolCall,
+        match=r'Model token limit \(provider default\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+    ):
+        agent.run_sync('Hello')
+    # A function tool call keeps its retry, as for arguments that don't parse.
+    assert requests == 2
+
+
 def test_tool_exceeds_token_limit_but_complete_args():
     def return_complete_tool_but_hit_limit(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -5362,16 +6593,20 @@ def test_text_output_function_validation_error_with_finish_reason_length_is_retr
 
 
 @pytest.mark.parametrize('mode', ['run', 'iter'])
-async def test_truncated_output_tool_call_raises_without_retry(mode: str):
+@pytest.mark.parametrize(
+    'args',
+    ['{"name": "Paris", "popu', {}, ''],
+    # Anthropic sends `{}` for a tool call it cut off, and no input when streamed.
+    ids=['partial_json', 'empty_dict', 'empty_str'],
+)
+async def test_truncated_output_tool_call_raises_without_retry(mode: str, args: str | dict[str, str]):
     """Output tool arguments the token limit cut off would be cut off again on a retry with the same limit."""
     calls = 0
 
     def truncated(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "popu')], finish_reason='length'
-        )
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)], finish_reason='length')
 
     agent = Agent(FunctionModel(truncated), output_type=ToolOutput(_City), retries=3)
     settings = ModelSettings(max_tokens=10)
@@ -5389,12 +6624,38 @@ async def test_truncated_output_tool_call_raises_without_retry(mode: str):
     assert calls == 1
 
 
+@pytest.mark.parametrize('end_strategy', ['early', 'graceful', 'exhaustive'])
+async def test_truncated_output_tool_call_raises_without_output_retries_left(end_strategy: EndStrategy):
+    """With no output retries configured, cut-off output tool arguments still raise `IncompleteToolCall`."""
+    calls = 0
+
+    def truncated(_: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, '{"name": "Paris", "popu')], finish_reason='length'
+        )
+
+    agent = Agent(
+        FunctionModel(truncated), output_type=ToolOutput(_City), retries={'output': 0}, end_strategy=end_strategy
+    )
+
+    with pytest.raises(
+        IncompleteToolCall,
+        match=r'Model token limit \(10\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+    ):
+        await agent.run('Hello', model_settings=ModelSettings(max_tokens=10))
+    assert calls == 1
+
+
 @pytest.mark.parametrize(
     'first',
-    ['{"name": "Paris"}', '["Paris", 2]', '{"name": "Paris", "population": 2}'],
-    ids=['schema', 'non_object', 'output_validator'],
+    ['{"name": "Paris"}', {'name': 'Paris'}, '["Paris", 2]', '{"name": "Paris", "population": 2}'],
+    ids=['schema', 'schema_dict', 'non_object', 'output_validator'],
 )
-def test_output_tool_args_that_parse_but_are_rejected_with_finish_reason_length_are_retried(first: str):
+def test_output_tool_args_that_parse_but_are_rejected_with_finish_reason_length_are_retried(
+    first: str | dict[str, str],
+):
     """Only arguments cut off before they're complete are blamed on the token limit: arguments that parse are retried."""
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -5412,6 +6673,48 @@ def test_output_tool_args_that_parse_but_are_rejected_with_finish_reason_length_
         return output
 
     assert agent.run_sync('Hello').output == _City(name='Paris', population=3)
+
+
+class _LengthFunctionModel(FunctionModel):
+    """A `FunctionModel` whose streamed responses end at the token limit, which a stream function can't say."""
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as response:
+            response.finish_reason = 'length'
+            yield response
+
+
+@pytest.mark.parametrize('last', [True, False], ids=['last', 'not_last'])
+async def test_streamed_output_tool_call_with_empty_args_is_cut_off_only_when_last(last: bool):
+    """In `run_stream()`, as in `run()`, only the tool call the response ended on can have been cut off by the token limit.
+
+    Not a VCR test: no provider reliably ends a response at `max_tokens` with an empty-args output tool call followed by
+    another part, so the stream is scripted; `test_anthropic_tool_output_cut_off_by_max_tokens` records the last-part case.
+    """
+
+    async def stream(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='')}
+        if not last:
+            yield {1: DeltaToolCall(name='other_tool', json_args='{"a": ')}
+
+    agent = Agent(_LengthFunctionModel(stream_function=stream), output_type=ToolOutput(_City))
+
+    with pytest.raises(UnexpectedModelBehavior) as exc_info:
+        async with agent.run_stream('Hello') as result:
+            await result.get_output()
+    if last:
+        assert isinstance(exc_info.value, IncompleteToolCall)
+    else:
+        assert str(exc_info.value) == snapshot(
+            'Output validation failed during streaming, and retries are not supported in `run_stream()`'
+        )
 
 
 def test_truncated_output_tool_call_does_not_override_valid_output_in_same_response():
@@ -5497,6 +6800,7 @@ def test_run_without_model():
 
 
 async def test_agent_name():
+    """Not a VCR test: the name comes from the calling frames, before any request is sent."""
     my_agent = Agent('test')
 
     assert my_agent.name is None
@@ -5505,6 +6809,130 @@ async def test_agent_name():
     assert my_agent.name is None
 
     await my_agent.run('Hello')
+    assert my_agent.name == 'my_agent'
+
+    my_iter_agent = Agent('test')
+
+    async with my_iter_agent.iter('Hello', infer_name=False) as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_agent.name is None
+
+    async with my_iter_agent.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_agent.name == 'my_iter_agent'
+
+    my_wrapper = WrapperAgent(Agent('test'))
+
+    async with my_wrapper.iter('Hello', infer_name=False) as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_wrapper.name is None
+
+    async with my_wrapper.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_wrapper.name == 'my_wrapper'
+
+    class MyDriverAgent(Agent[None, str]):
+        async def drive(self, user_prompt: str) -> None:
+            async with self.iter(user_prompt) as agent_run:
+                async for _ in agent_run:
+                    pass
+
+    class MyIterAgent(Agent[None, str]):
+        @asynccontextmanager
+        async def iter(self, user_prompt: str) -> AsyncGenerator[AgentRun[None, str]]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            async with super().iter(user_prompt) as agent_run:
+                yield agent_run
+
+    my_driver_agent = MyDriverAgent('test', deps_type=type(None))
+    await my_driver_agent.drive('Hello')
+    assert my_driver_agent.name == 'my_driver_agent'
+
+    my_iter_override_agent = MyIterAgent('test', deps_type=type(None))
+    async with my_iter_override_agent.iter('Hello') as agent_run:
+        async for _ in agent_run:
+            pass
+    assert my_iter_override_agent.name == 'my_iter_override_agent'
+
+    agents = [Agent('test')]
+    await agents[0].run('Hello')
+    assert agents[0].name is None
+
+
+async def test_agent_name_through_subclass_methods():
+    """An agent's own method that calls an entry point names the agent after its caller's variable, not `self`.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
+
+    class MyAgent(Agent[None, str]):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().run(user_prompt)
+
+        @asynccontextmanager
+        async def run_stream(self, user_prompt: str) -> AsyncGenerator[StreamedRunResult[None, str]]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            async with super().run_stream(user_prompt) as result:
+                yield result
+
+    class MySubAgent(MyAgent):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:
+            return await super().run(user_prompt)
+
+    class MyHelperAgent(Agent[None, str]):
+        async def ask(self, user_prompt: str) -> str:
+            result = await self.run(user_prompt)
+            return result.output
+
+    class MyWrapper(WrapperAgent[None, str]):
+        async def run(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return await super().run(user_prompt)
+
+    @dataclass
+    class Holder:
+        agent: MyAgent
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    await my_agent.run('Hello')
+    assert my_agent.name == 'my_agent'
+
+    my_stream_agent = MyAgent('test', deps_type=type(None))
+    async with my_stream_agent.run_stream('Hello') as result:
+        await result.get_output()
+    assert my_stream_agent.name == 'my_stream_agent'
+
+    my_sub_agent = MySubAgent('test', deps_type=type(None))
+    await my_sub_agent.run('Hello')
+    assert my_sub_agent.name == 'my_sub_agent'
+
+    my_helper_agent = MyHelperAgent('test', deps_type=type(None))
+    await my_helper_agent.ask('Hello')
+    assert my_helper_agent.name == 'my_helper_agent'
+
+    my_wrapper = MyWrapper(Agent('test'))
+    await my_wrapper.run('Hello')
+    assert my_wrapper.name == 'my_wrapper'
+
+    # The caller binds the agent to no variable, as with a plain `Agent`.
+    holder = Holder(MyAgent('test', deps_type=type(None)))
+    await holder.agent.run('Hello')
+    assert holder.agent.name is None
+
+
+def test_agent_name_through_subclass_sync_method():
+    """A sync override, like a `run_sync` that calls `super().run_sync()`, names the agent after its caller's variable.
+
+    Not a VCR test: the name comes from the calling frames, before any request is sent.
+    """
+
+    class MyAgent(Agent[None, str]):
+        def run_sync(self, user_prompt: str) -> AgentRunResult[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return super().run_sync(user_prompt)
+
+    my_agent = MyAgent('test', deps_type=type(None))
+    my_agent.run_sync('Hello')
     assert my_agent.name == 'my_agent'
 
 
@@ -5526,6 +6954,64 @@ async def test_agent_name_already_set():
 
     await my_agent.run('Hello')
     assert my_agent.name == 'fig_tree'
+
+
+def test_infer_name_keeps_name_already_set():
+    """`_infer_name` keeps a name another thread's run set after this run's entry point found the agent unnamed.
+
+    Naming the agent at construction stands in for the other thread. Not a public-API test: the race needs
+    another thread to name the agent between the entry point's `name` check and `_infer_name`, and no public
+    hook runs there.
+    """
+    my_agent = Agent('test', name='fig_tree')
+
+    # Makes this test the caller frame, which holds the agent as `my_agent`, so an `_infer_name`
+    # that overwrote the set name would rename the agent.
+    def entry_point() -> None:
+        my_agent._infer_name(inspect.currentframe())  # pyright: ignore[reportPrivateUsage]
+
+    entry_point()
+    assert my_agent.name == 'fig_tree'
+
+
+def test_infer_name_keeps_first_name_of_racing_threads(monkeypatch: pytest.MonkeyPatch):
+    """A run keeps the name another thread's run inferred while this run read its caller's frame.
+
+    Thread A's run passes the `name` checks, then waits while thread B's run infers the name `b_agent`, then
+    finds its own name `a_agent`. Not a public-API test: the race needs B to name the agent while A's
+    `_infer_name` reads its caller's frame, and no public hook runs there.
+    """
+    shared = Agent('test')
+    a_checked = threading.Event()
+    b_named = threading.Event()
+    entry_point_caller = AbstractAgent._entry_point_caller  # pyright: ignore[reportPrivateUsage]
+
+    def gated_entry_point_caller(self: AbstractAgent[object, str], function_frame: FrameType) -> FrameType | None:
+        if threading.current_thread().name == 'A':
+            a_checked.set()
+            b_named.wait(READINESS_WAIT_TIMEOUT)
+        return entry_point_caller(self, function_frame)
+
+    monkeypatch.setattr(AbstractAgent, '_entry_point_caller', gated_entry_point_caller)
+
+    def run_a() -> None:
+        a_agent = shared
+        a_agent.run_sync('Hello')
+
+    def run_b() -> None:
+        a_checked.wait(READINESS_WAIT_TIMEOUT)
+        b_agent = shared
+        try:
+            b_agent.run_sync('Hello')
+        finally:
+            b_named.set()
+
+    threads = [threading.Thread(target=run_a, name='A'), threading.Thread(target=run_b, name='B')]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(READINESS_WAIT_TIMEOUT)
+    assert shared.name == 'b_agent'
 
 
 async def test_agent_name_changes():
@@ -5640,7 +7126,9 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                         ToolCallPart(tool_name='regular_tool', args={'x': 1}, tool_call_id=IsStr()),
                         ToolCallPart(tool_name='another_tool', args={'y': 2}, tool_call_id=IsStr()),
                         ToolCallPart(tool_name='deferred_tool', args={'x': 3}, tool_call_id=IsStr()),
@@ -5658,6 +7146,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -6047,8 +7536,15 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args={'value': 'first'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args={'value': 'second'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args={'value': 'second'},
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=54, output_tokens=10),
                     model_name='function:return_model:',
@@ -6063,12 +7559,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -6109,8 +7607,12 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args={'value': 'second'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'second'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=54, output_tokens=10),
                     model_name='function:return_model:',
@@ -6125,12 +7627,14 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             tool_name='final_result',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -6199,7 +7703,9 @@ class TestMultipleToolCalls:
                 ModelResponse(
                     parts=[
                         ToolCallPart(tool_name='regular_tool', args={'x': 1}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                         ToolCallPart(tool_name='another_tool', args={'y': 2}, tool_call_id=IsStr()),
                         ToolCallPart(tool_name='unknown_tool', args={'value': '???'}, tool_call_id=IsStr()),
                         ToolCallPart(
@@ -6221,6 +7727,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -6320,9 +7827,7 @@ class TestMultipleToolCalls:
                     parts=[
                         ToolCallPart(tool_name='external_tool', tool_call_id=IsStr()),
                         ToolCallPart(
-                            tool_name='final_result',
-                            args={'value': 'final'},
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr(), tool_kind='output'
                         ),
                         ToolCallPart(
                             tool_name='regular_tool',
@@ -6343,6 +7848,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -6511,9 +8017,7 @@ class TestMultipleToolCalls:
                 ModelResponse(
                     parts=[
                         ToolCallPart(
-                            tool_name='final_result',
-                            args={'value': 'a'},
-                            tool_call_id=IsStr(),
+                            tool_name='final_result', args={'value': 'a'}, tool_call_id=IsStr(), tool_kind='output'
                         )
                     ],
                     usage=RequestUsage(input_tokens=58, output_tokens=9),
@@ -6530,6 +8034,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         )
                     ],
@@ -6587,7 +8092,9 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                         ToolCallPart(tool_name='regular_tool', args={'x': 42}, tool_call_id=IsStr()),
                         ToolCallPart(tool_name='another_tool', args={'y': 2}, tool_call_id=IsStr()),
                     ],
@@ -6604,6 +8111,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -6675,8 +8183,15 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args={'value': 'first'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args={'value': 'second'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args={'value': 'second'},
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=54, output_tokens=10),
                     model_name='function:return_model:',
@@ -6691,12 +8206,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -6737,8 +8254,12 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args={'value': 'second'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'second'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=54, output_tokens=10),
                     model_name='function:return_model:',
@@ -6753,12 +8274,14 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             tool_name='final_result',
                             content='Output tool not used - a final result was already processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -6832,7 +8355,9 @@ class TestMultipleToolCalls:
                 ModelResponse(
                     parts=[
                         ToolCallPart(tool_name='regular_tool', args={'x': 1}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'final'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                         ToolCallPart(tool_name='another_tool', args={'y': 2}, tool_call_id=IsStr()),
                         ToolCallPart(tool_name='unknown_tool', args={'value': '???'}, tool_call_id=IsStr()),
                         ToolCallPart(
@@ -6860,6 +8385,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -6948,9 +8474,13 @@ class TestMultipleToolCalls:
                 ModelResponse(
                     parts=[
                         ToolCallPart(tool_name='regular_tool', args={'x': 42}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                         ToolCallPart(tool_name='another_tool', args={'y': 2}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='final_result', args={'value': 'second'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='final_result', args={'value': 'second'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                         ToolCallPart(tool_name='unknown_tool', args={'value': '???'}, tool_call_id=IsStr()),
                         ToolCallPart(
                             tool_name='deferred_tool',
@@ -6977,6 +8507,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -6989,6 +8520,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Output tool processed, but its value will not be the final result of the agent run.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
@@ -7065,8 +8597,15 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args={'value': 'first'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args={'value': 'second'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output', args={'value': 'first'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args={'value': 'second'},
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=54, output_tokens=10),
                     model_name='function:return_model:',
@@ -7081,12 +8620,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool processed, but its value will not be the final result of the agent run.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -7149,8 +8690,15 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args={'value': 'invalid'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args={'value': 'valid'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output',
+                            args={'value': 'invalid'},
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output', args={'value': 'valid'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=55, output_tokens=10),
                     model_name='function:return_model:',
@@ -7165,6 +8713,7 @@ class TestMultipleToolCalls:
                             content='First output validation failed',
                             tool_name='first_output',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                             outcome='retried',
                             retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -7173,6 +8722,7 @@ class TestMultipleToolCalls:
                             tool_name='second_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -7236,8 +8786,15 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args={'value': 'valid'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args={'value': 'invalid'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output', args={'value': 'valid'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args={'value': 'invalid'},
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=55, output_tokens=10),
                     model_name='function:return_model:',
@@ -7252,12 +8809,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             tool_name='second_output',
                             content='Output tool not used - output function execution failed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                     ],
@@ -7321,8 +8880,15 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='first_output', args={'value': 'valid'}, tool_call_id=IsStr()),
-                        ToolCallPart(tool_name='second_output', args={'value': 'invalid'}, tool_call_id=IsStr()),
+                        ToolCallPart(
+                            tool_name='first_output', args={'value': 'valid'}, tool_call_id=IsStr(), tool_kind='output'
+                        ),
+                        ToolCallPart(
+                            tool_name='second_output',
+                            args={'value': 'invalid'},
+                            tool_call_id=IsStr(),
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=55, output_tokens=10),
                     model_name='function:return_model:',
@@ -7337,12 +8903,14 @@ class TestMultipleToolCalls:
                             tool_name='first_output',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                         ),
                         ToolReturnPart(
                             content='Second output validation failed',
                             tool_name='second_output',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsNow(tz=UTC),
                             outcome='retried',
                             retry=RetryInfo(cause='model_retry', attempt=1, max_retries=1),
@@ -7488,8 +9056,18 @@ class TestMultipleToolCalls:
                 ),
                 ModelResponse(
                     parts=[
-                        ToolCallPart(tool_name='final_result', args={'bad_value': 'first'}, tool_call_id='first'),
-                        ToolCallPart(tool_name='final_result', args={'value': 'second'}, tool_call_id='second'),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'bad_value': 'first'},
+                            tool_call_id='first',
+                            tool_kind='output',
+                        ),
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args={'value': 'second'},
+                            tool_call_id='second',
+                            tool_kind='output',
+                        ),
                     ],
                     usage=RequestUsage(input_tokens=54, output_tokens=10),
                     model_name='function:return_model:',
@@ -7511,6 +9089,7 @@ class TestMultipleToolCalls:
                             ],
                             tool_name='final_result',
                             tool_call_id='first',
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                             outcome='retried',
                             retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
@@ -7519,6 +9098,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             timestamp=IsNow(tz=UTC),
+                            tool_kind='output',
                             tool_call_id='second',
                         ),
                     ],
@@ -7684,6 +9264,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args={'value': 'premature'},
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         ),
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=9),
@@ -7707,6 +9288,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Output not used as the final result - addressing tool retries from this round first.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         ),
                     ],
@@ -7720,6 +9302,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args={'value': 'corrected'},
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(input_tokens=72, output_tokens=14),
@@ -7735,6 +9318,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -7792,6 +9376,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args={'value': 'premature'},
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         ),
                     ],
                     usage=RequestUsage(input_tokens=51, output_tokens=9),
@@ -7815,6 +9400,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Output not used as the final result - addressing tool retries from this round first.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         ),
                     ],
@@ -7828,6 +9414,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             args={'value': 'corrected'},
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                         )
                     ],
                     usage=RequestUsage(input_tokens=72, output_tokens=14),
@@ -7843,6 +9430,7 @@ class TestMultipleToolCalls:
                             tool_name='final_result',
                             content='Final result processed.',
                             tool_call_id=IsStr(),
+                            tool_kind='output',
                             timestamp=IsDatetime(),
                         )
                     ],
@@ -8116,6 +9704,17 @@ class TestMultipleToolCalls:
             for message in result.all_messages()
             if isinstance(message, ModelRequest)
             for part in message.parts
+        )
+        assert result.all_messages()[2].parts == snapshot(
+            [
+                ToolReturnPart(
+                    tool_name='ctx_tool',
+                    content='ok',
+                    tool_call_id=IsStr(),
+                    timestamp=IsDatetime(),
+                ),
+                UserPromptPart(content='extra context for the model', timestamp=IsDatetime()),
+            ]
         )
 
     def test_exhaustive_approval_required_then_resume(self):
@@ -9250,6 +10849,8 @@ def test_binary_content_serializable():
                 'model_name': 'test',
                 'model_id': 'test:test',
                 'provider_name': 'test',
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'provider_details': None,
                 'provider_response_id': None,
                 'provider_url': None,
@@ -9334,6 +10935,8 @@ def test_image_url_serializable_missing_media_type():
                 'model_name': 'test',
                 'model_id': 'test:test',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
@@ -9424,6 +11027,8 @@ def test_image_url_serializable():
                 'model_name': 'test',
                 'model_id': 'test:test',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'provider_name': 'test',
                 'provider_details': None,
                 'provider_url': None,
@@ -9769,7 +11374,9 @@ def test_multi_agent_instructions_with_structured_output():
                 conversation_id=IsStr(),
             ),
             ModelResponse(
-                parts=[ToolCallPart(tool_name='final_result', args={'text': 'a'}, tool_call_id=IsStr())],
+                parts=[
+                    ToolCallPart(tool_name='final_result', args={'text': 'a'}, tool_call_id=IsStr(), tool_kind='output')
+                ],
                 usage=RequestUsage(input_tokens=51, output_tokens=9),
                 model_name='test',
                 model_id='test:test',
@@ -9784,6 +11391,7 @@ def test_multi_agent_instructions_with_structured_output():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -9995,6 +11603,105 @@ async def test_provider_aexit_without_aenter_then_async_with():
 
 
 @requires_openai
+@pytest.mark.parametrize('cancelled', [False, True])
+async def test_agent_aexit_without_aenter_then_async_with(cancelled: bool):
+    """A bare `__aexit__` with no matching `__aenter__` is a no-op, in a cancelled scope too, so later pairs set up.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        if cancelled:
+            scope.cancel()
+        await agent.__aexit__(None, None, None)
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
+async def test_agent_exit_in_cancelled_scope_closes_provider():
+    """An agent whose exit runs inside a cancelled scope still closes its provider, and a later entry starts over.
+
+    The exit's lock acquire is a cancellation checkpoint. If the cancellation lands there, the agent counts as
+    entered for good, so no later pair enters or exits its model. No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+    agent = Agent(OpenAIChatModel('gpt-4o', provider=provider))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with agent:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+async def test_agent_exit_in_cancelled_scope_cuts_unshielded_exit():
+    """A cancelled scope still cuts the exit of a model that doesn't shield it, and a later entry starts over.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    agent = Agent(CheckpointingLifecycleModel(events, include_exit_exception=False))
+
+    with anyio.CancelScope() as scope:
+        async with agent:
+            scope.cancel()
+    assert events == ['enter']
+
+    async with agent:
+        assert events == ['enter', 'enter']
+    assert events == ['enter', 'enter', 'exit']
+
+
+async def test_agent_exit_in_cancelled_scope_raises_close_error():
+    """A close that fails while a cancelled scope unwinds raises, as it does from every other exit.
+
+    No request is made, so this isn't a VCR test.
+    """
+    events: list[str] = []
+    agent = Agent(LifecycleTrackingModel(events, include_exit_exception=False, fail_exit=True))
+
+    with pytest.raises(ValueError, match='exit failed'):
+        with anyio.CancelScope() as scope:
+            async with agent:
+                scope.cancel()
+                await anyio.sleep_forever()
+    assert events == ['enter', 'exit']
+
+    with pytest.raises(ValueError, match='exit failed'):
+        async with agent:
+            assert events == ['enter', 'exit', 'enter']
+    assert events == ['enter', 'exit', 'enter', 'exit']
+
+
+@requires_openai
+async def test_provider_exit_in_cancelled_scope_closes_client():
+    """A provider whose exit runs inside a cancelled scope still closes its client, and a later entry reopens it.
+
+    No request is made, so this isn't a VCR test.
+    """
+    provider = OpenAIProvider(api_key='test-key')
+
+    with anyio.CancelScope() as scope:
+        async with provider:
+            assert not provider.client.is_closed()
+            scope.cancel()
+    assert provider.client.is_closed()
+
+    async with provider:
+        assert not provider.client.is_closed()
+    assert provider.client.is_closed()
+
+
+@requires_openai
 async def test_provider_reentry_after_close():
     """Provider can be re-entered after exit by recreating the HTTP client."""
     provider = OpenAIProvider(api_key='test-key')
@@ -10148,6 +11855,7 @@ def test_tool_call_with_validation_value_error_serializable():
                     'tool_name': 'foo_tool',
                     'tool_call_id': IsStr(),
                     'tool_kind': None,
+                    'ui_visibility': None,
                     'metadata': None,
                     'timestamp': IsStr(),
                     'outcome': 'retried',
@@ -10826,6 +12534,7 @@ def test_prepare_output_tools():
                         tool_name='run_sql',
                         args={'purpose': 'a', 'query': 'a'},
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=52, output_tokens=12),
@@ -10842,6 +12551,7 @@ def test_prepare_output_tools():
                         tool_name='run_sql',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -11474,6 +13184,35 @@ def test_sequential_calls(mode: Literal['argument', 'contextmanager']):
     assert integer_holder == 2
 
 
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_sequential_mode_runs_async_tool_calls_one_at_a_time(end_strategy: EndStrategy):
+    """Run-scoped `'sequential'` mode runs an async tool that yields to completion before the next call starts."""
+    log: list[str] = []
+
+    def call_two_tools(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='first'), ToolCallPart(tool_name='second')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_two_tools), end_strategy=end_strategy)
+
+    @agent.tool_plain
+    async def first() -> None:
+        log.append('first started')
+        await asyncio.sleep(0)
+        log.append('first finished')
+
+    @agent.tool_plain
+    async def second() -> None:
+        log.append('second started')
+
+    with agent.parallel_tool_call_execution_mode('sequential'):
+        result = await agent.run('call tools')
+
+    assert result.output == 'done'
+    assert log == ['first started', 'first finished', 'second started']
+
+
 def test_toolsets():
     toolset = FunctionToolset()
 
@@ -11762,9 +13501,7 @@ async def test_thinking_only_response_retry_with_tool_output():
             ModelResponse(
                 parts=[
                     ToolCallPart(
-                        tool_name='final_result',
-                        args='{"a": 1, "b": "ok"}',
-                        tool_call_id=IsStr(),
+                        tool_name='final_result', args='{"a": 1, "b": "ok"}', tool_call_id=IsStr(), tool_kind='output'
                     )
                 ],
                 usage=RequestUsage(input_tokens=60, output_tokens=9),
@@ -11780,6 +13517,7 @@ async def test_thinking_only_response_retry_with_tool_output():
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -12648,6 +14386,31 @@ def test_override_reset_after_context():
     assert req_orig.instructions == 'ORIG'
 
 
+RAISING_OVERRIDES: list[tuple[Callable[[Agent[str, str]], AbstractContextManager[None]], type[Exception]]] = [
+    (lambda agent: agent.override(name='leaked', deps='leaked-deps', model='no-such-provider:model'), UserError),
+    (lambda agent: agent.override(name='leaked', deps='leaked-deps', instructions=1), TypeError),  # pyright: ignore[reportArgumentType]
+]
+
+
+@pytest.mark.parametrize(('raising_override', 'error'), RAISING_OVERRIDES, ids=['model', 'instructions'])
+def test_override_that_raises_sets_no_override(
+    raising_override: Callable[[Agent[str, str]], AbstractContextManager[None]], error: type[Exception]
+):
+    """An `override` that raises before it yields leaves none of its overrides in force."""
+    agent = Agent(TestModel(), name='original', deps_type=str)
+
+    @agent.tool
+    def run_deps(ctx: RunContext[str]) -> str:
+        return ctx.deps
+
+    with pytest.raises(error):
+        with raising_override(agent):
+            pass  # pragma: no cover
+
+    assert agent.name == 'original'
+    assert agent.run_sync('Hi', deps='run-deps').output == snapshot('{"run_deps":"run-deps"}')
+
+
 def test_override_none_clears_instructions():
     """Test that passing None for instructions clears all instructions."""
     agent = Agent('test', instructions='BASE')
@@ -12890,6 +14653,7 @@ def test_continue_conversation_that_ended_in_output_tool_call(allow_model_reques
                         tool_name='final_result',
                         args={'dice_roll': 4},
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=56, output_tokens=6),
@@ -12905,6 +14669,7 @@ def test_continue_conversation_that_ended_in_output_tool_call(allow_model_reques
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -12958,6 +14723,7 @@ def test_continue_conversation_that_ended_in_output_tool_call(allow_model_reques
                         tool_name='final_result',
                         args={'dice_roll': 4},
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(input_tokens=67, output_tokens=12),
@@ -12973,6 +14739,7 @@ def test_continue_conversation_that_ended_in_output_tool_call(allow_model_reques
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='pyd_ai_tool_call_id__final_result',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -13081,6 +14848,77 @@ async def test_streamed_text_before_trailing_native_tool_call_is_output():
     assert result.output == 'It is sunny.'
     async with agent.run_stream('What is the weather?') as stream_result:
         assert await stream_result.get_output() == 'It is sunny.'
+
+
+@pytest.mark.parametrize(
+    'parts,expected',
+    [
+        pytest.param(
+            [TextPart('written '), SpeechPart(speaker='assistant', transcript='spoken')],
+            'written spoken',
+            id='text-speech',
+        ),
+        pytest.param(
+            [SpeechPart(speaker='assistant', transcript='spoken '), TextPart('written')],
+            'spoken written',
+            id='speech-text',
+        ),
+        pytest.param(
+            [
+                TextPart('Let me search.'),
+                *_native_web_search_parts(),
+                SpeechPart(speaker='assistant', transcript='spoken'),
+            ],
+            'spoken',
+            id='text-native-tool-speech',
+        ),
+    ],
+)
+async def test_streamed_speech_transcript_is_output(parts: list[ModelResponsePart], expected: str):
+    """Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it."""
+    agent = Agent(StampedModel(lambda _: parts, canonical_system=None))
+
+    async def handle_events(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    result = await agent.run('What is the weather?', event_stream_handler=handle_events)
+    assert result.output == expected
+    async with agent.run_stream('What is the weather?') as stream_result:
+        assert await stream_result.get_output() == expected
+    async with agent.run_stream('What is the weather?') as stream_result:
+        outputs = [output async for output in stream_result.stream_output(debounce_by=None)]
+    assert outputs[-1] == expected
+
+
+class _SpokenWeather(BaseModel):
+    summary: str
+
+
+def _parse_spoken_weather(text: str) -> _SpokenWeather:
+    return _SpokenWeather.model_validate_json(text)
+
+
+@pytest.mark.parametrize(
+    'output_type',
+    [
+        pytest.param(PromptedOutput(_SpokenWeather), id='prompted-output'),
+        pytest.param(TextOutput(_parse_spoken_weather), id='text-output-function'),
+    ],
+)
+async def test_streamed_speech_transcript_is_not_parsed(output_type: OutputSpec[_SpokenWeather]):
+    """`run_stream()` can't retry, so a transcript doesn't join text that a schema or a `TextOutput` function parses.
+
+    Not a VCR test: no standard model adapter emits a `SpeechPart`, so a scripted model streams it.
+    """
+    parts: list[ModelResponsePart] = [
+        TextPart('{"summary": "sunny"}'),
+        SpeechPart(speaker='assistant', transcript='It is sunny.'),
+    ]
+    agent = Agent(StampedModel(lambda _: parts, canonical_system=None), output_type=output_type)
+
+    async with agent.run_stream('What is the weather?') as stream_result:
+        assert await stream_result.get_output() == _SpokenWeather(summary='sunny')
 
 
 def test_agent_native_tools_runtime_vs_agent_level():
@@ -14332,6 +16170,25 @@ async def test_agent_allows_none_output_validator_retry():
     )
 
 
+async def test_agent_allows_none_output_validator_retries_are_limited():
+    """An output validator that keeps rejecting `None` uses up the output retries like any other output retry."""
+    retries_log: list[int] = []
+
+    async def empty_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[])
+
+    agent = Agent(FunctionModel(empty_model), output_type=str | None)
+
+    @agent.output_validator
+    async def reject_none(ctx: RunContext, output: str | None) -> str | None:
+        retries_log.append(ctx.retry)
+        raise ModelRetry('None not acceptable, please respond')
+
+    with pytest.raises(UnexpectedModelBehavior, match=r'Exceeded maximum output retries \(1\)'):
+        await agent.run('hello')
+    assert retries_log == [0, 1]
+
+
 async def test_agent_still_fails_if_none_not_allowed():
     """Test that Agent(output_type=str) still fails on empty response."""
 
@@ -15195,6 +17052,13 @@ TOOL_RETRY_BUDGET_CASES = [
         id='override-spec-honored',
         init={'retries': {'tools': 1}},
         override={'spec': {'retries': {'tools': 2}}},
+        run={},
+        expected_budget=2,
+    ),
+    ToolRetryBudgetCase(
+        id='override-dict-beats-override-spec',
+        init={'retries': {'tools': 1}},
+        override={'retries': {'tools': 2}, 'spec': {'retries': {'tools': 5}}},
         run={},
         expected_budget=2,
     ),

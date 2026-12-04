@@ -47,11 +47,13 @@ import anyio
 
 from .. import _utils
 from .._fallback import request_stream_until_first_event
-from .._run_context import RunContext
-from ..exceptions import ModelAPIError, UnexpectedModelBehavior
+from .._model_request_attempts import carried_attempts, carried_partial_response
+from .._run_context import RunContext, set_current_request_attempt
+from ..exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from ..messages import (
     FinalResultEvent,
     ModelMessage,
+    ModelRequestAttempt,
     ModelResponse,
     ModelResponseState,
     ModelResponseStreamEvent,
@@ -63,6 +65,7 @@ from ..settings import ModelSettings
 from ..usage import RequestUsage, _add_usage_tokens  # pyright: ignore[reportPrivateUsage]
 from . import Model, ModelRequestContext, StreamedResponse
 from ._request_timeout import enforce_request_deadline, without_carried_deadline
+from ._streamed_before_failing import streamed_before_failing
 
 __all__ = [
     'MAX_BACKGROUND_POLLS',
@@ -194,8 +197,10 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     snapshot. Otherwise accumulate parts and usage, and use other fields from the new response.
 
     Either way, `provider_details` and `metadata` accumulate across the turn's segments (latest-wins)
-    so turn-scoped data a later segment omits isn't lost — see below — and `failed_attempts` are
-    concatenated.
+    so turn-scoped data a later segment omits isn't lost — see below — `failed_attempts` are
+    concatenated. The turn keeps the first segment's `request_timestamp`. Its `duration` adds up the segments' when
+    they accumulate, is the new response's own when it replaces the turn with a fresh one, and is unknown (`None`)
+    when it polls a server-side job: the job runs between the polls, which only time each round trip.
     """
     mode = merge_mode(existing, new)
     if mode == 'replace-same-id':
@@ -233,6 +238,21 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     # before the one that suspended) belong to the turn as a whole, so they are kept in order.
     if existing.failed_attempts:
         merged = replace(merged, failed_attempts=[*existing.failed_attempts, *(merged.failed_attempts or [])])
+    if mode == 'replace-new':
+        # A fresh response from the start: it took its own request's time, which it was sent at.
+        duration = new.duration
+        request_timestamp = new.request_timestamp
+    else:
+        # The job ran on the server between the polls, which only time each round trip, so its duration is unknown. An
+        # accumulated turn took its requests' time together, unknown when a segment's is, like one recorded before
+        # responses carried it.
+        duration = (
+            None
+            if mode == 'replace-same-id' or existing.duration is None or new.duration is None
+            else existing.duration + new.duration
+        )
+        request_timestamp = existing.request_timestamp
+    merged = replace(merged, duration=duration, request_timestamp=request_timestamp)
 
     # Pop the transient `replace_previous_response` marker now that it's been honored above, so it
     # doesn't persist into history where it would wrongly force a later legitimate `pause_turn`
@@ -303,15 +323,33 @@ def mark_suspended_job_cancelled(error: BaseException) -> None:
     setattr(error, _SUSPENDED_JOB_CANCELLED, True)
 
 
+_RUN_SUSPENDED = '_pydantic_ai_run_suspended'
+
+
+def mark_run_suspended(error: BaseException) -> None:
+    """Mark `error` as suspending a durable run that is run again later and continues the job it was waiting on.
+
+    A durable engine like AWS Lambda waits by ending the run with such an error, and runs it again once the wait is
+    over, replaying it from its journal up to the wait. The continuation loop the error reaches leaves the job running
+    for the run that continues it.
+    """
+    setattr(error, _RUN_SUSPENDED, True)
+
+
 async def cancel_abandoned_job(model: Model, response: ModelResponse, error: BaseException) -> None:
     """Cancel the job of the suspended response `error` made a continuation loop give up on, unless already done.
+
+    A job is left running when `error` suspends a durable run that continues it later, see `mark_run_suspended`.
 
     The marker only reaches the loop when the model raises it there directly. So the job may still be cancelled
     twice when the model that cancelled it ran in a durable unit, whose error the workflow rebuilds without the
     marker, or when what it cancelled was a rejected response that was still suspended, rather than the response
     being continued, though that is usually the same job.
     """
-    if getattr(error, _SUSPENDED_JOB_CANCELLED, False) is not True:
+    if (
+        getattr(error, _SUSPENDED_JOB_CANCELLED, False) is not True
+        and getattr(error, _RUN_SUSPENDED, False) is not True
+    ):
         await cancel_suspended_job(model, response)
 
 
@@ -438,9 +476,13 @@ class _ContinuationStreamedResponse(StreamedResponse):
     _detached: bool = field(default=False, init=False)
     # Whether the stream ended on a pending response because of `return_pending`, so `get()` reports it as suspended.
     _ended_pending: bool = field(default=False, init=False)
-    # Set once a failed continuation has cancelled the suspended server-side job, so `get()` no longer
-    # reports it as a resumable detach and the graph doesn't cancel it a second time.
+    # Set once a failed continuation has cancelled the suspended server-side job, or left it for the durable run a
+    # suspending sleep ended to continue, so `get()` no longer reports it as a resumable detach and the graph doesn't
+    # cancel it (again).
     _job_cancelled: bool = field(default=False, init=False)
+    # The error iterating the stream raised to its consumer, which the graph records on the request's span. The
+    # consumer raises its own errors outside the iteration, so this tells a failed stream apart from them.
+    iteration_error: Exception | None = field(default=None, init=False)
     # The inner segment stream owns each segment's `async with request_stream(...)`; keep it
     # separately because the outer cancel-guard's `async for` does not forward `aclose()`.
     _segment_stream: _utils.PeekableAsyncStream[ModelResponseStreamEvent] | None = field(default=None, init=False)
@@ -449,6 +491,13 @@ class _ContinuationStreamedResponse(StreamedResponse):
     _primed_segment: tuple[AsyncExitStack, StreamedResponse] | None = field(default=None, init=False)
     # Whether `prime()` went on to the stitched stream's first event, as it does past a first segment without output.
     _primed_stitched: bool = field(default=False, init=False)
+    open_failure_attempts: Sequence[ModelRequestAttempt] = field(default=(), init=False)
+    """The attempts a model made at a segment it failed to open once iteration had started, like a `FallbackModel`'s.
+
+    They're on the error that ended the stream: its `FallbackExceptionGroup` when every model failed, or carried (see
+    `carry_attempts`) when another error ended the request. Kept here so the agent counts only attempts that came out
+    of this stream, and not those of an error the consumer raised through it.
+    """
     # Two independent ceilings, distinguished by the generic `merge_mode` signal (the same one that
     # drives reindexing): every *fresh-generation* re-suspension (accumulate `pause_turn`, a model
     # change, or a `FallbackModel` replace directive) risks an unbounded model spawning new segments,
@@ -523,15 +572,16 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     # The deadlines cover this wait, as they do the waits between later segments.
                     with enforce_request_deadline(self._request_deadline):
                         await self.sleep_func(delay)
-            except BaseException:
-                # Nothing will continue the job now, so cancel it, as a failure to open the segment does.
-                await cancel_suspended_job(self.model, seed)
+            except BaseException as error:
+                # Nothing will continue the job now, so cancel it, as a failure to open the segment does, unless the
+                # wait suspended a durable run that continues it later.
+                await cancel_abandoned_job(self.model, seed, error)
                 self._job_cancelled = True
                 raise
             messages = [*self.base_messages, seed]
         stack = AsyncExitStack()
         try:
-            with self.segment_context():
+            with self.segment_context(), self._opening_segment():
                 sub = await stack.enter_async_context(
                     request_stream_until_first_event(
                         # The deadlines cover opening the segment and waiting for its first event.
@@ -544,6 +594,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     )
                 )
         except BaseException as error:
+            self._keep_failed_segment(seed, error)
+            self._keep_output_of_unopened_segment(seed, error)
             if seed is not None:
                 await cancel_abandoned_job(self.model, seed, error)
                 self._job_cancelled = True
@@ -602,10 +654,41 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     yield sub
             return
         with self.segment_context():
-            async with self.model.request_stream(
-                messages, self.model_settings, self.model_request_parameters, self.run_context
-            ) as sub:
+            async with AsyncExitStack() as stack:
+                try:
+                    with self._opening_segment():
+                        sub = await stack.enter_async_context(
+                            self.model.request_stream(
+                                messages, self.model_settings, self.model_request_parameters, self.run_context
+                            )
+                        )
+                except BaseException as error:
+                    self._keep_failed_segment(self._merged_response, error)
+                    self.open_failure_attempts = (
+                        error.attempts if isinstance(error, FallbackExceptionGroup) else carried_attempts(error)
+                    )
+                    raise
                 yield sub
+
+    def _keep_failed_segment(self, response: ModelResponse | None, error: BaseException) -> None:
+        """Keep what the provider billed for a segment that failed to open with `error`, on top of `response`.
+
+        A model that waits for a stream's first event before handing it over, like a `FallbackModel`, discards a
+        stream that fails before then, and its partial response rides on the error instead (see
+        `carry_partial_response`). `get()` keeps its usage, counted the way the segment's would be had it opened, but
+        nothing else of it: it produced nothing, so the response the consumer saw stays as it was.
+        """
+        if (partial := carried_partial_response(error)) is not None:
+            self._merged_response = (
+                partial if response is None else replace(response, usage=merge_responses(response, partial).usage)
+            )
+
+    def _opening_segment(self) -> AbstractContextManager[None]:
+        """Entered while a segment's `request_stream(...)` is opened, for a model that reads the attempt it's for.
+
+        Only while it's opened: a segment can be closed from another task, which can't reset a context variable.
+        """
+        return set_current_request_attempt(1 if self.request_context is None else self.request_context.attempt)
 
     def get_stream_cancel_errors(self) -> tuple[type[BaseException], ...]:
         """Cancel-teardown errors to suppress, extended with the in-flight sub-stream's own.
@@ -632,22 +715,26 @@ class _ContinuationStreamedResponse(StreamedResponse):
         # that still drains to completion — leaves `get()` reporting `'incomplete'`/
         # `'interrupted'` rather than `'complete'`.
         try:
-            async for event in iterator:
-                if self._first_chunk_monotonic is None:
-                    # First event surfaced to the consumer: stamp the monotonic clock so
-                    # `time_to_first_chunk` works, mirroring the base cancel-guard this replaces.
-                    self._first_chunk_monotonic = time.perf_counter()
-                yield event
-        except self.get_stream_cancel_errors():
-            if not self.cancelled:
-                raise
-        except ModelAPIError as e:
-            # Adapters map transport errors to `ModelAPIError`, so one caused by `cancel()` arrives wrapped.
-            if not (self.cancelled and isinstance(e.__cause__, self.get_stream_cancel_errors())):
-                raise
-        else:
-            if not (self._cancelled or self._detached):
-                self._finished = True
+            try:
+                async for event in iterator:
+                    if self._first_chunk_monotonic is None:
+                        # First event surfaced to the consumer: stamp the monotonic clock so
+                        # `time_to_first_chunk` works, mirroring the base cancel-guard this replaces.
+                        self._first_chunk_monotonic = time.perf_counter()
+                    yield event
+            except self.get_stream_cancel_errors():
+                if not self.cancelled:
+                    raise
+            except ModelAPIError as e:
+                # Adapters map transport errors to `ModelAPIError`, so one caused by `cancel()` arrives wrapped.
+                if not (self.cancelled and isinstance(e.__cause__, self.get_stream_cancel_errors())):
+                    raise
+            else:
+                if not (self._cancelled or self._detached):
+                    self._finished = True
+        except Exception as error:
+            self.iteration_error = error
+            raise
 
     def _count_continuation(
         self, response: ModelResponse, last_mode: MergeMode | None, accumulate_count: int, replace_count: int
@@ -712,6 +799,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # server-side job (that stays on the `cancel()`/`close_stream()` path). Re-raise as-is.
             raise
         except BaseException as error:
+            if self._current_sub is None:
+                self._keep_output_of_unopened_segment(response, error)
             # A later segment failed (transport error, `check_usage` raising, or the max-continuations
             # raise) with a suspended job in hand. The non-streaming continuation loop cancels the
             # server-side job on exactly this class of failure; mirror it so streaming doesn't leak the
@@ -731,6 +820,17 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # additional usage. This also handles `aclose()` racing a debounced consumer's prefetch task.
             if self._current_sub is not None:
                 self.finalize_response(self._current_sub.get())
+
+    def _keep_output_of_unopened_segment(self, response: ModelResponse | None, error: BaseException) -> None:
+        """Keep what a segment produced before `error` ended it while it was being opened, on top of `response`.
+
+        A durable model streams each segment in its durable unit and only hands it over once the unit returns. A
+        cancellation that arrives meanwhile carries what the unit streamed (see `mark_streamed_before_failing`), which
+        `get()` then includes, as it includes what a segment cancelled while it streamed here produced.
+        """
+        if (partial := streamed_before_failing(error)) is not None:
+            self.finalize_response(partial)
+            self._merged_response = partial if response is None else merge_responses(response, partial)
 
     async def _next_segment_messages(self, response: ModelResponse | None) -> list[ModelMessage] | None:
         """The messages that request the next segment after `response`, or `None` once the stream ends.
@@ -859,9 +959,11 @@ class _ContinuationStreamedResponse(StreamedResponse):
 
         The composite normally resolves the whole `suspended → … → complete` chain, so mid-run it's
         `'complete'` once the loop exits, `'interrupted'` if cancelled, and `'incomplete'` while a
-        segment is still in flight. The one case it *does* surface `'suspended'` is a **detach**: the
-        consumer stopped iterating and the stream was torn down via `aclose()` — not `cancel()` — while
-        the current/last segment is itself a still-pending suspended job. The server-side job survives
+        segment is still in flight, or once the last segment reports that it ended without its provider's
+        terminal event.
+        The one case it *does* surface `'suspended'` is a **detach**: the consumer stopped iterating and
+        the stream was torn down via `aclose()` — not `cancel()` — while the current/last segment is
+        itself a still-pending suspended job. The server-side job survives
         (detach doesn't cancel it), so recording `'suspended'` makes the run resumable later, matching
         the non-streaming path where a persisted suspended response can be resumed. A real `cancel()`
         (`_cancelled`) also cancels the server-side job, so it stays `'interrupted'` and non-resumable.
@@ -870,7 +972,13 @@ class _ContinuationStreamedResponse(StreamedResponse):
 
         state: ModelResponseState
         if self._finished:
-            state = 'suspended' if self._ended_pending else 'complete'
+            if self._ended_pending:
+                state = 'suspended'
+            elif snapshot is not None and snapshot.state == 'incomplete':
+                # The last segment ended without its provider's terminal event, as the base `get()` reports it.
+                state = 'incomplete'
+            else:
+                state = 'complete'
         elif self._cancelled:
             # A real `cancel()` tore down the server-side job too, so this is not resumable.
             state = 'interrupted'
@@ -921,7 +1029,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
         # Record that the consumer stopped and the stream was torn down without cancelling. `get()`
         # reads this to report a still-pending suspended job as resumable `'suspended'` rather than a
         # live `'incomplete'` snapshot; `_finished`/`_cancelled` take precedence, so this is a no-op
-        # after a fully-drained (`'complete'`) or cancelled (`'interrupted'`) stream.
+        # after a fully-drained or cancelled (`'interrupted'`) stream.
         self._detached = True
         await self.release_primed_segment()
         if self._segment_stream is not None:

@@ -30,7 +30,7 @@ class ReadFileArgs(TypedDict):
     path: str
     """File path relative to the working directory."""
     offset: NotRequired[int]
-    """Zero-based line offset to start reading from."""
+    """Line number to start reading from (1-indexed)."""
     limit: NotRequired[int | None]
     """Maximum number of lines to return."""
 
@@ -179,9 +179,9 @@ class ReadFileCallPart(ToolCallPart[ReadFileArgs], kind=READ_FILE_KIND):
 class ReadFileReturnPart(ToolReturnPart, kind=READ_FILE_KIND):
     """A successful return of `FileSystem`'s `read_file` tool, under whatever name it was offered.
 
-    `content` is the numbered text with its header as a `str`, or `[header, BinaryContent]` for an
-    image or PDF. A return that failed or was denied stays a plain `ToolReturnPart` with this kind's
-    `tool_kind`, as its content is an error.
+    `content` is the numbered text with its header as a `str`, or `[header, BinaryContent]` for a
+    file `read_file` returns as itself (an image, PDF or video). A return that failed or was denied
+    stays a plain `ToolReturnPart` with this kind's `tool_kind`, as its content is an error.
     """
 
 
@@ -234,6 +234,9 @@ FILE_SYSTEM_TOOL_KINDS: dict[str, ToolKind] = {
     'grep': GREP_KIND,
 }
 """The kind of each tool in `FILE_SYSTEM_TOOL_NAMES`, keyed by the name `FileSystem` registers it under."""
+
+WRITE_TOOL_KINDS: frozenset[str] = frozenset({WRITE_FILE_KIND.id, EDIT_FILE_KIND.id, CREATE_DIRECTORY_KIND.id})
+"""Tool kind IDs for `FileSystem` tools that create or modify workspace files or directories."""
 
 
 def step_aside_for_read_file(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:

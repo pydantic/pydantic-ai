@@ -16,6 +16,7 @@ independently run sessions), `DynamicWorkflow` (the model scripts sub-agent call
 | Fan-out, chaining, voting, or retry loops over sub-agents, where intermediate results should not enter the parent context | `DynamicWorkflow` |
 | A second opinion from another (often stronger) model, not a task hand-off | `Advisor` |
 | Keep a checklist across a long run, or hand a plan from a planner run to an executor run | `Planning` |
+| Explore and plan read-only until a person approves `exit_plan_mode`, then continue implementing in the same run | `PlanMode` |
 | A slow tool should not block the agent | `BackgroundTools` |
 
 Start with `SubAgents` when unsure; its sub-agents move to a `DynamicWorkflow` catalog unchanged.
@@ -100,6 +101,50 @@ Gotchas:
   made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
 
+## PlanMode and PlanModeGuard
+
+Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
+(`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
+`message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
+writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
+
+from pydantic_ai_harness import FileSystem, PlanMode, Shell
+from pydantic_ai_harness.plan_mode import (
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    plan_approval_ask,
+)
+
+
+async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
+    return PlanApprovalDecision(approved=True)
+
+
+agent = Agent(
+    'test',
+    capabilities=[
+        LocalWorkspace('.'),
+        FileSystem(),
+        Shell(),
+        PlanMode(),
+        HandleDeferredToolCalls(plan_approval_ask(approve)),
+    ],
+)
+```
+
+Key parameters: `active=True` (`bool | Callable[[RunContext], bool]`), `planning=True` (`bool | Planning`),
+`instructions=DEFAULT_PLAN_MODE_INSTRUCTIONS`, `on_approve=None` (sync or async callback), `id='plan_mode'`.
+Approving `exit_plan_mode` turns plan mode off and continues the same run under normal `Permissions`;
+declining keeps plan mode active and sends `feedback` to the model. Without `HandleDeferredToolCalls`, include
+`DeferredToolRequests` in `output_type` so the run pauses and returns the held `exit_plan_mode` call instead of
+raising. On durable engines without external events (DBOS, Prefect), pass
+`HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approver))`.
+
 ## SubAgents
 
 One `delegate_task(agent_name, task)` tool. Each call runs the named agent in a fresh run (no parent
@@ -137,7 +182,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   order) from the run's workspace. TOML needs `name`, `description`, and `developer_instructions`;
   unknown keys, including sandbox or permission settings, skip the file with a warning. A run without
   a workspace skips it. A sequence of paths reads exactly those (and fails at run start without a workspace).
-  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere.
+  Pass `workspace=LocalWorkspaceBackend('/app')` to read definitions from elsewhere. A definition file below
+  `'operator'` workspace authority (`authority_of(path)`) is skipped with a warning before name collisions, so it
+  can't shadow an operator one; read operator-owned ones through `workspace=`.
 - `forward_usage=True`: children share the parent's usage, so a parent `usage_limits` bounds the tree.
   A `SubAgent.usage_limits` gives that child isolated accounting (its tokens stop aggregating).
 - `inherit_tools=False`: `True` is deprecated. Bind tools directly to explicit child agents, use
@@ -150,7 +197,9 @@ max_calls=None, on_failure=None, contain_errors=None, on_model_error=None)` sets
   callback enables `delegate_task(working_directory=...)`. Import `DelegationWorkspaceRequest` from
   `pydantic_ai_harness.sub_agents`. Validate permitted delegates and paths in the callback.
   Keep returned workspaces alive until background children finish. Parent/delegate read-only restrictions
-  still apply; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
+  still apply, and the delegate's workspace gets the lowest authority the parent gives anything in or above
+  that directory: `'none'` for a directory outside the parent's working directory unless a parent
+  `path_authority` entry contains it; supply trusted read-only tools too. Managed tasks save the resolved directory and reject
   directory changes on resume. Remote and durable delegations reject this argument.
 - `include_self=False`: `True` lists the running agent as delegate `self` (fresh run with all bound
   capabilities). `max_depth=3` caps nesting, counting the top-level run.
@@ -181,7 +230,8 @@ Gotchas:
   call, and resume with `deferred_tool_results=delegated_results(result.output, answers)`: the child continues from
   its history. Approving the delegate call itself approves none of the child's calls: it reruns the task. The child's history waits
   server-side in `deferred_state_store` (in memory per instance when unset; pass a shared store to resume in
-  another process). Durable
+  another process). A resume runs the sub-agent and tools registered under the same delegate and tool
+  names at resume time, even if a later deployment replaced their implementation. Durable
   execution and `task_control` refuse it.
 - `SubAgent(keep_partial_output=True)` appends the child's last text response, framed as
   `<partial_output>`, to the steering message when its timeout or own usage budget stops it. The text
@@ -190,13 +240,13 @@ Gotchas:
 - A locally run child inheriting `count_tokens_before_request=True` from the run's limits that
   raises `NotImplementedError` before a request is counted in its `usage` (such as a model with no
   `count_tokens`, or an `openai-codex:` or `openai-chatgpt:` model) is started once more without it
-  (under a new run ID when recorded as a task). Under durable execution, a delegation to `self` can
-  count through the engine, where an `openai-codex:` or `openai-chatgpt:` child's count fails as a
-  `UserError` and is not retried: on DBOS and Prefect always, on Temporal when `self` is the only
-  delegate or `dynamic_agents` or `task_control` is set
+  (under a new run ID when recorded as a task). Under durable execution, a delegation to `self`
+  counts through the engine on every durable engine, where an `openai-codex:` or `openai-chatgpt:`
+  child's count fails as a `UserError` and is not retried
   ([#14194](https://github.com/pydantic/pydantic-ai/issues/14194)). A `SubAgent.usage_limits` that
   sets the flag itself is kept and fails like a top-level run, and a remote worker applies the
   announced limits as received.
+- Each child run has its own `conversation_id`, so its spans' `gen_ai.conversation.id` differs from the parent's. When the child is instrumented and runs in the parent's process, its spans also carry `pydantic_ai.root_conversation_id`, the top-level run's `conversation_id`. To add up a chat's cost including its children, group spans by `pydantic_ai.root_conversation_id`, and use `gen_ai.conversation.id` for spans without it. A child on a remote `SubAgentWorker` doesn't get the attribute, and neither do model requests that Temporal runs as activities, so those costs still count under the child's own conversation.
 - `include_self=True` passed in `agent.run(capabilities=...)` raises `UserError`; bind it on the `Agent`.
 - Not agent-spec serializable (holds live agents). Events: `DelegationStartedEvent` (not
   `DelegationStartEvent`) and `DelegationFinishedEvent` (not `DelegationEndEvent`), whose `outcome`
@@ -244,13 +294,17 @@ orchestrator = Agent(
   `UserError` under durability: task control with `include_self`, `remote_agents` or `forward_events`,
   `auto_background_after` or `max_running_tasks` outside Temporal, other durable engines, and a bound
   `DelegationTasks` owner.
-- Non-`self` delegations run in an activity on Temporal and inline in the workflow on DBOS. To keep a delegate's
+- Without `include_self`, `dynamic_agents`, or `task_control`, delegations run in a tool activity on Temporal and
+  inline in the workflow on DBOS. To keep a delegate's
   own durability, add `SetToolMetadata(tools=['delegate_task'], temporal={'child_workflow': {}})` (or `dbos=...`):
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
   Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
   The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
+- Under durable execution with `include_self=True`, `delegate_task` runs outside a durable unit on every
+  engine: delegations to `self` record the child's requests as the parent's own units, and delegations to
+  other agents run in the `delegate` capability operation's durable unit.
 
 ## DelegationReports
 
@@ -323,8 +377,9 @@ or title `list_peers` shows; pass the returned connection and the same inbox to 
   for tools with side effects: a peer message can steer the run into any unapproved tool.
 - Joining `InMemoryPeerNetwork` without an inbox is send-only; incoming messages are rejected.
   `LocalPeerInbox(accepting=False)` refuses new messages and retains already-pending messages.
-- Do not combine `Peers` with durable-execution capabilities. Construction raises `UserError` because
-  the engine records neither inbox reads nor sends, so a replay could diverge.
+- Do not combine `Peers` with durable-execution capabilities or the deprecated wrapper agents
+  (`TemporalAgent`, `DBOSAgent`, `PrefectAgent`). Construction raises `UserError` because the engine
+  records neither inbox reads nor sends, so a replay could diverge.
 
 ## DynamicWorkflow
 
@@ -366,6 +421,8 @@ models; `True` makes them follow the parent run's resolved model, e.g. after a p
 `resource_limits=None` (backstop 256 MB, no time cap; dict merges, `'unlimited'` disables),
 `call_scheduler=None` (a `(RunContext) -> WorkflowCallScheduler` factory, called once per `run_workflow`
 call, for integrations that decide when sub-agent calls start; not called under `DBOSDurability`),
+`monty_sandbox=None` (a Monty server root URL, or a function returning an `AsyncMontyRemote` such as
+`logfire.agent_sandboxes`, to run the script on a remote worker; same values as Code Mode's),
 `id`/`description`/`defer_loading`.
 
 Gotchas:
@@ -386,6 +443,9 @@ Gotchas:
   budget...', 'last_error': ..., 'completed': [...]}`; later calls in that run are refused.
 - Children do not inherit the parent's workspace: give each its own workspace capability. Children
   gathered in parallel on one checkout can overwrite each other's edits.
+- With `monty_sandbox`, setup errors (bad URL or credentials, a failing pool function) reach the caller;
+  a worker crash or lost connection becomes a model retry listing completed sub-agent results. Under
+  Temporal the script runs in workflow code, so the worker must be reachable on replay.
 - `defer_loading=True` requires a stable `id`. `workflow.reveal(agent)` adds a sub-agent mid-run.
 - A `WorkflowCallScheduler` gets each call as a `WorkflowCall` (`agent_name`, `start`) and must release
   held calls in `flush`. Under `AWSLambdaDurability` a released call has to await `call.start()`
@@ -505,8 +565,34 @@ Gotchas:
 - The run waits for pending tools; a pause or early stop cancels them. Async tools must honour
   cancellation; sync tools cannot be interrupted.
 - Delivered results skip tool-result/tool-error hooks; an unexpected tool failure shows the model only the error type.
-- Sequential tools and realtime sessions run normally. Do not call `ctx.enqueue()` inside a durable
-  activity.
+- Sequential tools and realtime sessions run normally. A tool's `ctx.enqueue()` inside its durable
+  activity, step or task is queued when the tool finishes (on replay too), not while it runs.
+- A run that executes tools sequentially (AWS Lambda in every durable run, Absurd and pgtask by default,
+  DBOS with a workspace attached and no child-workflow toolsets) runs background tools in the foreground,
+  gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
+  With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
+  no warning.
+
+## Timers
+
+`Timers` lets the model schedule deferred one-shot or recurring wake-up timers (`schedule_timer`,
+`list_timers`, `cancel_timer`) instead of polling or sleeping in a shell.
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Timers
+
+agent = Agent('test', capabilities=[Timers()])
+```
+
+- Standalone (`registry=None`): timers live in the run's task group and `after_node_run` keeps the run
+  alive while timers are pending, delivering `TimerFiredPart` (`<scheduled_wakeup>`) via
+  `ctx.enqueue()`.
+- Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
+  `keep_run_alive` defaults to `False` so turns end normally and the host wakes idle sessions with
+  `agent.run(None, ...)`.
+- Does not support durable execution (`UserError` at `Agent(...)` construction).
 
 ## See also
 
@@ -516,5 +602,6 @@ Gotchas:
 - https://pydantic.dev/docs/ai/harness/dynamic-workflow/
 - https://pydantic.dev/docs/ai/harness/advisor/
 - https://pydantic.dev/docs/ai/harness/background-tools/
+- https://pydantic.dev/docs/ai/harness/timers/
 - https://pydantic.dev/docs/ai/guides/multi-agent-applications/
 - https://pydantic.dev/docs/ai/capabilities/on-demand/

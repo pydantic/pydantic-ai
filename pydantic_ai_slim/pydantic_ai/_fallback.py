@@ -17,22 +17,31 @@ have in common lives here, so a fix lands once and the two can never disagree:
 from __future__ import annotations as _annotations
 
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeGuard, assert_never, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeGuard, TypeVar, assert_never, cast, get_args
 
 from opentelemetry.trace import Span, Tracer
 
 from . import exceptions as _exceptions
-from ._model_request_attempts import AttemptStart, carried_attempts, failed_attempt, record_attempt_span
+from ._model_request_attempts import (
+    AttemptStart,
+    carried_attempts,
+    carry_partial_response,
+    failed_attempt,
+    record_attempt_span,
+)
+from ._unsupported_settings import raise_warnings as raise_unsupported_setting_warnings
 from ._utils import PeekableAsyncStream, await_maybe, get_first_param_type, is_str_dict
 from .exceptions import (
     ContentFilterError,
     FallbackExceptionGroup,
     IncompleteToolCall,
     ModelAPIError,
+    ModelEmptyResponseError,
     OutputTokenLimitExceeded,
+    UnsupportedSettingWarning,
     UserError,
 )
 from .messages import (
@@ -41,6 +50,8 @@ from .messages import (
     ModelRequestAttempt,
     ModelResponse,
     ModelResponseStreamEvent,
+    TextPart,
+    ThinkingPart,
 )
 from .models._request_timeout import stream_under_deadline
 
@@ -55,6 +66,7 @@ __all__ = (
     'ResponseHandler',
     'FallbackOn',
     'FallbackPredicates',
+    'has_no_actionable_output',
     'SpecModelError',
     'spec_list',
     'spec_error_types',
@@ -127,6 +139,8 @@ SpecModelError = Literal[
     'ModelContextWindowExceededError',
     'ModelAuthenticationError',
     'ModelNotFoundError',
+    'ModelSchemaTooComplexError',
+    'ModelFeatureUnsupportedError',
     'ModelRequestTimeout',
     'ModelEmptyResponseError',
     'ModelInvalidResponseError',
@@ -137,6 +151,8 @@ SpecModelError = Literal[
 
 Every public `ModelAPIError` class, `ContentFilterError` and `OutputTokenLimitExceeded`.
 """
+
+_ExceptionT = TypeVar('_ExceptionT', bound=Exception)
 
 _SPEC_MODEL_ERRORS: dict[str, type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded]] = {
     name: getattr(_exceptions, name) for name in get_args(SpecModelError)
@@ -159,18 +175,26 @@ def spec_error_types(
     value: object, *, owner: str, param: str
 ) -> tuple[type[ModelAPIError | ContentFilterError | OutputTokenLimitExceeded], ...]:
     """The `ModelAPIError` classes, `ContentFilterError` or `OutputTokenLimitExceeded` a spec argument names."""
+    return spec_exception_types(value, _SPEC_MODEL_ERRORS, owner=owner, param=param)
+
+
+def spec_exception_types(
+    value: object, known: Mapping[str, type[_ExceptionT]], *, owner: str, param: str
+) -> tuple[type[_ExceptionT], ...]:
+    """The classes in `known` a spec argument names, rejecting any other name.
+
+    The error message names `ModelAPIError` classes as a group and every other known class by name.
+    """
     # Spec arguments reach here unvalidated: the annotations are what the published spec schema
     # advertises, not something that rejects other values on the way in.
     given = spec_list(value, owner=owner, param=param)
-    error_types = tuple(
-        _SPEC_MODEL_ERRORS[name] for name in given if isinstance(name, str) and name in _SPEC_MODEL_ERRORS
-    )
+    error_types = tuple(known[name] for name in given if isinstance(name, str) and name in known)
     if len(error_types) != len(given):
-        unknown = [name for name in given if not (isinstance(name, str) and name in _SPEC_MODEL_ERRORS)]
+        unknown = [name for name in given if not (isinstance(name, str) and name in known)]
+        others = [f'`{name}`' for name, cls in known.items() if not issubclass(cls, ModelAPIError)]
+        takes = ', '.join(['names of `ModelAPIError` classes', *others[:-1]]) + f' and {others[-1]}'
         raise UserError(
-            f'`{owner}` `{param}` in an agent spec takes names of `ModelAPIError` classes, `ContentFilterError` and '
-            '`OutputTokenLimitExceeded`, '
-            f'got {unknown!r}. Valid names: {", ".join(_SPEC_MODEL_ERRORS)}.'
+            f'`{owner}` `{param}` in an agent spec takes {takes}, got {unknown!r}. Valid names: {", ".join(known)}.'
         )
     return error_types
 
@@ -196,6 +220,17 @@ def _exception_types_to_handler(exception_types: tuple[type[Exception], ...]) ->
     return handler
 
 
+def has_no_actionable_output(response: ModelResponse) -> bool:
+    """Whether `response` has nothing the agent can act on: no parts, or only thinking and empty text.
+
+    Unless the agent ends the run first, as for a refusal, it sends such a response the retry prompt, or, when the
+    output type allows `None`, accepts it as `None`.
+    """
+    # An empty `TextPart` carries no text output: adapters keep such parts (e.g. when a gateway returns a text item
+    # with `text: null`) so their IDs round-trip.
+    return all(isinstance(p, ThinkingPart) or (isinstance(p, TextPart) and not p.content) for p in response.parts)
+
+
 @dataclass
 class FallbackPredicates:
     """The parsed `fallback_on` predicates, split by what they inspect."""
@@ -218,20 +253,44 @@ class FallbackPredicates:
     otherwise the run's output, and the rare response with complete output, such as tool calls that all parse, that
     still reached the limit. Streamed responses skip it without a warning, like refusals.
     """
+    empty_error_response: bool = False
+    """Whether the predicates name `ModelEmptyResponseError`, so an empty response the provider ended with an error matches.
+
+    That's a response with `finish_reason='error'` and no actionable output, such as Gemini's `MALFORMED_FUNCTION_CALL`
+    or Bedrock's `malformed_model_output`, which the agent would otherwise send the retry prompt, or, when the output
+    type allows `None`, accept as `None`. A response with text doesn't match: that's the output. Streamed responses
+    skip it without a warning, like refusals.
+    """
+
+    unsupported_setting: bool = False
+    """Whether `fallback_on` names `UnsupportedSettingWarning`, so a model that would ignore a setting the request
+    relies on is moved on from.
+
+    The model raises the warning as the attempt's error instead of emitting it (see `judging_settings`), before
+    anything is sent, so it's recorded as a failed attempt like any other error `fallback_on` matches.
+    """
 
     @classmethod
     def parse(
-        cls, fallback_on: FallbackOn, *, owner: str, default: str, param: str = 'fallback_on'
+        cls,
+        fallback_on: FallbackOn,
+        *,
+        owner: str,
+        default: str,
+        param: str = 'fallback_on',
+        judges_settings: bool = False,
     ) -> FallbackPredicates:
         """Parse the `fallback_on` argument, or another argument of the same form, into exception and response handlers.
 
         `owner` and `param` name the class and argument in the error raised for an empty value, so the message
         points at whichever entry point the user actually called, and `default` is that class's default it suggests.
+        `judges_settings` is for the fallback owners, which move on from a model that would ignore a setting when
+        `UnsupportedSettingWarning` is named; elsewhere it's an exception type like any other.
         """
         predicates = cls(exception_handlers=[], response_handlers=[])
         if _is_exception_type(fallback_on):
             # Single exception type
-            predicates._add_exception_type(fallback_on)
+            predicates._add_exception_type(fallback_on, param=param, judges_settings=judges_settings)
         elif callable(fallback_on):
             # Single callable - auto-detect by type hints
             predicates._add_handler(fallback_on)
@@ -239,7 +298,7 @@ class FallbackPredicates:
             # Sequence of mixed handlers/types
             for item in fallback_on:
                 if _is_exception_type(item):
-                    predicates._add_exception_type(item)
+                    predicates._add_exception_type(item, param=param, judges_settings=judges_settings)
                 elif callable(item):
                     predicates._add_handler(item)
                 else:
@@ -255,16 +314,32 @@ class FallbackPredicates:
             )
         return predicates
 
-    def _add_exception_type(self, exception_type: type[Exception]) -> None:
+    def _add_exception_type(self, exception_type: type[Exception], *, param: str, judges_settings: bool) -> None:
         self.exception_handlers.append(_exception_types_to_handler((exception_type,)))
-        # Only the class itself and its subclasses: `UnexpectedModelBehavior` or `Exception` doesn't name refusals or
-        # cut-off responses. `IncompleteToolCall` names only a cut-off tool call, not every cut-off response.
+        # Only the class itself and its subclasses: `UnexpectedModelBehavior`, `ModelAPIError` or `Exception` doesn't
+        # name refusals, cut-off or empty responses. `IncompleteToolCall` names only a cut-off tool call, not every
+        # cut-off response.
         if issubclass(exception_type, ContentFilterError):
             self.content_filter = True
+        elif issubclass(exception_type, ModelEmptyResponseError):
+            self.empty_error_response = True
         elif issubclass(exception_type, OutputTokenLimitExceeded) and not issubclass(
             exception_type, IncompleteToolCall
         ):
             self.output_token_limit = True
+        if not judges_settings:
+            return
+        if exception_type is UnsupportedSettingWarning:
+            self.unsupported_setting = True
+        elif issubclass(exception_type, UnsupportedSettingWarning):
+            # A model raises `UnsupportedSettingWarning` itself, which a subclass's handler would never match.
+            raise UserError(
+                f'`{param}` takes `UnsupportedSettingWarning` itself, not its subclass `{exception_type.__name__}`.'
+            )
+
+    def judging_settings(self) -> AbstractContextManager[None]:
+        """Around an attempt, have the model raise the `UnsupportedSettingWarning` it would emit, if `fallback_on` names it."""
+        return raise_unsupported_setting_warnings() if self.unsupported_setting else nullcontext()
 
     def _add_handler(self, handler: Callable[..., Any]) -> None:
         """Add a handler, auto-detecting its type by inspecting type hints."""
@@ -280,6 +355,7 @@ class FallbackPredicates:
         if isinstance(value, ModelResponse) and (
             (self.content_filter and value.finish_reason == 'content_filter')
             or (self.output_token_limit and value.finish_reason == 'length')
+            or (self.empty_error_response and value.finish_reason == 'error' and has_no_actionable_output(value))
         ):
             return True
         handlers = self.exception_handlers if isinstance(value, Exception) else self.response_handlers
@@ -451,7 +527,17 @@ async def request_stream_until_first_event(
         events: PeekableAsyncStream[ModelResponseStreamEvent, AsyncIterator[ModelResponseStreamEvent]] = (
             PeekableAsyncStream(aiter(response))
         )
-        await events.peek()
+        try:
+            await events.peek()
+        except Exception as error:
+            # The provider may have billed for the stream before it failed, like the input tokens it reported on
+            # opening it. The stream is discarded, so its usage goes on the error, for the attempt record.
+            # Best-effort: a custom `get()` that raises on a failed stream mustn't replace the error that fallback and
+            # retry decide on.
+            with suppress(Exception):
+                if (partial := response.get()).usage.has_values():
+                    carry_partial_response(error, partial)
+            raise
         # `StreamedResponse.__aiter__` hands out the iterator stored here, so the consumer gets the peeked event too.
         response._event_iterator = events  # pyright: ignore[reportPrivateUsage]
         yield response

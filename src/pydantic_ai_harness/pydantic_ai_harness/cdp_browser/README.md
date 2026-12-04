@@ -12,6 +12,30 @@ typed, one-action-per-call browsing, use [Playwright Browser](../playwright/) in
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
+    accDescr: The model, directly or through a CodeMode script, calls browser_cdp on CDPBrowser with a CDP method and params and receives the command result, event, or screenshot. Commands outside allowed_methods, such as Browser.*, Target.*, Fetch.*, and Network.*, are refused with a retry. Allowed commands go to a Chrome tab running with a throwaway profile for the duration of the run. Every HTTP request and WebSocket from Chrome passes through the egress guard (CDP Fetch interception and local proxies), which lets allowed sites on the web through while refusing navigation and data requests to other domains (allowed_domains) and loopback, private, and metadata addresses (block_private_addresses).
+    model(["model<br/>directly or via CodeMode"])
+    tool["CDPBrowser()<br/>browser_cdp(method, params)"]:::capability
+    disallowed["Browser.*, Target.*,<br/>Fetch.*, Network.* and<br/>other commands"]:::blocked
+    chrome["Chrome tab<br/>throwaway profile,<br/>one per run"]:::external
+    guard["egress guard<br/>CDP Fetch +<br/>local proxies"]:::capability
+    web["allowed sites<br/>on the web"]:::external
+    offdomain["navigation and<br/>data requests<br/>to other domains"]:::blocked
+    private["loopback, private<br/>and metadata<br/>addresses"]:::blocked
+    model <-->|"CDP command,<br/>result or screenshot"| tool
+    tool -.-x|"allowed_methods"| disallowed
+    tool <-->|"allowed CDP<br/>commands"| chrome
+    chrome -->|"HTTP and<br/>WebSockets"| guard
+    guard --> web
+    guard -.-x|"allowed_domains"| offdomain
+    guard -.-x|"block_private_addresses"| private
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Installation
 
 The `cdp-browser` extra pulls in the websocket client. Chrome or Chromium is a separate install:
@@ -82,6 +106,58 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
 | `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `overlay` | `False` | Show a cursor and a labelled box where each command acts, for a person watching; needs `headless=False` (see [Overlay](#overlay)). |
+| `driver` | `None` | A decision model, or a `CDPDriver`, that adds the `browser_drive` tool (see [Driving toward a goal](#driving-toward-a-goal)). |
+
+## Driving toward a goal
+
+Pass `driver` a decision model, or a `CDPDriver` to set its other models and limits, and the agent gets a second
+tool, `browser_drive(goal, url, max_steps)`, next to `browser_cdp`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CDPBrowser, CDPDriver
+
+agent = Agent(
+    'anthropic:claude-sonnet-4-6',
+    capabilities=[CDPBrowser(driver=CDPDriver('system-one:nimble', max_steps=15))],
+)
+```
+
+Each step reads the page's visible text and interactive controls, and the decision model picks one action: click, type
+into a field, choose an option, scroll, press Enter, or stop as done or stuck. The action runs over CDP on the same tab,
+under the same egress policy, as `browser_cdp`, and a `browser_cdp` call waits while a `browser_drive` is running. A
+`url` passed to `browser_drive` gets the same navigation check as `Page.navigate` through `browser_cdp`.
+
+`browser_drive` sends its own fixed set of commands whatever `allowed_methods` lists: `Page.getFrameTree`,
+`Page.createIsolatedWorld`, `Page.navigate`, `Page.stopLoading`, `Page.handleJavaScriptDialog`,
+`Runtime.callFunctionOn`, `Runtime.terminateExecution`, `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent` and
+`Input.insertText`. Its models choose only among the actions those commands implement.
+
+A language model is asked only to write the text for a field, and to choose between close candidates when the decision
+model reports it is unsure. `text_model` and `tiebreak_model` default to the run's own model, which then gets the run's
+model settings. Unsure means the top choice's probability is under `tiebreak_below` (0.5), or leads the runner-up by
+less than `tiebreak_margin` (0.2); calibrate both for the decision model you use. While `browser_drive` runs, an `alert`
+is accepted, the decision model answers `confirm` and `beforeunload` dialogs, and any other dialog is dismissed.
+
+`browser_drive` returns a report: how it ended (`done`, `stuck`, `max_steps` or `error`), the steps it took, and the
+page text, cut to `max_page_chars`. A control it cannot click or fill is noted in the steps and the drive goes on. A
+browser or model error ends it with an `error` report instead of failing the run, while a `UserError`, such as an
+unknown model name, fails the run. `CDPDriver.max_steps` (1 to 40) caps every call: the model can ask for fewer steps,
+not more. Every model request counts toward the run's usage and request limit, and the drive stops as `stuck` when the
+limit leaves no room for another request plus the one the outer model needs to read the report.
+
+Page text and control labels are untrusted. The driver's instructions tell its models to treat them as data, but a page
+can still influence what they pick, as it can for any model that reads it.
+
+## Overlay
+
+`overlay=True` adds a script to every page of the tab that moves a cursor to where each command acts and draws a
+labelled box around the element, pausing each interaction briefly so a person watching can follow it. It needs
+`headless=False`: with a headless browser it raises `UserError`, since nobody could see it. It is hidden while
+`Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts can
+see it. The overlay sends its own commands whatever `allowed_methods` lists: `Page.addScriptToEvaluateOnNewDocument`,
+`Runtime.evaluate` and `DOM.getContentQuads`.
 
 ## Two of them
 
@@ -149,18 +225,27 @@ its process group is killed, and its profile directory is removed once Chrome's 
 
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
-at construction: a live browser cannot survive activity replay or a worker restart.
+at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
+cannot survive activity replay or a worker restart.
 
-`CDPBrowser` emits no spans of its own. Core's tool-call spans record each `browser_cdp` call, with its arguments and
+`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and
 result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its
 event stream outside any tool call, and a refused navigation already shows in its tool result as
 `net::ERR_BLOCKED_BY_CLIENT`.
+
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the
+steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
+(`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`,
+`cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the
+instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`,
+since they read page text and write field values. A run without instrumentation leaves them untraced, whatever
+`Agent.instrument_all()` says.
 
 ## Choosing a browser capability
 
 | Capability | What the model gets | Best with |
 |---|---|---|
-| CDP Browser | One `browser_cdp` tool that sends raw CDP commands | Code Mode, which calls the tool from Python |
+| CDP Browser | A `browser_cdp` tool for raw CDP commands, plus `browser_drive` for goal-level steps when `driver` is set | Code Mode, which calls the tool from Python |
 | [Playwright Browser](../playwright/) | 18 typed tools: navigate, snapshot, click, type, screenshot, and more | Direct tool calls, one action per call |
 | [Browser Use](../browser_use/) | One `browse_web` tool that hands a goal to a browser-use agent | Open-ended tasks the host model should not drive step by step |
 

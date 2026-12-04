@@ -15,6 +15,13 @@ from pydantic import (
     model_validator,
 )
 
+from pydantic_ai_pax.config.input_bindings import (
+    BusyDelivery,
+    InputBindings,
+    KeyboardLabels,
+    QuestionPlacement,
+    QuestionSubmit,
+)
 from pydantic_ai_pax.config.theme_names import names
 
 _WORKTREE_COMMAND_PLACEHOLDER = re.compile(r'{[A-Za-z_]\w*}')
@@ -26,9 +33,11 @@ STORED_MAIN_CHANNEL = 'bleeding'
 """`main`'s former name, still what is saved for it: older builds accept only this name."""
 ToolCallDisplay = Literal['detailed', 'grouped']
 TOOL_CALL_DISPLAYS: tuple[ToolCallDisplay, ...] = get_args(ToolCallDisplay)
+TrustLevel = Literal['trusted', 'untrusted']
 FooterField = Literal[
     'model',
     'workspace',
+    'permissions',
     'context',
     'output',
     'cost',
@@ -46,6 +55,12 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 PERMISSION_MODES: tuple[PermissionMode, ...] = get_args(PermissionMode)
 PERMISSIONS_SETTING = 'run.permissions'
 """The setting `/permissions` changes, defined once for every reader."""
+DEFAULT_GLOBAL_INSTRUCTION_FILES: tuple[str, ...] = (
+    '~/.claude/CLAUDE.md',
+    '~/.agents/AGENTS.md',
+    '~/.codex/AGENTS.md',
+)
+"""User-global instruction files loaded before repository instructions by default."""
 
 
 def _validate_user_path(value: str) -> str:
@@ -80,6 +95,32 @@ class Settings(BaseModel):
         min_length=1,
         description='Provider-qualified model for every turn. Overrides the model baked into the agent.',
     )
+    input_bindings: InputBindings = Field(
+        default=InputBindings(),
+        description='Decoded send, steer and newline keys. /input test checks your terminal.',
+    )
+    keyboard_labels: KeyboardLabels = Field(
+        default='neutral',
+        description='Keyboard labels only: neutral, mac or pc. Does not detect SSH keys.',
+    )
+    busy_delivery: BusyDelivery = Field(
+        default='after-turn',
+        description=(
+            'Busy composer prompts: after-turn queues a separate turn; next-checkpoint uses native steering '
+            'after current tool work, before the next feasible model request. Mixed queues and saved edits ask '
+            'whether to steer or keep queue position. Commands retain their own routing.'
+        ),
+    )
+    question_submit: QuestionSubmit = Field(
+        default='ask', description='When a question waits: ask, answer it, or queue a follow-up. Never approves tools.'
+    )
+    question_placement: QuestionPlacement = Field(
+        default='picker',
+        description=(
+            'Where questions and tool approvals wait: picker takes the keys as each one arrives; composer keeps '
+            'your draft and keys, and F2 reviews the choices.'
+        ),
+    )
     request_limit: int = Field(
         default=10000, gt=0, description='Most model requests one prompt may make before the turn stops.'
     )
@@ -87,10 +128,10 @@ class Settings(BaseModel):
         default=3, ge=0, description='Default retries per tool call. Explicit tool retry limits take precedence.'
     )
     pool_accounts: bool = Field(
-        default=True,
+        default=False,
         description=(
             'A model without @PROFILE runs on every signed-in account of its provider, in /accounts order, '
-            'as @* does. PROVIDER@default:MODEL runs the default account alone.'
+            'as @* does, instead of on the default account. PROVIDER@default:MODEL runs the default account alone.'
         ),
     )
     code_mode: bool = Field(
@@ -108,7 +149,7 @@ class Settings(BaseModel):
         ),
     )
     permissions: PermissionMode = Field(
-        default='full',
+        default='auto',
         description=(
             'What runs without asking: full runs everything; auto asks before commands that delete, push, '
             'install, or reach the network; read-only asks before every file write and command. /permissions sets it.'
@@ -132,6 +173,13 @@ class Settings(BaseModel):
         default=[],
         description='User-only JSON list of trusted target directories for external instruction symlinks. Autoload only.',
     )
+    repo_context_global_file_paths: list[_UserPath] = Field(
+        default=list(DEFAULT_GLOBAL_INSTRUCTION_FILES),
+        description=(
+            'User-only JSON list of user-global instruction files or directories loaded before repository '
+            'instructions when repo_context global_files is on. Use [] to turn them off.'
+        ),
+    )
     session_namer: bool = Field(
         default=True,
         description=(
@@ -141,6 +189,22 @@ class Settings(BaseModel):
     )
     session_namer_model: str | None = Field(
         default=None, description='Naming model override; null uses the current model.'
+    )
+    session_import_external: bool = Field(
+        default=True,
+        description=(
+            'List Claude Code and Codex sessions in the /resume browser next to saved ones. '
+            'Off, /resume claude and /resume codex still import them.'
+        ),
+    )
+    decision_model: str | None = Field(
+        default=None,
+        pattern=r'^system-one(@[^:]+)?:.+',
+        description=(
+            'System One decision model, such as system-one:nimble, that judges smart_search and relevance '
+            'compaction and answers the system_one tool; null turns them off. Its /model settings set its '
+            'base_url and api_key. Applies at next start or /reload.'
+        ),
     )
     theme: str = Field(
         default='default',
@@ -177,7 +241,9 @@ class Settings(BaseModel):
     tool_calls: ToolCallDisplay = Field(
         default='detailed',
         description=(
-            'How tool calls print: detailed gives each call its own line with arguments; '
+            'How tool calls print: detailed gives each call its own line with arguments, and in the '
+            'interactive prompt collapses consecutive file reads, searches, and listings into one Explored '
+            'line Ctrl+O expands; '
             'grouped counts consecutive calls by tool on one live line. Grouped ignores display.tool_output '
             'and display.tool_arg_chars; file diffs still print.'
         ),
@@ -278,10 +344,18 @@ SETTING_FIELDS = {
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
+    'sessions.import_external': 'session_import_external',
+    'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',
     'repo_context.autoload_symlink_roots': 'repo_context_autoload_symlink_roots',
+    'repo_context.global_file_paths': 'repo_context_global_file_paths',
     'worktrees.remove_commands': 'worktree_remove_commands',
+    'input.bindings': 'input_bindings',
+    'input.keyboard_labels': 'keyboard_labels',
+    'input.question_submit': 'question_submit',
+    'input.questions': 'question_placement',
+    'input.busy_delivery': 'busy_delivery',
 }
 
 SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
@@ -289,8 +363,14 @@ SETTING_KEYS = {name: key for key, name in SETTING_FIELDS.items()}
 
 USER_ONLY_SETTINGS = frozenset(
     {
+        'input_bindings',
+        'keyboard_labels',
+        'question_submit',
+        'question_placement',
+        'busy_delivery',
         'repo_context_walk_up_roots',
         'repo_context_autoload_symlink_roots',
+        'repo_context_global_file_paths',
         'worktree_remove_commands',
         'update_channel',
     }
@@ -301,6 +381,10 @@ STRING_SETTINGS = frozenset(
     {
         'model',
         'run.instructions',
+        'input.keyboard_labels',
+        'input.question_submit',
+        'input.questions',
+        'input.busy_delivery',
         'run.permissions',
         'display.theme',
         'display.spinner',
@@ -309,6 +393,9 @@ STRING_SETTINGS = frozenset(
     }
 )
 """Keys whose typed value is taken as text rather than parsed as JSON."""
+
+NULLABLE_STRING_SETTINGS = frozenset({'sessions.naming_model', 'run.decision_model'})
+"""Keys whose typed value is taken as text, except `null`, which resets them."""
 
 
 def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -> Settings:
@@ -326,6 +413,7 @@ def resolve_settings(overrides: dict[str, JsonValue], *, stored: bool = False) -
 
 _CODER_FACTORY = 'pydantic_ai_harness.coder:Coder'
 _FORMER_PACKAGE = re.compile(r'^pydantic_clai2(?=[.:]|$)')
+_FORMER_FOLDER_PACKAGE = re.compile(r'^pydantic_clai2_plugins_')
 
 
 class PluginSettings(BaseModel):
@@ -344,8 +432,9 @@ class PluginSettings(BaseModel):
         """Name a module of `pydantic_clai2`, this package's name before `pydantic_ai_pax`, by its current path.
 
         `pydantic_clai2` still imports, so without this one module would pass checks that compare factories.
+        Saved drop-in plugin namespaces (`pydantic_clai2_plugins_*`) are also mapped to `pax_plugins_*`.
         """
-        return _FORMER_PACKAGE.sub('pydantic_ai_pax', factory)
+        return _FORMER_FOLDER_PACKAGE.sub('pax_plugins_', _FORMER_PACKAGE.sub('pydantic_ai_pax', factory))
 
     @model_validator(mode='after')
     def _coder_without_delegation(self) -> 'PluginSettings':

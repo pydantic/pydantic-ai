@@ -20,10 +20,15 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-task-control',
         'coder-delegate-models',
         'coder-review-agent',
+        'coder-require-verification',
+        'coder-session-recall',
+        'coder-cache-notices',
         'logfire-variables-key',
         'compaction-background',
+        'compaction-threshold-tokens',
         'mcp-defer-loading',
         'aoe-titles',
+        'repo-context-global-files',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""
@@ -31,7 +36,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
 CAPABILITY_REQUIREMENTS: dict[str, dict[str, frozenset[str]]] = {}
 """Requirement tags for capability classes declared as `module:Class`, keyed by that factory.
 
-A capability class has no `Plugin` subclass to call `host.settings(Model, requires=...)` from, so the
+A capability class has no `Plugin` subclass to declare `requires` on, so the
 build that ships a declaration for one lists its tagged settings here, for example
 `{'pydantic_ai_harness.coder:Coder': {'sub_agents': frozenset({'stock-bound-delegation'})}}`.
 """

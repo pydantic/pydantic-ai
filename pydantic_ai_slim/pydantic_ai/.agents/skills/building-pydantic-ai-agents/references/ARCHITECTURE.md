@@ -8,6 +8,7 @@ Detailed decision trees, comparison tables, and architecture overview for Pydant
 - [Decision Trees](#decision-trees)
   - [Choosing a Tool Registration Method](#choosing-a-tool-registration-method)
   - [Choosing an Output Mode](#choosing-an-output-mode)
+  - [Choosing How Many Agents](#choosing-how-many-agents)
   - [Choosing a Multi-Agent Pattern](#choosing-a-multi-agent-pattern)
   - [Choosing How to Extend Agent Behavior](#choosing-how-to-extend-agent-behavior)
   - [Choosing What to Load Eagerly](#choosing-what-to-load-eagerly)
@@ -68,9 +69,27 @@ Need structured data with Pydantic validation?
 
 Dynamic schema at runtime?
 ├── Pick one of a set of options built at runtime?
-│   └── Yes → Use Choices({key: description}) [Choice(description, value=...) to pick an action]
-└── Otherwise → Use StructuredDict(json_schema)
+│   └── Yes → Use Choices({key: description}) (2.46+) [Choice(description, value=...) to pick an action]
+└── Otherwise → Use StructuredDict(json_schema) [validate=True to check output against it; needs the jsonschema extra]
 ```
+
+### Choosing How Many Agents
+
+Ask this before choosing a multi-agent pattern. Take the first rung that does the job: each one down adds model calls that can disagree, and state that more than one place writes. Whichever rung you land on, cache model output when the input repeats.
+
+```
+Can plain code decide it (a rule, a lookup, a calculation)?
+├── Yes → Write the code; no model call
+└── No → Is it one call with no tools and no retries?
+    ├── Yes → Use model_request (pydantic_ai.direct)
+    └── No → Can one structured answer cover it?
+        ├── Yes → One agent with output_type=MyModel (field and model validators check it, and a failed check is a retry)
+        └── No → Do the steps need different models, instructions, tools/permissions or budgets?
+            ├── No → One agent with tools
+            └── Yes → Several agents → see Choosing a Multi-Agent Pattern
+```
+
+Several agents that each extract a different fact from the same input is the most common over-split: they disagree, and no one owns the combined decision. Use one agent whose `output_type` holds all the facts. When a later step decides something from them, keep that in code between a typed extraction and the next agent (programmatic hand-off), not in another agent reading the same input.
 
 ### Choosing a Multi-Agent Pattern
 
@@ -127,15 +146,21 @@ Be opinionated here. Any capability should at least be evaluated for deferral; e
 Need model thinking/reasoning?
 ├── Yes → Use Thinking(effort='high')
 └── Need web search?
-    ├── Yes → Use WebSearch() (auto-fallback to local)
+    ├── Yes → Use WebSearch() (native only; add local='duckduckgo' or local=<tool> for other models)
     └── Need URL fetching?
-        ├── Yes → Use WebFetch()
+        ├── Yes → Use WebFetch() (native only; add local=True for other models)
         └── Need MCP servers?
             ├── Yes → Use MCP()
-            └── Need lifecycle hooks only?
-                ├── Yes → Use Hooks()
-                └── Need to filter/modify tool defs per step?
-                    └── Yes → Use PrepareTools()
+            └── Need to pick the model per run or step?
+                ├── Yes → Use SelectModel(selector)
+                └── Many tools, only a few needed per run?
+                    ├── Yes → Mark them defer_loading=True (ToolSearch is added automatically)
+                    └── Answer approvals or deferred tool calls inside the run?
+                        ├── Yes → Use HandleDeferredToolCalls(handler)
+                        └── Need lifecycle hooks only?
+                            ├── Yes → Use Hooks()
+                            └── Need to filter/modify tool defs per step?
+                                └── Yes → Use PrepareTools()
 ```
 
 ### Choosing a Testing Approach
@@ -156,7 +181,7 @@ Need deterministic, fast tests?
 | Scenario | Mode |
 |----------|------|
 | Need structured data and want maximum provider compatibility | `ToolOutput` (default) — works with all providers, supports streaming |
-| Want the provider to natively enforce JSON schema compliance | `NativeOutput` — OpenAI, Anthropic, Google only; limited streaming; Anthropic limits strict schema complexity per request (`ModelRequestRejectedError` before sending when over) |
+| Want the provider to natively enforce JSON schema compliance | `NativeOutput` — models whose profile supports JSON schema output (OpenAI, Anthropic, Google, and many others such as Groq, xAI, Bedrock, DeepSeek, OpenRouter, Ollama and vLLM); limited streaming; Anthropic limits strict schema complexity per request (`ModelRequestRejectedError` before sending when over) |
 | Provider doesn't support tools or JSON mode | `PromptedOutput` — works everywhere as a fallback |
 | LLM returns non-JSON structured text (markdown, YAML, domain-specific) | `TextOutput` — custom parsing function |
 
@@ -167,6 +192,7 @@ Need deterministic, fast tests?
 | OpenAI | `openai:` | `openai:gpt-5.2` |
 | Anthropic | `anthropic:` | `anthropic:claude-sonnet-4-6` |
 | Google (Gemini API) | `google:` | `google:gemini-3-pro-preview` |
+| Google Interactions | `google-interactions:` | `google-interactions:gemini-4-hydrogen` |
 | Google Cloud | `google-cloud:` | `google-cloud:gemini-3-pro-preview` |
 | Groq | `groq:` | `groq:llama-3.3-70b-versatile` |
 | Mistral | `mistral:` | `mistral:mistral-large-latest` |
@@ -175,6 +201,7 @@ Need deterministic, fast tests?
 | OpenAI Decisions API (text and image input; structured output only) | `openai-decisions:` | `openai-decisions:gpt-6-luna` |
 | Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
+| Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
 | AWS Bedrock | `bedrock:` | `bedrock:anthropic.claude-sonnet-4-6` |
 | AWS Bedrock Mantle | `bedrock-mantle:` | `bedrock-mantle:openai.gpt-oss-120b` |
 | Azure | `azure:` | `azure:gpt-5.2` |
@@ -188,12 +215,13 @@ Need deterministic, fast tests?
 | GitHub Copilot | `github-copilot:` | `github-copilot:claude-haiku-4.5` |
 | Hugging Face | `huggingface:` | `huggingface:meta-llama/Llama-3.3-70B-Instruct` |
 | Cerebras | `cerebras:` | `cerebras:llama-4-scout-17b-16e-instruct` |
+| Cloudflare Workers AI (native chat; separate Embedder/ImageGenerator interfaces; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare:` | `cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct` |
 | Heroku | `heroku:` | `heroku:claude-sonnet-4-6` |
 | Snowflake Cortex | `snowflake:` | `snowflake:claude-sonnet-4-6` |
 | Crusoe | `crusoe:` | `crusoe:zai/GLM-5.2` |
 | Meta (Muse; Responses API) | `meta:` | `meta:muse-spark-1.3` |
 
-**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. For anything that isn't OpenAI-compatible, subclass `Model`. For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
+**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. A server whose responses deviate from the OpenAI schema can be repaired by overriding `OpenAIChatModel.validate_completion` (and `OpenAIStreamedResponse.validate_chunks` with `streamed_response_cls` for streams). For anything that isn't OpenAI-compatible, subclass `Model`. For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
 
 For GitHub Copilot device login, use `GitHubCopilotOAuthFlow(client_id=...)` from `pydantic_ai.providers.github_copilot`. Call `start()`, display the returned `verification_uri` and `user_code`, then await `wait_for_authorization()`. Pass its `access_token` to `GitHubCopilotProvider(api_key=...)`. The application must have device flow enabled; GitHub authorization does not establish Copilot entitlement or acceptance of that application's token. Browser opening, credential storage, and renewal stay application-owned. See the [Copilot provider guide](https://pydantic.dev/docs/ai/models/github-copilot/#device-login).
 
@@ -214,10 +242,10 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Thinking` | Model thinking/reasoning at configurable effort | Yes |
 | `Hooks` | Decorator-based lifecycle hook registration | No |
 | `RaiseContentFilterError` | Raises `ContentFilterError` for model responses with `finish_reason='content_filter'` | Yes |
-| `WebSearch` | Web search — native when supported, local fallback | Yes |
-| `WebFetch` | URL fetching — native when supported, custom fallback | Yes |
+| `WebSearch` | Web search — native only by default; `local='duckduckgo'`, `local=True` or a tool adds a local fallback for other models | Yes |
+| `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
-| `MCP` | MCP server — native when supported, direct connection | Yes |
+| `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
 | `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
 | `FileUnderstanding` | Replaces files the serving model's profile rejects with descriptions written by `fallback_subagent_model`, judged per attempt (each `ModelFallback` candidate by its own profile) | Yes |
 | `PrepareTools` | Filters or modifies tool definitions per step | No |
@@ -226,7 +254,22 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Toolset` | Wraps an `AbstractToolset` | No |
 | `ProcessHistory` | Wraps a history processor function — a thin wrapper over the `before_model_request` hook | No |
 | `ModelFallback` | Attempts other models when a request fails or its response is rejected | Yes |
+| `RetryOnModelErrors` | Retries the same model on rate limits, overloaded or unavailable models, 5xx and connection errors, with backoff | Yes |
+| `Caching` | Prompt caching across providers; several providers cache nothing without it | Yes |
 | `BatchModelRequests` | Sends model requests through the OpenAI, Anthropic or Gemini batch API at batch prices; runs started together share batches | Yes |
+| `SelectModel` | Chooses the model per run or step from deps, prompt, history, usage or the current step | No |
+| `ResolveModelId` | Turns application-specific model IDs into `Model` instances, e.g. per tenant from deps | No |
+| `HandleDeferredToolCalls` | Resolves deferred tool calls (approvals, external tools, `CallDeferred`) inside the run with a handler, instead of ending it with `DeferredToolRequests` | No |
+| `ToolSearch` | Lets the model discover tools marked `defer_loading=True` (native search where supported, a local `search_tools` tool elsewhere); added automatically when such tools exist | Yes |
+| `ReinjectSystemPrompt` | Puts the agent's configured `system_prompt` back at the head of the first request when the history has none; `replace_existing=True` replaces the history's system prompts (for untrusted histories) | Yes |
+| `ProcessEventStream` | Forwards the run's stream of agent events to a handler; `agent.run()` then streams automatically | No |
+| `UseThreadExecutor` | Runs sync tools and other sync callbacks in a custom `Executor`, e.g. a bounded pool in a long-running server | No |
+| `IncludeToolReturnSchemas` | Sends tool return-type schemas to the model, natively where supported, otherwise in the tool description | Yes |
+| `SetToolMetadata` | Merges metadata onto selected tools for other capabilities or custom logic to read | Yes |
+| `Instrumentation` | OpenTelemetry spans for the run, each model request and each tool call | Yes |
+| `XSearch` | Search over X posts; native on xAI models only, so on other models set `fallback_subagent_model` to an xAI model | Yes |
+| `NativeCompaction` | Compacts history on request with the serving model's own compaction API | Yes |
+| `OpenAICompaction` / `AnthropicCompaction` | Provider-side compaction when the provider's threshold is crossed (from `pydantic_ai.models.openai` / `.anthropic`) | Via `custom_capability_types` |
 
 ### When to Use Each Agent Method
 

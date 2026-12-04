@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import sys
-from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
@@ -24,7 +25,7 @@ from pydantic_ai import (
     Tool,
     ToolsetTool,
 )
-from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools
+from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
 from pydantic_ai.durable_exec import (
     DurabilityEngineSpec,
     JournalCallableOperationBackend,
@@ -87,10 +88,11 @@ from pydantic_ai.durable_exec._toolset import (
 from pydantic_ai.durable_exec._utils import (
     CountTokensResult,
     DurableModel,
+    ResolvedOutputModeResult,
     StreamedActivityResult,
     StreamedModelRequestResult,
 )
-from pydantic_ai.exceptions import ModelRetry, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     DocumentUrl,
     FileUrl,
@@ -110,6 +112,7 @@ from pydantic_ai.messages import (
     _file_digest,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
@@ -120,6 +123,7 @@ from pydantic_ai.toolsets.external import TOOL_SCHEMA_VALIDATOR
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai.workspaces import Workspace
 
+from ..continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ..workspace_fakes import FakeWorkspace
 
 JOURNAL_OPERATION_NAMES = {
@@ -253,6 +257,213 @@ async def test_durability_forces_sequential_tools_inside_durable_context() -> No
         return cast(AgentRunResult[Any], object())
 
     await bound.wrap_run(ctx, handler=handler)
+
+
+async def test_cancelled_model_stream_unit_fails_unless_the_engine_returns_its_output() -> None:
+    """A model stream unit cancelled after it produced output still fails by default, rather than returning it.
+
+    Only an engine that waits for the unit's result on a cancellation, like Temporal, returns the output.
+    """
+    streamed = asyncio.Event()
+
+    async def stream_then_block(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'partial'
+        streamed.set()
+        await asyncio.Event().wait()
+
+    async def drain(ctx: RunContext[Any], stream: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in stream:
+            pass
+
+    agent = Agent(
+        FunctionModel(stream_function=stream_then_block),
+        name='cancelled_stream',
+        # The durability's handler has the run stream its model request through the unit.
+        capabilities=[JournalDurability(event_stream_handler=drain)],
+    )
+    # Cancelled from outside, as the engine cancels a durable container: a `CancellationToken` can't be used inside one.
+    run = asyncio.create_task(agent.run('Hello'))
+    # Also stop waiting if the run ends first, so a run that never streams fails below rather than hanging here.
+    streaming = asyncio.create_task(streamed.wait())
+    await asyncio.wait({run, streaming}, return_when=asyncio.FIRST_COMPLETED)
+    streaming.cancel()
+    run.cancel()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await run
+    run_cancelled = RunCancelled.from_cancellation(exc_info.value)
+    assert run_cancelled is not None
+    # The unit failed, so the run didn't get what it streamed: only a Temporal model activity hands that over.
+    response = run_cancelled.all_messages()[-1]
+    assert isinstance(response, ModelResponse)
+    assert response.state == 'interrupted'
+    assert response.parts == []
+
+
+class _Suspended(Exception):
+    """Stands in for the error an engine's durable sleep ends the container's attempt with until its timer fires."""
+
+
+class _DelayedContinuationModel(ScriptedContinuationModel):
+    def continuation_delay(self, response: ModelResponse) -> float | None:
+        return 0.01
+
+
+def _delayed_continuation_model() -> _DelayedContinuationModel:
+    return _DelayedContinuationModel(
+        responses=[
+            scripted_response(
+                texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+            ),
+            scripted_response(texts=['is 42.'], provider_response_id='cont2', input_tokens=3, output_tokens=4),
+        ],
+        segments=[
+            StreamSegment(
+                texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+            ),
+            StreamSegment(
+                texts=['is 42.'], state='complete', provider_response_id='cont2', input_tokens=3, output_tokens=4
+            ),
+        ],
+    )
+
+
+class SleepingJournalDurability(JournalDurability):
+    engine_spec = replace(JournalDurability.engine_spec, control_flow_error_types=(_Suspended,))
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        super().__init__()
+        self.sleeps: list[float] = []
+        self._error = error
+
+    async def durable_sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        if self._error is not None:
+            raise self._error
+
+
+async def _ignore_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+    async for _ in stream:
+        pass
+
+
+def _sleeping_agent(
+    model: _DelayedContinuationModel, durability: SleepingJournalDurability, *, stream: bool
+) -> Agent[None, str]:
+    """An agent whose model requests stream when `stream` is set, as an event stream handler makes them."""
+    capabilities: list[AbstractCapability[None]] = [ProcessEventStream(_ignore_events)] if stream else []
+    capabilities.append(durability)
+    return Agent(model, name='sleeping', deps_type=type(None), capabilities=capabilities)
+
+
+_RESUMED_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart(content='go')]),
+    scripted_response(
+        texts=['The answer '], state='suspended', provider_response_id='cont1', input_tokens=5, output_tokens=2
+    ),
+]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_waits_between_polls(stream: bool) -> None:
+    """In the durable context, the wait before polling a suspended response again is the capability's `durable_sleep`."""
+    durability = SleepingJournalDurability()
+    agent = _sleeping_agent(_delayed_continuation_model(), durability, stream=stream)
+
+    assert (await agent.run('go')).output == 'The answer is 42.'
+    assert durability.sleeps == [0.01]
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_suspension_leaves_job_running(stream: bool, resumed: bool) -> None:
+    """A suspension error from `durable_sleep` ends the run but leaves the job for the replayed run to continue.
+
+    An engine like AWS Lambda waits by ending the attempt and running the container again once its timer fires, so
+    cancelling the job would leave the replayed run nothing to continue. That holds for the wait before continuing a
+    suspended response the run was resumed with, too.
+    """
+    model = _delayed_continuation_model()
+    durability = SleepingJournalDurability(error=_Suspended())
+    agent = _sleeping_agent(model, durability, stream=stream)
+
+    with pytest.raises(_Suspended):
+        if resumed:
+            await agent.run(message_history=_RESUMED_HISTORY)
+        else:
+            await agent.run('go')
+    assert durability.sleeps == [0.01]
+    assert model.cancelled == []
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_durable_sleep_failure_cancels_job(stream: bool) -> None:
+    """Any other error from `durable_sleep` gives up on the job, so it's cancelled rather than left running."""
+    model = _delayed_continuation_model()
+    durability = SleepingJournalDurability(error=RuntimeError('timer failed'))
+    agent = _sleeping_agent(model, durability, stream=stream)
+
+    with pytest.raises(RuntimeError, match='timer failed'):
+        await agent.run('go')
+    assert [response.provider_response_id for response in model.cancelled] == ['cont1']
+
+
+async def test_engine_without_durable_timer_keeps_registered_sleep() -> None:
+    """An engine that doesn't override `durable_sleep` leaves the waits as they are, so `Agent.using_sleep` still applies."""
+    delays: list[float] = []
+
+    async def record(seconds: float) -> None:
+        delays.append(seconds)
+
+    agent = Agent(_delayed_continuation_model(), name='plain', capabilities=[JournalDurability()])
+    with Agent.using_sleep(record):
+        assert (await agent.run('go')).output == 'The answer is 42.'
+    assert delays == [0.01]
+
+    # The default an override can fall back on is a plain sleep.
+    await JournalDurability().durable_sleep(0)
+
+
+class _UnrecordedToolsDurability(SleepingJournalDurability):
+    engine_spec = replace(SleepingJournalDurability.engine_spec, wrapped_toolset_kinds=frozenset())
+
+
+@pytest.mark.parametrize('recorded', [True, False])
+async def test_nested_run_in_tool_waits_with_plain_sleep(recorded: bool) -> None:
+    """A nested run in a tool waits with a plain sleep rather than a timer that suspends the container.
+
+    Inside the tool's durable unit, the unit is what's recorded. A tool that runs in the container without one, like
+    a tool opted out of its unit, isn't recorded either, and neither are the nested run's requests: a container woken
+    from the suspension would make them again.
+    """
+    durability = SleepingJournalDurability() if recorded else _UnrecordedToolsDurability()
+    outer = Agent(TestModel(call_tools=['delegate']), name='sleeping_outer', capabilities=[durability])
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await Agent(_delayed_continuation_model()).run('go')).output
+
+    assert (await outer.run('go')).output == snapshot('{"delegate":"The answer is 42."}')
+    assert durability.sleeps == []
+
+
+async def test_nested_run_with_own_durability_uses_its_own_sleep() -> None:
+    """A nested run with a durability capability of its own waits with that capability's `durable_sleep`.
+
+    Its own registration shadows the one it inherited from the outer run, whose sleep isn't used.
+    """
+    outer_durability = _UnrecordedToolsDurability()
+    inner_durability = SleepingJournalDurability()
+    outer = Agent(TestModel(call_tools=['delegate']), name='sleeping_outer', capabilities=[outer_durability])
+    inner = Agent(_delayed_continuation_model(), name='sleeping_inner', capabilities=[inner_durability])
+
+    @outer.tool_plain
+    async def delegate() -> str:
+        return (await inner.run('go')).output
+
+    assert (await outer.run('go')).output == snapshot('{"delegate":"The answer is 42."}')
+    assert outer_durability.sleeps == []
+    assert inner_durability.sleeps == [0.01]
 
 
 def test_prepare_run_context_without_agent() -> None:
@@ -1287,6 +1498,52 @@ async def test_durable_model_replays_streamed_segment_results() -> None:
             (recorded.events, response),
         ]
     )
+
+
+async def test_durable_model_replays_a_resolved_output_mode_as_the_answering_model_sent_it() -> None:
+    """A recorded `ResolvedOutputModeResult` replays against parameters prepared with its mode.
+
+    A `FallbackModel` prepares them as they are, so the replay applies what its candidate's `prepare_request` did on
+    resolving `'auto'`: Tool Output doesn't allow text, and Native and Prompted Output don't offer the output tools.
+    """
+    response = ModelResponse(parts=[TextPart('{"response": "Paris"}')])
+    results: list[StreamedModelRequestResult] = [
+        ResolvedOutputModeResult(response=response, output_mode='tool'),
+        ResolvedOutputModeResult(response=response, output_mode='prompted'),
+    ]
+
+    async def stream_segment(request: ModelRequestContext) -> StreamedModelRequestResult:
+        return results.pop(0)
+
+    async def unused_request(request: ModelRequestContext) -> ModelResponse: ...  # pragma: no branch
+
+    async def unused_compact(  # pragma: no branch
+        request: ModelRequestContext, instructions: str | None
+    ) -> ModelResponse: ...
+
+    async def unused_cancel(response: ModelResponse) -> None: ...  # pragma: no branch
+
+    async def unused_count(request: ModelRequestContext) -> RequestUsage: ...  # pragma: no branch
+
+    model = DurableModel(
+        FallbackModel(TestModel()),
+        request_segment=unused_request,
+        request_stream_segment=stream_segment,
+        compact_messages_segment=unused_compact,
+        cancel_suspended_response_segment=unused_cancel,
+        count_tokens_segment=unused_count,
+    )
+    parameters = ModelRequestParameters(
+        output_mode='auto', output_tools=[ToolDefinition(name='final_result', kind='output')], allow_text_output=True
+    )
+
+    replayed: list[tuple[str, bool, list[str]]] = []
+    for _ in range(2):
+        async with model.request_stream([], None, parameters) as stream:
+            prepared = stream.model_request_parameters
+            replayed.append((prepared.output_mode, prepared.allow_text_output, [t.name for t in prepared.output_tools]))
+
+    assert replayed == snapshot([('tool', False, ['final_result']), ('prompted', True, [])])
 
 
 async def test_base_durable_model_compact_messages_dispatches_bound_operation() -> None:

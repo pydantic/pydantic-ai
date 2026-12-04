@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal, Required, Self, cast, get_type_h
 
 import anyio
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
-from pydantic.errors import PydanticUserError
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
@@ -18,6 +17,7 @@ from temporalio.workflow import ActivityConfig, ChildWorkflowConfig
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.durable_exec._non_retryable import NON_RETRYABLE_ERRORS, is_non_retryable as _shared_is_non_retryable
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableToolsetBase,
@@ -26,16 +26,11 @@ from pydantic_ai.durable_exec._toolset import (
     unwrap_tool_call_result,
     wrap_tool_call_result,
 )
-from pydantic_ai.exceptions import FallbackExceptionGroup, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import FallbackExceptionGroup, UserError
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets._dynamic import DynamicToolset
-from pydantic_ai.workspaces import (
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceTimeoutError,
-    WorkspaceUnavailableError,
-)
 
+from ._model_errors import retry_policy_type
 from ._run_context import TemporalRunContext
 
 if TYPE_CHECKING:
@@ -164,19 +159,28 @@ both this guard and the non-retryable entry below. The core-stamped name has no 
 """
 
 
-NON_RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
-    UserError,
-    PydanticUserError,
-    UnexpectedModelBehavior,
-    FallbackExceptionGroup,
-    # A retry cannot fix a workspace timeout, output flood, read-only refusal, or lost environment;
-    # restarting a command could repeat its already-completed side effects.
-    WorkspaceTimeoutError,
-    WorkspaceOutputLimitError,
-    WorkspaceReadOnlyError,
-    WorkspaceUnavailableError,
-)
-"""The errors a retry can't fix, which `with_non_retryable_errors` adds to a retry policy, subclasses included."""
+def is_non_retryable(
+    error: BaseException,
+    non_retryable_model_errors: tuple[type[Exception], ...] = (),
+    retry_policy: RetryPolicy | None = None,
+    policy_type: Callable[[BaseException], str] = retry_policy_type,
+) -> bool:
+    """Whether a retry can't fix `error` on Temporal.
+
+    That's an error the shared [`is_non_retryable`][pydantic_ai.durable_exec.is_non_retryable] counts, one of
+    `non_retryable_model_errors`, or an error whose `policy_type`, the type its `ApplicationError` would report on its
+    own, `retry_policy` names in its `non_retryable_error_types`. A `FallbackExceptionGroup` from a `FallbackModel`
+    whose models all failed counts only when every error in it does, so a chain that ran into rate limits or outages is
+    still retried, and one whose errors the retry policy names on their own isn't.
+    """
+    if isinstance(error, FallbackExceptionGroup):
+        return all(
+            is_non_retryable(member, non_retryable_model_errors, retry_policy, policy_type)
+            for member in error.exceptions
+        )
+    if _shared_is_non_retryable(error) or isinstance(error, non_retryable_model_errors):
+        return True
+    return retry_policy is not None and policy_type(error) in (retry_policy.non_retryable_error_types or ())
 
 
 def with_non_retryable_errors(retry_policy: RetryPolicy | None) -> RetryPolicy:
@@ -197,7 +201,9 @@ def with_non_retryable_errors(retry_policy: RetryPolicy | None) -> RetryPolicy:
 
 
 @contextmanager
-def non_retryable_subclasses_as_application_errors() -> Generator[None]:
+def non_retryable_subclasses_as_application_errors(
+    non_retryable_model_errors: tuple[type[Exception], ...] = (),
+) -> Generator[None]:
     """Raise a subclass of one of `NON_RETRYABLE_ERRORS` as a non-retryable `ApplicationError`.
 
     A retry policy's `non_retryable_error_types` matches the exact name of the error's class, so naming
@@ -205,11 +211,20 @@ def non_retryable_subclasses_as_application_errors() -> Generator[None]:
     application's own subclass of it. The `ApplicationError` keeps the error's class name and message, which is
     what Temporal reports for an exception it converts, and has the error as its cause. An error of a listed class
     itself is raised unchanged, as the policy already names it.
+
+    A `FallbackExceptionGroup` is raised as a non-retryable `ApplicationError` when every error in it is
+    non-retryable, counting `non_retryable_model_errors` and the activity's retry policy, and unchanged, so the retry
+    policy retries it, otherwise.
     """
     try:
         yield
     except NON_RETRYABLE_ERRORS as error:
         if type(error) in NON_RETRYABLE_ERRORS:
+            raise
+        raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
+    except FallbackExceptionGroup as error:
+        retry_policy = activity.info().retry_policy if activity.in_activity() else None
+        if not is_non_retryable(error, non_retryable_model_errors, retry_policy):
             raise
         raise ApplicationError(str(error), type=type(error).__name__, non_retryable=True) from error
 

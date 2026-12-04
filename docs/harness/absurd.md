@@ -98,6 +98,7 @@ call. Step names are built from the agent's `name` and each toolset's `id`:
 | `{name}__model.compact_messages` | one model message-compaction operation |
 | `{name}__model.count_tokens` | one token count ahead of a model request, with `count_tokens_before_request` |
 | `{name}__model.cancel_suspended_response` | tearing down a suspended response |
+| `{name}__sleep` | a wait before checking again on a response the model provider is still working on, such as a batch |
 | `{name}__capability__{capability_id}.{operation}` | an operation contributed by another capability |
 | `{name}__function_toolset__{id}.validate_args` | running a function tool's `args_validator` |
 | `{name}__function_toolset__{id}.call_tool:{tool}` | a function tool call |
@@ -111,13 +112,53 @@ A model other than the agent's default adds its id to the step name
 the same task or the same tool called twice, gets an encounter-order suffix (`#2`, `#3`, ...). Await
 one run before starting the next in the same task.
 
+A run started without `run_id=` gets a default built from the task ID, the agent's `name`, and how
+many runs that agent has started in the task so far, and its default `conversation_id` follows from
+it. A retried task therefore gives each run the IDs it had before the crash. Runs are numbered in the
+order they start, so pass `run_id=` to runs of one agent that start concurrently. A run started inside
+a step, such as a sub-agent called from a tool, gets a random ID: the step's result is replayed
+without running it again.
+
 An async function tool with [`durable=False`](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) gets no step:
 it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
+
+A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
+`UsageLimitExceeded` (any of [`NON_RETRYABLE_ERRORS`][pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS]), has
+that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
+again from the checkpoint instead of running the step. Absurd can't be told not to retry a task for one
+error, so the task still uses its remaining attempts. Only an error of one of those classes itself, which can be
+rebuilt from its message, is checkpointed, so workflow code that caught it the first time catches it again: a
+subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `PydanticUserError` or
+`WorkspaceOutputLimitError`, are not, and the step runs again as before.
 
 These are not checkpointed and run again on replay:
 
 - a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
+- a tool call whose `ToolReturn.content` holds items that aren't `UserContent`;
 - tools from a `DynamicToolset`.
+
+Upgrading Pydantic AI to a version in which stateless
+[`OpenAICompaction`](../models/openai.md#message-compaction) emits
+[compaction events](../capabilities/compaction.md#compaction-events) adds two
+`{name}__event_stream_handler` steps, one per event, to a run in which it compacts, so tasks already
+in flight that compact this way and have an `event_stream_handler` resume with a different step
+sequence: let them finish on the previous version before upgrading. Runs without an
+`event_stream_handler`, or that don't use `OpenAICompaction(stateless=True)`, are unaffected by
+that.
+
+With [`ModelFallback`](../capabilities/model-fallback.md), or a hook of your own that raises
+[`RetryModelRequest`](../capabilities/custom.md#model-request-attempts), stateless
+`OpenAICompaction` now compacts in each request attempt, for the model serving it. Every attempt
+that reaches compaction emits a compaction start event, even when its candidate isn't an
+`OpenAIResponsesModel` and declines to compact; only an `OpenAIResponsesModel` candidate makes the
+compaction call. When an attempt fails, its compaction is discarded and a later
+`OpenAIResponsesModel` candidate compacts again. Stateless `OpenAICompaction` also makes a run retry
+a request that exceeds the model's context window, even without `ModelFallback`: the request is
+compacted and sent again, which is one more compaction call and one more model request. A task
+already in flight that used stateless `OpenAICompaction` and hits either case can therefore resume
+with extra steps; let it finish on the previous version before upgrading. Without `ModelFallback`, a
+hook that raises `RetryModelRequest`, or an overflow, a step makes one attempt and compacts once, as
+before.
 
 ## Constraints
 
@@ -132,10 +173,9 @@ These are not checkpointed and run again on replay:
   `FunctionToolset` whose tools are all async and set `durable=False`.
 - Streaming inside a task is not live: the model stream is consumed inside the step, then its
   final response is replayed to the caller, one event per part.
-- Under [`BatchModelRequests`](../batch.md#durable-execution), submitting a request and each check on its batch are
-  steps, but the waits between checks are plain sleeps: the task has to keep running for as long as
-  the batch takes, within its claim timeout, and a recovered run sleeps again through the waits it
-  already did.
+- The waits between checks of a background response or a [`BatchModelRequests`](../batch.md#durable-execution) batch are
+  Absurd sleeps: the task is suspended until a wait is over, so no worker holds it while a batch is
+  processed. When Absurd wakes the task, its run passes the waits it already did straight away.
 - A model request that fails with a model error that has a `retry_after` (read from a provider's
   `Retry-After` header, for example) is checkpointed as a failed attempt. The task then sleeps that
   long with Absurd's durable `sleep_for` (the `{name}__model.request.retry_after` step), which
