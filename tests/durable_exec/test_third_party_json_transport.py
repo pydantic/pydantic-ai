@@ -229,7 +229,7 @@ async def test_a_tools_validation_unit_gets_json_and_secret_arguments_prepared_t
     validated: list[tuple[list[int], str]] = []
     seen: list[tuple[list[int], str]] = []
 
-    def check(ctx: RunContext[None], amounts: Json[list[int]], token: SecretStr) -> None:
+    def check(ctx: RunContext[Any], amounts: Json[list[int]], token: SecretStr) -> None:
         validated.append((amounts, token.get_secret_value()))
 
     @agent.tool_plain(args_validator=check)
