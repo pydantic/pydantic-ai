@@ -221,8 +221,14 @@ def _sse(events: list[tuple[str, dict[str, object]]]) -> httpx2.Response:
 
 
 def _anthropic_stream(request: httpx2.Request) -> httpx2.Response:
-    message = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'model': 'claude-sonnet-5-5', 'content': []}
-    start = {**message, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
+    message: dict[str, object] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'model': 'claude-sonnet-5-5',
+        'content': [],
+    }
+    start: dict[str, object] = {**message, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
     return _sse(
         [
             ('message_start', {'type': 'message_start', 'message': start}),
@@ -249,14 +255,14 @@ def _anthropic_stream(request: httpx2.Request) -> httpx2.Response:
 
 
 def _openai_responses_stream(request: httpx2.Request) -> httpx2.Response:
-    done_item = {
+    done_item: dict[str, object] = {
         'id': 'msg_1',
         'type': 'message',
         'role': 'assistant',
         'status': 'completed',
         'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
     }
-    response = {
+    response: dict[str, object] = {
         'id': 'resp_1',
         'object': 'response',
         'created_at': 0,
@@ -274,10 +280,16 @@ def _openai_responses_stream(request: httpx2.Request) -> httpx2.Response:
             'total_tokens': 2,
         },
     }
-    item = {'id': 'msg_1', 'type': 'message', 'role': 'assistant', 'status': 'in_progress', 'content': []}
-    part = {'type': 'output_text', 'text': '', 'annotations': []}
+    item: dict[str, object] = {
+        'id': 'msg_1',
+        'type': 'message',
+        'role': 'assistant',
+        'status': 'in_progress',
+        'content': [],
+    }
+    part: dict[str, object] = {'type': 'output_text', 'text': '', 'annotations': []}
     ids = {'item_id': 'msg_1', 'output_index': 0, 'content_index': 0}
-    in_progress = {**response, 'status': 'in_progress', 'output': []}
+    in_progress: dict[str, object] = {**response, 'status': 'in_progress', 'output': []}
     return _sse(
         [
             ('response.created', {'type': 'response.created', 'sequence_number': 0, 'response': in_progress}),
