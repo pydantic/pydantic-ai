@@ -35,13 +35,16 @@ from rich.console import Console, RenderableType
 from pydantic_ai import AgentRunResult, AgentStreamEvent
 from pydantic_ai._context_size import context_tokens
 from pydantic_ai.agent import AbstractAgent
-from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities import AgentCapability, HandleDeferredToolCalls
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.models import Model, infer_model_profile
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
+from pydantic_ai_harness.plan_mode import plan_approval_ask
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_harness.sub_agents import DelegationTask, TaskQuestionAskedEvent
+from pydantic_ai_pax.builtin_plugins.ask_user_menu import TerminalAnswerer, terminal_plan_approver
+from pydantic_ai_pax.builtin_plugins.planning import PLAN_DATABASE
 from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.command_context import CommandContext, CommandProvider
 from pydantic_ai_pax.cli.effort import effort_command, effort_completions
@@ -80,6 +83,7 @@ from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import (
     CommandEnd,
     ConversationChanged,
+    ConversationDeleted,
     InstallProgress,
     QueuedInput,
     Renderer,
@@ -102,9 +106,17 @@ from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
 from pydantic_ai_pax.runtime.permissions import (
     effective_permissions,
+    has_approval_handler,
     permissions_command,
     session_permissions,
     unattended_only,
+)
+from pydantic_ai_pax.runtime.plan_mode import (
+    SUBCOMMANDS as PLAN_SUBCOMMANDS,
+    SessionPlanMode,
+    has_plan_mode_guard,
+    has_plan_panels,
+    has_planning_capability,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
@@ -632,7 +644,7 @@ def create_shell(
         process=process.plugins,
         console=console,
         commands=commands,
-        session_start=lambda: SessionStart(agent=agent, settings=context.settings, conversation_chosen=sessions.chosen),
+        session_start=lambda: SessionStart(agent=agent, conversation_chosen=sessions.chosen),
         full_screen=screen.full,
         project=tuple(PluginSettings.model_validate(plugin.model_dump()) for plugin in project.plugins),
         conversation=session,
@@ -659,14 +671,14 @@ def create_shell(
         inputs=lambda: shell,
         forks=lambda: shell.forks.listing(),
     )
-    session.on_change = _ConversationFooter(
+    footer = _ConversationFooter(
         status=status,
         fire=loader.fire,
         shown=session.conversation_id,
         history=lambda: session.messages,
         refresh_cost=lambda: _refresh_status_cost(status, session.messages, session),
-    ).changed
-    session.on_delete = loader.fire
+    )
+    session.on_change = footer.changed
     updates.report = lambda: loader.fire if loader.handles(InstallProgress) else None
     # Only a page has no terminal to watch uv in; elsewhere uv keeps drawing its progress there.
     updates.capture = lambda: web_serving(loader) is not None
@@ -721,6 +733,23 @@ def create_shell(
         session_settings=session_settings,
         spinners=spinners,
         updates=updates,
+    )
+    footer.on_switch = shell.plan_mode.reset
+
+    async def on_delete(event: ConversationDeleted) -> None:
+        await shell.plan_mode.clear_conversation(event.conversation_id)
+        await loader.fire(event)
+
+    session.on_delete = on_delete
+    commands.register(
+        Command(
+            name='plan',
+            description='Toggle plan mode (read-only tools and planning until you approve): /plan [on|off|status]',
+            handler=shell.plan_mode.command,
+            complete=lambda args: PLAN_SUBCOMMANDS if len(args) <= 1 else (),
+            during_turn=True,
+            args_during_turn=True,
+        )
     )
     commands.register(
         Command(
@@ -847,11 +876,13 @@ class _ConversationFooter:
     shown: str
     history: Callable[[], Sequence[ModelMessage]]
     refresh_cost: Callable[[], None] = lambda: None
+    on_switch: Callable[[], None] = lambda: None
 
     async def changed(self, event: ConversationChanged) -> None:
         # The footer belongs to one conversation: any switch, by command or plugin, starts it afresh.
         if event.conversation_id != self.shown:
             self.shown = event.conversation_id
+            self.on_switch()
             self.status.clear_conversation()
             self.status.restore_text_age(self.history(), keep_live=False)
             self.refresh_cost()
@@ -923,8 +954,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Whether the terminal redraws this session to show it; see `redrawn`."""
     forks: Forks[DepsT, OutputT] = field(init=False)
     tasks: Tasks = field(init=False)
+    plan_mode: SessionPlanMode[DepsT] = field(init=False)
+    """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
+    _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _identity_pending: bool = field(default=False, init=False)
@@ -1114,6 +1148,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             send_input=self.send_input,
             prompt_task=self.prompt_task,
             show_task_models=lambda: self.context.settings.task_models,
+            task_renderers=self.loader.task_renderers,
         )
         self.status.subagent = self.tasks.focused
         # The footer counts what can run: a prompt the terminal edits stays in the queue plugins see, not in the count.
@@ -1132,27 +1167,78 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         self.session.on_setup_error = self.capability_failed
         self.session.on_usage_changed = self.refresh_cost
         self.refresh_cost()
-        self.permissions = session_permissions(lambda: effective_permissions(self.context, self.session.trust))
+        plan_database = (
+            self.process.store.path.with_name(PLAN_DATABASE) if self.session.conversations is not None else None
+        )
+        self.plan_mode = SessionPlanMode[DepsT](
+            conversation_id=lambda: self.session.summary.id,
+            database=plan_database,
+            on_change=self.live_session.changed,
+            managed_externally=self._has_external_plan_mode,
+        )
+        self.status.plan_mode = lambda: self.plan_mode.active
+        self.permissions = session_permissions(
+            lambda: (
+                'read-only' if self.plan_mode.pending_on else effective_permissions(self.context, self.session.trust)
+            )
+        )
+
+    def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
+        """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""
+        return (*self.plugins, *self.loader.run_capabilities(), *(agent_capabilities(self.agent) or ()))
+
+    def _has_external_plan_mode(self) -> bool:
+        """Whether the supplied agent or a plugin already binds its own `PlanModeGuard`."""
+        return has_plan_mode_guard(self._existing_capabilities())
+
+    def _plan_approval_handler(self) -> HandleDeferredToolCalls[DepsT]:
+        """Terminal fallback answering `exit_plan_mode` when plugins (such as `ask_user`) are off, e.g. `pax --agent`."""
+        if self._plan_approvals is None:
+            answerer = TerminalAnswerer(
+                full_screen=self.screen.full, console=self.console, composer=self.ask_in_composer
+            )
+            self._plan_approvals = HandleDeferredToolCalls[DepsT](plan_approval_ask(terminal_plan_approver(answerer)))
+        return self._plan_approvals
 
     def refresh_cost(self) -> None:
         """Update the footer cost from the retained history and recorded auxiliary usage."""
         _refresh_status_cost(self.status, self.session.messages, self.session)
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
-        """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
+        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, strict mode off, then speculation.
 
         Speculation sees the others unguarded, and the agent's own capabilities too, so its sandbox
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
         the run has.
         """
         supplied = (*self.plugins, *self.loader.run_capabilities())
+        own = agent_capabilities(self.agent)
+        existing = self._existing_capabilities()
+        has_own_plan = self._has_external_plan_mode()
+        plan_caps = self.plan_mode.capabilities(
+            has_plan_mode=has_own_plan,
+            has_planning=has_planning_capability(existing),
+            has_panels=has_plan_panels(existing),
+        )
+        plan_approvals: tuple[AgentCapability[DepsT], ...] = (
+            (self._plan_approval_handler(),)
+            if (plan_caps or has_own_plan) and not has_approval_handler(supplied) and self.console.is_terminal
+            else ()
+        )
         permissions = unattended_only(self.permissions, supplied)
-        granted = (*self.plugins, *self.loader.capabilities(), *permissions)
-        bound = (*supplied, *permissions, self._question_status, self._footer_activity, NON_STRICT_SCHEMAS)
+        granted = (*self.plugins, *self.loader.capabilities(), *plan_caps, *permissions)
+        bound = (
+            *supplied,
+            *plan_caps,
+            *plan_approvals,
+            *permissions,
+            self._question_status,
+            self._footer_activity,
+            NON_STRICT_SCHEMAS,
+        )
         if self.session.delegations is not None:
             granted = (*granted, self.tasks.presentation)
             bound = (*bound, self.tasks.presentation)
-        own = agent_capabilities(self.agent)
         # An agent that hides its capabilities may guard tools a mount would bypass, so it gets none.
         return (*bound, *self.speculation.capabilities(None if own is None else (*own, *granted)))
 
@@ -1824,7 +1910,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
         self._wake_requested = False
         automated = text is None
-        start = TurnStart(text=text or '')
+        start = TurnStart(text=text or '', automated=automated)
         ended: TurnEnd | None = None
 
         async def run_turn() -> None:
@@ -1914,7 +2000,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # this model's saved settings reach its next request. A menu still open when it ends delays
         # the next prompt.
         ended = TurnEnd(text=start.text, outcome='cancelled')
-        with self.session_settings.turn(), self.speculation.turn():
+        plan_bound = has_plan_mode_guard((*self._existing_capabilities(), *self.session.plugins))
+        with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
             send, receive = create_memory_object_stream[str](math.inf)
             steering_send, steering_receive = create_memory_object_stream[str](math.inf)
             async with self.loader.turn(), create_task_group() as mid_turn:
@@ -1929,7 +2016,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         console=self.console,
                         settings=self.context.settings,
                         status=self.status,
-                        renderers=self.loader.renderers(),
+                        renderers=(*self.loader.renderers(), self.plan_mode.render),
                         screen=self.screen,
                         spinner=self.spinners.active,
                         steering=(steering_send, steering_receive),
@@ -2063,6 +2150,41 @@ def _run_events(
     return observe_run
 
 
+@contextmanager
+def _bind_status_usage(session: Session[DepsT, OutputT], status: Status) -> Generator[None]:
+    """Wire live context-usage, window, and cost callbacks onto `session` for one prompt run."""
+
+    def context_usage(tokens: int) -> None:
+        status.context_tokens = tokens
+        status.context_estimated = False
+
+    def context_window(window: int) -> None:
+        # The `compaction` gauge, when loaded, already measured this request, honouring its override.
+        if status.context_window is None:
+            status.context_window = window
+
+    active_messages: Sequence[ModelMessage] = session.messages
+
+    def usage(messages: Sequence[ModelMessage]) -> None:
+        nonlocal active_messages
+        active_messages = messages
+        _refresh_status_cost(status, messages, session)
+
+    previous_usage_changed = session.on_usage_changed
+    session.on_context_usage = context_usage
+    session.on_usage = usage
+    session.on_usage_changed = lambda: usage(active_messages)
+    session.on_context_window = context_window
+    try:
+        yield
+    finally:
+        usage(session.messages)
+        session.on_context_usage = None
+        session.on_usage = None
+        session.on_usage_changed = previous_usage_changed
+        session.on_context_window = None
+
+
 async def _run_prompt(
     session: Session[DepsT, OutputT],
     text: str | None,
@@ -2096,30 +2218,13 @@ async def _run_prompt(
         async with render_lock:
             await renderer.echo_prompt(text)
 
+    async def render_task_output(renderable: RenderableType) -> None:
+        async with render_lock:
+            await renderer.print_renderable(renderable)
+
     if tasks is not None:
         tasks.sink = observe
-
-    def context_usage(tokens: int) -> None:
-        status.context_tokens = tokens
-        status.context_estimated = False
-
-    def context_window(window: int) -> None:
-        # The `compaction` gauge, when loaded, already measured this request, honouring its override.
-        if status.context_window is None:
-            status.context_window = window
-
-    active_messages: Sequence[ModelMessage] = session.messages
-
-    def usage(messages: Sequence[ModelMessage]) -> None:
-        nonlocal active_messages
-        active_messages = messages
-        _refresh_status_cost(status, messages, session)
-
-    previous_usage_changed = session.on_usage_changed
-    session.on_context_usage = context_usage
-    session.on_usage = usage
-    session.on_usage_changed = lambda: usage(active_messages)
-    session.on_context_window = context_window
+        tasks.render_sink = render_task_output
 
     session.on_stream_event = _run_events(observe, tasks)
     # A session the terminal does not show yet prints nowhere: no footer of its own may draw over the editor later.
@@ -2132,40 +2237,37 @@ async def _run_prompt(
         async with status_line.paused():
             yield
 
-    try:
-        with screen.bound(take_screen):
-            async with status_line:
-                result = await _prompt_with_steering(session, text, images, steering, echo_steering)
-                await renderer.finish()
-        status.output_tokens = result.usage.output_tokens
-        for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
-            if isinstance(message, ModelResponse):
-                status.context_tokens = context_tokens(message) or None
-                status.context_estimated = False
-                break
-        if not renderer.rendered_text or not isinstance(result.output, str):
-            console.print(str(result.output), markup=False)
+    with _bind_status_usage(session, status):
+        try:
+            with screen.bound(take_screen):
+                async with status_line:
+                    result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                    await renderer.finish()
+            status.output_tokens = result.usage.output_tokens
+            for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.
+                if isinstance(message, ModelResponse):
+                    status.context_tokens = context_tokens(message) or None
+                    status.context_estimated = False
+                    break
+            if not renderer.rendered_text or not isinstance(result.output, str):
+                console.print(str(result.output), markup=False)
+                console.print()
+            return TurnEnd(text=text or '', outcome='completed', result=result)
+        except asyncio.CancelledError:
+            await renderer.abort()
+            raise
+        except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
+            await renderer.finish()
+            console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
+            console.print(
+                'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
+                style=theme.color(theme.MUTED),
+            )
             console.print()
-        return TurnEnd(text=text or '', outcome='completed', result=result)
-    except asyncio.CancelledError:
-        await renderer.abort()
-        raise
-    except Exception as exc:  # noqa: BLE001 -- interactive boundary reports plugin/provider failures.
-        await renderer.finish()
-        console.print(f'{type(exc).__name__}: {error_message(exc)}', style=theme.color(theme.ERROR), markup=False)
-        console.print(
-            'Turn failed. Retained history may include partial progress. External tool side effects may already have occurred.',
-            style=theme.color(theme.MUTED),
-        )
-        console.print()
-        return TurnEnd(text=text or '', outcome='failed', error=exc)
-    finally:
-        if tasks is not None:
-            tasks.sink = None
-        status.activity = 'ready'
-        usage(session.messages)
-        session.on_context_usage = None
-        session.on_usage = None
-        session.on_usage_changed = previous_usage_changed
-        session.on_context_window = None
-        await renderer.finish()
+            return TurnEnd(text=text or '', outcome='failed', error=exc)
+        finally:
+            if tasks is not None:
+                tasks.sink = None
+                tasks.render_sink = None
+            status.activity = 'ready'
+            await renderer.finish()

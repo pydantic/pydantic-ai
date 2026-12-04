@@ -118,7 +118,12 @@ class WebPlugin(Plugin[WebSettings]):
             return (observer,)
         questions = _OfferedQuestions(AskUser(answerer=self.service.answerer), offered=lambda: not self.own_agent)
         own_approvals = HandleDeferredToolCalls[None](self._own_agent_approvals)
-        return (observer, questions, approval_handler(self.service.answerer.approve), own_approvals)
+        return (
+            observer,
+            questions,
+            approval_handler(self.service.answerer.approve, approve_plan=self.service.answerer.approve_plan),
+            own_approvals,
+        )
 
     def get_commands(self) -> Sequence[Command]:
         return (

@@ -88,7 +88,8 @@ directory.
 | `remote_ref` | `None` | Git ref of `pydantic/pydantic-ai` the remote fetch reads. `None` uses the installed `pydantic_ai` release tag, or `main` for a dev build. Keyword-only. |
 
 Caching is isolated per run so content read from one workspace is not reused in another. Set
-`cache=False` to re-read or re-fetch on every call within a run.
+`cache=False` to re-read or re-fetch on every call within a run. A durable worker that calls the tool outside the
+run's own copy of the capability, as Temporal's activities do, re-reads on every call, since no run owns a cache there.
 
 ## Two of them
 
@@ -99,9 +100,8 @@ share it are one docs source stated twice: they become one when they agree, and 
 in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `read_pyai_docs`.
 
 The `id` is also its toolset's `id`, which a durable engine such as Temporal names the toolset's activities
-after. With `id=None` the toolset has none, and Temporal refuses the agent when it's built. Temporal can't
-run `PydanticAIDocs` yet either way: each run builds a new toolset with the same `id`, which Temporal
-refuses when the run starts in a workflow.
+after. With `id=None` the toolset has none, and Temporal refuses the agent when it's built. Each run's copy of
+the capability shares its one toolset, so Temporal and Prefect accept it.
 
 Earlier releases declared no default `id`, so two always failed on the tool name when the run
 started. Two identical ones now become one, and two that differ fail when the agent is built.
