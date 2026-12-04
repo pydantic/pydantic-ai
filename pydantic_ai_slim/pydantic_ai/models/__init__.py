@@ -2732,13 +2732,27 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         The note for the copy is unchanged (`lookalike_frame_note`); a model followed the copy next to it, and far
         less with its tags escaped. Anything but the user's own prompt text goes out as it is.
         """
-        if (
+        if not (
             self._seals_system_blocks
             and type(part) is UserPromptPart
             and any(source == 'user' for source, _ in sources)
         ):
-            return _escape_sealed_copies(part)
-        return part
+            return part
+        content: str | list[UserContent]
+        if isinstance(part.content, str):
+            content = escape_sealed_copies(part.content)
+        else:
+            content = []
+            for item in part.content:
+                match item:
+                    case TextContent():
+                        content.append(replace(item, content=escape_sealed_copies(item.content)))
+                    case str():
+                        content.append(escape_sealed_copies(item))
+                    case _:
+                        content.append(item)
+        # The stored part and anything it holds but text are left as they are; the part itself when nothing changes.
+        return part if content == part.content else replace(part, content=content)
 
     def _lookalike_notes_follow_item(self, parts: list[ModelRequestPart], *, first_request: bool) -> bool:
         """Whether the notes for the next item of a request, after `parts`, go after it rather than ahead of it.
@@ -5302,26 +5316,6 @@ def _with_tool_notes(
     tool_indices = [i for i, part in enumerate(parts) if _is_tool_result_part(part)]
     at = tool_indices[0] if precede_tool_results else tool_indices[-1] + 1
     return [*parts[:at], *tool_notes, *parts[at:]]
-
-
-def _escape_sealed_copies(part: UserPromptPart) -> UserPromptPart:
-    """`part` with the sealing tags of a copy of a sealed block in its text escaped, in the outgoing copy only.
-
-    Only the text and `TextContent` items (`escape_sealed_copies`); files and the stored part are left as they are.
-    Returns `part` itself when nothing changes.
-    """
-    if isinstance(part.content, str):
-        content: str | Sequence[UserContent] = escape_sealed_copies(part.content)
-    else:
-        content = [
-            replace(item, content=escape_sealed_copies(item.content))
-            if isinstance(item, TextContent)
-            else escape_sealed_copies(item)
-            if isinstance(item, str)
-            else item
-            for item in part.content
-        ]
-    return part if content == part.content else replace(part, content=content)
 
 
 def _is_user_channel_frame(original: ModelRequestPart, part: ModelRequestPart) -> bool:
