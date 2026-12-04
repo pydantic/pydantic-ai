@@ -787,7 +787,12 @@ GEMINI_IMAGES = [
     ],
 )
 def test_adapter_file_input_flags(make_model: Callable[[], Model], expected: dict[str, object]):
-    """Each adapter turns off the kinds of file its message mapping refuses, so a tool's file of that kind is noted."""
+    """The resolved profile's file-input flags, so a tool's file the model can't read is noted.
+
+    They are narrowed by what each adapter's message mapping can't encode and, for Chat Completions on
+    `OpenAIProvider`, by what OpenAI's API rejects: Office documents, which a user's `profile=` can opt back into
+    (`test_openai_chat_user_profile_can_keep_office_documents`, `test_openai_chat_on_another_server_keeps_office_documents`).
+    """
     assert file_input_flags(make_model()) == expected
 
 
