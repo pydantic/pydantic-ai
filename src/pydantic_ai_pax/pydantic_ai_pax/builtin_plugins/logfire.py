@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 import logfire
 from anyio import CancelScope, to_thread
 from opentelemetry.propagate import get_global_textmap, set_global_textmap
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from pydantic_ai.capabilities import AgentCapability, Instrumentation
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -46,10 +46,9 @@ from pydantic_ai_pax.plugins import (
     SidePanel,
     TurnEnd,
 )
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
 if TYPE_CHECKING:
@@ -419,19 +418,14 @@ _ROWS = (
 )
 
 
-class LogfireSource:
+class LogfireSource(ModelFieldSource[LogfireSettings]):
     """The settings menu's rows, read from and saved straight to the plugin's settings; a `FieldSource`."""
 
     title = 'Observability (Logfire)'
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Every edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> LogfireSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(LogfireSettings)
+        super().__init__(host, LogfireSettings, title=self.title)
 
     def rows(self) -> Sequence[FieldRow]:
         """Every option; notes say where a token would come from without one chosen, and when a key is gone."""
@@ -453,35 +447,22 @@ class LogfireSource:
             return settings.token.name + where
         if row.key == VARIABLES_KEY:
             return settings.variables_key.name if settings.variables_key else row.default
-        value: object = getattr(settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
+        return super().current(row)
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self._host.save_settings(self._updated(row, raw))
-        return f'Saved {row.label}.'
+    def parse(self, row: FieldRow, raw: str) -> JsonValue:
+        if row.key == VARIABLES_KEY:
+            return {'name': raw}
+        return super().parse(row, raw)
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default; the project row forgets the chosen key, server, and sign-in email."""
-        data = self.settings.model_dump(mode='json')
-        for key in ('token', 'base_url', 'account') if row.key == PROJECT else (row.key,):
-            data.pop(key, None)
-        self._host.save_settings(LogfireSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def _updated(self, row: FieldRow, raw: str) -> LogfireSettings:
-        value: JsonValue = raw == 'true' if row.choices and raw in _BOOLEAN else raw
-        if row.key == VARIABLES_KEY:
-            value = {'name': raw}
-        return LogfireSettings.model_validate({**self.settings.model_dump(mode='json'), row.key: value})
+        if row.key == PROJECT:
+            data = self.settings.model_dump(mode='json')
+            for key in ('token', 'base_url', 'account'):
+                data.pop(key, None)
+            self.save(LogfireSettings.model_validate(data))
+            return f'Reset {row.label}.'
+        return super().reset(row)
 
 
 SETUP = Setup()
