@@ -26,8 +26,14 @@ ROOT = Path(__file__).parent.parent
 DOCS = ROOT / 'docs'
 
 FENCE = re.compile(
-    r'^(?:<!--[ \t]*test="skip":(?P<reason>[^\n]*?)-->[ \t]*\n)?```python(?P<attrs>[^\n]*)$', re.MULTILINE
+    r'^(?:[ \t]*<!--[ \t]*test="skip":(?P<reason>[^\n]*?)-->[ \t]*\n)?[ \t]*```python(?P<attrs>[^\n]*)$',
+    re.MULTILINE,
 )
+"""A Python fence, with the reason comment above it if there is one.
+
+Both allow leading whitespace: `tests/test_examples.py` selects indented fences too, the form inside
+`=== "..."` tabs and `!!!` admonitions, and anchoring at column zero would make those invisible here.
+"""
 
 UNEXPLAINED: dict[str, int] = {
     'durable_execution/temporal.md': 19,
@@ -37,14 +43,16 @@ UNEXPLAINED: dict[str, int] = {
     'models/bedrock.md': 8,
     'models/openai.md': 8,
     'durable_execution/dbos.md': 7,
+    'models/google.md': 6,
     'durable_execution/prefect.md': 5,
     'models/cloudflare.md': 5,
     'models/google-cloud.md': 5,
-    'models/google.md': 5,
     'capabilities/custom.md': 4,
     'cli.md': 4,
     'durable_execution/hatchet.md': 4,
+    'gateway.md': 4,
     'harness/keenable-search.md': 4,
+    'index.md': 4,
     'models/overview.md': 4,
     'capabilities/overview.md': 3,
     'evals/evaluators/framework-integrations.md': 3,
@@ -52,6 +60,7 @@ UNEXPLAINED: dict[str, int] = {
     'harness/pixeltable.md': 3,
     'harness/subagents.md': 3,
     'logfire.md': 3,
+    'message-history.md': 3,
     'toolsets.md': 3,
     'agent.md': 2,
     'capabilities/compaction.md': 2,
@@ -72,7 +81,6 @@ UNEXPLAINED: dict[str, int] = {
     'harness/pgtask.md': 2,
     'harness/repo-context.md': 2,
     'harness/smart-search.md': 2,
-    'message-history.md': 2,
     'realtime/overview.md': 2,
     'third-party-tools.md': 2,
     'tools-advanced.md': 2,
@@ -93,6 +101,7 @@ UNEXPLAINED: dict[str, int] = {
     'embeddings.md': 1,
     'evals/evaluators/llm-judge.md': 1,
     'evals/how-to/concurrency.md': 1,
+    'evals/how-to/logfire-integration.md': 1,
     'extensibility.md': 1,
     'harness/acp.md': 1,
     'harness/ask-user.md': 1,
@@ -109,7 +118,6 @@ UNEXPLAINED: dict[str, int] = {
     'harness/playwright.md': 1,
     'harness/ssh-workspace.md': 1,
     'hooks.md': 1,
-    'index.md': 1,
     'mcp/overview.md': 1,
     'models/compatible-apis.md': 1,
     'models/deepseek.md': 1,
@@ -158,7 +166,11 @@ def test_skips_say_why(page: Path) -> None:
 
 @pytest.mark.parametrize('rel', sorted(UNEXPLAINED), ids=str)
 def test_allowlist_has_no_slack(rel: str) -> None:
-    """An allowance above the real count is room for a new unexplained skip, so it is a failure."""
+    """The allowance has to equal the real count, in both directions.
+
+    Above it is room for a new unexplained skip. Below it means the page has more than it is allowed,
+    which `test_skips_say_why` also catches, and failing here too says which number to change.
+    """
     page = DOCS / rel
     assert page.exists(), f'{rel} is in UNEXPLAINED but does not exist; remove the entry.'
     found = len(_unexplained_skips(page))
