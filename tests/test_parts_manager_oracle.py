@@ -67,7 +67,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 
-from ._oracles import Law, Oracle, OracleViolation, Trace, assert_reach, calibrate, check_law
+from ._oracles import Law, Oracle, Trace, assert_reach, calibrate, check_law
 
 # Hypothesis checks global `random` state around draws; under xdist another worker thread
 # touching `random` can trigger a false-positive deprecation warning (`filterwarnings = error`).
@@ -257,8 +257,6 @@ class Plan:
     tools: tuple[ToolSpec, ...] = ()
     enable_restorer: bool = False
     steps: tuple[Step, ...] = ()
-    check_known_snapshot_aliasing: bool = False
-    check_known_replay_subclass: bool = False
 
 
 def _to_dict(items: DetailsTuple | None) -> dict[str, JsonValue] | None:
@@ -566,7 +564,6 @@ class RefStepExpectation:
     slots: tuple[RefSlot, ...]
     vendor_indices: dict[VendorId, int]
     replay_safe: bool
-    apply_event_safe: bool
 
 
 @dataclass(frozen=True)
@@ -575,7 +572,6 @@ class RefModelOutput:
     final_slots: tuple[RefSlot, ...]
     final_restored_slots: tuple[RefSlot, ...]
     replay_safe: bool
-    apply_event_safe: bool
 
 
 def _merge_details(existing: DetailsTuple | None, new: DetailsTuple | None) -> DetailsTuple | None:
@@ -700,7 +696,6 @@ class _RefState:
         self.vis_map = _ref_ui_visibility_map(tools)
         self.next_auto_token = 0
         self.replay_safe = True
-        self.apply_event_safe = True
 
     def _new_auto_id(self) -> RefAutoId:
         token = RefAutoId(self.next_auto_token)
@@ -728,7 +723,6 @@ class _RefState:
             slots=tuple(self.slots),
             vendor_indices=dict(self.vendor_map),
             replay_safe=self.replay_safe,
-            apply_event_safe=self.apply_event_safe,
         )
 
     def _text_delta(self, step: TextDeltaStep) -> tuple[str | None, list[RefEvent]]:
@@ -1018,8 +1012,6 @@ class _RefState:
         existing_idx = self.vendor_map.get(step.vendor_part_id)
         existing = self.slots[existing_idx] if existing_idx is not None else None
         if existing_idx is not None and isinstance(existing, RefToolCall) and not existing.native:
-            if part.subclass != 'base' and existing.subclass != part.subclass:
-                self.apply_event_safe = False
             self.slots[existing_idx] = part
             return [RefStartEvent(index=existing_idx, part=part)]
         new_idx = len(self.slots)
@@ -1104,7 +1096,6 @@ def run_reference_model(plan: Plan) -> RefModelOutput:
         final_slots=final_slots,
         final_restored_slots=final_restored,
         replay_safe=state.replay_safe,
-        apply_event_safe=state.apply_event_safe,
     )
 
 
@@ -1292,8 +1283,6 @@ def _apply_snapshot_isolation_probe(
     emitted: Sequence[ModelResponseStreamEvent],
     pending_snapshots: list[tuple[int, ModelResponsePart, dict[str, JsonValue]]],
     manager: ModelResponsePartsManager,
-    *,
-    allow_known_aliasing: bool = True,
 ) -> bool:
     """Mutate earlier PartStartEvent.part.provider_details after a subsequent string-buffered delta on that slot."""
     corrupted = False
@@ -1303,14 +1292,7 @@ def _apply_snapshot_isolation_probe(
         or (isinstance(step, ToolCallDeltaStep) and isinstance(step.args, str) and bool(step.args))
     )
     updated_delta_slots = {ev.index for ev in emitted if isinstance(ev, PartDeltaEvent)}
-    # Known finding F-PM-1: ToolCallDeltaStep carrying tool_name/tool_call_id/provider_name with
-    # provider_details=None calls metadata_delta.apply(existing_part) without copying provider_details.
-    tool_delta_aliases_details = (
-        isinstance(step, ToolCallDeltaStep)
-        and bool(step.tool_name or step.tool_call_id or step.provider_name)
-        and not step.provider_details
-    )
-    if is_string_delta and updated_delta_slots and (not allow_known_aliasing or not tool_delta_aliases_details):
+    if is_string_delta and updated_delta_slots:
         for slot_idx, snap_part, expected_dict in list(pending_snapshots):
             if slot_idx not in updated_delta_slots or snap_part.provider_details is None:
                 continue
@@ -1383,7 +1365,6 @@ def run_driver(plan: Plan, trace: Trace[DriverObservation]) -> None:
             raw_events,
             pending_snapshots,
             manager,
-            allow_known_aliasing=not plan.check_known_snapshot_aliasing,
         )
         vendor_parts = {vid: manager.get_part_by_vendor_id(vid) for vid in seen_vendor_ids}
         trace.observe(
@@ -1815,14 +1796,13 @@ def check_oracle(plan: Plan, expected: RefModelOutput, trace: Trace[DriverObserv
                     detail=f'reduced={reduced!r} != get_parts()={list(obs.parts_after)!r}',
                     counterexample=plan,
                 )
-                if ref.apply_event_safe or plan.check_known_replay_subclass:
-                    check_law(
-                        list(obs.replay_parts) == list(obs.parts_after),
-                        LAW_EVENT_REPLAY,
-                        checkpoint=f'step[{idx}].apply_event_replay',
-                        detail=f'replay={list(obs.replay_parts)!r} != get_parts()={list(obs.parts_after)!r}',
-                        counterexample=plan,
-                    )
+                check_law(
+                    list(obs.replay_parts) == list(obs.parts_after),
+                    LAW_EVENT_REPLAY,
+                    checkpoint=f'step[{idx}].apply_event_replay',
+                    detail=f'replay={list(obs.replay_parts)!r} != get_parts()={list(obs.parts_after)!r}',
+                    counterexample=plan,
+                )
         else:
             # With StreamRestorer active, replaying restored events emitted so far must match get_parts()
             # at every step (restore_part_so_far hides held prefixes so snapshots never overlap flush).
@@ -2249,6 +2229,30 @@ CONSTRUCTED_BOUNDARIES: dict[str, Plan] = {
             ToolCallDeltaStep(vendor_part_id='tc', args='1}'),
         ),
     ),
+    'snapshot_isolation_on_tool_metadata_delta': Plan(
+        tools=_DEFAULT_TOOLS,
+        steps=(
+            ToolCallDeltaStep(
+                vendor_part_id=None,
+                tool_name='alpha',
+                args=None,
+                provider_details=(('stable', 1),),
+            ),
+            ToolCallDeltaStep(
+                vendor_part_id=None,
+                args='{"id":',
+                provider_name='openai',
+                provider_details=None,
+            ),
+        ),
+    ),
+    'apply_event_subclass_replacement': Plan(
+        tools=_DEFAULT_TOOLS,
+        steps=(
+            ToolCallPartStep(vendor_part_id=0, tool_name='alpha'),
+            ToolCallPartStep(vendor_part_id=0, tool_name='load_capability'),
+        ),
+    ),
 }
 
 
@@ -2375,62 +2379,3 @@ def test_calibration_laws_reject_corrupted_observations(
 ) -> None:
     """Each Law rejects a deliberately corrupted observation and attributes the exact law id."""
     calibrate(ORACLE, CONSTRUCTED_BOUNDARIES[boundary_key], expected_law=expected_law, corrupt=corrupt)
-
-
-# ---------------------------------------------------------------------------
-# Known findings pinned via strict xfail (matches `test_history_properties.py`)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=OracleViolation,
-    reason=(
-        'F-PM-1: _apply_string_delta_to_tool_call / _apply_string_delta_to_incomplete_tool_call skip '
-        'copying provider_details when metadata_delta has tool_name/tool_call_id/provider_name and '
-        'provider_details=None, aliasing PartStartEvent.part.provider_details.'
-    ),
-)
-def test_known_finding_tool_call_snapshot_aliasing_on_metadata_delta() -> None:
-    """Pinned oracle witness for F-PM-1 discovered by Hypothesis."""
-    plan = Plan(
-        tools=_DEFAULT_TOOLS,
-        check_known_snapshot_aliasing=True,
-        steps=(
-            ToolCallDeltaStep(
-                vendor_part_id=None,
-                tool_name='alpha',
-                args=None,
-                provider_details=(('stable', 1),),
-            ),
-            ToolCallDeltaStep(
-                vendor_part_id=None,
-                args='{"id":',
-                provider_name='openai',
-                provider_details=None,
-            ),
-        ),
-    )
-    ORACLE.verify(plan)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=OracleViolation,
-    reason=(
-        'F-PM-2: apply_event delegates PartStartEvent to handle_part, which checks '
-        'isinstance(existing_part, type(part)) and appends instead of replacing when '
-        'a ToolCallPart is overwritten by a typed ToolCallPart subclass.'
-    ),
-)
-def test_known_finding_apply_event_fails_to_replace_base_tool_call_with_subclass() -> None:
-    """Pinned oracle witness for F-PM-2 discovered by Hypothesis."""
-    plan = Plan(
-        tools=_DEFAULT_TOOLS,
-        check_known_replay_subclass=True,
-        steps=(
-            ToolCallPartStep(vendor_part_id=0, tool_name='alpha'),
-            ToolCallPartStep(vendor_part_id=0, tool_name='load_capability'),
-        ),
-    )
-    ORACLE.verify(plan)
