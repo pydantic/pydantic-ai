@@ -828,6 +828,7 @@ class TestWriteMemory:
                 'appears 2 times',
                 id='ambiguous-trailing-whitespace',
             ),
+            pytest.param('a \na \na\n', 'a\na\n', 'appears 2 times', id='overlapping-trailing-whitespace'),
             pytest.param('- a\r\n- b\r\n- a\r\n- b\r\n', '- a\n- b', 'appears 2 times', id='ambiguous-crlf-normalized'),
             pytest.param('- likes pip\n', '', 'was not found', id='empty-old-text'),
             pytest.param('- likes pip\n', '   \n', 'was not found', id='whitespace-only-old-text'),

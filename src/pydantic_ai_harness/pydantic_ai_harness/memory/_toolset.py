@@ -251,10 +251,11 @@ def _replace_normalized(existing: str, content: str, old_text: str) -> tuple[str
         return None, 0
     norm_existing, starts, ends = _normalize_trailing_whitespace(existing)
     norm_old, _, _ = _normalize_trailing_whitespace(old_text)
-    occurrences = norm_existing.count(norm_old)
-    if occurrences != 1:
-        return None, occurrences
     first = norm_existing.find(norm_old)
+    if first == -1:
+        return None, 0
+    if norm_existing.find(norm_old, first + 1) != -1:
+        return None, max(2, norm_existing.count(norm_old))
     start = starts[first]
     end = ends[first + len(norm_old) - 1]
     return f'{existing[:start]}{replacement}{existing[end:]}', 1
