@@ -33,6 +33,7 @@ from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
     ModelRetry,
+    OutputRetriesExceeded,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
     UserError,
@@ -4425,7 +4426,7 @@ class TestPublicPath:
 
         # The summary agent defaults to one output retry. With one request reserved for
         # the parent, limit 2 exhausts usage first; limit 3 exhausts output retries.
-        assert summary_errors == [UsageLimitExceeded if request_limit == 2 else UnexpectedModelBehavior]
+        assert summary_errors == [UsageLimitExceeded if request_limit == 2 else OutputRetriesExceeded]
         assert summary_calls == request_limit - 1
 
     async def test_capabilities_wired_into_agent(self):
