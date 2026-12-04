@@ -1121,7 +1121,13 @@ usage_delegate_agent, usage_lead_agent = usage_agents(
     delegate_name='usage_delegate_agent',
     lead_name='usage_lead_agent',
     durability=TemporalDurability[None],
-    child_workflow={'temporal': {'child_workflow': ChildWorkflowConfig(retry_policy=RetryPolicy(maximum_attempts=2))}},
+    child_workflow={
+        'temporal': {
+            'child_workflow': ChildWorkflowConfig(
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=1))
+            )
+        }
+    },
     fail_attempt=_fail_attempt,
 )
 
