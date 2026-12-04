@@ -104,24 +104,17 @@ class _ChatCompletionMessage(chat.ChatCompletionMessage):
         """Read a tool call that carries a `function` but leaves out its required `type` as a function call.
 
         Some OpenAI-compatible servers leave `type` out. The SDK doesn't validate the response, so the `model_dump` that
-        feeds this reads the missing `type` as `None`.
+        feeds this reads the missing `type` as `None`. It also dumps a `custom` call with `function: None`, so the
+        value decides, not the key.
         """
         if not isinstance(value, list):
             return value
-        return [_with_function_type(tool_call) for tool_call in cast(list[object], value)]
-
-
-def _with_function_type(tool_call: object) -> object:
-    """`tool_call` with `type: 'function'` if it carries a `function` but no `type`, otherwise as it was.
-
-    The SDK's unvalidated parse dumps a `custom` call with `function: None`, so the value decides, not the key.
-    """
-    if not isinstance(tool_call, dict):
-        return tool_call
-    fields = cast(dict[str, object], tool_call)
-    if fields.get('type') is None and fields.get('function') is not None:
-        return {**fields, 'type': 'function'}
-    return fields
+        return [
+            {**tool_call, 'type': 'function'}
+            if _utils.is_str_dict(tool_call) and tool_call.get('type') is None and tool_call.get('function') is not None
+            else tool_call
+            for tool_call in cast(list[object], value)
+        ]
 
 
 class _ChatCompletionChoice(chat_completion.Choice):
