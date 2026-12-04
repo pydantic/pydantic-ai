@@ -1063,6 +1063,8 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
+            answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
     assert result.output == 'done'
@@ -1611,7 +1613,9 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
     ),
     ('run', 'deferred_tool_results'): Swept(
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
-        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`.',
+        reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
+        "design as the approved call's `pydantic_ai.approval.answered_by`, per "
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."

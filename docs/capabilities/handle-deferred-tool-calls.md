@@ -80,7 +80,7 @@ print(result.output)
 #> I've refunded $50 for order 1234.
 ```
 
-`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]. Pydantic AI does not check it.
+`answered_by` is reported in the run's [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent], and recorded as given, whatever `include_content` is set to, as the `pydantic_ai.approval.answered_by` attribute of the `execute_tool` span of each approved call. A denied call doesn't execute, so it has no span. If your app treats its user IDs as sensitive, pass an opaque ID. Pydantic AI does not check it.
 
 To have a durable engine record the policy's answer, so a replay reuses it instead of deciding again, give the handler a `token` parameter: `def refund_policy(ctx, requests, token)`. It still answers in place.
 
@@ -314,7 +314,7 @@ Answer with [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults], or r
     - a [`ToolApproved`][pydantic_ai.tools.ToolApproved] with `override_args` to run the tool with instead of the model's arguments.
 - An external call's result or a question's answer is any JSON value the model is shown, or a [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] (`"kind": "tool-failed"`) or [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] (`"kind": "model-retry"`).
 - `metadata` reaches the tool as [`RunContext.tool_call_metadata`][pydantic_ai.tools.RunContext.tool_call_metadata].
-- `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent`.
+- `answered_by` says who answered each call, and is reported in the run's `DeferredToolResultsEvent` and on the `execute_tool` span of an approved call.
 
 Whoever can resolve the token decides the calls. That includes their arguments, through `override_args`, the `metadata` tools read, and the `answered_by` the run reports. So a tool must not treat `metadata` or `answered_by` as proof of who approved. Pydantic AI checks only the answer's shape and that it names pending calls. In process and on AWS Lambda, treat the token as a bearer credential. On Temporal, the token is in the workflow history, so the boundary is permission to signal the workflow; see [Waiting for approvals and answers](../durable_execution/temporal.md#waiting-for-approvals-and-answers). Either way, authorize the approver in the code that resolves it.
 

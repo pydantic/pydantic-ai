@@ -3428,6 +3428,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         # input the task's own resolution wouldn't reach, so they must not fork the key.
         '_run_held_toolsets',
         '_dispatched_tool_name',  # only read by `emit` to resolve attribution via the live `tool_manager`
+        '_answered_by',  # read only by the `Instrumentation` span opened by the run's hooks; no input to a task
     }
     projected_via_derived_key = {
         'workspace',  # projected as `workspace_id`, known without connecting a deferred workspace

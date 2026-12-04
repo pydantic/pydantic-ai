@@ -253,8 +253,10 @@ class DeferredToolResults:
     """Who answered each call, keyed by `tool_call_id`: a person's ID, a bot or a policy name.
 
     Reported as given in the [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent]
-    of calls a handler resolves during the run; not yet recorded in the message history, so results
-    passed to a new run with `deferred_tool_results` don't report it. Pydantic AI doesn't check it, so
+    of calls a handler resolves during the run, and recorded as the `pydantic_ai.approval.answered_by`
+    attribute of an approved call's `execute_tool` span, whether the handler or a new run's
+    `deferred_tool_results` approved it. A denied call, or an external call's result, has no
+    `execute_tool` span. It isn't recorded in the message history. Pydantic AI doesn't check it, so
     authorize whoever answers before you record who they are.
     """
 

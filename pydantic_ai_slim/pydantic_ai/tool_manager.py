@@ -658,6 +658,8 @@ class ToolManager(Generic[AgentDepsT]):
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
+            _answered_by=None,
             partial_output=allow_partial,
         )
 
@@ -1710,6 +1712,9 @@ class ToolManager(Generic[AgentDepsT]):
                 metadata=call_metadata,
                 wrap_validation_errors=wrap_validation_errors,
             )
+            if (answered_by := deferred_results.answered_by.get(call.tool_call_id)) is not None:
+                # Carried on the call's context for its `execute_tool` span, as on the graph's batch path.
+                validated = replace(validated, ctx=replace(validated.ctx, _answered_by=answered_by))
             return await self.execute_tool_call(validated, wrap_validation_errors=wrap_validation_errors)
         if isinstance(tool_call_result, ModelRetry):
             raise ToolRetryError(
