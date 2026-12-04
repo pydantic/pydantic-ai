@@ -729,6 +729,160 @@ class TestWriteMemory:
         assert memory_file is not None
         assert memory_file.content == '- likes uv\r\n- uses macOS\r\n- tabs\r\n'
 
+    @pytest.mark.parametrize(
+        ('stored', 'old_text', 'content', 'expected'),
+        [
+            pytest.param(
+                '- likes pip  \n- uses Linux\n',
+                '- likes pip\n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='trailing-spaces',
+            ),
+            pytest.param(
+                '- likes   pip\n- uses\tLinux\n',
+                '- likes pip\n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='collapsed-spaces-and-tabs',
+            ),
+            pytest.param(
+                '## Prefs\n\n- likes pip\n\n- uses Linux\n',
+                '## Prefs\n- likes pip\n- uses Linux',
+                '## Prefs\n- likes uv\n- uses macOS',
+                '## Prefs\n- likes uv\n- uses macOS\n',
+                id='extra-blank-lines',
+            ),
+            pytest.param(
+                '- prefers short answers\n  and bullet lists\n',
+                '- prefers short answers and bullet lists',
+                '- prefers concise answers',
+                '- prefers concise answers\n',
+                id='wrapped-line',
+            ),
+            pytest.param(
+                '- likes pip\n- uses Linux\n',
+                '- likes pip\r\n- uses Linux',
+                '- likes uv\r\n- uses macOS',
+                '- likes uv\n- uses macOS\n',
+                id='crlf-old-text-on-lf-file',
+            ),
+            pytest.param(
+                '- likes   pip\r\n- uses Linux\r\n- tabs\r\n',
+                '- likes pip\n- uses Linux',
+                '- likes uv\n- uses macOS',
+                '- likes uv\r\n- uses macOS\r\n- tabs\r\n',
+                id='crlf-file-with-whitespace-diff',
+            ),
+            pytest.param(
+                '    - likes  pip  \n- uses Linux\n',
+                '  - likes pip\n',
+                '',
+                '- uses Linux\n',
+                id='leading-indent-and-trailing-newline-delete',
+            ),
+            pytest.param(
+                '## Notes\n- likes   pip\n- uses Linux\n',
+                '\n- likes pip',
+                '\n- likes uv',
+                '## Notes\n- likes uv\n- uses Linux\n',
+                id='leading-newline',
+            ),
+            pytest.param(
+                '- likes   pip\n- uses Linux\n',
+                '\n- likes pip',
+                '- likes uv',
+                '- likes uv\n- uses Linux\n',
+                id='leading-newline-at-start-of-file',
+            ),
+            pytest.param(
+                'foo\tbar\n',
+                'foo ',
+                'baz ',
+                'baz bar\n',
+                id='trailing-horizontal-space',
+            ),
+            pytest.param(
+                '- likes pip\n- likes  pip\n',
+                '- likes pip',
+                '- likes uv',
+                '- likes uv\n- likes  pip\n',
+                id='exact-takes-precedence',
+            ),
+            pytest.param(
+                '- likes pip\r\n- likes  pip\r\n',
+                '- likes pip\n',
+                '- likes uv\n',
+                '- likes uv\r\n- likes  pip\r\n',
+                id='line-ending-takes-precedence-over-whitespace',
+            ),
+        ],
+    )
+    async def test_edit_whitespace_tolerant_matching(
+        self, stored: str, old_text: str, content: str, expected: str
+    ) -> None:
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+        await _seed(capability.store, 'main/MEMORY.md', stored)
+
+        result = await toolset.write_memory(_ctx('edit'), content, old_text=old_text)
+
+        assert result['status'] == 'updated'
+        memory_file = await capability.store.read('main/MEMORY.md', max_chars=1_000)
+        assert memory_file is not None
+        assert memory_file.content == expected
+
+    @pytest.mark.parametrize(
+        ('stored', 'old_text', 'expected_error'),
+        [
+            pytest.param('- likes   pip\n- likes\tpip\n', '- likes pip', 'appears 2 times', id='ambiguous-whitespace'),
+            pytest.param('foo  foo  foo\n', 'foo foo', 'appears 2 times', id='overlapping-whitespace'),
+            pytest.param('- a\r\n- b\r\n- a\r\n- b\r\n', '- a\n- b', 'appears 2 times', id='ambiguous-crlf-normalized'),
+            pytest.param('- likes pip\n', '', 'was not found', id='empty-old-text'),
+            pytest.param('- likes pip\n', '   ', 'was not found', id='whitespace-only-old-text'),
+            pytest.param('   \n', '- likes pip', 'was not found', id='whitespace-only-file'),
+            pytest.param('- likes pip-tools\n', '- likes pip\n', 'was not found', id='trailing-boundary-not-mid-token'),
+            pytest.param('foobar   baz\n', ' bar baz', 'was not found', id='leading-boundary-not-mid-token'),
+        ],
+    )
+    async def test_edit_whitespace_tolerant_errors_do_not_mutate(
+        self, stored: str, old_text: str, expected_error: str
+    ) -> None:
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+        await _seed(capability.store, 'main/MEMORY.md', stored)
+        before = await capability.store.read('main/MEMORY.md', max_chars=1_000)
+
+        with pytest.raises(ModelRetry, match=expected_error):
+            await toolset.write_memory(_ctx('edit'), 'new', old_text=old_text)
+
+        assert await capability.store.read('main/MEMORY.md', max_chars=1_000) == before
+
+    async def test_agent_edit_reconstructed_from_snapshot_avoids_retry(self) -> None:
+        store = InMemoryMemoryStore()
+        await _seed(store, 'main/MEMORY.md', '- likes   pip  \n\n- uses Linux\n')
+        calls = 0
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'write_memory',
+                            {'content': '- likes uv\n- uses Linux', 'old_text': '- likes pip\n- uses Linux'},
+                            tool_call_id='edit',
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('updated')])
+
+        result = await Agent(FunctionModel(model), capabilities=[Memory(store=store)]).run('switch pip to uv')
+        assert result.output == 'updated'
+        assert calls == 2
+        assert store.files['main/MEMORY.md'] == '- likes uv\n- uses Linux\n'
+
     async def test_subfile_normalization_empty_append_and_invalid_name(self) -> None:
         capability = Memory[None]()
         toolset = MemoryToolset(capability)

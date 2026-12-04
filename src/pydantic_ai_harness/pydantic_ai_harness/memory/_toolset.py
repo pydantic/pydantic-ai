@@ -6,6 +6,7 @@ import hashlib
 import json
 import posixpath
 import re
+from bisect import bisect_right
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -55,7 +56,10 @@ MAIN_FILENAME = 'MEMORY.md'
 """The main notebook file injected as bounded user-role context."""
 
 _FILENAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
-_CRLF_OR_LF_RE = re.compile(r'\r?\n')
+_LINE_BREAK_RE = re.compile(r'\r\n|\r|\n')
+_NON_WHITESPACE_RE = re.compile(r'\S+')
+_TRAILING_HORIZ_RE = re.compile(r'[^\S\r\n]*')
+_TRAILING_BREAK_RE = re.compile(r'[^\S\r\n]*(?:\r\n|\r|\n)?')
 _MAX_CAS_ATTEMPTS = 16
 _MAX_SEARCH_QUERY_CHARS = 1_000
 _MAX_SEARCH_TERMS = 32
@@ -222,18 +226,90 @@ def _apply_write(
         return f'{content.rstrip()}\n', 'created'
     if existing is None:
         raise ModelRetry(f'There is no memory file named {name!r} to edit -- omit `old_text` to create it.')
-    if old_text and old_text not in existing and '\r\n' in existing:
-        # The injected snapshot shows the file's lines joined with `\n`, so match its `\r\n` line endings.
-        old_text, content = (_CRLF_OR_LF_RE.sub('\r\n', text) for text in (old_text, content))
     occurrences = existing.count(old_text) if old_text else 0
-    if occurrences == 0:
-        raise ModelRetry(f'`old_text` was not found in {name!r} -- call `{read_current}` to see its current content.')
+    if occurrences == 1:
+        return existing.replace(old_text, content, 1), 'updated'
+    if occurrences == 0 and old_text:
+        replaced, occurrences = _replace_normalized(existing, content, old_text)
+        if replaced is not None:
+            return replaced, 'updated'
     if occurrences > 1:
         raise ModelRetry(
             f'`old_text` appears {occurrences} times in {name!r}; it must match exactly once. '
             'Add surrounding context to make it unique.'
         )
-    return existing.replace(old_text, content, 1), 'updated'
+    raise ModelRetry(f'`old_text` was not found in {name!r} -- call `{read_current}` to see its current content.')
+
+
+def _replace_normalized(existing: str, content: str, old_text: str) -> tuple[str | None, int]:
+    """Match `old_text` after line-ending, then whitespace, normalization, keeping the file's line endings."""
+    line_ending = '\r\n' if '\r\n' in existing else '\n'
+    replacement = _LINE_BREAK_RE.sub(line_ending, content)
+    normalized_old = _LINE_BREAK_RE.sub(line_ending, old_text)
+    if normalized_old != old_text and (occurrences := existing.count(normalized_old)) > 0:
+        if occurrences == 1:
+            return existing.replace(normalized_old, replacement, 1), 1
+        return None, occurrences
+    span, occurrences = _find_whitespace_span(existing, old_text)
+    if span is None:
+        return None, occurrences
+    start, end = span
+    return f'{existing[:start]}{replacement}{existing[end:]}', 1
+
+
+def _find_whitespace_span(existing: str, old_text: str) -> tuple[tuple[int, int] | None, int]:
+    """Locate a unique whitespace-normalized match of `old_text` in `existing`."""
+    tokens = old_text.split()
+    if not tokens:
+        return None, 0
+    parts: list[str] = []
+    norm_starts: list[int] = []
+    orig_starts: list[int] = []
+    pos = 0
+    for match in _NON_WHITESPACE_RE.finditer(existing):
+        token = match.group()
+        parts.append(token)
+        norm_starts.append(pos)
+        orig_starts.append(match.start())
+        pos += len(token) + 1
+    leading = old_text[: len(old_text) - len(old_text.lstrip())]
+    trailing = old_text[len(old_text.rstrip()) :]
+    core = ' '.join(tokens)
+    # Pad with spaces so leading/trailing whitespace in `old_text` enforces a token boundary.
+    padded = f' {" ".join(parts)} '
+    needle = f'{" " if leading else ""}{core}{" " if trailing else ""}'
+    first = padded.find(needle)
+    if first == -1:
+        return None, 0
+    count = 1
+    cursor = first + 1
+    while (nxt := padded.find(needle, cursor)) != -1:
+        count += 1
+        cursor = nxt + 1
+    if count > 1:
+        return None, count
+    norm_start = first if leading else first - 1
+    norm_end = norm_start + len(core)
+    start_idx = bisect_right(norm_starts, norm_start) - 1
+    end_idx = bisect_right(norm_starts, norm_end - 1) - 1
+    start = orig_starts[start_idx] + (norm_start - norm_starts[start_idx])
+    end = orig_starts[end_idx] + (norm_end - norm_starts[end_idx])
+    return _expand_span(existing, start, end, leading, trailing), 1
+
+
+def _expand_span(existing: str, start: int, end: int, leading: str, trailing: str) -> tuple[int, int]:
+    """Extend a token-aligned span to cover leading or trailing whitespace requested by `old_text`."""
+    if leading:
+        while start > 0 and existing[start - 1] not in '\r\n' and existing[start - 1].isspace():
+            start -= 1
+        if _LINE_BREAK_RE.search(leading):
+            start -= next((len(seq) for seq in ('\r\n', '\n', '\r') if existing.endswith(seq, 0, start)), 0)
+    if trailing:
+        pattern = _TRAILING_BREAK_RE if _LINE_BREAK_RE.search(trailing) else _TRAILING_HORIZ_RE
+        match = pattern.match(existing, end)
+        assert match is not None
+        end = match.end()
+    return start, end
 
 
 _T = TypeVar('_T')
