@@ -157,6 +157,10 @@ The first known use of "hello, world" was in a 1974 textbook about the C program
 """
 ```
 
+#### End user
+
+When a run has a [`user_id`](agent.md#run-user-id), every request it sends to the gateway carries it in the `X-Pydantic-End-User-Id` header, so the gateway can attribute spend to the end user. The gateway accepts 1 to 128 letters, digits and `. _ : @ + = -`, not starting with `pydantic:`; a `user_id` outside that isn't sent, with a warning.
+
 #### Request cost
 
 [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost] (summed into [`RunUsage.cost`][pydantic_ai.usage.RunUsage.cost]) uses the cost the gateway reports for a request instead of the [genai-prices](https://github.com/pydantic/genai-prices) estimate, so [`cost_limit`][pydantic_ai.usage.UsageLimits.cost_limit] and your own cost tracking match what the gateway charged, including a free response-cache hit. Google and Bedrock read the gateway's cost from a response header on non-streamed requests, and from the stream itself on streamed requests; when a gateway doesn't send the cost yet, they keep the genai-prices estimate. The `cost()` methods on responses and embedding results always return the genai-prices estimate.

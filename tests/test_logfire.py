@@ -6062,3 +6062,63 @@ def test_run_span_new_message_index(
     index = run_span.get('pydantic_ai.new_message_index')
     assert index == case.expected_index
     assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail
+
+
+def _user_ids_by_span(capfire: CaptureLogfire) -> list[tuple[str, str | None]]:
+    return sorted(
+        (str(span['attributes'].get('gen_ai.operation.name')), span['attributes'].get('user.id'))
+        for span in capfire.exporter.exported_spans_as_dict()
+    )
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('include_content', [True, False])
+async def test_user_id_is_recorded_on_every_span_of_the_run(capfire: CaptureLogfire, include_content: bool) -> None:
+    inner = Agent(
+        TestModel(),
+        name='inner',
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
+    )
+    outer = Agent(
+        TestModel(),
+        name='outer',
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_content=include_content))],
+    )
+
+    @outer.tool_plain
+    async def inherit() -> str:
+        return (await inner.run('hi')).output
+
+    @outer.tool_plain
+    async def override() -> str:
+        return (await inner.run('hi', user_id='inner-user')).output
+
+    await outer.run('go', user_id='outer-user')
+
+    # The outer run and the sub-agent that inherits its `user_id` share it; the one with its own keeps its own.
+    assert _user_ids_by_span(capfire) == snapshot(
+        [
+            ('chat', 'inner-user'),
+            ('chat', 'outer-user'),
+            ('chat', 'outer-user'),
+            ('chat', 'outer-user'),
+            ('execute_tool', 'outer-user'),
+            ('execute_tool', 'outer-user'),
+            ('invoke_agent', 'inner-user'),
+            ('invoke_agent', 'outer-user'),
+            ('invoke_agent', 'outer-user'),
+        ]
+    )
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_no_user_id_leaves_no_user_id_attribute(capfire: CaptureLogfire) -> None:
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def tool() -> str:
+        return 'ok'
+
+    await agent.run('go')
+
+    assert {user_id for _, user_id in _user_ids_by_span(capfire)} == {None}
