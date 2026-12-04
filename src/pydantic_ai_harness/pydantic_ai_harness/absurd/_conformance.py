@@ -83,6 +83,11 @@ SUPPORT: Mapping[str, Support] = {
         match=r"the run observed \[\], not \['enqueued:note from the tool'",
         issue=16204,
     ),
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
+    ),
     'WorkLog': Support(
         'broken',
         _RETRY_RERUNS,

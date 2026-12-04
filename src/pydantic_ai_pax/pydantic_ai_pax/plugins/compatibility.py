@@ -11,6 +11,7 @@ from pydantic_ai_harness.compaction import (
 )
 from pydantic_ai_harness.require_verification import RequireVerification
 from pydantic_ai_harness.sub_agents import SubAgents
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 
 Binds = type[object] | tuple[type[object], ...]
 """The capability class, or any of several, a plugin must bind to include another; an `isinstance` target."""
@@ -33,6 +34,8 @@ INCLUDED: Mapping[str, Mapping[str, Binds]] = {
         'pydantic_ai_harness.sub_agents:SubAgents': SubAgents,
         'pydantic_ai_harness.require_verification:RequireVerification': RequireVerification,
         'pydantic_ai_harness:RequireVerification': RequireVerification,
+        'pydantic_ai_harness.warn_on_cache_busts:WarnOnCacheBusts': WarnOnCacheBusts,
+        'pydantic_ai_harness:WarnOnCacheBusts': WarnOnCacheBusts,
     },
     # `web` answers questions in the browser and the terminal at once while its `ask_user` setting is on.
     'pydantic_ai_pax.builtin_plugins.web': {'pydantic_ai_pax.builtin_plugins.ask_user_menu': AskUser},

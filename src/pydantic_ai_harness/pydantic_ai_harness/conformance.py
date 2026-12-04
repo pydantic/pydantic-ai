@@ -11,6 +11,7 @@ can add cases. The stand-ins a `build` uses are internal: what they are and thei
 
 from __future__ import annotations
 
+import importlib
 import io
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import ClassVar, ParamSpec, TypeVar
 import pytest
 
 from pydantic_ai import BinaryContent
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, Toolset
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, Toolset
 from pydantic_ai.capabilities.conformance import (
     _ECHO,  # pyright: ignore[reportPrivateUsage]
     CALLS as _CORE_CALLS,
@@ -51,11 +52,13 @@ from .compaction import (
     SummarizingCompaction,
 )
 from .conversation_search import ConversationSearch, SnapshotHistorySource
+from .dynamic_output import DynamicOutput, OutputModelStore
 from .file_system import FileSystem
 from .guardrails import ToolGuardrail
 from .macroscope import Macroscope
 from .memory import InMemoryMemoryStore, Memory
 from .permissions import PermissionRule, Permissions
+from .plan_mode import PlanApprovalDecision, PlanApprovalRequest, PlanMode, PlanModeGuard, ask_plan_approval
 from .planning import Planning, SqlitePlanStore
 from .pydantic_ai_docs import PydanticAIDocs
 from .repo_context import RepoContext
@@ -63,6 +66,7 @@ from .report_tool_errors import ReportToolErrors
 from .shell import Shell
 from .step_persistence import InMemoryStepStore, StepPersistence
 from .system_reminders import Reminder, SystemReminders
+from .timers import Timers
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
 from .trajectory_judge import AllGood, TrajectoryJudge
@@ -155,6 +159,37 @@ def _macroscope(directory: Path) -> list[AbstractCapability[None]]:
 def _capability_creation(directory: Path) -> list[AbstractCapability[None]]:
     """`CapabilityCreation` storing what it authors in the directory's workspace."""
     return [CapabilityCreation(directory / 'capabilities'), LocalWorkspace(directory)]
+
+
+def _dynamic_output(directory: Path) -> list[AbstractCapability[None]]:
+    """`DynamicOutput` storing the output schemas it authors in the directory's workspace."""
+    importlib.import_module('datamodel_code_generator')  # `[dynamic-output]`, which authoring a schema needs
+    return [DynamicOutput(directory / 'output_models'), LocalWorkspace(directory)]
+
+
+_DYNAMIC_OUTPUT_SCHEMA: dict[str, object] = {
+    'title': 'Marker',
+    'description': 'A simple marker result.',
+    'type': 'object',
+    'properties': {'label': {'type': 'string', 'description': 'Marker label.'}},
+    'required': ['label'],
+}
+"""A JSON Schema for `DynamicOutput` to author."""
+
+
+async def _approve_plan(_request: PlanApprovalRequest) -> PlanApprovalDecision:
+    return PlanApprovalDecision(approved=True)
+
+
+def _approving(build: Callable[[], AbstractCapability[None]]) -> CapabilityBuilder:
+    """The plan-mode capability, with a handler that approves the plan `exit_plan_mode` submits.
+
+    The handler waits for no external event, so it runs under an engine without a durable wait.
+    """
+    return lambda _: [
+        build(),
+        HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
+    ]
 
 
 _AUTHORED = """
@@ -277,6 +312,14 @@ CALLS: Mapping[str, Calls] = {
     'DeduplicateFileReads': Calls(
         (('read_file', {'path': 'notes.md'}), ('read_file', {'path': 'notes.md'})), build=_deduplicate_file_reads
     ),
+    'DynamicOutput': Calls(
+        (
+            ('author_output_schema', {'name': 'marker', 'json_schema': _DYNAMIC_OUTPUT_SCHEMA}),
+            ('list_output_schemas', {}),
+            ('deactivate_output_schema', {'name': 'marker'}),
+        ),
+        build=_dynamic_output,
+    ),
     'FileSystem': Calls(_FILE_EDITS, build=_workspace(FileSystem)),
     'IPythonCodeMode': Calls(
         (('run_code', {'code': "echo(text='hi')"}),), build=_with_echo(lambda: _ipython_code_mode('all'))
@@ -301,6 +344,10 @@ CALLS: Mapping[str, Calls] = {
         ),
         build=_permissions,
     ),
+    'PlanMode': Calls(
+        (('exit_plan_mode', {'summary': 'Step 1'}),), build=_approving(lambda: PlanMode[None](planning=False))
+    ),
+    'PlanModeGuard': Calls((('exit_plan_mode', {'summary': 'Step 1'}),), build=_approving(PlanModeGuard[None])),
     'Planning': Calls(
         (
             ('write_plan', {'items': [{'id': 'first', 'content': 'Write the migration'}]}),
@@ -335,6 +382,7 @@ CALLS: Mapping[str, Calls] = {
     'SystemReminders': Calls(
         _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', interval=2, tag=None)]))
     ),
+    'Timers': Calls((('list_timers', {}),), build=lambda _: [Timers()]),
     'ToolBridge': Calls(
         # The model finds `echo` behind the bridge, reads its schema, and calls it.
         (
@@ -364,6 +412,9 @@ _COUNTED_METHODS: tuple[tuple[str, type, str], ...] = (
     ('store.write', CapabilityStore, 'write'),
     ('store.list_all', CapabilityStore, 'list_all'),
     ('store.disable', CapabilityStore, 'disable'),
+    ('output_store.author', OutputModelStore, 'author'),
+    ('output_store.list_all', OutputModelStore, 'list_all'),
+    ('output_store.deactivate', OutputModelStore, 'deactivate'),
     # A memory write first looks up its idempotency key; the write is what recovery must not repeat.
     ('memory.write', InMemoryMemoryStore, 'write'),
     # The plan tools read the store many times; a write is what recovery must not repeat.

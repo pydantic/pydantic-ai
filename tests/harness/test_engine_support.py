@@ -136,12 +136,12 @@ def test_measured_cells_only_go_up() -> None:
     counts = {engine: measured if engine in SUITES else 0 for engine in ENGINES}
     assert counts == snapshot(
         {
-            'dbos': 58,
-            'temporal': 58,
-            'prefect': 58,
-            'aws_lambda': 58,
-            'absurd': 58,
-            'pgtask': 58,
+            'dbos': 62,
+            'temporal': 62,
+            'prefect': 62,
+            'aws_lambda': 62,
+            'absurd': 62,
+            'pgtask': 62,
             'azure_durable_task': 0,
             'render': 0,
             'hatchet': 0,

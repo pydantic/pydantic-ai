@@ -30,5 +30,10 @@ SUPPORT: Mapping[str, Support] = {
         match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
     ),
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
+    ),
 }
 """The cells that aren't `supported`, by case or scenario name."""
