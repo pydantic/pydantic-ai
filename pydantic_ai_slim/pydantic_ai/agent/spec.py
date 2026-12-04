@@ -5,13 +5,14 @@ from __future__ import annotations
 import functools
 import importlib
 import importlib.metadata
+import importlib.util
 import inspect
 import os
 import pkgutil
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import suppress
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Union, cast, get_args, get_origin
@@ -41,6 +42,7 @@ from pydantic_ai._spec import (
     has_generated_dataclass_init,
 )
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
+from pydantic_ai.agent._spec_providers import SPEC_PROVIDER_DEFS, SPEC_PROVIDERS, SpecProvider
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.providers import Provider
@@ -301,6 +303,9 @@ class AgentSpec(BaseModel):
             if (ref := item.get('$ref', '')).startswith('#/$defs/provider_spec_'):
                 provider_items[i] = defs.pop(ref.removeprefix('#/$defs/'))
                 provider_items[i].pop('title')
+        # The built-in providers come first, from the provider table, so generating the schema imports none of them.
+        provider_items[:0] = _builtin_provider_schemas(_get_custom_provider_registry(custom_provider_types), defs)
+        json_schema['$defs'] = defs = dict(sorted(defs.items()))
 
         # Replace CapabilitySpec $refs with the capability items Union,
         # so nested capability fields (e.g. PrefixTools.capability) show
@@ -724,59 +729,17 @@ def _replace_capability_spec_refs(schema: dict[str, Any], cap_items_schema: dict
     defs.pop('CapabilitySpec', None)
 
 
-_PROVIDER_CLASS_KEYS: dict[str, str] = {
-    'openai': 'OpenAI',
-    'openai-chat': 'OpenAI',
-    'openai-responses': 'OpenAI',
-    'openai-decisions': 'OpenAI',
-    'openai-codex': 'OpenAICodex',
-    'openai-compatible': 'OpenAICompatible',
-    'deepseek': 'DeepSeek',
-    'openrouter': 'OpenRouter',
-    'otari': 'Otari',
-    'vercel': 'Vercel',
-    'azure': 'Azure',
-    'azure-responses': 'Azure',
-    'google': 'Google',
-    'google-cloud': 'GoogleCloud',
-    'bedrock': 'Bedrock',
-    'bedrock-mantle': 'BedrockMantle',
-    'groq': 'Groq',
-    'anthropic': 'Anthropic',
-    'mistral': 'Mistral',
-    'cerebras': 'Cerebras',
-    'cohere': 'Cohere',
-    'system-one': 'SystemOne',
-    'cloudflare': 'Cloudflare',
-    'cloudflare-decisions': 'Cloudflare',
-    'crusoe': 'Crusoe',
-    'xai': 'Xai',
-    'moonshotai': 'MoonshotAI',
-    'meta': 'Meta',
-    'fireworks': 'Fireworks',
-    'together': 'Together',
-    'heroku': 'Heroku',
-    'huggingface': 'HuggingFace',
-    'ollama': 'Ollama',
-    'github-copilot': 'GitHubCopilot',
-    'litellm': 'LiteLLM',
-    'vllm': 'VLLM',
-    'nebius': 'Nebius',
-    'ovhcloud': 'OVHcloud',
-    'alibaba': 'Alibaba',
-    'sambanova': 'SambaNova',
-    'snowflake': 'Snowflake',
-    'stav': 'Stav',
-    'typesafe': 'TypeSafe',
-    'zai': 'Zai',
+_SPEC_PROVIDERS_BY_NAME: dict[str, SpecProvider] = {
+    name: provider for provider in SPEC_PROVIDERS for name in provider.names
 }
-"""The provider names a spec takes, with the class-style name of the built-in provider class each resolves to.
+"""The built-in providers a spec takes, by each provider name that resolves to them.
 
-These are the names `infer_provider` takes, plus `'openai-compatible'`, which only specs take. Left out are
-deprecated providers, `'openai-chatgpt'`, whose provider needs credentials a spec can't hold, and the embedding and
-voice providers (`'elevenlabs'`, `'sentence-transformers'`, `'voyageai'`), since a spec's model is a chat model. Listing the class
-names lets a class be imported on its own when a spec names it.
+The table in `_spec_providers` is generated from the providers' signatures by `scripts/generate_spec_providers.py`,
+which lists the names a spec takes and those it leaves out.
 """
+
+_SPEC_PROVIDERS_BY_CLASS_KEY: dict[str, SpecProvider] = {provider.class_key: provider for provider in SPEC_PROVIDERS}
+"""The built-in providers a spec takes, by the class-style name of their class."""
 
 
 @with_config(ConfigDict(extra='forbid'))
@@ -840,14 +803,14 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
         target = functools.partial(_gateway_provider_from_spec, name.removeprefix('gateway/'))
         params = _provider_spec_params(_gateway_provider_from_spec)
     else:
-        provider_name = name if name in _PROVIDER_CLASS_KEYS else _provider_name_for_class_key(name)
-        if provider_name is None:
-            valid_names = [*custom_registry, *dict.fromkeys(_PROVIDER_CLASS_KEYS.values()), *_PROVIDER_CLASS_KEYS]
+        spec_provider = _SPEC_PROVIDERS_BY_NAME.get(name) or _SPEC_PROVIDERS_BY_CLASS_KEY.get(name)
+        if spec_provider is None:
+            valid_names = [*custom_registry, *_SPEC_PROVIDERS_BY_CLASS_KEY, *_SPEC_PROVIDERS_BY_NAME]
             raise UserError(
                 f'Provider {name!r} is not a built-in provider or in the provided `custom_provider_types`.'
                 f' Valid choices: {valid_names}, or `gateway/<upstream provider>`.'
             )
-        provider_class = _builtin_provider_class(provider_name)
+        provider_class = _builtin_provider_class(spec_provider)
         target = provider_class.from_spec
         params = _provider_spec_params(_provider_spec_target(provider_class))
 
@@ -901,21 +864,19 @@ def _resolve_env_var(provider: str, param: str, value: Any, *, secret: bool) -> 
     return SecretStr(secret_value)
 
 
-def _provider_name_for_class_key(class_key: str) -> str | None:
-    """A provider name that resolves to the built-in provider class with this class-style name, if any."""
-    return next((name for name, key in _PROVIDER_CLASS_KEYS.items() if key == class_key), None)
+def _builtin_provider_class(spec_provider: SpecProvider) -> type[Provider[Any]]:
+    """Import the built-in provider class a spec provider names, and only that one."""
+    provider_class = getattr(importlib.import_module(spec_provider.module), spec_provider.attribute)
+    assert isinstance(provider_class, type) and issubclass(provider_class, Provider)
+    return cast(type[Provider[Any]], provider_class)
 
 
-def _builtin_provider_class(provider_name: str) -> type[Provider[Any]]:
-    """The built-in provider class a provider name in a spec resolves to."""
-    if provider_name == 'openai-compatible':
-        from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
-
-        return OpenAICompatibleProvider
-
-    from pydantic_ai.providers import infer_provider_class
-
-    return infer_provider_class(provider_name)
+def _package_installed(package: str) -> bool:
+    """Whether a package is installed, found without importing it."""
+    try:
+        return importlib.util.find_spec(package) is not None
+    except ModuleNotFoundError:  # A parent package of a dotted name isn't installed.
+        return False
 
 
 def _get_custom_provider_registry(
@@ -927,7 +888,7 @@ def _get_custom_provider_registry(
         if not issubclass(cls, Provider):
             raise ValueError(f'All custom provider classes must be subclasses of Provider, but {cls} is not')
         name = cls.get_serialization_name()
-        if name is not None and (name in _PROVIDER_CLASS_KEYS or name.startswith('gateway/')):
+        if name is not None and (name in _SPEC_PROVIDERS_BY_NAME or name.startswith('gateway/')):
             raise ValueError(
                 f'Custom provider class {cls.__name__} has the name {name!r}, which is a provider name.'
                 ' Custom providers need class-style names, like the default derived from the class name.'
@@ -1018,30 +979,14 @@ def _provider_params_typed_dict(
 
 
 def _build_provider_schema_types(custom_provider_types: Sequence[type[Provider[Any]]]) -> list[Any]:
-    """Build the schema types for a model spec's provider: one per provider name, sharing one TypedDict per class."""
+    """Build the schema types for the custom and Gateway providers of a model spec, one per provider name.
+
+    The built-in providers come from `_builtin_provider_schemas`, which reads the provider table instead of the classes.
+    """
     from pydantic_ai.providers.gateway import UpstreamProvider
 
-    builtin_classes: dict[str, type[Provider[Any]]] = {}
-    for provider_name, class_key in _PROVIDER_CLASS_KEYS.items():
-        if class_key in builtin_classes:
-            continue
-        # Providers whose optional dependencies aren't installed are left out. Their SDKs are only imported to read
-        # the providers' signatures, so their import-time warnings, such as deprecations, aren't for the schema to show.
-        with suppress(ImportError), warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            builtin_classes[class_key] = _builtin_provider_class(provider_name)
-
     schema_types: list[Any] = []
-    custom_registry = _get_custom_provider_registry(custom_provider_types)
-    for class_key, provider_class in builtin_classes.items():
-        # A provider name always resolves to the built-in class, also when a custom class took over its class-style name.
-        names = [name for name, key in _PROVIDER_CLASS_KEYS.items() if key == class_key]
-        if class_key not in custom_registry:
-            names.insert(0, class_key)
-        schema_types.extend(
-            _provider_schema_entries(names, _provider_spec_target(provider_class), f'{provider_class.__name__}Spec')
-        )
-    for class_key, provider_class in custom_registry.items():
+    for class_key, provider_class in _get_custom_provider_registry(custom_provider_types).items():
         schema_types.extend(
             _provider_schema_entries(
                 [class_key], _provider_spec_target(provider_class), f'{provider_class.__name__}Spec'
@@ -1052,6 +997,73 @@ def _build_provider_schema_types(custom_provider_types: Sequence[type[Provider[A
     gateway_names = [f'gateway/{upstream}' for upstream in upstream_providers]
     schema_types.extend(_provider_schema_entries(gateway_names, _gateway_provider_from_spec, 'GatewayProviderSpec'))
     return schema_types
+
+
+def _builtin_provider_schemas(custom_class_keys: Collection[str], defs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The schemas of the built-in provider names, from the provider table, adding the definitions they use to `defs`.
+
+    Only the providers whose packages are installed are listed, which is checked without importing them.
+    """
+    items: list[dict[str, Any]] = []
+    for spec_provider in SPEC_PROVIDERS:
+        if not all(_package_installed(package) for package in spec_provider.packages):
+            continue
+        ref = _add_spec_provider_arguments_def(spec_provider, defs)
+        # A provider name always resolves to the built-in class, also when a custom class took over its class-style name.
+        names = list(spec_provider.names)
+        if spec_provider.class_key not in custom_class_keys:
+            names.insert(0, spec_provider.class_key)
+        for name in names:
+            if not any(argument.required for argument in spec_provider.arguments):
+                items.append({'const': name, 'type': 'string'})
+            if ref is not None:
+                items.append(
+                    {
+                        'additionalProperties': False,
+                        'properties': {name: {'$ref': ref}},
+                        'required': [name],
+                        'type': 'object',
+                    }
+                )
+    return items
+
+
+def _add_spec_provider_arguments_def(spec_provider: SpecProvider, defs: dict[str, Any]) -> str | None:
+    """Add the definition of a built-in provider's arguments to `defs`, and return its `$ref`, if it takes any.
+
+    The definition has the form Pydantic gives the `TypedDict` of a custom provider's arguments.
+    """
+    if not spec_provider.arguments:
+        return None
+    title = f'{spec_provider.attribute}Spec'
+    arguments_def: dict[str, Any] = {
+        'additionalProperties': False,
+        # Copied, so changing the schema doesn't change the table.
+        'properties': {argument.name: deepcopy(argument.json_schema) for argument in spec_provider.arguments},
+    }
+    if required := [argument.name for argument in spec_provider.arguments if argument.required]:
+        arguments_def['required'] = required
+    arguments_def |= {'title': title, 'type': 'object'}
+    # A custom provider class with the same class name has its definition under the title already.
+    def_name = title if title not in defs else f'{spec_provider.module.replace(".", "__")}__{title}'
+    defs[def_name] = arguments_def
+    _add_spec_provider_defs(arguments_def, defs)
+    return f'#/$defs/{def_name}'
+
+
+def _add_spec_provider_defs(schema: Any, defs: dict[str, Any]) -> None:
+    """Add the definitions from the provider table that a schema references, directly or through other ones, to `defs`."""
+    if isinstance(schema, dict):
+        schema = cast(dict[str, Any], schema)
+        ref = schema.get('$ref')
+        if isinstance(ref, str) and (name := ref.removeprefix('#/$defs/')) not in defs and name in SPEC_PROVIDER_DEFS:
+            defs[name] = deepcopy(SPEC_PROVIDER_DEFS[name])
+            _add_spec_provider_defs(defs[name], defs)
+        for value in schema.values():
+            _add_spec_provider_defs(value, defs)
+    elif isinstance(schema, list):
+        for item in cast(list[Any], schema):
+            _add_spec_provider_defs(item, defs)
 
 
 def _provider_schema_entries(names: Sequence[str], target: Callable[..., Any], title: str) -> list[Any]:

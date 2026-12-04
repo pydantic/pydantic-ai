@@ -9,6 +9,7 @@ import importlib
 import inspect
 import pkgutil
 import re
+import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
@@ -28,10 +29,11 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai._spec import CapabilitySpec
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import Agent
+from pydantic_ai.agent._spec_providers import SPEC_PROVIDERS
 from pydantic_ai.agent.spec import (
-    _PROVIDER_CLASS_KEYS,  # pyright: ignore[reportPrivateUsage]
     AgentSpec,
     _builtin_provider_class,  # pyright: ignore[reportPrivateUsage]
+    _package_installed,  # pyright: ignore[reportPrivateUsage]
     _provider_client_types,  # pyright: ignore[reportPrivateUsage]
     _provider_spec_target,  # pyright: ignore[reportPrivateUsage]
 )
@@ -1135,12 +1137,9 @@ def test_model_spec_json_schema() -> None:
 
     upstreams = [value for literal in get_args(UpstreamProvider) for value in get_args(literal)]
     expected_names = {f'gateway/{upstream}' for upstream in upstreams}
-    for name, class_key in _PROVIDER_CLASS_KEYS.items():
-        try:
-            _builtin_provider_class(name)
-        except ImportError:  # pragma: lax no cover
-            continue
-        expected_names |= {name, class_key}
+    for spec_provider in SPEC_PROVIDERS:
+        if all(_package_installed(package) for package in spec_provider.packages):
+            expected_names |= {*spec_provider.names, spec_provider.class_key}
     assert expected_names - (names_without_arguments | names_with_arguments.keys()) == set()
     assert 'OpenAICompatible' not in names_without_arguments
     assert 'MyGateway' not in names_without_arguments
@@ -1194,15 +1193,14 @@ def test_model_spec_json_schema() -> None:
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_spec_provider_names() -> None:
-    """Each provider name a spec takes resolves to the built-in class with its class-style name, and covers every provider."""
-    # Unit (not VCR): this guards the provider-name table against drift from `infer_provider_class`.
+    """Each provider in the table imports as the built-in class with its class-style name, and they cover every provider."""
+    # Unit (not VCR): this guards the provider table against drift from the provider classes.
     resolved: set[type[Provider[Any]]] = set()
-    for name, class_key in _PROVIDER_CLASS_KEYS.items():
-        try:
-            provider_class = _builtin_provider_class(name)
-        except ImportError:  # pragma: lax no cover
+    for spec_provider in SPEC_PROVIDERS:
+        if not all(_package_installed(package) for package in spec_provider.packages):  # pragma: lax no cover
             continue
-        assert provider_class.get_serialization_name() == class_key
+        provider_class = _builtin_provider_class(spec_provider)
+        assert provider_class.get_serialization_name() == spec_provider.class_key
         resolved.add(provider_class)
 
     all_classes: set[type[Provider[Any]]] = set()
@@ -1239,15 +1237,76 @@ def test_every_spec_provider_api_key_takes_secret_str() -> None:
     """Every built-in provider a spec takes marks its `api_key` as a secret, so a spec can only reference an env var."""
     # Unit (not VCR): this reads provider signatures.
     missing: list[str] = []
-    for name in _PROVIDER_CLASS_KEYS:
-        try:
-            target = _provider_spec_target(_builtin_provider_class(name))
-        except ImportError:  # pragma: lax no cover
+    for spec_provider in SPEC_PROVIDERS:
+        if not all(_package_installed(package) for package in spec_provider.packages):  # pragma: lax no cover
             continue
-        hints = get_type_hints(target)
+        hints = get_type_hints(_provider_spec_target(_builtin_provider_class(spec_provider)))
         if 'api_key' in hints and SecretStr not in get_args(hints['api_key']):
-            missing.append(name)
-    assert missing == []
+            missing.append(spec_provider.class_key)
+    # The table, which the schema is built from, marks the same arguments as secrets.
+    assert (
+        [
+            spec_provider.class_key
+            for spec_provider in SPEC_PROVIDERS
+            for argument in spec_provider.arguments
+            if argument.name == 'api_key' and not argument.secret
+        ]
+        == missing
+        == []
+    )
+
+
+def test_model_spec_json_schema_imports_no_provider() -> None:
+    """The schema lists the built-in providers from the provider table, so generating it imports none of them."""
+    # Unit (not VCR): this checks which modules generating the schema imports.
+    sdks = [sdk for sdk in ('anthropic', 'groq') if _package_installed(sdk)]
+    if not sdks:  # pragma: lax no cover
+        pytest.skip('neither `anthropic` nor `groq` is installed')
+    modules = (*sdks, *(f'pydantic_ai.providers.{sdk}' for sdk in sdks))
+    with patch.dict(sys.modules):
+        for name in list(sys.modules):
+            if name.startswith(tuple(f'{module}.' for module in modules)) or name in modules:
+                del sys.modules[name]
+        schema = AgentSpec.model_json_schema_with_capabilities()
+        imported = [module for module in modules if module in sys.modules]
+    assert imported == []
+    provider_names = {
+        name
+        for item in schema['$defs']['ModelSpec']['properties']['provider']['anyOf']
+        for name in ([item['const']] if 'const' in item else item['properties'])
+    }
+    assert {sdk.capitalize() for sdk in sdks} <= provider_names
+
+
+def test_package_installed() -> None:
+    # Unit (not VCR): this checks for packages without importing them.
+    assert _package_installed('pydantic')
+    assert not _package_installed('pydantic_ai_no_such_package')
+    assert not _package_installed('pydantic_ai_no_such_package.submodule')
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_shares_built_in_class_name() -> None:
+    """A custom provider class with a built-in provider's class name keeps both definitions of arguments apart."""
+    # Unit (not VCR): the schema is generated from the provider table and the custom class, not from any API response.
+
+    class OpenAICompatibleProvider(MyGatewayProvider):
+        @classmethod
+        def get_serialization_name(cls) -> str | None:
+            return 'MyCompatible'
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[OpenAICompatibleProvider])
+    assert {
+        name: _provider_argument_defs(schema)[name]
+        for name in ['OpenAICompatible', 'openai-compatible', 'MyCompatible']
+    } == snapshot(
+        {
+            'OpenAICompatible': 'pydantic_ai__providers__openai_compatible__OpenAICompatibleProviderSpec',
+            'openai-compatible': 'pydantic_ai__providers__openai_compatible__OpenAICompatibleProviderSpec',
+            'MyCompatible': 'OpenAICompatibleProviderSpec',
+        }
+    )
+    assert schema['$defs']['OpenAICompatibleProviderSpec']['required'] == ['region', 'api_key']
 
 
 def test_provider_client_types_unknown() -> None:
