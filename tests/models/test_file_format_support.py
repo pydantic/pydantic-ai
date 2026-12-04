@@ -287,8 +287,6 @@ KNOWN_DISAGREEMENTS: dict[ProviderName, set[str]] = {
     },
     # OpenAI Chat Completions rejects Office documents.
     'openai_chat': {'document.docx', 'document.xlsx', 'document.pptx'},
-    # Groq's `qwen/qwen3.8-27b` reads only PNG, JPEG, GIF and WebP images.
-    'groq': {'image.heic', 'image.avif', 'image.bmp', 'image.tiff'},
     'anthropic': _PPTX_NOT_JUDGED,
     'bedrock_claude': _PPTX_NOT_JUDGED,
     'bedrock_nova': _PPTX_NOT_JUDGED,
