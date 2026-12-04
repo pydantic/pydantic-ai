@@ -266,9 +266,7 @@ class CapabilityCase:
     launches_python: str | None = None
     """Why running the calls launches a Python interpreter, such as a kernel process: a suite that runs them marks
     the test `subprocess` with it, as `conditional`, since a durable engine may refuse the case before it launches.
-
-    Every contract the case runs under gets the same conditional mark, the non-durable ones included, so the
-    stale-marker check doesn't judge any of them."""
+    A contract whose test only builds the case launches nothing, so its test isn't marked."""
 
     @property
     def reason(self) -> str:
@@ -1096,8 +1094,9 @@ DURABLE_PREFECT = Contract(
 returns their recorded results, without a request. `TestPrefect` (`tests/harness/test_durable_prefect.py`) checks it.
 Its exemptions are the cases Prefect's support table marks `refused` or `broken`.
 
-Prefect, like Temporal, runs a function tool in a task named after its toolset's `id`, and what a retry runs again is
-the flow code around the tasks: hooks, instructions and flow-side tools.
+Prefect runs a function tool in a task named after the tool (`Call Tool: <tool name>`), and only for a toolset with an
+`id`, which is what makes its tools durable. What a retry runs again is the flow code around the tasks: hooks,
+instructions and flow-side tools.
 """
 
 DURABLE_AWS_LAMBDA = Contract(
@@ -1109,8 +1108,7 @@ replaying the recorded checkpoints, as a re-invocation does, serves their result
 `refused` or `broken`.
 
 AWS Lambda runs a function tool in a step named after its toolset's `id`, so the tool's own I/O is recorded, and what
-a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers. A
-replayed step doesn't emit its events again (#7971), so a capability that reacts to them diverges from the record.
+a re-invocation runs again is the orchestrator code around the steps: hooks, instructions and event handlers.
 """
 
 DURABLE_ABSURD = Contract(
