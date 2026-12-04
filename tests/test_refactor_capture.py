@@ -4645,6 +4645,7 @@ def test_normalized_replaces_values_that_change_between_runs():
             # `TestModel`'s output holds a tool's return as JSON text.
             'latency_ms_in_text': '{"latency_ms":12.5}',
             'gen_ai.client.operation.time_to_first_chunk': 0.000741666997782886,
+            'gen_ai.response.time_to_first_chunk': 0.000741666997782886,
             'plan': 'Current plan:\n1. [ ] [0a1b2c3d] a\n2. [x] [4e5f6a7b] b',
             'added_step': "Added step 'a' with id: 0a1b2c3d",
             'echoed_step_id': {'task_id': '0a1b2c3d'},
@@ -4742,6 +4743,7 @@ def test_normalized_replaces_values_that_change_between_runs():
             'latency_ms': 'LATENCY',
             'latency_ms_in_text': '{"latency_ms":"LATENCY"}',
             'gen_ai.client.operation.time_to_first_chunk': 'DURATION',
+            'gen_ai.response.time_to_first_chunk': 'DURATION',
             'plan': 'Current plan:\n1. [ ] [STEP_ID] a\n2. [x] [STEP_ID] b',
             'added_step': "Added step 'a' with id: STEP_ID",
             'echoed_step_id': {'task_id': '0a1b2c3d'},
