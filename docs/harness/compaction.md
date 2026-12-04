@@ -231,6 +231,16 @@ Each tier keeps some messages as they are: its `keep_tokens` or `keep_messages` 
 
 On its own trigger, `TieredCompaction` skips a tier that raises one of its `skip_on` exceptions and moves on to the next. By default these are `ModelAPIError`, `FallbackExceptionGroup` and `UnexpectedModelBehavior`, such as a summarizer whose provider is down or that exhausted its retries, the same selection as `FallbackCompaction`'s `fallback_on`. The skipped tier's receipts are discarded, a warning is logged, and a `compact_messages` span records the tier as `compaction.strategy`, with `compaction.skipped='tier_failed'` and `error.type`. Other exceptions, such as programming errors and `UsageLimitExceeded`, propagate, as does every exception on a direct `compact()` call, so a `FallbackCompaction` around it still falls back. Pass `skip_on=()` to propagate every tier failure.
 
+### Nested strategies under durable execution
+
+A tier is not registered on the agent, so a `SummarizingCompaction` or `RelevanceCompaction` tier can't bind its own durable operations. Under durable execution, `TieredCompaction` runs each tier that has durable operations as its own `compact_strategy` durable operation instead, so a replay reuses the tier's result instead of calling the summarizer again. `FallbackCompaction` does the same for each strategy in its chain. The operation is named after the composite's `id`, such as `<agent>__capability__tiers.compact_strategy` for `TieredCompaction(..., id='tiers')`, and takes the strategy's position as an argument. A composite nested in another runs in workflow code, and its strategies are recorded under the outermost one's `id`. Every other strategy, like `ClearToolResults` or a `SlidingWindowCompaction` with `receipts=True`, runs in workflow code and adds no durable unit.
+
+So a composite that holds a strategy with durable operations needs a stable `id=` under durable execution; without one, the run raises `UserError` before its first request. Keep the `id`, and the order of the strategies, fixed while workflows are live. Outside durable execution, and for a composite without such a strategy, no `id` is needed.
+
+An exception that `skip_on` or `fallback_on` handles comes back from the operation as data and is raised again as its original class, so the composite skips, falls back or re-raises as it does outside durable execution, rather than seeing the engine's error. Under Temporal the operation is an activity whose run context omits `tracer` and `capabilities`, so a nested `RelevanceCompaction` or `SummarizingCompaction(receipts=True)` fails there, and receipts recorded inside the activity add no `compaction.receipt` span events.
+
+Upgrading: before this change, a nested summarizer's model call failed in Temporal's workflow sandbox (#14743), and on DBOS, Prefect and the Harness engines it ran in workflow code without being recorded. A durable run whose `TieredCompaction` or `FallbackCompaction` has no `id` and holds such a strategy now raises `UserError` until you pass one. A workflow that compacted through a nested summarizer on an earlier version has no record of the new durable unit, so its recorded history no longer lines up with what the workflow now runs: let workflows like that finish on the earlier version before upgrading their workers.
+
 ## `FallbackCompaction`: recover when a strategy fails
 
 !!! warning "Compatibility impact: `FallbackCompaction` falls back on `UnexpectedModelBehavior`"
@@ -253,7 +263,7 @@ fallback = FallbackCompaction(
 )
 ```
 
-Its optional `max_tokens` or `max_fraction` trigger runs the chain when estimated context tokens exceed it; with neither, its request hook does nothing. `context_window`, `fallback_context_window`, and `tokenizer` work as on the other strategies. The hook preserves pinned parts, persists the result, and emits a `compact_messages` span when history changes. Direct `compact()` and `compact_now()` calls ignore the threshold, so it also works inside other composing strategies and for manual compaction. The chain calls each child's `compact()` directly, bypassing the child's trigger, so a child needs none.
+Its optional `max_tokens` or `max_fraction` trigger runs the chain when estimated context tokens exceed it; with neither, its request hook does nothing. `context_window`, `fallback_context_window`, and `tokenizer` work as on the other strategies. The hook preserves pinned parts, persists the result, and emits a `compact_messages` span when history changes. Direct `compact()` and `compact_now()` calls ignore the threshold, so it also works inside other composing strategies and for manual compaction. The chain calls each child's `compact()` directly, bypassing the child's trigger, so a child needs none. Under durable execution, a strategy with durable operations runs as the `compact_strategy` durable operation of `FallbackCompaction`, as described in [nested strategies under durable execution](#nested-strategies-under-durable-execution).
 
 ### Background compaction (experimental)
 

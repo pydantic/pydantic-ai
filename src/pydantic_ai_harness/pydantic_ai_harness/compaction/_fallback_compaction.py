@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 from opentelemetry.trace import NoOpTracer
 
-from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import AbstractModel, Model
@@ -18,6 +17,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness.compaction._background import BackgroundCompaction
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._nested import ComposingCompaction
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._shared import (
     BackgroundOutcome,
@@ -50,7 +50,7 @@ long-lived agent serving one-shot runs, then holds a bounded number of history c
 
 
 @dataclass
-class FallbackCompaction(AbstractCapability[AgentDepsT]):
+class FallbackCompaction(ComposingCompaction[AgentDepsT]):
     """Try compaction strategies in order, falling back when one raises.
 
     Each attempt receives a fresh list containing the original message objects.
@@ -59,6 +59,13 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
     and usage limits pass through. The last matching exception is re-raised if every strategy
     fails. Entries must derive from `Exception`, so cancellation and other `BaseException`
     subclasses are never caught.
+
+    Under durable execution, a strategy with durable operations of its own (`SummarizingCompaction`,
+    `RelevanceCompaction`) runs as this capability's `compact_strategy` operation, because a
+    strategy in the chain is not registered on the agent and its own operations do not bind; that
+    needs an explicit `id`. Under Temporal that is an activity, whose context omits `tracer` and
+    `capabilities`, so `RelevanceCompaction` or `receipts=True` on a summarizing strategy fails
+    there. Every other strategy runs in workflow code.
     """
 
     fallback_chain: Sequence[CompactionStrategy[AgentDepsT]]
@@ -189,6 +196,12 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         """Return the first successful compaction result."""
         return await self._compact(messages, ctx)
 
+    def _nested_strategies(self) -> Sequence[CompactionStrategy[AgentDepsT]]:
+        return self.fallback_chain
+
+    def _handled_errors(self) -> tuple[type[Exception], ...]:
+        return self.fallback_on
+
     async def _compact(
         self, messages: list[ModelMessage], ctx: RunContext[AgentDepsT], *, smaller_only: bool = False
     ) -> list[ModelMessage]:
@@ -199,15 +212,16 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         """
         last_error: Exception | None = None
         rejected = False
-        for strategy in self.fallback_chain:
+        for index, strategy in enumerate(self.fallback_chain):
+            compact = partial(self._compact_nested, index, list(messages), ctx, handle_errors=True)
             try:
                 if not (smaller_only and isinstance(strategy, SummarizingCompaction)):
-                    return await strategy.compact(list(messages), ctx)
+                    return await compact()
                 compacted = await compact_if_smaller(
                     ctx,
                     strategy='SummarizingCompaction',
                     messages=messages,
-                    compact=partial(strategy.compact, list(messages), ctx),
+                    compact=compact,
                     tokenizer=self.tokenizer,
                 )
                 if compacted is not None:
@@ -258,13 +272,14 @@ class FallbackCompaction(AbstractCapability[AgentDepsT]):
         return replace(request_context, messages=compacted)
 
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reject background compaction inside a durable workflow or flow, before any request."""
+        """Reject background compaction, and a nested durable strategy without an `id`, in a durable run."""
         if self.background_start is not None and in_durable_context(ctx):
             raise UserError(
                 '`FallbackCompaction(background_start=...)` cannot be used inside a durable workflow or flow: '
                 'the background compaction outlives the step that starts it, so it is not recorded and would '
                 'repeat on replay. Leave `background_start` unset under durable execution.'
             )
+        self._check_durable_id(ctx)
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Start a background compaction for the finished history, so it can finish before the next run."""

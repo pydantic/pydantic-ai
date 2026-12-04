@@ -127,6 +127,10 @@ below that floor can't be reached. The outermost chain then logs a warning on ea
 the history changes; a no-op has no span, only the warning. The logger is
 `pydantic_ai_harness.compaction._tiered_compaction`. Use `preserve_first_user_message=False` on tiers
 that may drop or summarize the first user message.
+Under durable execution, each tier with durable operations (a summarizer) runs as the composite's
+`compact_strategy` operation, as does each such strategy in a `FallbackCompaction` chain; nested
+composites record under the outermost one. That needs an explicit stable `id=` on the composite (a
+`UserError` otherwise); keep it and the strategy order fixed once a workflow is live.
 
 ## The individual strategies
 

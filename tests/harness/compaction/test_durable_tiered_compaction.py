@@ -1,0 +1,303 @@
+"""Regression tests for #14743: a summarizer nested in a composing strategy is recorded as a durable operation.
+
+A strategy nested as a `TieredCompaction` tier or in a `FallbackCompaction` chain is not registered on the
+agent, so its own durable operations don't bind; the outermost composite runs it as its `compact_strategy`
+operation instead, which needs the composite's `id`. A direct summarizer keeps its own `summarize`
+operation, and an anonymous composition without durable operations adds no step.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Coroutine, Generator
+from pathlib import Path
+
+import pytest
+
+try:
+    from dbos import DBOS, DBOSConfig, SetWorkflowID
+
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+except ImportError:  # pragma: lax no cover
+    pytest.skip('dbos not installed', allow_module_level=True)
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import ModelHTTPError, UserError
+from pydantic_ai.messages import CompactionPart, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.compaction import (
+    ClearToolResults,
+    FallbackCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
+
+pytestmark = [pytest.mark.xdist_group(name='harness-dbos')]
+
+
+@pytest.fixture
+def dbos(tmp_path: Path) -> Generator[DBOS, None, None]:
+    config: DBOSConfig = {
+        'name': 'durable_tiered_compaction',
+        'system_database_url': f'sqlite:///{tmp_path / "dbos.sqlite"}',
+    }
+    instance = DBOS(config=config)
+    DBOS.launch()
+    try:
+        yield instance
+    finally:
+        DBOS.destroy()
+
+
+def _history() -> list[ModelMessage]:
+    return [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('response')]),
+        ModelRequest(parts=[UserPromptPart('second')]),
+        ModelResponse(parts=[TextPart('response')]),
+    ]
+
+
+_summary_calls: list[str] = []
+
+
+def _local_errors() -> tuple[type[Exception], type[Exception]]:
+    """An exception class defined in a function, which can't be imported by name, and a subclass of it."""
+
+    class SummaryError(Exception):
+        pass
+
+    class SummaryTimeout(SummaryError):
+        pass
+
+    return SummaryError, SummaryTimeout
+
+
+_SummaryError, _SummaryTimeout = _local_errors()
+
+
+def _summarizer(
+    label: str, *, fail: bool = False, error: type[Exception] | None = None, keep_messages: int = 1
+) -> SummarizingCompaction[None]:
+    def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        _summary_calls.append(label)
+        if error is not None:
+            raise error(label)
+        if fail:
+            raise ModelHTTPError(503, label, 'unavailable')
+        return ModelResponse(parts=[TextPart(f'{label} summary')])
+
+    return SummarizingCompaction(
+        model=FunctionModel(summarize),
+        max_messages=1,
+        keep_messages=keep_messages,
+        preserve_first_user_message=False,
+    )
+
+
+def _all_candidates_down(label: str) -> SummarizingCompaction[None]:
+    """A summarizer whose `FallbackModel` candidates all fail, so it raises a `FallbackExceptionGroup`."""
+
+    def down(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        _summary_calls.append(label)
+        raise ModelHTTPError(503, label, 'unavailable')
+
+    return SummarizingCompaction(
+        model=FallbackModel(FunctionModel(down), FunctionModel(down)),
+        max_messages=1,
+        keep_messages=1,
+        preserve_first_user_message=False,
+    )
+
+
+def _respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('done')])
+
+
+def _agent(name: str, *capabilities: AbstractCapability[None]) -> Agent[None, str]:
+    return Agent(
+        FunctionModel(_respond),
+        name=name,
+        deps_type=type(None),
+        capabilities=[*capabilities, DBOSDurability[None]()],
+    )
+
+
+def _workflow(name: str, agent: Agent[None, str]) -> Callable[[], Coroutine[object, object, list[str]]]:
+    @DBOS.workflow(name=name)
+    async def run() -> list[str]:
+        result = await agent.run('continue', message_history=_history())
+        return [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, CompactionPart) and part.content is not None
+        ]
+
+    return run
+
+
+_tiered = _workflow(
+    'nested_tiered',
+    _agent(
+        'nested_tiered',
+        TieredCompaction(tiers=[ClearToolResults(), _summarizer('tier')], target_tokens=1, id='tiers'),
+    ),
+)
+_fallback = _workflow(
+    'nested_fallback',
+    _agent('nested_fallback', FallbackCompaction([_summarizer('chain')], max_tokens=1, id='chain')),
+)
+_tiered_fallback = _workflow(
+    'nested_tiered_fallback',
+    _agent(
+        'nested_tiered_fallback',
+        TieredCompaction(
+            tiers=[ClearToolResults(), FallbackCompaction([_summarizer('inner')])], target_tokens=1, id='tiers'
+        ),
+    ),
+)
+_two_tiers = _workflow(
+    'nested_two_tiers',
+    _agent(
+        'nested_two_tiers',
+        TieredCompaction(
+            tiers=[_summarizer('cheap', keep_messages=3), _summarizer('strong')],
+            target_tokens=1,
+            id='tiers',
+        ),
+    ),
+)
+_direct = _workflow('direct_summary', _agent('direct_summary', _summarizer('direct')))
+_cheap_tiers_only = _workflow(
+    'cheap_tiers_only',
+    _agent('cheap_tiers_only', TieredCompaction(tiers=[ClearToolResults()], target_tokens=1)),
+)
+_exhausted = _workflow(
+    'exhausted_fallback',
+    _agent('exhausted_fallback', FallbackCompaction([_summarizer('down', fail=True)], max_tokens=1, id='chain')),
+)
+_local_error = _workflow(
+    'local_error_fallback',
+    _agent(
+        'local_error_fallback',
+        FallbackCompaction(
+            [_summarizer('timeout', error=_SummaryTimeout), _summarizer('next')],
+            fallback_on=(_SummaryError,),
+            max_tokens=1,
+            id='chain',
+        ),
+    ),
+)
+_group_error = _workflow(
+    'group_error_fallback',
+    _agent(
+        'group_error_fallback',
+        FallbackCompaction([_all_candidates_down('group'), _summarizer('next')], max_tokens=1, id='chain'),
+    ),
+)
+_anonymous = _workflow(
+    'anonymous_nested_summarizer',
+    _agent('anonymous_nested_summarizer', TieredCompaction(tiers=[_summarizer('tier')], target_tokens=1)),
+)
+
+
+async def _run_twice(
+    dbos: DBOS, workflow: Callable[[], Coroutine[object, object, list[str]]]
+) -> tuple[list[str], list[str]]:
+    _summary_calls.clear()
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        first = await workflow()
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == first
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    return first, [step for step in steps if '__capability__' in step]
+
+
+async def test_tiered_records_a_nested_summarizer_as_its_compact_strategy_step(dbos: DBOS) -> None:
+    summaries, operations = await _run_twice(dbos, _tiered)
+
+    assert summaries == ['tier summary']
+    assert _summary_calls == ['tier']
+    assert operations == ['nested_tiered__capability__tiers.compact_strategy']
+
+
+async def test_fallback_records_a_nested_summarizer_as_its_compact_strategy_step(dbos: DBOS) -> None:
+    summaries, operations = await _run_twice(dbos, _fallback)
+
+    assert summaries == ['chain summary']
+    assert _summary_calls == ['chain']
+    assert operations == ['nested_fallback__capability__chain.compact_strategy']
+
+
+async def test_fallback_nested_in_tiered_records_under_the_outer_id(dbos: DBOS) -> None:
+    summaries, operations = await _run_twice(dbos, _tiered_fallback)
+
+    assert summaries == ['inner summary']
+    assert _summary_calls == ['inner']
+    assert operations == ['nested_tiered_fallback__capability__tiers.compact_strategy']
+
+
+async def test_two_summarizer_tiers_keep_escalating(dbos: DBOS) -> None:
+    """The cheap tier keeps more messages, so the target of 1 token escalates to the strong tier on its result."""
+    summaries, operations = await _run_twice(dbos, _two_tiers)
+
+    assert summaries == ['strong summary']
+    assert _summary_calls == ['cheap', 'strong']
+    assert operations == ['nested_two_tiers__capability__tiers.compact_strategy'] * 2
+
+
+async def test_direct_summarizer_keeps_its_summarize_step(dbos: DBOS) -> None:
+    summaries, operations = await _run_twice(dbos, _direct)
+
+    assert summaries == ['direct summary']
+    assert _summary_calls == ['direct']
+    assert operations == ['direct_summary__capability__summarizing_compaction.summarize']
+
+
+async def test_anonymous_tiers_without_durable_operations_add_no_step(dbos: DBOS) -> None:
+    summaries, operations = await _run_twice(dbos, _cheap_tiers_only)
+
+    assert summaries == []
+    assert operations == []
+
+
+async def test_exhausted_fallback_reraises_the_original_error_class(dbos: DBOS) -> None:
+    """The failure crosses the step as data and leaves the composite as the exception the summarizer raised."""
+    _summary_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(ModelHTTPError) as raised:
+            await _exhausted()
+    assert type(raised.value) is ModelHTTPError
+    assert (raised.value.status_code, raised.value.model_name, raised.value.body) == (503, 'down', 'unavailable')
+    assert _summary_calls == ['down']
+
+
+async def test_fallback_matches_a_handled_class_that_cant_be_imported(dbos: DBOS) -> None:
+    """A subclass of a `fallback_on` class defined in a function still falls back after crossing the step."""
+    summaries, operations = await _run_twice(dbos, _local_error)
+
+    assert summaries == ['next summary']
+    assert _summary_calls == ['timeout', 'next']
+    assert operations == ['local_error_fallback__capability__chain.compact_strategy'] * 2
+
+
+async def test_anonymous_composite_holding_a_summarizer_asks_for_an_id(dbos: DBOS) -> None:
+    _summary_calls.clear()
+    with SetWorkflowID(str(uuid.uuid4())):
+        with pytest.raises(UserError, match=r'`TieredCompaction` holds a strategy with durable operations'):
+            await _anonymous()
+    assert _summary_calls == []
+
+
+async def test_fallback_matches_an_exception_group_after_crossing_the_step(dbos: DBOS) -> None:
+    """A summarizer's `FallbackExceptionGroup` crosses the step as data and is matched by `fallback_on` again."""
+    summaries, operations = await _run_twice(dbos, _group_error)
+
+    assert summaries == ['next summary']
+    assert _summary_calls == ['group', 'group', 'next']
+    assert operations == ['group_error_fallback__capability__chain.compact_strategy'] * 2

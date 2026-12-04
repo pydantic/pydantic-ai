@@ -977,6 +977,9 @@ CASES: dict[str, CapabilityCase] = {
         Anonymous('several form an escalation ladder, like `TieredCompaction` tiers'),
         build=lambda _: ClearToolResults(max_messages=6, keep_pairs=1),
     ),
+    'ComposingCompaction': CapabilityCase(
+        Anonymous('the abstract base of `TieredCompaction` and `FallbackCompaction`; never attached itself')
+    ),
     'DenyUnanswered': CapabilityCase(Anonymous('a second instance would deny what the first already denied')),
     'DeduplicateFileReads': CapabilityCase(
         Anonymous('file-read identification is agent-specific; one per `file_key`'),

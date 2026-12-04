@@ -8,12 +8,12 @@ from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
+from pydantic_ai_harness.compaction._nested import ComposingCompaction
 from pydantic_ai_harness.compaction._pinning import reinject_pinned
 from pydantic_ai_harness.compaction._receipts import (
     drain_receipts,
@@ -44,7 +44,7 @@ _escalating: ContextVar[bool] = ContextVar('pydantic_ai_harness.compaction.escal
 
 @positional_args_deprecated('tiers', 'target_tokens', 'tokenizer')
 @dataclass
-class TieredCompaction(AbstractCapability[AgentDepsT]):
+class TieredCompaction(ComposingCompaction[AgentDepsT]):
     """Escalation orchestrator over a sequence of compaction strategies.
 
     Runs each tier in order, re-measuring the token count after each, and stops as soon as
@@ -58,6 +58,13 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
     On its own trigger, a tier that raises a `skip_on` exception is skipped and escalation
     moves on to the next tier; other exceptions propagate. A direct `compact` call lets
     every exception propagate.
+
+    Under durable execution, a tier with durable operations of its own (`SummarizingCompaction`,
+    `RelevanceCompaction`) runs as this capability's `compact_strategy` operation, because a tier
+    is not registered on the agent and its own operations do not bind; that needs an explicit `id`.
+    Under Temporal that is an activity, whose context omits `tracer` and `capabilities`, so
+    `RelevanceCompaction` or `receipts=True` on a summarizing tier fails there. Every other tier
+    runs in workflow code.
 
     Example:
         ```python
@@ -159,6 +166,16 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             tiers=[tier.with_focus(focus) if isinstance(tier, SupportsFocus) else tier for tier in self.tiers],
         )
 
+    def _nested_strategies(self) -> Sequence[CompactionStrategy[AgentDepsT]]:
+        return self.tiers
+
+    def _handled_errors(self) -> tuple[type[Exception], ...]:
+        return self.skip_on
+
+    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
+        """Under durable execution, require an `id` to record a tier with durable operations under."""
+        self._check_durable_id(ctx)
+
     def _target(self, model: AbstractModel | str) -> int | None:
         """Absolute token target, resolved against *model* when expressed as a fraction.
 
@@ -180,7 +197,6 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         skip_on: tuple[type[Exception], ...] = (),
     ) -> list[ModelMessage]:
         """Apply tiers in order until the history fits *target* or tiers run out, skipping any raising *skip_on*."""
-        original = messages
         # The usage anchor describes the request as it was sent, so a tier's rewrite of older
         # messages is invisible to re-anchoring. Subtract the estimated tokens of the text a
         # tier removed from the anchored baseline instead: the reclaim is measured only on
@@ -188,29 +204,8 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
         # never treated as compacted away. On content the estimator undercounts, this
         # understates the reclaim and escalates a tier early -- the cheap direction.
         baseline = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=model_request_parameters)
-        heuristic_baseline = estimate_token_count(messages, self.tokenizer)
-        estimate = baseline
         nested = _escalating.get()
-        token = _escalating.set(True)
-        try:
-            for tier in self.tiers:
-                if estimate <= target:
-                    break
-                compacted = await self._run_tier(tier, messages, ctx, skip_on)
-                if compacted is None:
-                    continue
-                # Before the next stop decision, so escalation measures the history it would return.
-                messages = reinject_pinned(original, compacted)
-                after = estimate_token_count(messages, self.tokenizer)
-                reclaimed = heuristic_baseline - after
-                # The two counts are on different bases, and the anchor's can be the smaller one: content a
-                # provider's tokenizer merges costs it far fewer tokens than the heuristic charges it. Crediting
-                # that text's removal against the smaller baseline subtracts more than the anchor ever counted;
-                # flooring the result at 0 would then report the history the tier just rewrote as fitting while
-                # it still holds `after` tokens. Keep the surviving text's own count as the floor instead.
-                estimate = max(baseline - reclaimed, after)
-        finally:
-            _escalating.reset(token)
+        messages, estimate = await self._run_tiers(messages, ctx, target, baseline, skip_on)
         if estimate > target and not nested:
             # Every tier ran and the history is still over target: what the tiers keep (a `keep_tokens`
             # floor, the first user message, the current turn) costs more than the target allows.
@@ -229,20 +224,54 @@ class TieredCompaction(AbstractCapability[AgentDepsT]):
             )
         return messages
 
+    async def _run_tiers(
+        self,
+        messages: list[ModelMessage],
+        ctx: RunContext[AgentDepsT],
+        target: int,
+        baseline: int,
+        skip_on: tuple[type[Exception], ...],
+    ) -> tuple[list[ModelMessage], int]:
+        """Apply tiers in order until the estimate fits *target*, returning the history and its estimate."""
+        original = messages
+        heuristic_baseline = estimate_token_count(messages, self.tokenizer)
+        estimate = baseline
+        token = _escalating.set(True)
+        try:
+            for index in range(len(self.tiers)):
+                if estimate <= target:
+                    break
+                compacted = await self._run_tier(index, messages, ctx, skip_on)
+                if compacted is None:
+                    continue
+                # Before the next stop decision, so escalation measures the history it would return.
+                messages = reinject_pinned(original, compacted)
+                after = estimate_token_count(messages, self.tokenizer)
+                reclaimed = heuristic_baseline - after
+                # The two counts are on different bases, and the anchor's can be the smaller one: content a
+                # provider's tokenizer merges costs it far fewer tokens than the heuristic charges it. Crediting
+                # that text's removal against the smaller baseline subtracts more than the anchor ever counted;
+                # flooring the result at 0 would then report the history the tier just rewrote as fitting while
+                # it still holds `after` tokens. Keep the surviving text's own count as the floor instead.
+                estimate = max(baseline - reclaimed, after)
+        finally:
+            _escalating.reset(token)
+        return messages, estimate
+
     async def _run_tier(
         self,
-        tier: CompactionStrategy[AgentDepsT],
+        index: int,
         messages: list[ModelMessage],
         ctx: RunContext[AgentDepsT],
         skip_on: tuple[type[Exception], ...],
     ) -> list[ModelMessage] | None:
-        """*tier*'s result, or `None` when it raised *skip_on*, recorded and with its receipts discarded."""
+        """The tier at *index*'s result, or `None` when it raised *skip_on*, recorded and with its receipts discarded."""
         token = open_receipt_scope()
         try:
-            compacted = await tier.compact(messages, ctx)
+            compacted = await self._compact_nested(index, messages, ctx, handle_errors=bool(skip_on))
             receipts = drain_receipts()
         except skip_on as error:
-            strategy = type(tier).__name__
+            strategy = type(self.tiers[index]).__name__
             record_failed_compaction(
                 ctx, strategy=strategy, skipped='tier_failed', error=error, messages=messages, tokenizer=self.tokenizer
             )
