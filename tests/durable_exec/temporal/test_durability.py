@@ -263,9 +263,9 @@ with workflow.unsafe.imports_passed_through():
     # https://github.com/temporalio/sdk-python/blob/3244f8bffebee05e0e7efefb1240a75039903dda/tests/test_client.py#L112C1-L113C1
 
     from ..._inline_snapshot import snapshot
+    from ...clock_utils import LONG_TIMEOUT, Clock
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
-    from ...clock_utils import LONG_TIMEOUT, Clock
     from ...conftest import IsDatetime, IsInt, IsList, IsSameStr, IsStr
     from ...models.conftest import scale_download_limits, serve_text_files
     from ...workspace_fakes import FakeWorkspace
@@ -2924,8 +2924,7 @@ async def _stalls_before_first_event_fn(
 async def _pauses_after_first_event_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'partial '
     first_event_clock.advance(2 * LONG_TIMEOUT)
-    # A deadline that has passed cancels this wait before it ends.
-    await asyncio.sleep(0.01)
+    await anyio.lowlevel.checkpoint()  # a first-event deadline that survived the first event would cancel here
     yield 'answer'
 
 
