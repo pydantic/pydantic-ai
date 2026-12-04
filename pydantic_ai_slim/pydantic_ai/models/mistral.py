@@ -870,11 +870,20 @@ class MistralModel(Model[Mistral]):
             image_url.detail = metadata.get('detail', 'auto')
         return MistralImageURLChunk(image_url=image_url, type='image_url')
 
-    def _map_binary_content(self, item: BinaryContent) -> MistralContentChunk:
-        # An `image/*+yaml` type is an image, and keeps its image chunk.
-        if _is_text_like_media_type(item.media_type) or (
+    @staticmethod
+    def _is_inlined_as_text(item: BinaryContent) -> bool:
+        """Whether `item` is inlined as a text chunk. An `image/*+yaml` type is an image, and keeps its image chunk."""
+        return _is_text_like_media_type(item.media_type) or (
             _has_yaml_structured_suffix(item.media_type) and not item.is_image
-        ):
+        )
+
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        if isinstance(item, BinaryContent):
+            return self._is_inlined_as_text(item)
+        return _is_text_like_media_type(item.media_type)
+
+    def _map_binary_content(self, item: BinaryContent) -> MistralContentChunk:
+        if self._is_inlined_as_text(item):
             return MistralTextChunk(
                 text=self._format_inlined_text_file(
                     item.data.decode('utf-8'),

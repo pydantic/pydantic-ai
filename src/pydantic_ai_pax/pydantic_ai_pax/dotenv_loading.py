@@ -67,7 +67,8 @@ def _disabled() -> bool:
 def _preview_names(path: str) -> tuple[list[str], bool]:
     """The variable names in the first `PREVIEW_BYTES` of a `.env`, and whether the file goes on past them.
 
-    Only names are read, never values, so a name inside a multi-line value may be listed too.
+    Only names are read, never values: the lines a quoted multi-line value runs over are skipped, so what a value
+    holds is not listed as a name.
     """
     with open(path, 'rb') as file:
         data = file.read(PREVIEW_BYTES + 1)
@@ -76,8 +77,25 @@ def _preview_names(path: str) -> tuple[list[str], bool]:
         head, newline, _ = data[:PREVIEW_BYTES].rpartition(b'\n')
         data = head if newline else data[:PREVIEW_BYTES]  # Drop the line the budget cut off, unless it is the only one.
     text = data.decode(errors='ignore' if truncated else 'strict')
-    names = (match.group(1) for line in text.splitlines() if (match := _NAME.match(line.lstrip())))
+    names: list[str] = []
+    open_quote = ''
+    for line in text.splitlines():
+        if open_quote:  # Inside a quoted multi-line value: not a name, whatever it looks like.
+            if not _closes(line, open_quote):
+                continue
+            open_quote = ''
+            continue
+        if match := _NAME.match(line.lstrip()):
+            names.append(match.group(1))
+            value = line.lstrip()[match.end() :].lstrip().removeprefix('=').lstrip()
+            if value[:1] in ('"', "'") and not _closes(value[1:], value[0]):
+                open_quote = value[0]
     return list(dict.fromkeys(names)), truncated
+
+
+def _closes(text: str, quote: str) -> bool:
+    """Whether `text` holds a `quote` that is not escaped."""
+    return re.search(rf'(?<!\\){quote}', text) is not None
 
 
 def pending_variables(*, limit: int = 8) -> str | None:

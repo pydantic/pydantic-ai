@@ -19,7 +19,7 @@ from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUs
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.dotenv_loading import PREVIEW_BYTES, load_project_dotenv, pending_variables
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables
 from pydantic_ai_pax.paths import config_dir, state_dir
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.workspace_trust import trust_scope
@@ -235,7 +235,7 @@ async def test_dotenv_loads_after_yes_at_the_trust_prompt(
     monkeypatch.chdir(folder)
     monkeypatch.setattr('sys.stdin.isatty', lambda: True)
 
-    async def yes(details: str) -> bool:
+    async def yes(target: str, details: str) -> bool:
         assert 'CLAI_DOTENV_TEST' not in os.environ, 'nothing is loaded before the answer'
         return True
 
@@ -260,7 +260,7 @@ async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
     monkeypatch.setattr('sys.stdin.isatty', lambda: True)
     asked: list[str] = []
 
-    async def no(details: str) -> bool:
+    async def no(target: str, details: str) -> bool:
         asked.append(details)
         return False
 
@@ -326,16 +326,29 @@ def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """python-dotenv's value parser is quadratic in a long run of spaces, and this runs before the folder is trusted."""
+    monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.PREVIEW_BYTES', 8)
     (tmp_path / '.git').mkdir()
     monkeypatch.chdir(tmp_path)
-    (tmp_path / '.env').write_text('V=x' + ' ' * 1_000_000)
+    (tmp_path / '.env').write_text('V=x' + ' ' * 20)
     assert pending_variables() == (
         '`.env` sets V. The list may be incomplete. Answering Yes applies it to this session.'
     ), 'a file that runs past the budget as one line still names its variable'
-    (tmp_path / '.env').write_text('FIRST=1\n' + 'X' * PREVIEW_BYTES + '=1\nLATE=1\n')
+    (tmp_path / '.env').write_text('FIRST=1\n' + 'X' * 8 + '=1\nLATE=1\n')
     assert pending_variables() == (
         '`.env` sets FIRST. The list may be incomplete. Answering Yes applies it to this session.'
     ), 'what follows the budget is not read'
+
+
+def test_pending_variables_do_not_list_what_a_multiline_value_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text(
+        'A="\nmy-secret-token\n"\nB=\'one\ntwo-secret\'\nC="say \\"hi\\"\nthree-secret"\nD=4\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['A', 'B', 'C', 'D']
+    assert pending_variables() == '`.env` sets A, B, C, D. Answering Yes applies them to this session.'
 
 
 async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
@@ -345,7 +358,7 @@ async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
     monkeypatch.chdir(folder)
     monkeypatch.setattr('sys.stdin.isatty', lambda: True)
 
-    async def no(details: str) -> bool:
+    async def no(target: str, details: str) -> bool:
         return False
 
     output = io.StringIO()
