@@ -34,6 +34,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai._agent_graph import set_agent_graph_sleep
+from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
 from pydantic_ai._utils import aclose_if_supported, get_union_args, is_str_dict
@@ -88,7 +89,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
-from .._model_request_attempts import AttemptStart, mark_attempt_timing
+from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
 from ._capability_operation import (
@@ -150,23 +151,26 @@ from ._toolset import (
     DynamicToolsResult,
     Instructions,
     ToolConfig,
+    apply_unit_side_effects,
     call_dynamic_tool,
     get_dynamic_tools,
     guard_run_context,
     opts_out_of_durable_unit,
+    record_tool_call_result,
     resolve_tool_durable_config,
     run_args_validator,
+    tool_call_side_effects,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
     unwrap_tool_call_result,
     validate_dynamic_tool_args,
-    wrap_tool_call_result,
 )
 from ._utils import (
     CountTokensResult,
     DurableModel,
     ResolvedOutputModeResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
     agent_instrumentation_settings,
     consume_event_stream,
     managed_model_scope,
@@ -577,6 +581,15 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     engine that doesn't, those tools keep running in the container, as they did on every engine before.
     """
 
+    _times_streamed_responses: ClassVar[bool] = False
+    """Whether a model stream's unit returns its timing with the response, as a `TimedStreamResult`.
+
+    An engine opts in when a replay would otherwise hand a durable unit different input: the run times an attempt a
+    hook cut short by the stream its units ran (see `_ContinuationStreamedResponse.durable_timing`), and hands the
+    `ModelResponseRejectedEvent` carrying it to the event stream handler's unit. A result recorded without the timing
+    leaves the attempt timed in workflow code, as it was on every engine before.
+    """
+
     def _realtime_uncalled_hooks(self) -> tuple[str, ...]:
         # The model-request hooks only route a run's model calls through the engine inside a durable
         # context and pass through outside one; a realtime session makes no such calls to route.
@@ -887,15 +900,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                                 HookHistoryWatch(request_context) if declaration.returns_model_request_context else None
                             )
                             usage_before = copy.copy(durable_ctx.usage)
-                            result = await call_declaration(
-                                declaration,
-                                recovered,
-                                params=replace(semantic_params, run_context=durable_ctx),
-                                model_request_context=request_context,
-                            )
+                            with recording_unit_side_effects() as effects:
+                                result = await call_declaration(
+                                    declaration,
+                                    recovered,
+                                    params=replace(semantic_params, run_context=durable_ctx),
+                                    model_request_context=request_context,
+                                )
                             operation_result = self._model_request_hook_result(result, model, history_watch)
                         return CapabilityOperationResult(
-                            value=operation_result, usage_delta=durable_ctx.usage - usage_before
+                            value=operation_result,
+                            usage_delta=durable_ctx.usage - usage_before,
+                            side_effects=effects or None,
                         )
                     async with self._durable_model_scope(params.model_id, params.run_context) as (_, durable_ctx):
                         semantic_params = CapabilityOperationParams(
@@ -904,8 +920,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                             model_id=params.model_id,
                         )
                         usage_before = copy.copy(durable_ctx.usage)
-                        result = await call_declaration(declaration, recovered, params=semantic_params)
-                    return CapabilityOperationResult(value=result, usage_delta=durable_ctx.usage - usage_before)
+                        with recording_unit_side_effects() as effects:
+                            result = await call_declaration(declaration, recovered, params=semantic_params)
+                    return CapabilityOperationResult(
+                        value=result, usage_delta=durable_ctx.usage - usage_before, side_effects=effects or None
+                    )
 
                 operation = DurableOperation(
                     operation_id=CapabilityOperationId(capability_id, operation=operation_name),
@@ -999,12 +1018,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             raise UserError('Durable capability operations require a non-realtime `Model` on `RunContext`.')
         model_id = ctx.model_id if ctx.model_id is not None else self._find_model_id(cast('Model[Any]', model))
         usage_before = copy.copy(ctx.usage)
-        result = cast(
-            CapabilityOperationResult[Any],
-            await self._bound_capability_operations[key](
-                CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
-            ),
-        )
+        with unit_bodies_run_here() as run_here:
+            result = cast(
+                CapabilityOperationResult[Any],
+                await self._bound_capability_operations[key](
+                    CapabilityOperationParams(run_context=ctx, arguments=arguments, model_id=model_id)
+                ),
+            )
+        await apply_unit_side_effects(ctx, result.side_effects, run_here=run_here)
         value = await self._operation_value(declaration, arguments, result.value, ctx)
         usage_delta = ctx.usage - usage_before
         if not usage_delta.has_values() and not usage_delta.unmeasured_requests:
@@ -1236,6 +1257,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     @abstractmethod
     def in_durable_context(self) -> bool:
         """Whether execution is currently inside this engine's durable container (workflow or flow)."""
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        return self.engine_spec if self.in_durable_context else None
 
     @property
     def in_durable_unit(self) -> bool:
@@ -1599,6 +1623,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return unwrap_recorded_tool_call_result(payload)
         return unwrap_tool_call_result(payload)
 
+    async def _recorded_tool_result(
+        self, payload: CallToolResult, ctx: RunContext[AgentDepsT], *, run_here: set[str]
+    ) -> Any:
+        """Apply what a tool call's unit enqueued and emitted to the run, then unwrap its recorded result.
+
+        `run_here` holds the unit body executions that ran in this process during the call, whose events
+        already reached the run live.
+        """
+        await apply_unit_side_effects(ctx, tool_call_side_effects(payload), run_here=run_here)
+        return self._unwrap_tool_result(payload)
+
     @contextmanager
     def _tool_call_payload_errors(self, tool_name: str) -> Generator[None]:
         """Map engine-specific failures while dispatching a tool call."""
@@ -1636,11 +1671,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 )
                 assert function_params.tool is not None
                 with self._tool_run_context_scope(function_params.ctx) as durable_ctx:
-                    return await wrap_tool_call_result(
+                    return await record_tool_call_result(
                         run_args_validator(function_params.tool, function_params.tool_args, durable_ctx)
                     )
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await wrap_tool_call_result(
+                return await record_tool_call_result(
                     validate_dynamic_tool_args(
                         cast(DynamicToolset[AgentDepsT], toolset),
                         params.name,
@@ -1715,7 +1750,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             params = await backend.parameter_transports.prepare_function_call(toolset, params)
             assert params.tool is not None
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await wrap_tool_call_result(
+                return await record_tool_call_result(
                     toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                 )
 
@@ -1750,11 +1785,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            with self._tool_call_payload_errors(name):
+            with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            return self._unwrap_tool_result(payload)
+            return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         async def validate_args_operation(
             name: str,
@@ -1764,11 +1799,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            with self._tool_call_payload_errors(name):
+            with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            self._unwrap_tool_result(payload)
+            await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableFunctionToolset(
             toolset,
@@ -1798,7 +1833,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         async def call_tool_handler(params: DynamicToolsetCallToolParams) -> CallToolResult:
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await wrap_tool_call_result(
+                return await record_tool_call_result(
                     call_dynamic_tool(
                         toolset,
                         params.name,
@@ -1853,12 +1888,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            with self._tool_call_payload_errors(name):
+            with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
                     config=config,
                 )
-            return self._unwrap_tool_result(payload)
+            return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         async def validate_args_operation(
             name: str,
@@ -1868,12 +1903,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
-            with self._tool_call_payload_errors(name):
+            with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     DynamicToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool_def=tool.tool_def),
                     config=config,
                 )
-            self._unwrap_tool_result(payload)
+            await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableDynamicToolset(
             toolset,
@@ -2002,7 +2037,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             assert params.tool is not None
             with self._durable_run_context_scope(params.ctx) as durable_ctx:
                 async with toolset_for_unit(toolset, durable_ctx) as unit_toolset:
-                    return await wrap_tool_call_result(
+                    return await record_tool_call_result(
                         unit_toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                     )
 
@@ -2039,11 +2074,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
-            with self._tool_call_payload_errors(name):
+            with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
                 )
-            return self._unwrap_tool_result(payload)
+            return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return DurableMCPToolset(
             toolset,
@@ -2304,7 +2339,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     async def _model_request_stream_operation(
         self, params: ModelRequestParams
-    ) -> ModelResponse | ResolvedOutputModeResult:
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
         model: Model | None = None
         response: ModelResponse | None = None
         streamed: StreamedResponse | None = None
@@ -2362,6 +2397,26 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     return interrupted
             raise
         self._stamp_response(response, params.messages)
+        return self._completed_stream_result(params, model, streamed, response, start)
+
+    def _completed_stream_result(
+        self,
+        params: ModelRequestParams,
+        model: Model,
+        streamed: StreamedResponse,
+        response: ModelResponse,
+        start: AttemptStart,
+    ) -> ModelResponse | ResolvedOutputModeResult | TimedStreamResult:
+        """What a completed streamed model request's unit that started at `start` hands the run.
+
+        Its timing too on an engine that opts in with `_times_streamed_responses`.
+        """
+        if self._times_streamed_responses:
+            return TimedStreamResult(
+                response=response,
+                timing=AttemptTiming.since(start),
+                output_mode=_resolved_output_mode(params, model, streamed),
+            )
         return _with_resolved_output_mode(params, model, streamed, response)
 
     def _settle_streamed_failure(
