@@ -15,6 +15,7 @@ import pydantic
 import pytest
 
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai._event_registry import set_replay_isolation_guard
 from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.exceptions import UserError
@@ -1008,6 +1009,52 @@ def test_unknown_event_name_with_payload_degrades():
             'event_kind': 'custom',
         }
     )
+
+
+def test_unbuildable_custom_event_class_does_not_poison_the_family_schema():
+    """The `CustomEvent` family skips a registered class whose schema can't be completed (#16264).
+
+    A unit test, not a VCR test: no provider is involved; the defect is in schema
+    generation. Same shape as the `CapabilityEvent` case in `test_capability_events.py`,
+    for the family whose tag is the event name.
+    """
+    # Built from source, like `test_forward_referenced_payload_annotation` above: the
+    # annotation must stay unresolvable in this module.
+    namespace: dict[str, Any] = {'CustomEvent': CustomEvent, 'dataclass': dataclass}
+    exec(
+        textwrap.dedent(
+            """
+            @dataclass(kw_only=True)
+            class UnbuildableCustomEvent(CustomEvent, name='unbuildable_custom'):
+                amount: Decimal | None = None
+            """
+        ),
+        namespace,
+    )
+    try:
+        with pytest.warns(
+            UserWarning,
+            match="UnbuildableCustomEvent.*could not be added to the event schema: name 'Decimal' is not defined",
+        ):
+            adapter = pydantic.TypeAdapter(UnitSideEffects)
+        assert adapter.validate_json(b'{"enqueued": [], "emitted": []}').emitted == []
+
+        # The unbuildable event's own payload degrades to the unknown envelope, payload
+        # intact.
+        with pytest.warns(UserWarning, match="Unknown event name 'unbuildable_custom'"):
+            [event] = adapter.validate_python(
+                {
+                    'enqueued': [],
+                    'emitted': [{'event_kind': 'custom', 'name': 'unbuildable_custom', 'amount': '1.5'}],
+                }
+            ).emitted
+        assert isinstance(event, UnknownCustomEvent)
+        assert event.name == 'unbuildable_custom'
+        assert event.data == {'amount': '1.5'}
+    finally:
+        # The class stays registered otherwise, and every adapter built by a later test
+        # would warn about it.
+        CUSTOM_EVENT_TYPES.pop('unbuildable_custom', None)
 
 
 def test_unknown_event_name_with_nested_data_preserved():

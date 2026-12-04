@@ -252,7 +252,6 @@ def event_family_schema(
     known_tags = frozenset(registry)
 
     late_class = _late_class_finder(registry, known_tags, tag_field) if late_registration is not None else None
-    discriminator = _tag_discriminator(known_tags, tag_field, unknown_type, late_class)
 
     unknown_schema = pydantic_core.core_schema.no_info_before_validator_function(
         _gather_unknown_payload(tag_field, unknown_type, envelope_fields, family),
@@ -269,8 +268,28 @@ def event_family_schema(
             raise UserError(  # pragma: no cover
                 f'Event class {event_cls.__qualname__} (registered as {tag!r}) must be a dataclass.'
             )
-        choices[tag] = _canonicalizing_schema(handler, event_cls)
+        try:
+            choices[tag] = _canonicalizing_schema(handler, event_cls)
+        except (
+            pydantic.PydanticSchemaGenerationError,
+            pydantic.PydanticUndefinedAnnotation,
+            pydantic.PydanticUserError,
+        ) as e:
+            # A registered class whose schema can't be completed (e.g. a postponed
+            # annotation that doesn't resolve in this process) must not poison decoding
+            # of every other event: leave it out of the union, so its events degrade
+            # to the unknown envelope like an unregistered tag, and say so.
+            warnings.warn(
+                f'Event class {event_cls.__qualname__} (registered as {tag!r}) '
+                f'could not be added to the {family} schema: {e}. '
+                f'Its events will decode as {unknown_type.__name__}.',
+                UserWarning,
+                stacklevel=2,
+            )
     choices[_UNKNOWN_TAG] = unknown_schema
+    # Only tags the union has a choice for are routed to it; a skipped class's tag
+    # falls through to the unknown envelope.
+    discriminator = _tag_discriminator(frozenset(choices) - {_UNKNOWN_TAG}, tag_field, unknown_type, late_class)
     return pydantic_core.core_schema.tagged_union_schema(choices, discriminator)
 
 

@@ -9,15 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import textwrap
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import anyio
 import pytest
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, AgentRunResultEvent, AgentStreamEvent, RunContext, Tool
-from pydantic_ai._enqueue import EnqueueGuard, recording_unit_side_effects
+from pydantic_ai._enqueue import EnqueueGuard, UnitSideEffects, recording_unit_side_effects
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
@@ -33,6 +36,7 @@ from pydantic_ai.durable_exec._toolset import (
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
+    CAPABILITY_EVENT_TYPES,
     CapabilityEvent,
     CapabilityPart,
     CapabilitySource,
@@ -228,6 +232,60 @@ async def test_replay_applies_recorded_enqueue_and_emit_like_the_first_run():
     assert _event_shape(replay_events) == _event_shape(first_events)
 
 
+async def test_tool_unit_decodes_while_a_hostile_event_class_is_registered():
+    """A tool unit's recorded result still decodes with an unbuildable event class registered (#16264).
+
+    The journal records the unit's side effects and a later run decodes them; both go through
+    the event family schema, which skips the unbuildable class with a warning instead of
+    failing every decode. This is the in-repo stand-in for the `DurableEngineSuite` "hostile
+    registry" cell the issue asks for: that suite isn't in this repo, so the journal engine
+    here and the Temporal payload converter below cover the same decode path.
+    """
+    journal: dict[tuple[str, int], object] = {}
+    # Built from source: the annotation must stay unresolvable in this module.
+    namespace: dict[str, Any] = {'CapabilityEvent': CapabilityEvent, 'dataclass': dataclass}
+    exec(
+        textwrap.dedent(
+            """
+            @dataclass(kw_only=True)
+            class HostileEvent(CapabilityEvent, namespace='hostile'):
+                amount: Decimal | None = None
+            """
+        ),
+        namespace,
+    )
+    try:
+        # A fresh adapter build always hits the unbuildable class, so the warning is pinned
+        # here rather than on the run, whose adapters may already be cached.
+        with pytest.warns(UserWarning, match='could not be added to the event schema'):
+            TypeAdapter(UnitSideEffects)
+        # The run itself may or may not build a fresh adapter, depending on what earlier
+        # tests cached, so only this warning is ignored around it; any other warning
+        # still fails.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                'ignore', message='.*could not be added to the event schema.*', category=UserWarning
+            )
+            first = _sync_agent(journal)
+            first_messages, first_events = await _run(first.agent)
+
+            [tool_payload] = [payload for (name, _), payload in journal.items() if 'call_tool' in name]
+            recorded = JSON_CODEC.load(CallToolResult, tool_payload)
+            assert recorded.side_effects is not None
+            assert [type(event) for event in recorded.side_effects.emitted] == [SyncProgress]
+
+            replay = _sync_agent(journal)
+            replay_messages, replay_events = await _run(replay.agent)
+
+        assert first.tool_runs == [2]
+        assert replay.tool_runs == []
+        assert replay.requests == []
+        assert _shape(replay_messages) == _shape(first_messages)
+        assert _event_shape(replay_events) == _event_shape(first_events)
+    finally:
+        CAPABILITY_EVENT_TYPES.pop('hostile.hostile', None)
+
+
 async def test_unit_body_running_in_process_delivers_events_live_on_the_first_run():
     """A unit body the engine runs in the run's process, like a DBOS step, delivers its events while it runs.
 
@@ -413,6 +471,55 @@ async def test_temporal_payload_converter_round_trips_side_effects():
     assert decoded.side_effects.emitted == [
         SyncProgress(done=1, total=1, tool_call_id='call-1', tool_name='sync_files')
     ]
+
+
+async def test_temporal_payload_converter_decodes_while_a_hostile_event_class_is_registered():
+    """Temporal's payload converter decodes a unit result while an unbuildable event class is
+    registered (#16264).
+
+    The converter memoizes adapters keyed on the event-registry version, so the hostile
+    registration rebuilds them; the family schema skips the unbuildable class with a warning
+    instead of failing the decode.
+    """
+    temporal_converter = pytest.importorskip('temporalio.converter')
+    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
+
+    # Built from source: the annotation must stay unresolvable in this module.
+    namespace: dict[str, Any] = {'CapabilityEvent': CapabilityEvent, 'dataclass': dataclass}
+    exec(
+        textwrap.dedent(
+            """
+            @dataclass(kw_only=True)
+            class HostileEvent(CapabilityEvent, namespace='hostile'):
+                amount: Decimal | None = None
+            """
+        ),
+        namespace,
+    )
+    try:
+        converter = temporal_converter.DataConverter(payload_converter_class=PydanticAIPayloadConverter)
+        with recording_unit_side_effects() as effects:
+            ctx = RunContext[None](
+                deps=None,
+                model=TestModel(),
+                usage=RunUsage(),
+                tool_call_id='call-1',
+                tool_name='sync_files',
+                pending_messages=EnqueueGuard('activity', 'workflow'),
+                _event_stream_buffer=[],
+            )
+            ctx.enqueue('Sync finished.')
+            await ctx.emit(SyncProgress(done=1, total=1))
+        with pytest.warns(UserWarning, match='could not be added to the event schema'):
+            payloads = await converter.encode([_ToolReturn(result='synced', side_effects=effects)])
+            [decoded] = await converter.decode(payloads, [CallToolResult])
+
+        assert decoded.side_effects is not None
+        assert decoded.side_effects.emitted == [
+            SyncProgress(done=1, total=1, tool_call_id='call-1', tool_name='sync_files')
+        ]
+    finally:
+        CAPABILITY_EVENT_TYPES.pop('hostile.hostile', None)
 
 
 async def test_sub_agent_inside_a_carried_unit_keeps_its_own_events():

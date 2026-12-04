@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import textwrap
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -11,6 +12,7 @@ import pydantic
 import pytest
 
 from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext, UnknownCapabilityEvent
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -288,6 +290,62 @@ def test_unknown_kind_and_late_registration():
     with pytest.warns(UserWarning, match="Unknown event kind 'late.ready'"):
         assert isinstance(old_adapter.validate_python(wire), UnknownCapabilityEvent)
     assert pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent).validate_python(wire) == ReadyEvent(value=42)
+
+
+def test_unbuildable_event_class_does_not_poison_the_family_schema():
+    """A registered event class whose schema can't be completed (#16264).
+
+    A unit test, not a VCR test: no provider is involved; the defect is in schema
+    generation, where one registered class with a postponed annotation that doesn't
+    resolve in this process (here `Decimal`, only imported under `TYPE_CHECKING` in its
+    defining module) used to make every adapter over the family fail, so even an empty
+    `UnitSideEffects` couldn't decode. The class is left out of the union instead: its
+    events degrade to the unknown envelope, and the warning names the class and the error.
+    """
+    # Built from source, like `test_forward_referenced_payload_annotation` in
+    # `test_custom_events.py`: the annotation must stay unresolvable in this module.
+    namespace: dict[str, Any] = {'CapabilityEvent': CapabilityEvent, 'dataclass': dataclass}
+    exec(
+        textwrap.dedent(
+            """
+            @dataclass(kw_only=True)
+            class UnbuildableEvent(CapabilityEvent, namespace='unbuildable'):
+                amount: Decimal | None = None
+            """
+        ),
+        namespace,
+    )
+    kind = 'unbuildable.unbuildable'
+    try:
+        with pytest.warns(
+            UserWarning,
+            match="UnbuildableEvent.*could not be added to the event schema: name 'Decimal' is not defined",
+        ):
+            adapter = pydantic.TypeAdapter(UnitSideEffects)
+        assert adapter.validate_json(b'{"enqueued": [], "emitted": []}').emitted == []
+
+        # The unbuildable event's own payload degrades to the unknown envelope, payload
+        # intact.
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable.unbuildable'"):
+            [event] = adapter.validate_python(
+                {'enqueued': [], 'emitted': [{'event_kind': 'capability', 'kind': kind, 'amount': '1.5'}]}
+            ).emitted
+        assert isinstance(event, UnknownCapabilityEvent)
+        assert event.kind == kind
+        assert event.data == {'amount': '1.5'}
+
+        # A buildable sibling still decodes to its own class.
+        [sibling] = adapter.validate_python(
+            {
+                'enqueued': [],
+                'emitted': [{'event_kind': 'capability', 'kind': 'test_file_system.file_read', 'path': 'a.txt'}],
+            }
+        ).emitted
+        assert sibling == FileReadEvent(path='a.txt')
+    finally:
+        # The class stays registered otherwise, and every adapter built by a later test
+        # would warn about it.
+        CAPABILITY_EVENT_TYPES.pop(kind, None)
 
 
 def test_mutable_decision_field_serializes():
