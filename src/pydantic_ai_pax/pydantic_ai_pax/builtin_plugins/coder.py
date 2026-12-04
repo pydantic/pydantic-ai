@@ -652,14 +652,6 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         self.host.submit_prompt(skill.render(args[0] if args else ''))
         return ''
 
-    @property
-    def has_render(self) -> bool:
-        return self.settings.cache_notices
-
-    @property
-    def has_render_task(self) -> bool:
-        return self.settings.cache_notices
-
     def get_status_segments(self) -> Sequence[StatusSegment]:
         return (self._cache_notice_segment,) if self.settings.cache_notices else ()
 

@@ -3379,9 +3379,7 @@ a delegated task's stream event in the transcript the same way. Pax skips
 never invoke task renderers), consults loaded plugins' `render_task` hooks in load
 order, stops at the first non-`None` renderable, releases any held task start row
 first, and prints through the active turn's `StreamRenderer` (or straight to the
-console when idle). Return `None` to leave the event out. Override `has_render` /
-`has_render_task` to return `False` when a setting turns rendering off so inactive
-plugins are skipped entirely.
+console when idle). Return `None` to leave the event out.
 
 `/resume` shows the restored conversation through the same renderers. It sends
 `FunctionToolCallEvent` and `FunctionToolResultEvent` built from the saved

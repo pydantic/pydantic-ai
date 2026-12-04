@@ -286,8 +286,6 @@ async def test_coder_plugin_owns_cache_notice_lifecycle_and_respects_opt_out() -
     disabled = CoderPlugin[None].from_host(
         PluginHost[None](name='coder', console=Console(file=io.StringIO()), settings={'cache_notices': False})
     )
-    assert disabled.has_render is False
-    assert disabled.has_render_task is False
     assert disabled.get_status_segments() == ()
     assert disabled.render(bust) is None
     assert disabled.render_task(TaskProgress(task=task, event=bust)) is None
