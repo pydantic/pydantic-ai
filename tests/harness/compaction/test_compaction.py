@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
-from dirty_equals import IsDatetime, IsStr
+from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 
@@ -145,7 +145,7 @@ from pydantic_ai_harness.compaction._summary import (
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
-from tests.conftest import legacy_retry_prompt_part, try_import
+from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness.conftest import agent_run_names
 
