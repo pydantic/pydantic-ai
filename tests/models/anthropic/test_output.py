@@ -402,7 +402,9 @@ _FOLDED_LABELS_SCHEMA: JsonSchema = {
 
 def _lossy_strict_warning() -> AbstractContextManager[object]:
     """`transform_schema()` folds draft-07 `definitions` into the description, which the strict-loss warning reports."""
-    return pytest.warns(UserWarning, match="Anthropic's strict-schema transformation removed constraint information")
+    return pytest.warns(
+        UserWarning, match="removed or moved into the description by Anthropic's strict-schema transformation"
+    )
 
 
 def _without_structured_output(default: ModelProfile) -> ModelProfile:

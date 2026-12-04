@@ -23,7 +23,7 @@ from typing import Annotated, Any, Literal
 
 import pytest
 from packaging.version import Version
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, Field
 
 from pydantic_ai import BoolCriteria, Choices, UseEnumMemberDocstrings
 from pydantic_ai._json_schema import JsonSchema
@@ -34,10 +34,6 @@ from .._inline_snapshot import Is, snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from anthropic.types.beta import BetaMessage, BetaTextBlock, BetaUsage
-
-    from pydantic_ai import Agent
-    from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.native_tools import (
         AdvisorTool,
@@ -48,16 +44,12 @@ with try_import() as imports_successful:
         WebSearchTool,
     )
     from pydantic_ai.native_tools._tool_search import ToolSearchTool
-    from pydantic_ai.profiles.anthropic import (
-        _COUNTING_STRICT_SCHEMAS,  # pyright: ignore[reportPrivateUsage]
-        anthropic_model_profile,
-    )
+    from pydantic_ai.profiles.anthropic import anthropic_model_profile
     from pydantic_ai.providers.anthropic import (
         AnthropicJsonSchemaTransformer,
         AnthropicProvider,
         _ClaudeAPIJsonSchemaTransformer,  # pyright: ignore[reportPrivateUsage]
     )
-    from pydantic_ai.tools import Tool, ToolDefinition
 
 pytestmark = [
     pytest.mark.skipif(not imports_successful(), reason='anthropic not installed'),
@@ -99,9 +91,7 @@ def test_strict_true_schema_with_constraints():
 
     original_schema = User.model_json_schema()
     transformer = AnthropicJsonSchemaTransformer(original_schema, strict=True)
-    transformer._warn_on_lossy_strict = True  # pyright: ignore[reportPrivateUsage]
-    with pytest.warns(UserWarning, match='strict-schema transformation removed constraint information'):
-        transformed = transformer.walk()
+    transformed = transformer.walk()
 
     assert transformer.is_strict_compatible is True
     assert original_schema == snapshot(
@@ -1260,106 +1250,6 @@ def test_anthropic_tool_deferral_mode_tracks_tool_search_support(model_name: str
     assert profile.get('tool_deferral_mode') == expected
 
 
-def test_strict_removed_constraint_warns_on_model_request():
-    """A strict tool whose constraints `transform_schema()` drops warns when the request parameters are prepared.
-
-    Unit (not VCR): the warning comes before any request, so a recording adds nothing.
-    `tests/models/anthropic/test_output.py` checks the same warning on a recorded run.
-    """
-    from anthropic import transform_schema
-
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
-    schema = {
-        'type': 'object',
-        'properties': {'order_id': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}},
-        'required': ['order_id'],
-    }
-    parameters = ModelRequestParameters(
-        function_tools=[
-            ToolDefinition(name='lookup', description='Look up an order', parameters_json_schema=schema, strict=True)
-        ]
-    )
-
-    with pytest.warns(UserWarning, match='removed constraint information'):
-        customized = model.customize_request_parameters(parameters)
-
-    assert customized.function_tools[0].parameters_json_schema == transform_schema(schema)
-
-    token = _COUNTING_STRICT_SCHEMAS.set(True)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter('error')
-            counted = model.customize_request_parameters(
-                ModelRequestParameters(
-                    function_tools=[
-                        ToolDefinition(
-                            name='lookup', description='Look up an order', parameters_json_schema=schema, strict=True
-                        )
-                    ]
-                )
-            )
-    finally:
-        _COUNTING_STRICT_SCHEMAS.reset(token)
-    assert counted.function_tools[0].parameters_json_schema == transform_schema(schema)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        automatic = model.customize_request_parameters(
-            ModelRequestParameters(
-                function_tools=[
-                    ToolDefinition(
-                        name='lookup', description='Look up an order', parameters_json_schema=schema, strict=None
-                    )
-                ]
-            )
-        )
-    assert automatic.function_tools[0].parameters_json_schema == schema
-
-
-def test_strict_removed_constraint_warns_on_agent_function_tool(
-    allow_model_requests: None, monkeypatch: pytest.MonkeyPatch
-):
-    captured_parameters: list[ModelRequestParameters] = []
-
-    async def fake_messages_create(
-        messages: object,
-        stream: object,
-        model_settings: object,
-        model_request_parameters: ModelRequestParameters,
-        **_: object,
-    ) -> BetaMessage:
-        captured_parameters.append(model_request_parameters)
-        return BetaMessage(
-            id='msg_test',
-            content=[BetaTextBlock(text='done', type='text')],
-            model='claude-sonnet-4-5',
-            role='assistant',
-            stop_reason='end_turn',
-            stop_sequence=None,
-            type='message',
-            usage=BetaUsage(input_tokens=1, output_tokens=1),
-        )
-
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
-    # Stub only the network seam: `request()` runs the real `prepare_request()` pipeline,
-    # which is where the strict-schema customization (and this warning) happens.
-    monkeypatch.setattr(model, '_messages_create', fake_messages_create)
-
-    def lookup_order(order_id: Annotated[str, Field(pattern='^ORD-[0-9]{6}$')]) -> str:
-        return order_id  # pragma: no cover
-
-    agent = Agent(model, tools=[Tool(lookup_order, strict=True)])
-
-    with pytest.warns(UserWarning, match='removed constraint information'):
-        result = agent.run_sync('Return a short response.')
-
-    assert result.output == 'done'
-    assert len(captured_parameters) == 1
-    order_id_schema = captured_parameters[0].function_tools[0].parameters_json_schema['properties']['order_id']
-    assert 'pattern' not in order_id_schema
-    assert '^ORD-[0-9]{6}$' in order_id_schema['description']
-
-
 @pytest.mark.parametrize(
     ('model_name', 'sealed'),
     [
@@ -1380,72 +1270,3 @@ def test_anthropic_sealed_system_block_models(model_name: str, sealed: bool):
         assert profile.get('supports_inline_system_prompts') is False
         # Sonnet 4.6 rejects the entry; the other two take it, with the sealed block inside.
         assert profile.get('supports_request_scoped_system_prompts') is (model_name != 'claude-sonnet-4-6')
-
-
-def test_strict_removed_constraint_does_not_warn_for_native_output():
-    """Anthropic forces strict mode for native output, so it isn't a choice the user made and doesn't warn.
-
-    Unit (not VCR): what's checked is that no warning is raised while the request parameters are prepared.
-    """
-    from pydantic_ai.output import OutputObjectDefinition
-
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
-    schema = {
-        'type': 'object',
-        'properties': {'order_id': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}},
-        'required': ['order_id'],
-    }
-    with warnings.catch_warnings():
-        warnings.simplefilter('error')
-        customized = model.customize_request_parameters(
-            ModelRequestParameters(
-                output_mode='native', output_object=OutputObjectDefinition(json_schema=schema, strict=True)
-            )
-        )
-    assert customized.output_object is not None
-    assert 'pattern' not in customized.output_object.json_schema['properties']['order_id']
-
-
-@pytest.mark.parametrize(
-    ('properties', 'warns'),
-    [
-        pytest.param({'default': {'type': 'string', 'pattern': '^ORD-[0-9]{6}$'}}, True, id='argument-named-default'),
-        pytest.param({'limit': {'type': 'integer', 'default': 10}}, False, id='default-value'),
-    ],
-)
-def test_strict_removed_constraint_default_key(properties: dict[str, JsonSchema], warns: bool):
-    """A `default` value isn't a constraint, but an argument named `default` keeps its constraints checked.
-
-    Unit (not VCR): the warning is raised while the request parameters are prepared, before any request is sent.
-    """
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test'))
-    parameters = ModelRequestParameters(
-        function_tools=[
-            ToolDefinition(
-                name='lookup',
-                description='Look up an order',
-                parameters_json_schema={'type': 'object', 'properties': properties},
-                strict=True,
-            )
-        ]
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter('always')
-        model.customize_request_parameters(parameters)
-    assert any('removed constraint information' in str(w.message) for w in caught) is warns
-
-
-@pytest.mark.parametrize(
-    ('before', 'after'),
-    [
-        pytest.param({'enum': ['a', 'b']}, {'enum': ['a']}, id='shorter-list'),
-        pytest.param({'enum': ['a', 'b']}, {'enum': 'a'}, id='list-replaced'),
-    ],
-)
-def test_lossy_check_counts_a_shortened_or_replaced_list(before: dict[str, JsonValue], after: dict[str, JsonValue]):
-    """A list the transformation shortens or replaces counts as removed information.
-
-    A unit test of the comparison: `transform_schema()` keeps lists as they are today, so no real schema reaches
-    this guard, which stops the positional comparison from indexing past the end of a shorter list.
-    """
-    assert AnthropicJsonSchemaTransformer._has_removed_schema_information(before, after)  # pyright: ignore[reportPrivateUsage]

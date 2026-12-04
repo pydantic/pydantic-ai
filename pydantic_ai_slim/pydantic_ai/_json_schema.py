@@ -367,12 +367,6 @@ class JsonSchemaTransformer(ABC):
 
         This value is used to set `ToolDefinition.strict` or `OutputObjectDefinition.strict` when their values are `None`.
         """
-        self._warn_on_lossy_strict = False
-        """Whether a transformer that loses schema information under `strict=True` should warn about it.
-
-        Only set for tools where the user asked for `strict=True` explicitly, so that strictness a model forces
-        itself (such as native output) never warns.
-        """
         self.prefer_inlined_defs = prefer_inlined_defs
         self.simplify_nullable_unions = simplify_nullable_unions
 

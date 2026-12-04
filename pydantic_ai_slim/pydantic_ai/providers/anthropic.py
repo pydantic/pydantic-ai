@@ -329,6 +329,52 @@ _SCHEMA_NAME_MAP_KEYWORDS = frozenset({'properties', 'patternProperties', '$defs
 """JSON Schema keywords whose value maps names to schemas, rather than holding schema keywords itself."""
 
 
+def _removed_keywords(before: JsonValue, after: JsonValue, keyword: str, *, name_map: bool = False) -> set[str]:
+    """The schema keywords whose information `after` lost from `before`.
+
+    `keyword` names the keyword `before` is the value of, and `name_map` marks a map of names to schemas, like `properties`.
+    """
+    if isinstance(before, dict):
+        return {keyword} if not isinstance(after, dict) else _removed_dict_keywords(before, after, keyword, name_map)
+    if isinstance(before, list):
+        return {keyword} if not isinstance(after, list) else _removed_list_keywords(before, after, keyword)
+    if isinstance(before, str) and isinstance(after, str):
+        return set() if before in after else {keyword}
+    return set() if before == after else {keyword}
+
+
+def _removed_dict_keywords(
+    before: dict[str, JsonValue], after: dict[str, JsonValue], keyword: str, name_map: bool
+) -> set[str]:
+    removed: set[str] = set()
+    for key, value in before.items():
+        # `default` isn't a constraint: it's on nearly every schema field with a default value, and the
+        # SDK moves it into the description, so a lossy `default` shouldn't trigger the warning. In a map
+        # of names to schemas, `default` is a property or definition name, and its schema still counts.
+        if key == 'default' and not name_map:
+            continue
+        child_keyword = keyword if name_map else key
+        if key in after:
+            child_name_map = not name_map and key in _SCHEMA_NAME_MAP_KEYWORDS
+            removed |= _removed_keywords(value, after[key], child_keyword, name_map=child_name_map)
+        else:
+            removed.add(child_keyword)
+    return removed
+
+
+def _removed_list_keywords(before: list[JsonValue], after: list[JsonValue], keyword: str) -> set[str]:
+    if len(before) > len(after):
+        return {keyword}
+    removed: set[str] = set()
+    # `transform_schema()` keeps list order, so each item is compared with the one at its own position first,
+    # keeping the check linear; only an item that changed there is searched for in the rest of the list.
+    for index, before_item in enumerate(before):
+        changed = _removed_keywords(before_item, after[index], keyword)
+        if changed and all(_removed_keywords(before_item, after_item, keyword) for after_item in after):
+            removed |= changed
+    return removed
+
+
 @dataclass(init=False)
 class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     """Transforms schemas to the subset supported by Anthropic structured outputs.
@@ -357,45 +403,8 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
     - Removes title and $schema fields
     """
 
-    @staticmethod
-    def _has_removed_schema_information(before: JsonValue, after: JsonValue, *, name_map: bool = False) -> bool:
-        """Whether `after` lost information from `before`; `name_map` marks a map of names to schemas, like `properties`."""
-        if isinstance(before, dict):
-            return not isinstance(after, dict) or AnthropicJsonSchemaTransformer._has_removed_dict_information(
-                before, after, name_map=name_map
-            )
-        if isinstance(before, list):
-            if not isinstance(after, list) or len(before) > len(after):
-                return True
-            # `transform_schema()` keeps list order, so each item is compared with the one at its own position first,
-            # keeping the check linear; only an item that changed there is searched for in the rest of the list.
-            return any(
-                AnthropicJsonSchemaTransformer._has_removed_schema_information(before_item, after[index])
-                and all(
-                    AnthropicJsonSchemaTransformer._has_removed_schema_information(before_item, after_item)
-                    for after_item in after
-                )
-                for index, before_item in enumerate(before)
-            )
-        if isinstance(before, str) and isinstance(after, str):
-            return before not in after
-        return before != after
-
-    @staticmethod
-    def _has_removed_dict_information(
-        before: dict[str, JsonValue], after: dict[str, JsonValue], *, name_map: bool
-    ) -> bool:
-        # `default` isn't a constraint: it's on nearly every schema field with a default value, and the
-        # SDK moves it into the description, so a lossy `default` shouldn't trigger the warning. In a map
-        # of names to schemas, `default` is a property or definition name, and its schema still counts.
-        return any(
-            key not in after
-            or AnthropicJsonSchemaTransformer._has_removed_schema_information(
-                value, after[key], name_map=not name_map and key in _SCHEMA_NAME_MAP_KEYWORDS
-            )
-            for key, value in before.items()
-            if name_map or key != 'default'
-        )
+    removed_keywords: tuple[str, ...] = ()
+    """The schema keywords whose information `transform_schema()` removed in the last `strict=True` walk, sorted."""
 
     def walk(self) -> JsonSchema:
         schema = super().walk()
@@ -412,17 +421,7 @@ class AnthropicJsonSchemaTransformer(JsonSchemaTransformer):
             from anthropic import transform_schema
 
             transformed_schema = transform_schema(schema)
-            if (
-                self._warn_on_lossy_strict
-                and not _COUNTING_STRICT_SCHEMAS.get()
-                and self._has_removed_schema_information(schema, transformed_schema)
-            ):
-                warnings.warn(
-                    "Anthropic's strict-schema transformation removed constraint information from the JSON schema. "
-                    'The model may not enforce those constraints.',
-                    UserWarning,
-                    stacklevel=2,
-                )
+            self.removed_keywords = tuple(sorted(_removed_keywords(schema, transformed_schema, 'schema')))
             return transformed_schema
         else:
             return schema
@@ -515,7 +514,9 @@ class _ClaudeAPIJsonSchemaTransformer(AnthropicJsonSchemaTransformer):  # pyrigh
                     trial.walk()
                 finally:
                     _COUNTING_STRICT_SCHEMAS.reset(token)
-                return final.walk()
+                transformed = final.walk()
+                self.removed_keywords = final.removed_keywords
+                return transformed
 
         return super().walk()
 
