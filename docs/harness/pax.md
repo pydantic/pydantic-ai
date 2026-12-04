@@ -589,9 +589,9 @@ in the reference for the details.
 
 Pydantic AI also ships `clai`, pronounced "clay", the command line interface that came before Pax.
 **New work in the terminal belongs in Pax**, but `clai` still works and is still the right answer for
-three things: it serves the [Web Chat UI](../web.md) with `clai web`, it is what
-`agent.to_cli_sync()` opens from your own code, and it is a smaller thing to reach for when you only
-want to ask a model a question.
+two things: it serves the [Web Chat UI](../web.md) with `clai web`, and it is what
+`agent.to_cli_sync()` opens from your own code. For a single question, use `pax "..."` or `pax -p ...`,
+which runs one prompt and prints only the answer.
 
 Run it without installing anything:
 
@@ -599,9 +599,8 @@ Run it without installing anything:
 uvx clai
 ```
 
-It starts an interactive session, or answers a single prompt if you pass one. Inside a session,
-`/exit`, `/markdown`, `/multiline`, `/cp` and `/usage` do what their names suggest. It streams by
-default and shows each tool call as it runs.
+It starts an interactive session, or answers a single prompt if you pass one. Its slash commands,
+streaming behaviour and flags are on the reference page below.
 
 Where Pax differs: Pax is a coding agent with a workspace, permissions, sub-agents and sessions,
 and it runs any agent you write with `pax --agent`. `clai` is a chat prompt with tools. If you are
