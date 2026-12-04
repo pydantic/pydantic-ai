@@ -61,12 +61,13 @@ From simple typed data extraction to complex, long-running multi-agent collabora
 
     ```python {test="skip" lint="skip"}
     from pydantic_ai import Agent
-    from pydantic_ai.capabilities import WebSearch
+    from pydantic_ai.capabilities import LocalWorkspace, WebSearch
     from pydantic_ai_harness import Advisor, Coder
 
     agent = Agent(
         '{{ anthropic:xlarge }}',
         capabilities=[
+            LocalWorkspace('.'),  # where the agent works: without it the run fails at its start
             Coder(),  # files, shell, repo context, sub-agents, context management
             WebSearch(),  # look up docs and error messages on the web
             Advisor('{{ openai:medium }}'),  # a second opinion from another model when stuck
@@ -79,7 +80,8 @@ From simple typed data extraction to complex, long-running multi-agent collabora
 
     ```python {test="skip" lint="skip"}
     capabilities = [
-        FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
+        LocalWorkspace('.'),
+        FileSystem(), Shell(), RepoContext(), SubAgents(...),
         ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
     ]
     ```

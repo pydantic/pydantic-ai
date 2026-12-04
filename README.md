@@ -47,12 +47,13 @@ uv add pydantic-ai "pydantic-ai-harness[coder]"
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import WebSearch
+from pydantic_ai.capabilities import LocalWorkspace, WebSearch
 from pydantic_ai_harness import Advisor, Coder
 
 agent = Agent(
     'anthropic:claude-fable-5-2',
     capabilities=[
+        LocalWorkspace('.'),  # where the agent works: without it the run fails at its start
         Coder(),  # files, shell, repo context, sub-agents, context management
         WebSearch(),  # look up docs and error messages on the web
         Advisor('openai:gpt-6.1-sol'),  # a second opinion from another model when stuck
@@ -65,7 +66,8 @@ agent.to_cli_sync()
 
 ```python
 capabilities = [
-    FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
+    LocalWorkspace('.'),
+    FileSystem(), Shell(), RepoContext(), SubAgents(...),
     ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
 ]
 ```
