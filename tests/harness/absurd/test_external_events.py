@@ -1,4 +1,4 @@
-"""Waiting for a decision inside an Absurd task, with `HandleDeferredToolCalls`.
+"""Waiting for a decision inside an Absurd task, with `HandleDeferredToolCalls` and `AskUser`.
 
 The run draws the wait's key in a step, and calls the handler with a token that names the task's queue in
 another step that checkpoints its answer. When the handler answers, the run continues. Otherwise the task
@@ -8,6 +8,7 @@ arrives or the timeout elapses, and the woken task replays its checkpoints witho
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -27,7 +28,9 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai_harness import AskUser
 from pydantic_ai_harness.absurd import AbsurdDurability, fail_external_event, resolve_external_event
+from pydantic_ai_harness.ask_user import TOOL_NAME, AskUserAnswer, AskUserRequest, AskUserResponse
 
 from ._task import absurd_clock, checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
 
@@ -290,3 +293,41 @@ async def test_a_token_from_elsewhere_is_rejected(absurd: AsyncAbsurd, token: st
         await resolve_external_event(absurd, token, None)
     with pytest.raises(UserError, match='not handed out by a wait for an external event in an Absurd task'):
         await fail_external_event(absurd, token, 'no')
+
+
+_QUESTIONS = [{'header': 'Scope', 'question': 'Which files?', 'options': [{'label': 'All'}, {'label': 'Some'}]}]
+
+
+def _ask_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart(TOOL_NAME, {'questions': _QUESTIONS}, tool_call_id='q-1')])
+    returned = next(part for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+    return ModelResponse(parts=[TextPart(returned.model_response_str())])
+
+
+async def test_ask_user_waits_for_the_answer_and_the_woken_task_does_not_ask_again(absurd: AsyncAbsurd) -> None:
+    """The answer goes through `resolve_external_event`'s envelope and back into the picked labels the model sees."""
+    tokens: list[str] = []
+
+    async def hand_on(ctx: RunContext[None], request: AskUserRequest, token: str) -> AskUserResponse | None:
+        tokens.append(token)
+        return None
+
+    agent = Agent(
+        FunctionModel(_ask_then_answer),
+        name='questions',
+        deps_type=type(None),
+        capabilities=[AbsurdDurability[None](), AskUser[None](answerer=hand_on)],
+    )
+    async with running_task_context(absurd) as ctx:
+        with pytest.raises(SuspendTask):
+            await agent.run('tidy up')
+    [token] = tokens
+
+    response = AskUserResponse(answers=(AskUserAnswer(header='Scope', selected=('All',)),))
+    await resolve_external_event(absurd, token, response)
+    async with wake_sleeping_task(absurd, ctx.task_id, datetime.now(UTC)):
+        result = await agent.run('tidy up')
+
+    assert json.loads(result.output) == {'Scope': ['All']}
+    assert tokens == [token], 'the woken task replays the answerer step instead of asking again'
