@@ -215,7 +215,8 @@ async def test_a_scenario_observes_the_same_on_temporal_replay(scenario: Scenari
             task_queue=TASK_QUEUE,
             execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
         )
-    except WorkflowFailureError as error:
+    # Only a scenario Temporal refuses or breaks fails its workflow, and none does since #15404.
+    except WorkflowFailureError as error:  # pragma: lax no cover
         breaks = [f'the workflow fails: {_causes(error)}']
     else:
         history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
