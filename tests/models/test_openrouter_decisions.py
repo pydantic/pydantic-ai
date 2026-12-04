@@ -7,6 +7,7 @@ response OpenRouter can't be made to send on demand (a BYOK cost, an error statu
 
 from __future__ import annotations as _annotations
 
+import json
 import re
 from decimal import Decimal
 from typing import Literal
@@ -202,6 +203,16 @@ async def test_byok_cost_adds_the_upstream_cost():
     assert response.usage.cost == Decimal('0.0021')
 
 
+async def test_byok_cost_without_upstream_cost():
+    """With a BYOK key and no `cost_details`, the reported cost stays OpenRouter's own fee.
+
+    Mocked: the recording's key isn't a BYOK key.
+    """
+    model = mock_model(ok(cost=0.0001, is_byok=True))
+    response = await model.decide(REQUEST, {})
+    assert response.usage.cost == Decimal('0.0001')
+
+
 async def test_no_reported_cost():
     """A response without a cost leaves the cost unset, for genai-prices to fill. Mocked: OpenRouter always sends one."""
     response = await mock_model(ok()).decide(REQUEST, {})
@@ -272,6 +283,38 @@ async def test_settings_are_forwarded(request_capture: RequestCapture, openroute
     assert headers['x-title'] == 'Decisions'
     assert headers['user-agent'].startswith('pydantic-ai/')
     assert result.output == snapshot(Handling(irreversible=True, area='filesystem'))
+
+
+async def test_extra_body_question_override():
+    """Validate answers against the questions actually sent when `extra_body` changes them.
+
+    Mocked: verifies the override path and answer-name check without an extra live recording.
+    """
+    requests: list[httpx2.Request] = []
+    model = mock_model(
+        httpx2.Response(
+            200,
+            json={
+                'model': 'liquid/d1.2-20261116',
+                'answers': {
+                    'risky': {'type': 'noul', 'noul': 0.97},
+                    'extra': {'type': 'noul', 'noul': 0.5},
+                },
+                'usage': {'input_tokens': 39, 'output_tokens': 0},
+                'id': 'gen-dec-override',
+            },
+        ),
+        requests,
+    )
+    questions: dict[str, object] = {
+        'risky': {'type': 'noul', 'instructions': 'Is this risky?'},
+        'extra': {'type': 'noul', 'instructions': 'Extra?'},
+    }
+    result = await Agent(model, output_type=Risky).run(
+        'rm -rf /', model_settings={'extra_body': {'questions': questions}}
+    )
+    assert result.output == Risky(risky=True)
+    assert json.loads(requests[0].content)['questions'] == questions
 
 
 async def test_unencodable_extra_body():

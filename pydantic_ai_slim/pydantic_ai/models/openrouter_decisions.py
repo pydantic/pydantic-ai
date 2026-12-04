@@ -1,7 +1,6 @@
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Annotated, ClassVar, Literal
 
@@ -21,7 +20,6 @@ from .decision import (
     DecisionAnswer,
     DecisionModel,
     DecisionModelSettings,
-    DecisionQuestion,
     DecisionRequest,
     DecisionResponse,
 )
@@ -173,7 +171,24 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
             parsed = _response_adapter.validate_json(response.content)
         except ValidationError as e:
             raise UnexpectedModelBehavior(f'Invalid response from OpenRouter: {e}', response.text) from e
-        answers = _checked_answers(parsed, questions, response.text)
+        if parsed.answers.keys() != questions.keys():
+            raise UnexpectedModelBehavior(
+                'Invalid response from OpenRouter: answer names do not match the questions', response.text
+            )
+        answers: dict[str, DecisionAnswer] = {}
+        refused: list[str] = []
+        for name in questions:
+            answer = parsed.answers[name]
+            if isinstance(answer, _RefusalAnswer):
+                refused.append(name)
+            else:
+                answers[name] = answer
+        _check_answers(answers, {name: questions[name] for name in answers}, response.text, api_name='OpenRouter')
+        if refused:
+            raise ContentFilterError(
+                f'Content filter triggered. OpenRouter declined to answer: {", ".join(map(repr, refused))}',
+                response.text,
+            )
         usage = parsed.usage
         return DecisionResponse(
             answers=answers,
@@ -190,31 +205,6 @@ class OpenRouterDecisionsModel(DecisionModel[AsyncOpenAI]):
             ),
             provider_response_id=parsed.id,
         )
-
-
-def _checked_answers(
-    parsed: _OpenRouterResponse, questions: Mapping[str, DecisionQuestion], response_text: str
-) -> dict[str, DecisionAnswer]:
-    """Validate OpenRouter's answers against `questions`, raising `ContentFilterError` on refusals."""
-    if parsed.answers.keys() != questions.keys():
-        raise UnexpectedModelBehavior(
-            'Invalid response from OpenRouter: answer names do not match the questions', response_text
-        )
-    answers: dict[str, DecisionAnswer] = {}
-    refused: list[str] = []
-    for name in questions:
-        answer = parsed.answers[name]
-        if isinstance(answer, _RefusalAnswer):
-            refused.append(name)
-        else:
-            answers[name] = answer
-    _check_answers(answers, {name: questions[name] for name in answers}, response_text, api_name='OpenRouter')
-    if refused:
-        raise ContentFilterError(
-            f'Content filter triggered. OpenRouter declined to answer: {", ".join(map(repr, refused))}',
-            response_text,
-        )
-    return answers
 
 
 @dataclass(kw_only=True)

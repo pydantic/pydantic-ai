@@ -420,7 +420,7 @@ agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
 
 The cost OpenRouter reports for each request is used as [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost], including a BYOK key's upstream cost, as described under [Request cost](#request-cost).
 OpenRouter's generation ID is recorded as `gen_ai.response.id` on the request's `decide` span.
-`timeout`, `max_retries`, `extra_headers` and `extra_body` are forwarded, and the other generic settings are ignored. [`OpenRouterDecisionsModelSettings`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModelSettings] adds the two [thresholds](decision.md#confidence-and-thresholds) every decision model has, `decision_boolean_threshold` and `decision_route_threshold`. While OpenRouter's `/api/v1/systemone` endpoint accepts images for vision decision models, [`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] does not yet support image input.
+`timeout`, `max_retries`, `extra_headers`, `extra_body` and the two [thresholds](decision.md#confidence-and-thresholds) every decision model has, `decision_boolean_threshold` and `decision_route_threshold`, are forwarded; the other generic settings are ignored. While OpenRouter's `/api/v1/systemone` endpoint accepts images for vision decision models, [`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] does not yet support image input.
 
 The [Pydantic AI Gateway](../gateway.md)'s OpenRouter route doesn't serve this endpoint, so there is no `gateway/openrouter-decisions:` prefix.
 The [Decision models guide](decision.md) explains supported output types, tool routing, confidence, and fallback to a language model.
