@@ -1278,6 +1278,22 @@ def test_model_spec_json_schema_imports_no_provider() -> None:
     assert {sdk.capitalize() for sdk in sdks} <= provider_names
 
 
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_without_arguments_json_schema() -> None:
+    """A custom provider whose spec takes no arguments is listed by its name alone."""
+    # Unit (not VCR): the schema is generated from the custom class, not from any API response.
+
+    class FixedGatewayProvider(MyGatewayProvider):
+        @classmethod
+        def from_spec(cls) -> Self:  # pyright: ignore[reportIncompatibleMethodOverride]
+            return cls(base_url='https://gateway.example.com/v1')
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[FixedGatewayProvider])
+    provider_items = schema['$defs']['ModelSpec']['properties']['provider']['anyOf']
+    assert {'const': 'FixedGateway', 'type': 'string'} in provider_items
+    assert 'FixedGateway' not in _provider_argument_defs(schema)
+
+
 def test_package_installed() -> None:
     # Unit (not VCR): this checks for packages without importing them.
     assert _package_installed('pydantic')
