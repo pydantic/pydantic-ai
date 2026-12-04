@@ -60,7 +60,12 @@ searches sessions (Down moves to the results, Enter opens the first), Cmd/Ctrl+S
 one, Cmd/Ctrl+B hides the sidebar. In the session list, Up and Down move between rows, Enter opens
 one, and Left and Right fold and open a project. As in the terminal, Up on the composer's first line
 recalls the session's sent prompts, newest first, and Down on its last line steps back toward your
-unsent draft.
+unsent draft. Each session's unsent text draft is also saved in this browser's `localStorage` (up to
+the 50 most recently edited sessions and 200,000 characters total), so reloading or reopening a tab
+restores it without sending it while the same `pax --web` server is running (and across restarts
+only with a fixed `web.port`); pasted images stay in memory for the open page only, clearing a draft
+or having a sent message accepted removes the saved copy, and drafts saved under an earlier port
+stay in the browser profile until you clear that address's site data.
 
 While a turn runs, the composer works as the terminal's prompt does. Enter queues your message for
 after the turn. Alt+Enter (Option+Enter on a Mac), or the bolt button beside Send, steers the running

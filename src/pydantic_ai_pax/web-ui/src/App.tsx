@@ -35,6 +35,7 @@ import {
   type Chat,
 } from './state'
 import { WorkersContext } from './workers'
+import { loadDrafts, saveSessionDraft, setSessionDraft, type Drafts } from './drafts'
 
 type Theme = 'dark' | 'light'
 /** What the main pane shows: the session, or the orchestrator chat. */
@@ -171,10 +172,40 @@ export function App() {
   // The command palette, with every command the registry offers.
   const [commandPalette, setCommandPalette] = useState(false)
   const closeCommandPalette = useCallback(() => setCommandPalette(false), [])
-  // Each session's unsent draft, by conversation ID, so switching away and back keeps it.
-  const [drafts, setDrafts] = useState<Record<string, string>>({})
-  const draft = drafts[shown ?? ''] ?? ''
-  const setDraft = useCallback((text: string) => setDrafts((all) => ({ ...all, [shown ?? '']: text })), [shown])
+  // Each session's unsent text draft, by conversation ID, kept across session switches and reloads.
+  const [drafts, setDrafts] = useState<Drafts>(loadDrafts)
+  const draftRevisions = useRef(new Map<string, number>())
+  const draftKey = shown ?? ''
+  const draft = drafts.get(draftKey) ?? ''
+  const setDraft = useCallback(
+    (text: string) => {
+      draftRevisions.current.set(draftKey, (draftRevisions.current.get(draftKey) ?? 0) + 1)
+      setDrafts((all) => setSessionDraft(all, draftKey, text))
+      if (shown !== null) saveSessionDraft(shown, text)
+    },
+    [draftKey, shown],
+  )
+  const sendDraft = useCallback(
+    async (submitted: string, enter: () => Promise<void>) => {
+      const id = shown
+      const key = draftKey
+      const revision = (draftRevisions.current.get(key) ?? 0) + 1
+      draftRevisions.current.set(key, revision)
+      // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
+      setDrafts((all) => setSessionDraft(all, key, ''))
+      try {
+        await enter()
+        if (draftRevisions.current.get(key) === revision && id !== null) saveSessionDraft(id, '')
+      } catch (error) {
+        if (draftRevisions.current.get(key) === revision) {
+          setDrafts((all) => setSessionDraft(all, key, submitted))
+          if (id !== null) saveSessionDraft(id, submitted)
+        }
+        throw error
+      }
+    },
+    [draftKey, shown],
+  )
   // Each session's pasted images, kept as its draft is.
   const [attached, setAttached] = useState<Record<string, readonly Attachment[]>>({})
   const attachments = attached[shown ?? ''] ?? NO_ATTACHMENTS
@@ -696,6 +727,7 @@ export function App() {
       onMenu={openMenu}
       draft={draft}
       onDraft={setDraft}
+      onSend={sendDraft}
       queue={chat.queue}
       history={prompts}
       attachments={attachments}
@@ -995,6 +1027,7 @@ export function App() {
             setPane('session')
             setWorker(null)
             closePreview()
+            composer.current?.clearRecall()
             setDraft(text)
             window.setTimeout(() => composer.current?.focus())
           }}

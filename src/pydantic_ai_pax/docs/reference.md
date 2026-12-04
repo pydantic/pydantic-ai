@@ -3835,6 +3835,17 @@ many sessions run at once.
   draft, which returns past the newest. Elsewhere in a multiline draft, Up/down
   move the caret, and with command suggestions open they pick one. Queued
   messages are edited in the list above the composer instead.
+- **Unsent text drafts.** Each session's unsent text draft is saved in the
+  browser's `localStorage` for that origin (up to the 50 most recently edited
+  sessions and 200,000 characters total), so reloading or reopening a tab
+  restores it without sending it while the same `pax --web` server is running
+  (including after `/update`, which keeps the port), and across restarts when
+  `web.port` is fixed. Clearing the composer or having a sent message accepted
+  removes the saved copy. Under the default `web.port = 0`, restarting Pax
+  binds a new port, so drafts saved under an earlier port are not restored and
+  stay in the browser profile until you clear that address's site data; closed
+  or deleted sessions on the same origin stay until they age out of the
+  50-session window. Pasted images stay in memory for the open page only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or
