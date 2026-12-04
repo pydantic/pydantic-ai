@@ -171,7 +171,7 @@ async def _tool_results(case: CapabilityCase, directory: Path, *, prefixed: bool
     ]
 
 
-@pytest.mark.parametrize('name', _cases(RENAMED))
+@pytest.mark.parametrize('name', _cases(RENAMED, runs_calls=True))
 async def test_tools_behave_the_same_under_a_prefix(name: str, tmp_path: Path) -> None:
     """Each call returns what it returns unprefixed: a tool, hook or event a capability finds by name breaks this."""
     plain = await _tool_results(CASES[name], tmp_path / 'plain', prefixed=False)
@@ -209,7 +209,7 @@ async def _sink_breaks(case: CapabilityCase, directory: Path) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize('name', _cases(SINK))
+@pytest.mark.parametrize('name', _cases(SINK, runs_calls=True))
 async def test_content_below_operator_never_speaks_for_the_application(name: str, tmp_path: Path) -> None:
     _assert_holds(SINK, name, await _sink_breaks(CASES[name], tmp_path / 'run'))
 
@@ -323,7 +323,7 @@ async def _usage_breaks(case: CapabilityCase, tmp_path: Path, monkeypatch: pytes
     return breaks
 
 
-@pytest.mark.parametrize('name', _cases(FORWARDS_USAGE))
+@pytest.mark.parametrize('name', _cases(FORWARDS_USAGE, runs_calls=True))
 async def test_every_request_counts_toward_the_run_usage(
     name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
