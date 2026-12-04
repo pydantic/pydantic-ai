@@ -335,7 +335,9 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         inline_tool_contexts.append(type(hatchet.current_context).__name__)
         return 'here'
 
-    @hatchet.durable_task(name='pydantic_ai_test_inline_tool', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_inline_tool', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run_inline_tool(input: Prompt, ctx: DurableContext) -> dict[str, bool]:
         await inline_agent.run(input.prompt)
         return {'ran': True}
@@ -589,7 +591,9 @@ def _build_retried_run(hatchet: Hatchet) -> RetriedScenario:
             raise RuntimeError('the first attempt fails')
         return 'ok'
 
-    @hatchet.durable_task(name='pydantic_ai_test_retried_run', input_validator=Prompt, retries=1)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_retried_run', input_validator=Prompt, retries=1, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         result = await agent.run(input.prompt)
         return {'output': result.output}
@@ -1357,7 +1361,7 @@ async def test_event_stream_of_cancelled_run(app: App):
 async def test_event_stream_of_retried_run_ends_with_its_result(app: App):
     """A failed attempt that Hatchet retries publishes no error, so subscribers get the retry's result."""
     app.retried_run.attempts.clear()
-    ref = await app.retried_run.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+    ref = await _start(app.retried_run.run)
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await ref.aio_result()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
@@ -1459,7 +1463,7 @@ async def test_retry_on_model_errors_replaces_task_retries(app: App):
 
 async def test_non_durable_tool_runs_in_the_durable_task(app: App):
     """A tool with `durable=False` runs in the durable task's own code, not in a child task."""
-    assert await app.run_inline_tool.aio_run(Prompt(prompt='hi')) == {'ran': True}
+    assert await _result(app.run_inline_tool) == {'ran': True}
     assert app.inline_tool_contexts == ['DurableContext']
 
 
