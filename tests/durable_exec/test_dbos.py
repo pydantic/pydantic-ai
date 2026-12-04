@@ -8088,10 +8088,64 @@ async def test_dbos_child_workflow_usage_is_not_rolled_up_without_the_patch(
     steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
 
     handle = await DBOS.resume_workflow_async(workflow_id)
-    assert await handle.get_result() == snapshot(
-        'usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1'
+    assert (
+        await handle.get_result() == 'usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1'
     )
     assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == steps
+
+
+@pytest.mark.parametrize(
+    ('cancel', 'raised'), [(True, asyncio.CancelledError), (False, RuntimeError)], ids=['cancelled', 'probe failed']
+)
+async def test_dbos_run_that_ends_during_the_usage_patch_probe_drops_its_event_reservations(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, cancel: bool, raised: type[BaseException]
+) -> None:
+    """`DBOS.patch_async` is faked to hold the probe open until the run is cancelled, or to fail it."""
+    probing = asyncio.Event()
+    release = asyncio.Event()
+    probe_finished = asyncio.Event()
+
+    async def held_probe(patch_name: str) -> bool:
+        probing.set()
+        try:
+            await release.wait()
+            if cancel:
+                return False
+            raise RuntimeError('The probe failed.')
+        finally:
+            probe_finished.set()
+
+    async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    async def delegate() -> None:
+        pass  # pragma: no cover
+
+    agent = Agent(
+        TestModel(),
+        name=f'child_usage_ended_probe_{cancel}',
+        tools=[Tool(delegate, metadata={'dbos': {'child_workflow': {}}})],
+        capabilities=[DBOSDurability(event_stream_handler=handle_events)],
+    )
+    durability = DBOSDurability.from_agent(agent)
+    assert durability is not None
+
+    @DBOS.workflow(name=f'end_during_probe_{cancel}')
+    async def end_during_probe() -> int:
+        run = asyncio.create_task(agent.run('Go.'))
+        await probing.wait()
+        if cancel:
+            run.cancel()
+        else:
+            release.set()
+        with pytest.raises(raised):
+            await run
+        release.set()
+        await probe_finished.wait()
+        return len(durability._event_step_reservations)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(DBOS, 'patch_async', held_probe)
+    assert await end_during_probe() == 0
 
 
 async def test_dbos_child_workflow_via_set_tool_metadata(dbos: DBOS) -> None:

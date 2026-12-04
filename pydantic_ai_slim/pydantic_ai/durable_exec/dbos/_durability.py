@@ -542,9 +542,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         )
         if reserve_events:
             self._event_step_reservations[key] = {}
-        if self._child_workflow_toolsets and self.in_durable_context:
-            await patch_child_workflow_usage()
         try:
+            if self._child_workflow_toolsets and self.in_durable_context:
+                await patch_child_workflow_usage()
             with agent.parallel_tool_call_execution_mode(mode):
                 return await super().wrap_run(ctx, handler=handler)
         finally:

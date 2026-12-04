@@ -6,6 +6,7 @@ import copy
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 
 import pytest
@@ -39,12 +40,14 @@ from pydantic_ai.durable_exec import (
     revalidate_function_call,
 )
 from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
     dump_json_function_args,
     record_child_workflow_usage,
     tool_call_usage_delta,
+    unwrap_tool_call_result,
     wrap_tool_call_result,
 )
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.toolsets import FunctionToolset
@@ -931,4 +934,42 @@ async def test_child_workflow_without_a_carried_usage_records_none() -> None:
 
     result = await record_child_workflow_usage(DurableRunContext(deps=None), wrap_tool_call_result(tool()))
 
+    assert unwrap_tool_call_result(result) == 'done'
     assert tool_call_usage_delta(result) is None
+
+
+@pytest.mark.parametrize('error', [None, ModelRetry('Try again.')])
+async def test_child_workflow_usage_delta_round_trips_through_the_recorded_result(error: ModelRetry | None) -> None:
+    """Every `RunUsage` field survives the JSON an engine records the child's result as.
+
+    Not a workflow test: the engine tests compare a few counters, and a run doesn't set every field.
+    """
+    usage = RunUsage(
+        requests=1,
+        tool_calls=2,
+        input_tokens=3,
+        cache_write_tokens=4,
+        cache_read_tokens=5,
+        output_tokens=6,
+        output_reasoning_tokens=7,
+        input_audio_tokens=8,
+        cache_audio_read_tokens=9,
+        output_audio_tokens=10,
+        audio_seconds=1.5,
+        details={'reasoning_tokens': 7},
+        cost=Decimal('0.000123'),
+        unmeasured_requests=1,
+    )
+    ctx = DurableRunContext(deps=None, usage=RunUsage())
+
+    async def tool() -> str:
+        ctx.usage.incr(usage)
+        if error is not None:
+            raise error
+        return 'done'
+
+    result = await record_child_workflow_usage(ctx, wrap_tool_call_result(tool()))
+    adapter: TypeAdapter[CallToolResult] = TypeAdapter(CallToolResult)
+    restored = adapter.validate_json(adapter.dump_json(result))
+
+    assert tool_call_usage_delta(restored) == usage
