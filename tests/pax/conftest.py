@@ -1,4 +1,4 @@
-"""Isolate settings and provider access for every CLAI test."""
+"""Isolate settings and provider access for every Pax test."""
 
 import os
 import sys
@@ -24,7 +24,7 @@ collect_ignore: list[str] = ['browser'] if os.environ.get('CLAI2_BROWSER_TESTS')
 
 @pytest.fixture
 def anyio_backend() -> str:
-    """CLAI's terminal and cancellation primitives require asyncio."""
+    """Pax's terminal and cancellation primitives require asyncio."""
     return 'asyncio'
 
 
@@ -73,6 +73,7 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 def no_native_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy out through OSC 52 only: the local clipboard command would replace the developer's clipboard."""
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.text_clipboard.copy_command', lambda: None)
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.image_input.windows_powershell', lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -161,7 +162,9 @@ def isolated_environment(
     monkeypatch.setenv('PYTHON_KEYRING_BACKEND', 'keyring.backends.null.Keyring')
     # The encryption key is read once per process; each test gets a fresh keyring, so a fresh read.
     credential_store._stored_key.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    credential_store._warn_plaintext_fallback.cache_clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._PLAINTEXT_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._ENCRYPTED_SKIPPED_WARNED.clear()  # pyright: ignore[reportPrivateUsage]
+    credential_store._secret_service_lock = None  # pyright: ignore[reportPrivateUsage]
     credential_store._NO_OLDER_ENTRY.clear()  # pyright: ignore[reportPrivateUsage]
 
 
@@ -169,7 +172,7 @@ def isolated_environment(
 def native_tools() -> Iterator[None]:
     """Default code mode to off, so shells run native tools unless a test turns it on.
 
-    CLAI turns code mode on by default, folding tools into `run_code`, but most shell tests script
+    Pax turns code mode on by default, folding tools into `run_code`, but most shell tests script
     native tool calls with `TestModel`. Override this fixture to test the real default.
     """
     setting = Settings.model_fields['code_mode']
@@ -209,6 +212,15 @@ def vault(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
     monkeypatch.setattr(keyring, 'set_password', set_value)
     monkeypatch.setattr(keyring, 'delete_password', delete)
     return entries
+
+
+@pytest.fixture
+def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep user, system, and CI Git config out of a test's repositories."""
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
+    monkeypatch.delenv('GIT_CONFIG_PARAMETERS', raising=False)
 
 
 @pytest.fixture

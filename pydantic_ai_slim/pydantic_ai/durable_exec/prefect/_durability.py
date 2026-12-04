@@ -7,7 +7,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from prefect import task
-from prefect.context import FlowRunContext
+from prefect.context import FlowRunContext, TaskRunContext
 from prefect.utilities.hashing import hash_objects
 
 from pydantic_ai._utils import now_utc
@@ -66,6 +66,10 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
         tool_config_key='prefect',
     )
 
+    # Tasks are keyed by their inputs, so a flow run an earlier release left in flight takes the new task as it
+    # would a tool call it hadn't made yet.
+    _records_wrapper_toolset_leaves = True
+
     def __init__(
         self,
         *,
@@ -123,6 +127,10 @@ class PrefectDurability(BaseDurabilityCapability[AgentDepsT]):
     @property
     def in_durable_context(self) -> bool:
         return FlowRunContext.get() is not None
+
+    @property
+    def in_durable_unit(self) -> bool:
+        return TaskRunContext.get() is not None or super().in_durable_unit
 
     def get_default_run_id(self) -> str | None:
         """Return an ID using the legacy flow-counter policy, or `None` outside a flow.

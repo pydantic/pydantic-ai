@@ -7,6 +7,30 @@ Ask a person before the agent writes files or runs commands, by permission mode,
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/permissions/)
 
+```mermaid
+flowchart TB
+    accTitle: Permissions: allow, ask, or deny tool calls
+    accDescr: The model issues a tool call, which Permissions checks against rules, then the permission mode and remembered approvals. Allowed or remembered calls run. An ask raises ApprovalRequired: file writes and shell commands go to the approver via approval_ask, while other tools go to the next handler. Approved calls run; calls denied by a rule or by the approver do not run and return a denial tool result to the model.
+    model(["model"])
+    perms["Permissions<br/>rules, mode, remembered"]:::capability
+    ask["ApprovalRequired"]
+    approver["approver<br/>via approval_ask"]:::external
+    other["next handler"]
+    run["tool runs"]
+    denied["denied<br/>tool result to model"]:::blocked
+    model -->|"tool call"| perms
+    perms -->|"allow or<br/>remembered"| run
+    perms -->|"ask"| ask
+    ask -->|"file write or<br/>command"| approver
+    ask -->|"other tools"| other
+    approver -->|"approve"| run
+    approver -.-x|"deny"| denied
+    perms -.-x|"deny rule"| denied
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## The problem
 
 A coding agent's [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) and [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) tools run with your permissions as soon as the model calls them. Sometimes that is what you want; sometimes you want to watch what the agent does and stop a `rm -rf` or a `git push` before it happens. Marking each tool `requires_approval=True` asks about every call, including the harmless `ls`, so the person stops reading the requests.
@@ -21,7 +45,7 @@ A coding agent's [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/
 | `'auto'` | run | run, unless they match `ask_commands` |
 | `'read-only'` | ask | ask |
 
-A call that asks raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), so it uses the same deferred approval flow as `requires_approval=True`. Without a handler the run ends with the call in its `DeferredToolRequests` output. To ask a person inline instead, add a [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/) handler that calls `ask_permissions` with an approver:
+A call that asks raises [`ApprovalRequired`](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#human-in-the-loop-tool-approval), so it uses the same deferred approval flow as `requires_approval=True`. Without a handler the run ends with the call in its `DeferredToolRequests` output. To ask a person inside the run instead, add a [`HandleDeferredToolCalls`](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/) whose handler is `approval_ask` with an approver:
 
 ```python
 from pydantic_ai import Agent
@@ -31,7 +55,7 @@ from pydantic_ai_harness.permissions import (
     PermissionDecision,
     PermissionRequest,
     Permissions,
-    ask_permissions,
+    approval_ask,
 )
 from pydantic_ai_harness.shell import Shell
 
@@ -48,14 +72,22 @@ agent = Agent(
         FileSystem(),
         Shell(),
         Permissions('auto'),
-        HandleDeferredToolCalls(handler=lambda ctx, requests: ask_permissions(requests, approve)),
+        HandleDeferredToolCalls(approval_ask(approve)),
     ],
 )
 ```
 
-`ask_permissions` asks about each held call in turn. A denied call does not run, and the model gets a tool result saying the user denied it, with the person's `reason` when they gave one. A `PermissionDecision` with `remember=True` also lets later calls of the same tool on the same command or path run without asking, for the rest of the conversation (by the run's `conversation_id`). That memory is the `remembered` set, which you can pass in to own: share it, clear it, or drop it with the conversation. It lives in this process, so inside a durable execution workflow the approval is kept in the message history instead, in the metadata of the approved call's `ToolReturnPart`: it holds when the workflow replays, and in a later run given that history. Since a marker in the history skips asking, only pass in history you trust; compaction that drops the part makes the call ask again.
+`approval_ask` asks the approver about each held call in turn and returns its answers in place. A denied call does not run; the model receives a tool result saying the user denied it, with the person's `reason` when given. Approvals that other capabilities ask for, such as a tool registered with `requires_approval=True`, are left for the next handler.
 
-Approvals that other capabilities ask for, such as a tool registered with `requires_approval=True`, are left for the next handler.
+A `PermissionDecision` with `remember=True` lets later calls of the same tool on the same command or path run without asking for the rest of the conversation (keyed by `conversation_id`):
+
+- **In-process runs**: remembered approvals live in the `remembered` set. Pass your own set to share it, clear it, or drop it with the conversation.
+- **Durable execution workflows**: remembered approvals are stored in message history, in the metadata of the approved call's `ToolReturnPart`. They hold across workflow replays and in later runs given that history. Because a history marker skips asking, only pass trusted history; compaction that drops the part makes the call ask again.
+
+In a [durable](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/) run, `approval_ask` takes a resume token so the engine can record its answer:
+
+- **AWS Lambda** ([`AWSLambdaDurability`](https://pydantic.dev/docs/ai/harness/aws-lambda/#approvals)): the only engine that supports resume-token handlers so far. `approval_ask` runs in the step that records its answer, so the approver must return quickly; the callback created for the wait stays open until it expires, so set `HandleDeferredToolCalls(..., timeout=...)`. To wait for a person instead, write a handler that takes the token and hands it off, and call `permission_requests` to extract the held calls. Resolving the token can approve or deny calls, but cannot remember approvals: only `ask_permissions` and `approval_ask` record `remember=True`.
+- **Other durable engines**: refuse resume-token handlers with a `UserError` (see [Engines](https://pydantic.dev/docs/ai/capabilities/handle-deferred-tool-calls/#engines)). Pass the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_permissions(requests, approve))` instead.
 
 ## Which calls are checked
 
@@ -95,21 +127,24 @@ A `PermissionRule` matches a call when every field it sets matches:
 When several rules match, `'deny'` beats `'ask'`, which beats `'allow'`, whatever their order, so a broad allow rule cannot override a deny rule.
 
 - **`'allow'`** runs the call without the `'read-only'` mode asking. A command that matches `ask_commands` still asks in `'auto'` and `'read-only'`: remove a pattern from `ask_commands` to let it run.
-- **`'ask'`** holds the call like the mode does. A file write or command goes to `ask_permissions` with the rule's `reason`. A call to any other tool is held with a plain `ApprovalRequired`, like `requires_approval=True`, with the rule's `reason` in its metadata. `ask_permissions` does not ask about it and leaves it for the next handler, so add one, as shown below.
+- **`'ask'`** holds the call like the mode does. A file write or command goes to the approver of `approval_ask` or `ask_permissions` with the rule's `reason`. A call to any other tool is held with a plain `ApprovalRequired`, like `requires_approval=True`, with the rule's `reason` in its metadata. The approver is not asked about it, which is left for another handler, so add one, as shown below.
 - **`'deny'`** refuses the call without running it, even when it was approved, for example by another capability's approval. The model gets a tool result with `outcome='denied'` saying a permission rule refused it, with the rule's `reason`. A call that needs approval for another reason, such as `requires_approval=True`, is put to the person before the rule refuses it.
 
-A second handler answers the asks `ask_permissions` leaves, after it in the capabilities list:
+A second handler answers the asks `ask_permissions` leaves. A two-parameter handler like this one runs before a handler that takes a resume token, such as `approval_ask`, whatever their order in the capabilities list, so it skips the calls `permission_requests` returns and leaves them to `approval_ask`:
 
 ```python
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai_harness.permissions import permission_requests
 
 
 async def approve_other_calls(ctx: RunContext, requests: DeferredToolRequests) -> DeferredToolResults:
+    held = {request.call.tool_call_id for request in permission_requests(requests)}
     return DeferredToolResults(
         approvals={
             call.tool_call_id: input(f'Run {call.tool_name}({call.args_as_dict()})? [y/N] ') == 'y'
             for call in requests.approvals
+            if call.tool_call_id not in held
         }
     )
 
@@ -122,7 +157,13 @@ A `command` rule only matches tools that declare a shell command argument (see [
 - A command runs by rule only when an `'allow'` rule matches every simple command in it. An allow rule matches a simple command that starts with its words and has no redirection other than to `/dev/null` or a file descriptor. So `PermissionRule('allow', command='git status')` lets `ls && git status --short` run when `ls` is allowed too, but not `git status > ~/.bashrc` or `FOO=1 git status`.
 - An `'ask'` or `'deny'` rule matches a simple command that contains its first word followed by its other words in order, other words allowed in between. A short-option cluster such as `-rf` matches the same options in any grouping or case (`-fr`, `-Rf`, `-r -f`). So `sudo rm -rf /` and `ls; rm -fr /` match `'rm -rf'`, `git -C repo push` matches `'git push'`, its first word also matches a path ending in it, such as `/bin/rm`, and a pattern with a literal character matches the words it could expand to, so `sudo /bin/r[m] -rf x` matches too, while a bare `*` matches no rule word.
 - A rule also matches the text inside one quoted word, as in `sh -c "rm -rf /"`. That text may be data, such as a commit message or a search pattern, so a deny rule matched only there asks instead, and `git commit -m "push the fix"` doesn't match `'git push'`, whose words come from two places.
-- Some commands are too complex to split: those with `$` (expansions, substitutions, and `$'...'` quoting), backticks, quoted or escaped operators (`echo '|'`), brace expansion (`{rm,-rf,x}`), a pattern in a command name (`/bin/r[m]`), process substitution, subshells, here-documents, line breaks or carriage returns, or unbalanced quotes. Any command on a `'windows'` workspace is one too, since PowerShell quotes differently, and its words are compared ignoring case. No `command` rule allows such a command. Its text is checked against the ask and deny rules with quotes removed, so `python -c 'a(); rm -rf x'` still matches `'rm -rf'`, as an ask since the match is in quoted text. When part of it is expanded by the shell (`$` or a backtick outside single quotes, brace expansion, a line continuation, or a pattern in a command name), a rule's words could be hidden, so it asks whenever ask or deny command rules apply to the tool. Otherwise, with no rule matching, the mode decides, so `grep -E 'a|b' x.py` or a multi-line script runs in `'full'` with only a deny rule.
+
+Some commands are too complex to split: those with `$` (expansions, substitutions, and `$'...'` quoting), backticks, quoted or escaped operators (`echo '|'`), brace expansion (`{rm,-rf,x}`), a pattern in a command name (`/bin/r[m]`), process substitution, subshells, here-documents, line breaks or carriage returns, or unbalanced quotes. Every command on a `'windows'` workspace falls into this category too, because PowerShell quotes differently; its words are compared case-insensitively. For these commands:
+
+- **Allow rules**: no `command` rule allows the command.
+- **Ask and deny rules**: the command text is checked with quotes removed, so `python -c 'a(); rm -rf x'` still matches `'rm -rf'` (as an ask, since the match is inside quotes).
+- **Shell expansions**: when the shell expands part of the command (`$` or a backtick outside single quotes, brace expansion, a line continuation, or a pattern in a command name), a rule's words could be hidden. The call asks whenever ask or deny command rules apply to the tool.
+- **No rule matches**: without a shell expansion (or when no ask or deny command rules apply to the tool), the permission mode decides. For example, `grep -E 'a|b' x.py` or a multi-line script runs in `'full'` when only a deny rule is configured.
 
 An allow rule trusts everything after its words, so allowing `find` also allows `find . -delete`: allow the narrowest commands you can. Deny rules match words, not behavior, so `rm --recursive --force` does not match `'rm -rf'`. Rules are checked when a call is about to run, so calls to [external tools](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#external-tool-execution), which your application runs, are not checked. Like `ask_commands`, rules are a convenience, not a sandbox.
 
@@ -141,7 +182,16 @@ permissions = Permissions(lambda ctx: current)
 
 ## Telemetry
 
-`Permissions` emits no spans of its own. A held call shows up in core's tool spans and in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in core's tool span with the denial as its result, and in the history as a `ToolReturnPart` with `outcome='denied'`.
+`Permissions` emits no spans of its own. It records each decision as attributes on core's `execute_tool` span for the call, whatever the content settings, so a denied or held call can be told apart from one that ran:
+
+| Attribute | Value |
+| --- | --- |
+| `permissions.decision` | `allow`, `ask`, or `deny` |
+| `permissions.source` | what decided: `rule`, `mode`, `approved` (a held call a person approved), or `remembered` (an approval given with `remember=True`) |
+| `permissions.mode` | the permission mode in effect |
+| `permissions.reason` | the rule's reason, or why the mode asks, only when `trace_include_content` is on |
+
+A held call also shows up in the run's deferred tool requests and results, which carry the request's `subject` and `reason` as metadata. A call a rule denies shows up in the history as a `ToolReturnPart` with `outcome='denied'`.
 
 ## Related
 

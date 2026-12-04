@@ -81,10 +81,13 @@ _QUOTA_CODES = (
     'organization_spend_limit_exceeded',
     'project_spend_limit_exceeded',
     'organization_usage_limit_exceeded',
+    'usage_limit_reached',
 )
 """OpenAI error codes that say the account's quota, credits or spend limit is exhausted, rather than a rate limit.
 
 OpenAI sends them with a 429, like a rate limit; see https://developers.openai.com/api/docs/guides/error-codes.
+`usage_limit_reached` is the error `type` a ChatGPT subscription's backend sends when the plan's usage window is used
+up, with a `resets_at` in the body.
 """
 
 _OPENAI_COMPATIBLE_STATUSES: dict[str, int] = {
@@ -169,6 +172,15 @@ def openai_error_fields(error: Mapping[str, object]) -> tuple[str | None, str | 
     """The `code` and `type` of an OpenAI-compatible API's error object, as `openai` reads them."""
     code, error_type = error.get('code'), error.get('type')
     return str(code) if code is not None else None, error_type if isinstance(error_type, str) else None
+
+
+def openai_error_message(error: Mapping[str, object], text: str) -> str:
+    """The message to classify an error status by, as `openai` classifies its own.
+
+    That's the error object's `message`, or the whole response `text` when the error object has no string `message`.
+    """
+    message = error.get('message')
+    return message if isinstance(message, str) else text
 
 
 def parse_error_body(text: str | None) -> tuple[object, object, dict[str, str]]:
@@ -361,6 +373,7 @@ def google_status_error(
     body: object,
     headers: Mapping[str, str] | None,
     suggested_model_id: str | None = None,
+    hint: str | None = None,
     in_stream: bool = False,
 ) -> ModelHTTPError:
     """The error for a Google API error response, in the category its `status` and `body`'s details name.
@@ -374,6 +387,7 @@ def google_status_error(
         body=body,
         headers=headers,
         suggested_model_id=suggested_model_id,
+        hint=hint,
         provider_error_code=status,
         in_stream=in_stream,
     )
@@ -502,6 +516,30 @@ def connection_error(model_name: str, message: str, error: BaseException, *, tim
     """A `ModelConnectionError` (or `ModelTimeoutError`) for a transport `error`, with its phase if known."""
     error_class = ModelTimeoutError if timeout else ModelConnectionError
     return error_class(model_name=model_name, message=message, phase=transport_phase(error))
+
+
+def bedrock_credential_error(model_name: str, error: Exception) -> ModelConnectionError:
+    """A `ModelConnectionError` for a botocore `error` retrieving AWS credentials, with a fixed message.
+
+    botocore refreshes temporary credentials while it signs a request. Its message can hold a credential command's
+    stderr or the metadata endpoint's response body, so it's only on `__cause__`.
+    """
+    message = f'Failed to retrieve AWS credentials (`{type(error).__name__}`)'
+    return connection_error(model_name, message, error, timeout=False)
+
+
+def aws_credential_retrieval_errors() -> tuple[type[Exception], ...]:
+    """The botocore errors that `bedrock_credential_error` maps, or none when botocore isn't installed.
+
+    `TokenRetrievalError` isn't one: botocore does not tell a dead SSO login from a transient sso-oidc failure.
+    botocore is imported here, not at module level, because the Anthropic and OpenAI adapters only reach it through
+    their SDKs' Bedrock clients.
+    """
+    try:
+        from botocore.exceptions import CredentialRetrievalError, MetadataRetrievalError
+    except ImportError:  # pragma: lax no cover
+        return ()
+    return (CredentialRetrievalError, MetadataRetrievalError)
 
 
 class HTTPStatusResponse(Protocol):

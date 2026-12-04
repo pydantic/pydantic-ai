@@ -56,7 +56,7 @@ async def pick_first(request: AskUserRequest) -> AskUserResponse:
 agent = Agent('{{ anthropic:xlarge }}', capabilities=[AskUser(answerer=pick_first)])
 ```
 
-`pick_first` stands in for a real UI. [CLAI](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_pax/)
+`pick_first` stands in for a real UI. [Pax](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_pax/)
 ships a terminal menu built on the same protocol; a web form would be another.
 
 ## Writing an answerer
@@ -203,7 +203,15 @@ makes the wait durable on an engine that supports it:
 - On [AWS Lambda durable functions](aws-lambda.md#approvals), the answerer runs in a step that records its response, so
   a replay doesn't ask again. Since it runs in a step, it must return quickly: a person who may take a
   while should answer through a resume token, below.
-- On Temporal, DBOS, Prefect and other durable engines without support for waiting, the engine refuses
+- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
+  activity of the capability, `agent__<name>__capability__ask_user__ask`, on the worker's own agent, and its
+  response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
+  resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
+  worker-side context a tool gets, so `ctx.deps` is serialized for it, and `ctx.messages` and `ctx.prompt` aren't
+  on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
+  result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
+  so that isn't emitted; `AskUserAnsweredEvent` is.
+- On DBOS, Prefect and other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the
   engine's history, and a restart would lose the wait.
@@ -212,7 +220,8 @@ An answerer with three required positional parameters, satisfying `TokenAnswerer
 resume token. It can answer right away as the other forms do, or hand the token on, for example in a
 Slack message, and return `None`. The answer then arrives when your code resolves the token with the
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
-process, or through the engine's API, such as AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
+`pydantic_ai.durable_exec.temporal` or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter
@@ -382,8 +391,9 @@ attachments included, appear in the following model request's tool result and us
 
 ## Specs
 
-`Agent.from_spec` cannot construct `AskUser`: the answerer is a live object a spec has no way
-to name.
+A spec can set `answerer`, and with it `timeout`, only to `null`, which pauses the run as
+[Pausing the run until the user answers](#pausing-the-run-until-the-user-answers) describes: an answerer is a live object
+a spec has no way to name, and `timeout` bounds the answerer.
 
 ## API reference
 

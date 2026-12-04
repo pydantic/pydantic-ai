@@ -3,16 +3,34 @@
 from __future__ import annotations
 
 import copy
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import pytest
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError
+from inline_snapshot import snapshot
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    Field,
+    Json,
+    Secret,
+    SecretBytes,
+    SecretStr,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    ValidationError,
+    computed_field,
+    field_serializer,
+    model_serializer,
+)
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     DurabilityEngineSpec,
@@ -20,6 +38,7 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolParams,
     revalidate_function_call,
 )
+from pydantic_ai.durable_exec._toolset import dump_json_function_args
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models.test import TestModel
@@ -67,8 +86,18 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
         ctx.messages
     with pytest.raises(UserError, match=r'`ctx.enqueue\(\)` is not supported inside a durable job'):
         ctx.enqueue('later')
-    with pytest.raises(UserError, match='Emitting events from a tool or event stream handler is not supported'):
+    with pytest.raises(UserError, match='`request_compaction` is not supported inside a durable job'):
+        ctx.request_compaction()
+    with pytest.raises(UserError, match='Emitting events inside a durable unit that runs outside the run is only'):
         await ctx.emit(Progress())
+
+    # Inside a unit whose result carries them, both are recorded instead.
+    with recording_unit_side_effects() as effects:
+        enqueue_id = ctx.enqueue('later')
+        progress = await ctx.emit(Progress())
+    assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
+    assert effects.emitted == [progress]
+    assert progress.tool_name == 'capture'
 
 
 async def test_subclass_carries_extra_fields():
@@ -436,6 +465,437 @@ async def test_revalidate_function_call_reads_aliased_arguments_as_they_were_val
     else:
         with pytest.raises(ValidationError, match='Field required'):
             await revalidate_function_call(toolset, params, engine_spec=SPEC)
+
+
+class Creds(BaseModel):
+    token: SecretStr
+    key: SecretBytes = Field(alias='apiKey')
+
+
+class Grant(BaseModel):
+    token: SecretStr
+    scopes: Json[list[str]]
+
+    @computed_field
+    @property
+    def scope_count(self) -> int:
+        return len(self.scopes)
+
+
+@dataclass
+class Vault:
+    pin: Secret[int]
+
+
+class Note(TypedDict):
+    text: SecretStr | None
+
+
+def login(
+    token: SecretStr,
+    creds: Creds,
+    pin: Secret[int],
+    logins: list[Creds],
+    keys: dict[str, SecretBytes],
+    pins: dict[int, SecretStr],
+    vault: Vault,
+    note: Note,
+    grant: Grant,
+    label: str,
+    **extra: SecretStr,
+) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def _revealed(value: Any) -> Any:
+    """`value` with each secret replaced by its value, and each model, dataclass or `TypedDict` by its fields."""
+    if isinstance(value, Secret | SecretStr | SecretBytes):
+        # `isinstance` leaves `Secret`'s type parameter unknown.
+        return cast(Secret[Any] | SecretStr | SecretBytes, value).get_secret_value()
+    if isinstance(value, BaseModel):
+        return _revealed(dict(value))
+    if isinstance(value, Vault):
+        return _revealed(vars(value))
+    if isinstance(value, dict):
+        return {key: _revealed(item) for key, item in value.items()}  # pyright: ignore[reportUnknownVariableType]
+    if isinstance(value, list):
+        return [_revealed(item) for item in value]  # pyright: ignore[reportUnknownVariableType]
+    return value
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_sends_secret_values(round_trip: bool):
+    """Secrets in a function tool's arguments cross a durable boundary as their values, not as `'**********'`.
+
+    Pydantic dumps `SecretStr`, `SecretBytes` and `Secret[T]` as the mask in JSON mode, and the worker would validate
+    the mask as the secret. So each argument whose parameter takes a secret is dumped with each secret replaced by its
+    value: at the top level, nested in a model with an aliased field, in a list, in dicts with string and integer
+    keys, in a dataclass and a `TypedDict`, next to a `Json` field and a computed field, and taken by `**kwargs`.
+    Engines dump with `by_alias=True`, and Azure Durable Task with `round_trip=True`, which leaves the computed field
+    out. Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([login])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['login']
+    creds = {'token': 'hunter2', 'apiKey': 'k3y'}
+    validated = tool.args_validator.validate_python(
+        {
+            'token': 'hunter2',
+            'creds': creds,
+            'pin': 1234,
+            'logins': [creds, {'token': 'swordfish', 'apiKey': 'k4y'}],
+            'keys': {'primary': 'k5y'},
+            'pins': {7: 'p1n'},
+            'vault': {'pin': 5678},
+            'note': {'text': 'memo'},
+            'grant': {'token': 'g0', 'scopes': '["read"]'},
+            'label': 'work',
+            'otp': '000111',
+        }
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+    shown = dumped
+    if round_trip:
+        # `round_trip=True` leaves the computed field out.
+        assert 'scope_count' not in dumped['grant']
+        shown = dumped | {'grant': dumped['grant'] | {'scope_count': 1}}
+
+    assert shown == snapshot(
+        {
+            'token': 'hunter2',
+            'creds': {'token': 'hunter2', 'apiKey': b'k3y'},
+            'pin': 1234,
+            'logins': [{'token': 'hunter2', 'apiKey': b'k3y'}, {'token': 'swordfish', 'apiKey': b'k4y'}],
+            'keys': {'primary': b'k5y'},
+            'pins': {'7': 'p1n'},
+            'vault': {'pin': 5678},
+            'note': {'text': 'memo'},
+            'grant': {'token': 'g0', 'scopes': '["read"]', 'scope_count': 1},
+            'label': 'work',
+            'otp': '000111',
+        }
+    )
+    assert dumped['label'] is validated['label']
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('login', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class Credential(BaseModel):
+    ref: str
+
+    @computed_field
+    @property
+    def token(self) -> SecretStr:
+        return SecretStr(f'vault:{self.ref}')
+
+
+class SignIn(BaseModel):
+    credential: Credential
+    password: SecretStr
+
+
+def sign_in(credential: Credential, attempt: SignIn) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_keeps_a_computed_secret_masked(round_trip: bool):
+    """A secret that a computed field returns is dumped as Pydantic dumps it, at the top level of a model and nested.
+
+    It isn't a tool argument: the durable unit computes it again, so sending it would only store it in the engine's
+    history, and no warning is needed. The secret beside it is still sent. Not a VCR test: no model request is
+    involved.
+    """
+    toolset = FunctionToolset[None]([sign_in])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['sign_in']
+    validated = tool.args_validator.validate_python(
+        {'credential': {'ref': 'a'}, 'attempt': {'credential': {'ref': 'b'}, 'password': 'hunter2'}}
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    if round_trip:
+        # `round_trip=True` leaves the computed fields out.
+        assert dumped == snapshot(
+            {'credential': {'ref': 'a'}, 'attempt': {'credential': {'ref': 'b'}, 'password': 'hunter2'}}
+        )
+    else:
+        assert dumped == snapshot(
+            {
+                'credential': {'ref': 'a', 'token': '**********'},
+                'attempt': {'credential': {'ref': 'b', 'token': '**********'}, 'password': 'hunter2'},
+            }
+        )
+
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('sign_in', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert revalidated['credential'].token.get_secret_value() == 'vault:a'
+    assert revalidated['attempt'].credential.token.get_secret_value() == 'vault:b'
+    assert revalidated['attempt'].password.get_secret_value() == 'hunter2'
+
+
+class Sealed(BaseModel):
+    token: SecretStr
+
+
+class Mixed(BaseModel):
+    token: SecretStr
+    sealed: Json[Sealed]
+
+
+class Renamed(BaseModel):
+    token: SecretStr
+    note: str
+
+    @model_serializer(mode='wrap', when_used='json')
+    def rename(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        return {'note': dumped['note'], 'access_token': dumped['token']}
+
+
+class Pinned(BaseModel):
+    pin: Json[SecretStr]
+
+
+def unseal(mixed: Mixed, label: str) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def unlock(key: Json[SecretStr], pinned: Pinned) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def rotate(keys: frozenset[SecretStr], label: str) -> str:
+    return 'ok'  # pragma: no cover
+
+
+class Record(BaseModel):
+    account: int
+    token: SecretStr
+
+
+class Batch(BaseModel):
+    token: SecretStr
+    records: list[Record]
+    pair: tuple[Record, Record]
+
+    @field_serializer('records', 'pair', mode='wrap', when_used='json')
+    def newest_first(self, records: Any, handler: SerializerFunctionWrapHandler) -> list[Any]:
+        return list(reversed(handler(records)))
+
+
+def settle(batch: Batch) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def save(renamed: Renamed, label: str) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@dataclass
+class MaskedCase:
+    function: Callable[..., str]
+    model_args: dict[str, Any]
+    dumped: dict[str, Any]
+    warning: str
+
+
+MASKED_CASES = [
+    pytest.param(
+        MaskedCase(
+            unseal,
+            {'mixed': {'token': 'hunter2', 'sealed': '{"token": "s3aled"}'}, 'label': 'x'},
+            snapshot({'mixed': {'token': 'hunter2', 'sealed': '{"token":"**********"}'}, 'label': 'x'}),
+            snapshot(
+                "Tool 'unseal' will receive `'**********'` in place of the secret at `mixed.sealed` in its arguments, "
+                "as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='json-value',
+    ),
+    pytest.param(
+        MaskedCase(
+            unlock,
+            {'key': '"hunter2"', 'pinned': {'pin': '"1234"'}},
+            snapshot({'key': '"**********"', 'pinned': {'pin': '"**********"'}}),
+            snapshot(
+                "Tool 'unlock' will receive `'**********'` in place of the secret at `key`, `pinned.pin` in its "
+                "arguments, as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='json-secret',
+    ),
+    pytest.param(
+        MaskedCase(
+            rotate,
+            {'keys': ['hunter2', 's3cret'], 'label': 'x'},
+            snapshot({'keys': ['**********', '**********'], 'label': 'x'}),
+            snapshot(
+                "Tool 'rotate' will receive `'**********'` in place of the secret at `keys` in its arguments, "
+                "as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='set',
+    ),
+    pytest.param(
+        MaskedCase(
+            settle,
+            {
+                'batch': {
+                    'token': 'hunter2',
+                    'records': [{'account': 1, 'token': 'one'}, {'account': 2, 'token': 'two'}],
+                    'pair': [{'account': 3, 'token': 'three'}, {'account': 4, 'token': 'four'}],
+                }
+            },
+            snapshot(
+                {
+                    'batch': {
+                        'token': 'hunter2',
+                        'records': [{'account': 2, 'token': '**********'}, {'account': 1, 'token': '**********'}],
+                        'pair': [{'account': 4, 'token': '**********'}, {'account': 3, 'token': '**********'}],
+                    }
+                }
+            ),
+            snapshot(
+                "Tool 'settle' will receive `'**********'` in place of the secret at `batch.records`, `batch.pair` "
+                "in its arguments, as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='reordered-sequences',
+    ),
+    pytest.param(
+        MaskedCase(
+            save,
+            {'renamed': {'token': 'hunter2', 'note': 'memo'}, 'label': 'x'},
+            snapshot({'renamed': {'note': 'memo', 'access_token': '**********'}, 'label': 'x'}),
+            snapshot(
+                "Tool 'save' will receive `'**********'` in place of the secret at `renamed` in its arguments, "
+                "as its value can't be sent to the durable unit. "
+                'See https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#secrets-in-tool-arguments'
+            ),
+        ),
+        id='renamed-keys',
+    ),
+]
+
+
+@pytest.mark.parametrize('case', MASKED_CASES)
+async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(case: MaskedCase):
+    """A secret whose place in the JSON-mode dump can't be found is sent masked, and a warning says so, once per tool.
+
+    A secret inside a `Json` value, or that is one, is part of a JSON string by then; the secret next to it is still
+    sent. A set has no order to pair by. A serializer of the argument's own may reorder a sequence in JSON mode only:
+    by position, account 2 would get account 1's secret, while the secret beside the sequence is still sent. A
+    serializer that gives the JSON-mode dump other keys than the Python-mode one leaves nothing to pair: by position,
+    `note` would get the secret. Another tool of the same name warns as well, as its argument may differ. Not a VCR
+    test: no model request is involved.
+    """
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    for _ in range(2):
+        toolset = FunctionToolset[None]([case.function])
+        tool = (await toolset.get_tools(ctx))[case.function.__name__]
+        validated = tool.args_validator.validate_python(case.model_args)
+
+        with pytest.warns(UserWarning) as record:
+            assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+        assert [str(warning.message) for warning in record] == [case.warning]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
+
+
+class Referenced(BaseModel):
+    token: SecretStr
+
+    @field_serializer('token', when_used='json')
+    def reference(self, token: SecretStr) -> str:
+        return 'vault:provider-token'
+
+
+async def test_dump_json_function_args_keeps_a_secret_a_serializer_writes_its_own_way():
+    """A secret that a serializer writes other than as Pydantic's mask, like as a reference to it, keeps that form.
+
+    Only Pydantic's own masking is undone, so the value the tool gets is the one its serializer wrote, as before, and
+    no warning is needed. Not a VCR test: no model request is involved.
+    """
+
+    def fetch(referenced: Referenced, label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([fetch])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['fetch']
+    validated = tool.args_validator.validate_python({'referenced': {'token': 'hunter2'}, 'label': 'x'})
+
+    for round_trip in [False, True]:
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+        assert dumped == snapshot({'referenced': {'token': 'vault:provider-token'}, 'label': 'x'})
+
+
+class Accounts(BaseModel):
+    keys: dict[int, SecretStr]
+    names: dict[str, SecretStr]
+
+    @field_serializer('keys', 'names', when_used='json')
+    def newest_first(self, keys: dict[Any, SecretStr]) -> dict[Any, SecretStr]:
+        return dict(reversed(keys.items()))
+
+
+async def test_dump_json_function_args_pairs_a_reordered_dict_by_key():
+    """A dict that a serializer reorders in JSON mode gets each secret under its own key.
+
+    By position, account 2 would get account 1's key. Not a VCR test: no model request is involved.
+    """
+
+    def charge(accounts: Accounts) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([charge])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['charge']
+    validated = tool.args_validator.validate_python(
+        {'accounts': {'keys': {1: 'key1', 2: 'key2'}, 'names': {'a': 'key-a', 'b': 'key-b'}}}
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == snapshot({'accounts': {'keys': {'2': 'key2', '1': 'key1'}, 'names': {'b': 'key-b', 'a': 'key-a'}}})
+
+
+async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_are():
+    """A tool whose parameters take no secret or `Json` value gets back the arguments it was given, unchanged.
+
+    So what an engine journals for every other tool stays byte-identical. Not a VCR test: no model request is involved.
+    """
+
+    def book(guests: list[dict[str, int]], venue: Venue, job: Job, label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([book])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['book']
+    validated = tool.args_validator.validate_python(
+        {'guests': [{'adults': 2}], 'venue': {'roomName': 'A1'}, 'job': {'dry_run': True}, 'label': 'work'}
+    )
+    wire = JSON_CODEC.dump(dict[str, Any], validated)
+
+    for round_trip in [False, True]:
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+        assert dumped is validated
+        assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
 
 
 async def test_validation_context_rebuilt_on_a_shallow_copy_leaves_the_original_rebuildable():

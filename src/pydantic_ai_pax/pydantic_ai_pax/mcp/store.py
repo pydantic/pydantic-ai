@@ -18,9 +18,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from pydantic_ai_pax.config.credential_store import write_private
+from pydantic_ai_pax.config.hooks import project_program
 from pydantic_ai_pax.config.project_settings import find_project_file
-from pydantic_ai_pax.config.settings_store import config_dir
 from pydantic_ai_pax.mcp.settings import HTTPServer, Server, Servers, SSEServer, StdioServer
+from pydantic_ai_pax.paths import config_dir
 
 PROJECT_MCP_FILE = Path('.clai') / 'mcp_servers.json'
 CLAUDE_MCP_FILE = Path('.mcp.json')
@@ -68,7 +69,7 @@ class MCPStore:
     """Read and write the user file; find and gate the project file."""
 
     def __init__(self, directory: Path | None = None, *, workspace: Path | None = None) -> None:
-        """`directory` defaults to the CLAI config folder, `workspace` to the current directory."""
+        """`directory` defaults to the Pax config folder, `workspace` to the current directory."""
         directory = directory or config_dir()
         self.path = directory / 'mcp.json'
         self.logs = directory / 'mcp_logs'
@@ -156,7 +157,11 @@ class MCPStore:
             return f'Cannot read it: {exc}'
 
     def project_servers(self) -> dict[Path, Servers]:
-        """Each trusted project file's servers, in precedence order; absent and untrusted files are left out."""
+        """Each trusted project file's servers, in precedence order; absent and untrusted files are left out.
+
+        A stdio server's relative `command` path (such as `./scripts/mcp-server`) is anchored to the folder
+        holding `.mcp.json` or `.clai`, not the session's subdirectory.
+        """
         accepted = self.load().trusted_projects
         loaded = ((path, _read_trusted(path, model, accepted)) for path, model in self._project_files().items())
         return {path: servers for path, servers in loaded if servers is not None}
@@ -176,9 +181,17 @@ def _read_trusted(path: Path, model: type[ProjectFile | ClaudeProjectFile], acce
     if accepted.get(_key(path)) != _digest(content):
         return None
     try:
-        return model.model_validate_json(content).servers
+        servers = model.model_validate_json(content).servers
     except ValidationError as exc:
         raise ValueError(f'{path}: {exc}') from exc
+    # The folder holding `.clai` for `.clai/mcp_servers.json`, or the folder holding `.mcp.json`.
+    root = path.parent.parent if model is ProjectFile else path.parent
+    return {
+        name: server.model_copy(update={'command': project_program(server.command, root)})
+        if isinstance(server, StdioServer)
+        else server
+        for name, server in servers.items()
+    }
 
 
 def _key(path: Path) -> str:

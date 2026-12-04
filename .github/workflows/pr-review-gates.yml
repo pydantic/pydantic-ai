@@ -6,17 +6,44 @@ name: PR Review Gates
 
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] -- no artifacts or upstream code are consumed; reevaluates live metadata
-    workflows: [PR Bots, PR Review Gates Events]
+    workflows: [PR Bots, PR Review Gates Events, PR Review Checks]
     types: [completed]
-  # Review requirements are admission-only; report success on the merge-group SHA.
+  # Review requirements are admission-only; report success on the merge-group SHA. A completed
+  # PR Review Checks run on a merge group reports it too.
   merge_group:
     types: [checks_requested]
 
 permissions: {}
 
+# Each evaluation reads the live PR, so the newest wake-up for a head is enough: it replaces the
+# pending run and cancels the running one. The group names the head's branch and SHA because a
+# review wake-up reports the base repository as its head repository, even for a fork PR.
+# A wake-up that `review-target` skips takes a group of its own, so it cannot cancel an evaluation.
+# So does a merge group's wake-up, whose `review-statuses` job queues per merge-group SHA instead.
+# Concurrency cancels a wake-up only for a newer run, which wakes this workflow too. A wake-up
+# cancelled by hand has no newer run, so its head waits for the next event. Merge groups are never cancelled.
+concurrency:
+  group: >-
+    pr-review-gates-${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' &&
+    github.event.workflow_run.event != 'merge_group' &&
+    (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
+    github.event.workflow_run.conclusion != 'skipped') &&
+    format('{0}-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) ||
+    format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+
 jobs:
   review-target:
     name: Resolve review gate target
+    # PR Review Checks skips its job for unrelated label and edit events, which change nothing the gates read.
+    # A cancelled wake-up skips too; see `concurrency`. A merge group's wake-up never skips: its statuses do not
+    # depend on how the run ended, and no newer run follows. Except for merge groups, keep this condition equal to
+    # the one that picks the head's concurrency group.
+    if: >-
+      github.event_name != 'workflow_run' || github.event.workflow_run.event == 'merge_group' ||
+      (github.event.workflow_run.conclusion != 'cancelled' &&
+      (github.event.workflow_run.path != '.github/workflows/pr-review-checks.yml' ||
+      github.event.workflow_run.conclusion != 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -43,7 +70,9 @@ jobs:
               });
               // REST name includes custom run-name titles; identify the workflow by path.
               const events = {
-                '.github/workflows/bots.yml': ['pull_request_target'],
+                '.github/workflows/bots.yml': ['pull_request'],
+                // Its review and findings are written with `GITHUB_TOKEN`, which wakes no observer.
+                '.github/workflows/pr-review-checks.yml': ['pull_request', 'merge_group'],
                 '.github/workflows/pr-review-gates-events.yml': ['pull_request', 'pull_request_review', 'pull_request_review_comment']
               };
               if (!events[run.path]?.includes(run.event) ||
@@ -51,6 +80,14 @@ jobs:
                 throw new Error('Unrecognized review gate wake-up');
               }
               head = run.head_sha;
+              if (run.event === 'merge_group') {
+                if (!/^[a-f0-9]{40}$/.test(head) ||
+                    !/^gh-readonly-queue\/main\/pr-[1-9][0-9]*-[a-f0-9]{40}$/.test(run.head_branch)) {
+                  throw new Error('Invalid merge group identity');
+                }
+                core.setOutput('group', head);
+                return;
+              }
               repository = run.head_repository?.id;
               const owner = run.head_repository?.owner?.login;
               if (!/^[a-f0-9]{40}$/.test(head) || !Number.isSafeInteger(repository) || repository < 1 ||
@@ -96,7 +133,7 @@ jobs:
             core.setOutput('repository', repository);
 
   review-statuses:
-    name: Publish size-dependent review gates
+    name: Publish review gates
     needs: review-target
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -107,11 +144,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # `Tracked in #N` reads the issue it names.
+      issues: read
       pull-requests: read
       statuses: write
     steps:
       # Fail closed even if checkout or dependency installation fails after an earlier success.
-      - name: Mark douwebot review requirement pending
+      - name: Mark the review gates pending
         id: pending
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -133,11 +172,14 @@ jobs:
               }
               head = pull.head.sha;
             }
-            await github.rest.repos.createCommitStatus({
-              ...context.repo, sha: head, context: 'Gate: clean douwebot approval',
-              state: 'pending', description: 'Reading current size and reviews.',
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
-            });
+            for (const gate of ['Gate: clean douwebot approval', 'Gate: .github changes by a maintainer',
+                                'Gate: review findings dispositioned']) {
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: head, context: gate,
+                state: 'pending', description: 'Reading current files, size and reviews.',
+                target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+              });
+            }
             core.setOutput('active', 'true');
       - name: Checkout trusted default-branch gate
         if: steps.pending.outputs.active == 'true'
@@ -152,10 +194,11 @@ jobs:
             .github/scripts/publish_pr_review_checks.py
             .github/scripts/pr_size.sh
             .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
         if: steps.pending.outputs.active == 'true'
-        run: python3 -m pip install --quiet 'pydantic==2.13.4'
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
       - name: Reevaluate live size and review requirements
         if: steps.pending.outputs.active == 'true'
         env:
@@ -165,3 +208,24 @@ jobs:
           EXPECTED_HEAD_REPOSITORY_ID: ${{ needs.review-target.outputs.repository }}
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
         run: python3 .github/scripts/review_gates.py
+      # `Log the merge queue's entries` records what the merge queue reports for each group; the change that reads those
+      # entries here removes the step.
+      - name: Log the merge queue's entries
+        if: github.event_name == 'workflow_run' && needs.review-target.outputs.group != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const {repository: {mergeQueue: queue}} = await github.graphql(`
+              query($owner: String!, $name: String!) {
+                repository(owner: $owner, name: $name) {
+                  mergeQueue(branch: "main") {
+                    entries(first: 100) {
+                      nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }
+                    }
+                  }
+                }
+              }`, {owner: context.repo.owner, name: context.repo.repo});
+            if (!queue) throw new Error('No merge queue returned for main');
+            for (const entry of queue.entries.nodes) core.info(JSON.stringify(entry));

@@ -1,6 +1,6 @@
-"""The features this CLAI build supports, by name, so settings saved by another build can say what they need.
+"""The features this Pax build supports, by name, so settings saved by another build can say what they need.
 
-Every CLAI on a machine shares one settings database, whatever code it runs: other worktrees,
+Every Pax on a machine shares one settings database, whatever code it runs: other worktrees,
 branches, and installs. A plugin setting whose valid values or meaning depend on code another
 build may lack is tagged with a feature name when it is saved (see `PLUGINS.md`). A build that
 does not list that name here ignores the setting and uses the default instead.
@@ -20,10 +20,14 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-task-control',
         'coder-delegate-models',
         'coder-review-agent',
+        'coder-require-verification',
+        'coder-session-recall',
         'logfire-variables-key',
         'compaction-background',
+        'compaction-threshold-tokens',
         'mcp-defer-loading',
         'aoe-titles',
+        'repo-context-global-files',
     }
 )
 """Feature names this build implements. Add a name in the change that adds the code behind it."""

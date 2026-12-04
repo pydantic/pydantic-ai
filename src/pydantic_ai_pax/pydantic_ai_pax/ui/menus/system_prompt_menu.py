@@ -1,8 +1,8 @@
 """`/system_prompt`: see the instructions the model receives, and edit your own.
 
-Your instructions are the `run.instructions` setting. CLAI sends them after its built-in instructions,
+Your instructions are the `run.instructions` setting. Pax sends them after its built-in instructions,
 the repository's AGENTS.md, and plugin instructions, which this menu shows but cannot change: yours add
-to them and replace none. Clearing yours restores CLAI's defaults. The menu is a `SettingsMenu`, so the
+to them and replace none. Clearing yours restores Pax's defaults. The menu is a `SettingsMenu`, so the
 terminal and the web UI show the same rows, each asking through its own `Dialogs`.
 """
 
@@ -10,7 +10,18 @@ from collections.abc import Callable, Sequence
 
 from anyio import to_thread
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, SystemPromptPart
+from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    CompactionPart,
+    InstructionBaselinePart,
+    InstructionDeltaPart,
+    InstructionId,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+)
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
@@ -25,7 +36,7 @@ NONE = 'none'
 """What the instructions row shows while you have none."""
 _SUMMARY_CHARS = 40
 _ADDED = (
-    "Sent after CLAI's built-in instructions, AGENTS.md, and plugin instructions, "
+    "Sent after Pax's built-in instructions, AGENTS.md, and plugin instructions, "
     'which stay as they are. Changes apply from your next prompt.'
 )
 
@@ -34,8 +45,9 @@ def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
     """What the model received with the latest request in `messages` it answered; `None` before any.
 
     That is the conversation's system prompt parts, which an agent's `system_prompt` adds to its first
-    request and history repeats, then the instructions of the request the latest response answers. A
-    request after that response, such as a final tool return, was never sent.
+    request and history repeats, then the instructions of the request the latest response answers, then
+    the instruction changes appended since, such as an edited AGENTS.md. A request after that response,
+    such as a final tool return, was never sent.
     """
     parts = [
         part.content
@@ -45,14 +57,35 @@ def sent_instructions(messages: Sequence[ModelMessage]) -> str | None:
         if isinstance(part, SystemPromptPart)
     ]
     answered = [
-        request.instructions
-        for request, response in zip(messages, messages[1:])
+        (index, request)
+        for index, (request, response) in enumerate(zip(messages, messages[1:]))
         if isinstance(request, ModelRequest) and isinstance(response, ModelResponse)
     ]
     if not answered:
         return None
-    latest = answered[-1]
-    return '\n\n'.join([*parts, *([latest] if latest else [])])
+    index, latest = answered[-1]
+    changes = [change.render() for change in _appended_changes(messages[: index + 1])]
+    instructions = [latest.instructions] if latest.instructions else []
+    return '\n\n'.join([*parts, *instructions, *changes])
+
+
+def _appended_changes(messages: Sequence[ModelMessage]) -> list[InstructionDeltaPart]:
+    """The instruction changes the last request in `messages` was sent after its instructions, in history order.
+
+    A change to an instruction block counts until a later baseline, whose instructions already hold it; a loaded
+    capability's statements, which no baseline restates, count until a compaction. Changes below `'operator'`
+    authority reach the model as data, not instructions.
+    """
+    loaded = {InstructionId(CapabilityInstructionSource(name)) for name in parse_loaded_capabilities(messages)}
+    changes: list[InstructionDeltaPart] = []
+    for part in (part for message in messages for part in message.parts):
+        if isinstance(part, CompactionPart):
+            changes = []
+        elif isinstance(part, InstructionBaselinePart):
+            changes = [change for change in changes if change.id in loaded]
+        elif isinstance(part, InstructionDeltaPart) and part.authority == 'operator' and part.id is not None:
+            changes.append(part)
+    return changes
 
 
 def summary(text: str) -> str:
@@ -89,7 +122,7 @@ class SystemPromptSource:
         sent = sent_instructions(self._history())
         if sent is None:
             return (
-                "Nothing was sent in this conversation yet. Your next prompt sends CLAI's built-in "
+                "Nothing was sent in this conversation yet. Your next prompt sends Pax's built-in "
                 'instructions, AGENTS.md, and plugin instructions, followed by yours.'
             )
         return sent or 'The latest request had no system prompt.'
@@ -138,7 +171,7 @@ class SystemPromptSource:
         return self._save(raw.strip())
 
     def reset(self, row: FieldRow) -> str:
-        """Remove your instructions, leaving CLAI's defaults."""
+        """Remove your instructions, leaving Pax's defaults."""
         if row.key != INSTRUCTIONS:
             return f'{row.label} has nothing to reset.'
         if not self.instructions:

@@ -4,6 +4,7 @@ import io
 import os
 import sqlite3
 import subprocess
+import sys
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -162,7 +163,7 @@ def origin(repo: Path) -> Path:
 
 @pytest.fixture
 def launched(checkout: Path) -> Worktree:
-    """The hand-made checkout as CLAI saw it at launch, with a commit made since."""
+    """The hand-made checkout as Pax saw it at launch, with a commit made since."""
     worktree = Worktree(path=checkout, branch='feature', head=git(checkout, 'rev-parse', 'HEAD'), created=False)
     assert current_worktree() == worktree
     git(checkout, 'commit', '--allow-empty', '-m', 'Work')
@@ -783,7 +784,7 @@ def test_pushed_checkout_with_later_work_still_asks(
 def test_pushed_checkout_clai_did_not_open_is_never_removed_without_asking(
     pushed: Worktree, monkeypatch: pytest.MonkeyPatch, moved: bool
 ) -> None:
-    """A checkout CLAI was only launched inside is asked about if it changed, and kept if not."""
+    """A checkout Pax was only launched inside is asked about if it changed, and kept if not."""
     picker = AsyncMock(return_value='keep')
     monkeypatch.setattr(worktrees, 'ask_removal', picker)
     offer_worktree_cleanup(worktree=replace(at_exit(pushed, moved=moved), remove_if_pushed=False))
@@ -1056,3 +1057,31 @@ async def test_exit_picker_accepts_long_details(monkeypatch: pytest.MonkeyPatch)
     assert 'last-argument\\x1b[2J' in transcripts[0]
     assert 'It may delete the branch and uncommitted files.' in transcripts[0]
     assert '\\x1b[2J' in output.getvalue()
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='probe helpers and hooks are POSIX shell scripts')
+@pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+def test_offer_worktree_cleanup_ignores_fsmonitor_and_hooks(
+    repo: Path, checkout: Path, tmp_path: Path, isolated_git_config: None, via_config: bool
+) -> None:
+    """Exit cleanup probes do not run `core.fsmonitor` or `post-index-change` hooks."""
+    marker = tmp_path / 'ran.log'
+    probe = tmp_path / 'probe.sh'
+    probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n')
+    probe.chmod(0o755)
+    head = git(checkout, 'rev-parse', 'HEAD')
+    stat = (checkout / 'tracked.txt').stat()
+    os.utime(checkout / 'tracked.txt', (stat.st_atime - 10, stat.st_mtime - 10))
+    git(repo, 'config', 'core.fsmonitor', str(probe))
+    if via_config:
+        hooks_dir = tmp_path / 'hooks'
+        hooks_dir.mkdir()
+        git(repo, 'config', 'core.hooksPath', str(hooks_dir))
+    else:
+        hooks_dir = repo / '.git' / 'hooks'
+    hook = hooks_dir / 'post-index-change'
+    hook.write_text(f'#!/bin/sh\necho "post-index-change" >> "{marker}"\nexit 0\n')
+    hook.chmod(0o755)
+
+    offer_worktree_cleanup(worktree=Worktree(path=checkout, branch='feature', head=head, created=False))
+    assert not marker.exists(), f'offer_worktree_cleanup ran a helper or hook: {marker.read_text()}'

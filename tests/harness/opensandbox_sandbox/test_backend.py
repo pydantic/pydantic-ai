@@ -21,7 +21,7 @@ import httpx
 import pytest
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxConnectionException, SandboxTimeoutException
-from opensandbox.models.sandboxes import CredentialProxyConfig, NetworkPolicy, NetworkRule
+from opensandbox.models.sandboxes import PVC, CredentialProxyConfig, NetworkPolicy, NetworkRule, Volume
 
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import UserError
@@ -174,20 +174,38 @@ class TestNetworkPolicy:
         [sandbox] = server.sandboxes.values()
         assert sandbox.network_policy == expected
         assert sandbox.credential_proxy is None
+        assert sandbox.volumes is None
 
-    async def test_network_policy_and_credential_proxy_pass_through(
-        self, server: FakeOpenSandbox, working_dir: str
-    ) -> None:
+    async def test_creation_options_pass_through(self, server: FakeOpenSandbox, working_dir: str) -> None:
         network_policy = NetworkPolicy(
             defaultAction='deny', egress=[NetworkRule(action='allow', target='api.github.com')]
         )
         backend = _create(
-            server, working_dir, network_policy=network_policy, credential_proxy=CredentialProxyConfig(enabled=True)
+            server,
+            working_dir,
+            network_policy=network_policy,
+            credential_proxy=CredentialProxyConfig(enabled=True),
+            volumes=[Volume(name='workspace', pvc=PVC(claimName='project-42'), mountPath='/workspace')],
         )
         await backend.working_dir()
         [sandbox] = server.sandboxes.values()
         assert sandbox.network_policy == network_policy.model_dump(by_alias=True, exclude_none=True)
         assert sandbox.credential_proxy == {'enabled': True}
+        assert sandbox.volumes == [
+            {
+                'name': 'workspace',
+                'mountPath': '/workspace',
+                'pvc': {
+                    'claimName': 'project-42',
+                    'createIfNotExists': True,
+                    'deleteOnSandboxTermination': False,
+                    'storageClass': None,
+                    'storage': None,
+                    'accessModes': None,
+                },
+                'readOnly': False,
+            }
+        ]
 
 
 class TestSecureAccess:
@@ -626,6 +644,27 @@ class TestTransport:
             assert server.closed_transports < server.opened_transports
             release.touch()
         assert server.closed_transports == server.opened_transports
+
+    async def test_a_close_deferred_by_an_operation_applies_once(
+        self, server: FakeOpenSandbox, owned_connection: ConnectionConfig, working_dir: str
+    ) -> None:
+        """Not a VCR test: the deferral depends on an operation in flight, which the fake server holds open."""
+        backend = OpenSandboxBackend(image='fake-image', connection=owned_connection, working_dir=working_dir)
+        started, release = Path(working_dir, 'started'), Path(working_dir, 'release')
+        script = f'touch {started}; while [ ! -e {release} ]; do sleep 0.01; done'
+        async with anyio.create_task_group() as group:
+            group.start_soon(backend.run, ['sh', '-c', script])
+            await _wait_for(started)
+            await backend.aclose()
+            release.touch()
+        assert server.closed_transports == server.opened_transports
+        assert backend.ref is not None
+        server.requests.clear()
+        await backend.run(['true'])
+        await backend.run(['true'])
+        assert server.requests.count(f'GET /v1/sandboxes/{backend.ref.id}') == 1
+        assert server.opened_transports == server.closed_transports + 1
+        await backend.aclose()
 
 
 class TestDestroy:

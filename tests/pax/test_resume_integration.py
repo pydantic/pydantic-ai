@@ -4,6 +4,7 @@ import os
 from builtins import BaseExceptionGroup
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from uuid import UUID, uuid5
@@ -17,17 +18,18 @@ from rich.console import Console
 from termflow.tui.keys import Key
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord, StepEvent, ToolEffectRecord
-from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.session import Session
-from pydantic_ai_pax.runtime.session_naming import SessionNamer
+from pydantic_ai_pax.runtime.session_naming import NamingClient, NamingResult, SessionNamer, generate_name
 from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
 from tests.pax.cli_runner import CliRunner
@@ -46,7 +48,7 @@ async def test_reload_keeps_saved_conversation(tmp_path: Path, monkeypatch: pyte
             console=Console(file=StringIO()),
             store=SettingsStore(tmp_path / 'settings.db'),
         )
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     summaries = await store.listing()
     assert len(summaries) == 1
     saved = await store.get(conversation_id=summaries[0].id)
@@ -64,7 +66,7 @@ def cancel_browser(browser: SessionBrowser) -> str:
 
 
 async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
     context = CommandContext(
         settings=Settings(model=None),
@@ -91,7 +93,67 @@ async def test_resume_command_uses_browser_and_naming_model(tmp_path: Path, monk
     assert 'Resumed' in await service.command([saved_id])
     monkeypatch.setattr(SessionBrowser, 'run', cancel_browser)
     assert await service.command([]) == ''
-    assert 'Background naming:' in await service.usage(console=Console(file=StringIO()))
+    assert (await service.usage(console=Console(file=StringIO()))).startswith('Retained history cost ')
+    assert (await service.cost()).startswith('Retained history cost ')
+
+    # A saved conversation named by an earlier Pax version (naming_tokens > 0, no auxiliary_usage row)
+    # still notes its naming tokens in `/usage`; an unsaved session returns no legacy note.
+    unsaved_session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
+    unsaved_service = Sessions(session=unsaved_session, store=store, context=context)
+    assert await unsaved_service.usage(console=Console(file=StringIO())) == 'No usage yet.'
+    unsaved_service.close()
+
+    legacy = await store.save(
+        summary=ConversationSummary(workspace=str(tmp_path), naming_tokens=95),
+        messages=[
+            ModelRequest(parts=[UserPromptPart('legacy prompt')]),
+            ModelResponse(
+                parts=[TextPart('ok')],
+                model_name='gpt-4o',
+                usage=RequestUsage(input_tokens=10, output_tokens=5, cost=Decimal('0.0010')),
+            ),
+        ],
+    )
+    await session.resume(legacy.id)
+    legacy_usage = await service.usage(console=Console(file=StringIO(), width=120))
+    assert 'Background naming: 95 tokens (from an earlier Pax version; cost not recorded).' in legacy_usage
+    await session.resume(saved_id)
+
+    # Background naming usage is included in `/usage`, `/cost`, and refreshed for the held session only.
+    other = await store.save(
+        summary=ConversationSummary(workspace=str(tmp_path)),
+        messages=[ModelRequest(parts=[UserPromptPart('other session')])],
+    )
+
+    def priced_other_namer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(info.output_tools[0].name, {'title': 'Other named'})],
+            model_name='gpt-4o-mini',
+            usage=RequestUsage(input_tokens=50, output_tokens=10, cost=Decimal('0.0005')),
+        )
+
+    async def generate_priced(prompt: str) -> NamingResult:
+        return await generate_name(model=FunctionModel(priced_other_namer), prompt=prompt)
+
+    assert await service.namer.name(conversation_id=other.id, client=NamingClient(generate=generate_priced))
+    assert session.auxiliary_usage == ()
+    assert session.auxiliary_store is not None
+    assert await session.auxiliary_store.record(
+        saved_id, 'naming', RunUsage(requests=1, input_tokens=40, output_tokens=8, cost=Decimal('0.0004'))
+    )
+    await service.usage_recorded(saved_id)
+    assert [entry.source for entry in session.auxiliary_usage] == ['naming']
+    usage_out = StringIO()
+    usage_line = await service.usage(console=Console(file=usage_out, width=120))
+    assert 'naming' in usage_out.getvalue() and 'naming 1 request, $0.0004' in usage_line
+    assert await service.cost() == usage_line
+
+    # Deleting a saved session removes its persisted auxiliary usage rows too.
+    await service.delete(other.id)
+    assert await session.auxiliary_store.get(other.id) == ()
+    service.close()
+    service.join()
+
     result = await service.generate('Fix tests')
     assert result is not None
     context.set_setting(['sessions.naming_model', 'test'])
@@ -113,7 +175,7 @@ async def test_opening_resume_names_only_sessions_the_naming_model_already_saw(t
 
     Choosing `sessions.naming_model` is choosing where names are made, so then every untitled session is queued.
     """
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('saved turn')])]
     local = await store.save(summary=ConversationSummary(workspace='/a', model='ollama:llama'), messages=messages)
     same = await store.save(summary=ConversationSummary(workspace='/b', model='openai:gpt-5'), messages=messages)
@@ -143,7 +205,7 @@ async def test_opening_resume_names_only_sessions_the_naming_model_already_saw(t
     await chosen.listing()
     assert not chosen.namer.submit(local.id, client=chosen.naming)
 
-    # On CLAI's default model neither side records a model, but sessions from another agent still wait.
+    # On Pax's default model neither side records a model, but sessions from another agent still wait.
     context.set_setting(['sessions.naming_model', 'null'])
     session.model = None
     native = ConversationSummary(workspace='/a')
@@ -162,7 +224,7 @@ async def test_opening_resume_names_only_sessions_the_naming_model_already_saw(t
 
 
 async def test_browser_opened_mid_turn_defers_the_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     prior = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
     await prior.prompt('saved turn')
     started, release = anyio.Event(), anyio.Event()
@@ -202,7 +264,7 @@ async def test_browser_resumes_other_directory_without_confirmation(
     monkeypatch.chdir(tmp_path)
     previous_workspace = tmp_path / 'previous'
     previous_workspace.mkdir()
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     agent = Agent(TestModel(call_tools=[], custom_output_text='saved answer'))
     prior = Session(agent, deps=None, conversations=store, workspace=previous_workspace)
     await prior.prompt('saved turn')
@@ -230,7 +292,7 @@ async def test_browser_resumes_other_directory_without_confirmation(
 
 
 async def test_startup_restore_and_new_session_are_persisted(tmp_path: Path) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     prior = Session(Agent(TestModel()), deps=None, conversations=store)
     await prior.prompt('earlier turn')
     output = StringIO()
@@ -284,7 +346,7 @@ def test_resume_cli_errors_are_normal_parser_errors(tmp_path: Path, run_cli: Cli
 
 async def test_empty_usage_missing_model_and_recovery_preview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(), deps=None, conversations=store, workspace=tmp_path)
     context = CommandContext(
         settings=Settings(model=None),
@@ -293,7 +355,7 @@ async def test_empty_usage_missing_model_and_recovery_preview(tmp_path: Path, mo
     )
     service = Sessions(session=session, store=store, context=context)
     assert await service.generate('no model') is None
-    assert 'Background naming:' not in await service.usage(console=Console(file=StringIO()))
+    assert await service.usage(console=Console(file=StringIO())) == 'No usage yet.'
     saved = await store.save(summary=replace(session.summary, outcome='running', run_id='interrupted'), messages=[])
     steps = session.step_store
     assert steps is not None
@@ -360,7 +422,7 @@ async def test_simultaneous_service_failures_remain_grouped(tmp_path: Path, monk
 async def test_archived_sessions_are_hidden_and_resuming_one_lists_it_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = SqliteConversationStore(database=tmp_path / 'sessions.db')
+    store = SqliteSessionStore(database=tmp_path / 'sessions.db')
     session = Session(Agent(TestModel()), deps=None, conversations=store, workspace=tmp_path)
     context = CommandContext(
         settings=Settings(model=None, session_namer=False),
@@ -407,7 +469,7 @@ async def test_archived_sessions_are_hidden_and_resuming_one_lists_it_again(
     assert (await store.get(conversation_id=old)).summary.archived_at is not None
     assert session.conversation_id != old
     await service.resume(old)
-    # Archived meanwhile by another CLAI, as it was open here between turns: the next turn lists it again.
+    # Archived meanwhile by another Pax, as it was open here between turns: the next turn lists it again.
     await store.set_archived(conversation_id=old, archived=True)
     await session.prompt('continued')
     assert old in [entry.id for entry in await service.listing()]
