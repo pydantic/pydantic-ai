@@ -743,6 +743,28 @@ def test_openai_gpt_6_2(model_name: str):
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 @pytest.mark.parametrize(
+    ('model_name', 'expected'),
+    [
+        ('gpt-6.2-sol', True),
+        ('gpt-6.2-astra', True),
+        ('GPT-6.2-Sol', True),
+        ('gpt-6-astra', False),
+        ('gpt-6.1-sol', False),
+    ],
+)
+def test_azure_gpt_6_2(model_name: str, expected: bool):
+    """Azure OpenAI takes GPT-6.2's static instructions as leading input messages, as OpenAI does.
+
+    Measured on a `gpt-6.2-sol` deployment: the top-level `instructions` cached nothing, leading messages did.
+    The deployment name is the model name, matched case-insensitively.
+    """
+    profile = AzureProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('openai_responses_stable_instructions_as_input') is expected
+
+
+@pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
     'model_name', ['openai/gpt-6.2-sol', 'openai/gpt-6.2-sol-pro', 'openai/gpt-6.2-astra', 'openai/gpt-6.2-astra-pro']
 )
 def test_openrouter_gpt_6_2(model_name: str):
@@ -763,23 +785,20 @@ def test_openrouter_gpt_6_2(model_name: str):
 @pytest.mark.parametrize(
     ('provider', 'model_name'),
     [
-        ('azure', 'gpt-6.2-sol'),
-        ('azure', 'gpt-6.2-astra'),
         ('bedrock-mantle', 'openai.gpt-6.2-sol'),
         ('openrouter', 'openai/gpt-6.2-sol'),
         ('vercel', 'openai/gpt-6.2-sol'),
     ],
 )
-def test_gpt_6_2_stable_instructions_as_input_off_beyond_openai(provider: str, model_name: str):
-    """Providers other than OpenAI's own API don't set GPT-6.2's leading-input instructions flag.
+def test_gpt_6_2_stable_instructions_as_input_off_beyond_openai_and_azure(provider: str, model_name: str):
+    """Providers other than OpenAI's own API and Azure don't set GPT-6.2's leading-input instructions flag.
 
-    `test_openai_gpt_6_2` pins the flag on `OpenAIProvider`, where the uncached top-level field was measured.
+    `test_openai_gpt_6_2` and `test_azure_gpt_6_2` pin the flag where the uncached top-level field was measured.
     Other providers serving the same model keep the instructions in the top-level field until measured there.
 
     Not a VCR test: this validates local provider-profile capability resolution.
     """
     provider_class = {
-        'azure': AzureProvider,
         'bedrock-mantle': BedrockMantleProvider,
         'openrouter': OpenRouterProvider,
         'vercel': VercelProvider,
