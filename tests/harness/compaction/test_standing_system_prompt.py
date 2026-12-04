@@ -130,10 +130,18 @@ async def test_a_window_that_drops_the_first_user_message_keeps_the_system_promp
 
     assert result.output == 'done'
     assert all(seen), seen
-    # The system prompt is in a request of its own, and the kept window after it is left as it was.
+    # The system prompt is in a request of its own, and nowhere in the kept window after it.
     opening, first_kept, *_ = result.all_messages()
     assert isinstance(opening, ModelRequest)
     assert len(opening.parts) == 1
     assert isinstance(opening.parts[0], SystemPromptPart)
     assert opening.parts[0].content == SYSTEM_PROMPT
-    assert not (isinstance(first_kept, ModelRequest) and any(isinstance(p, SystemPromptPart) for p in first_kept.parts))
+    assert isinstance(first_kept, ModelResponse)
+    system_prompts = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, SystemPromptPart)
+    ]
+    assert system_prompts == [opening.parts[0]]
