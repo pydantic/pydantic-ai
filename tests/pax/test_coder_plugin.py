@@ -134,7 +134,7 @@ def test_enter_on_skill_folders_turned_off_keeps_them_off() -> None:
     editor = menu.build_editor(skill_folders)
     assert (editor.text, editor._placeholder) == (  # pyright: ignore[reportPrivateUsage]
         '[]',
-        'empty resets to [".agents/skills", ".claude/skills", "~/.agents/skills", "~/.claude/skills"]',
+        'empty resets to ["~/.agents/skills", "~/.claude/skills", ".agents/skills", ".claude/skills"]',
     )
     script = Script(
         lists=[pick('skill_folders'), pick('skill_folders'), MenuResult(cancelled=True)],
