@@ -18,7 +18,13 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import infer_model, infer_model_profile
-from pydantic_ai.models.decision import DecisionRequest, NoulAnswer, NoulQuestion
+from pydantic_ai.models.decision import (
+    DecisionModelSettings,
+    DecisionRequest,
+    DecisionResponse,
+    NoulAnswer,
+    NoulQuestion,
+)
 from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.profiles.decision import decision_model_profile
 from pydantic_ai.providers import infer_provider_class
@@ -38,11 +44,24 @@ class Handling(BaseModel):
     area: Literal['filesystem', 'network', 'database'] = Field(description='What does the command act on?')
 
 
+class RecordingModel(SystemOneModel):
+    """`SystemOneModel` keeping each `DecisionResponse`, whose `provider_response_id` the run's response doesn't carry."""
+
+    responses: list[DecisionResponse]
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        self.responses.append(response)
+        return response
+
+
 @pytest.mark.vcr
 async def test_agent_run(request_capture: RequestCapture, openrouter_api_key: str):
     """A recorded run on Liquid's d1.2, with the cost OpenRouter reported as the request's cost."""
     provider = OpenRouterSystemOneProvider(api_key=openrouter_api_key, http_client=request_capture.client)
-    agent = Agent(SystemOneModel('liquid/d1.2', provider=provider), output_type=Handling)
+    model = RecordingModel('liquid/d1.2', provider=provider)
+    model.responses = []
+    agent = Agent(model, output_type=Handling)
     result = await agent.run('rm -rf /var/lib/postgresql/data')
 
     assert request_capture.bodies('/systemone') == snapshot(
@@ -79,6 +98,8 @@ async def test_agent_run(request_capture: RequestCapture, openrouter_api_key: st
     )
     assert response.usage == snapshot(RequestUsage(input_tokens=149, cost=Decimal('0.00000298')))
     assert result.usage.cost == response.usage.cost
+    # OpenRouter's generation id, which the `decide` span records as `gen_ai.response.id`
+    assert [r.provider_response_id for r in model.responses] == snapshot(['gen-dec-1796382881-uPg9jWcevj3Vs93Y1vqA'])
 
 
 def ok(**usage: object) -> httpx2.Response:
