@@ -2663,6 +2663,19 @@ def test_cache_policy_keeps_user_dataclass_fields():
     }
 
 
+def test_cache_policy_keys_answered_by_only_when_set():
+    """`answered_by` stays out of a tool return's key while unset, so keys of runs that don't use it are unchanged, and
+    is part of the key when set, so a result cached for one answerer isn't replayed for another."""
+
+    def projected_part(answered_by: str | None) -> dict[str, Any]:
+        part = ToolReturnPart('approve', 'approved', tool_call_id='call-1', answered_by=answered_by)
+        [projected] = projected_cache_inputs({'messages': [ModelRequest(parts=[part])]})['messages']
+        return projected['parts'][0]
+
+    assert 'answered_by' not in projected_part(None)
+    assert projected_part('alice')['answered_by'] == 'alice'
+
+
 def test_cache_policy_excludes_timestamps_on_parts_outside_messages_module():
     """Framework parts outside `pydantic_ai.messages` still exclude per-run fields.
 
