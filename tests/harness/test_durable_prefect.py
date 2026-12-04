@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -29,7 +29,7 @@ pytest.importorskip('prefect')
 from prefect import flow
 from prefect.client.schemas.objects import State
 from prefect.context import FlowRunContext
-from prefect.task_engine import AsyncTaskRunEngine
+from prefect.task_engine import AsyncTaskRunEngine, BaseTaskRunEngine
 
 from pydantic_ai.durable_exec.prefect import PrefectDurability
 
@@ -53,7 +53,8 @@ continues the same run. Like the run's model requests, they're left out of what 
 
 @pytest.fixture(scope='module', autouse=True)
 def _record_final_states() -> Iterator[None]:
-    post_init = AsyncTaskRunEngine.__post_init__
+    # `__post_init__` is defined on the generic base, so it's read from its namespace, typed for the engine it runs on.
+    post_init: Callable[[AsyncTaskRunEngine[..., object]], None] = vars(BaseTaskRunEngine)['__post_init__']
     set_state = AsyncTaskRunEngine[..., object].set_state
     called = itertools.count()
 
