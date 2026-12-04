@@ -49,6 +49,11 @@ SUPPORT: Mapping[str, Support] = {
         issue=14403,
     ),
     'RepoContext': _PART_TIMESTAMP_IN_KEY,
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
+    ),
     'BackgroundTools.survives_approval_wait': Support('refused', _NO_DURABLE_WAIT, match=_WAIT_REFUSED),
 }
 """The cells that aren't `supported`, by case or scenario name."""

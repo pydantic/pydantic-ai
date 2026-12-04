@@ -8,7 +8,7 @@ name: Pax bleeding
 # does not meet the unauthenticated API rate limit that a shared IP exhausts.
 #
 # In pydantic/pydantic-ai only `main` publishes. A fork can run this from "Run workflow" on any
-# branch and point Pax at its own release with `CLAI_BLEEDING_URL` (see "Updating" in
+# branch and point Pax at its own release with `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`; see "Updating" in
 # `src/pydantic_ai_pax/docs/reference.md`).
 
 on:

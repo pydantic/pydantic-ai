@@ -48,6 +48,11 @@ SUPPORT: Mapping[str, Support] = {
         match='cannot be added at runtime with AWS Lambda',
         issue=14403,
     ),
+    'Timers': Support(
+        'refused',
+        'in-process timers cannot survive replay or worker restart',
+        match='`Timers` does not support durable execution with',
+    ),
     'BackgroundTools.runs_in_background': Support('limited', _FOREGROUND, check=ran_in_foreground, issue=13206),
     'BackgroundTools.survives_approval_wait': Support(
         'limited', f'{_FOREGROUND}, so no call is in flight across the wait', check=ran_in_foreground, issue=13206
