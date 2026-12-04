@@ -199,9 +199,7 @@ SENT_DESPITE_FLAG: dict[tuple[str, str], str] = {
 }
 """Why each feature that's sent although its profile flag is off is allowed to be sent."""
 
-RAISES_WITHOUT_FLAG: dict[tuple[str, str], str] = {
-    ('MCPSamplingModel', 'cache_point'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14857',
-}
+RAISES_WITHOUT_FLAG: dict[tuple[str, str], str] = {}
 """Why each feature without a profile flag that raises is allowed to raise."""
 
 CHAT_IMAGE_OUTPUT_GAP = 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14790'
@@ -213,6 +211,7 @@ DROPPED_BECAUSE: dict[tuple[str, str], str] = {
     ('OpenRouterModel', 'allow_image_output'): CHAT_IMAGE_OUTPUT_GAP,
     ('GoogleInteractionsModel', 'cache_point'): CACHE_POINT_HINT,
     ('GoogleModel', 'cache_point'): CACHE_POINT_HINT,
+    ('MCPSamplingModel', 'cache_point'): CACHE_POINT_HINT,
     ('XaiModel', 'cache_point'): CACHE_POINT_HINT,
     ('HuggingFaceModel', 'native_output'): 'tracked gap: https://github.com/pydantic/pydantic-ai/issues/14789',
     ('MCPSamplingModel', 'function_tools'): MCP_GAP,
