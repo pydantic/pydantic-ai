@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Annotated, Any, Literal, cast
 
+import anyio
 import pydantic_core
 import pytest
 from griffe import Docstring
@@ -84,6 +85,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
 
 
@@ -127,31 +129,54 @@ async def test_max_tool_concurrency(
     assert peak == expected_peak
 
 
-@pytest.mark.parametrize(('shared', 'expected_peak'), [(False, 4), (True, 2)])
-async def test_max_tool_concurrency_across_runs(shared: bool, expected_peak: int) -> None:
+@pytest.mark.parametrize('shared', [False, True])
+async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
     """Config values are per-run while explicit limiter instances are shared."""
     active = 0
     peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('work') for _ in range(3)])
         return ModelResponse(parts=[TextPart('done')])
 
-    limit = ConcurrencyLimiter(2) if shared else 2
-    agent = Agent(FunctionModel(model), max_tool_concurrency=limit)
+    shared_limiter = CountingLimiter(2)
+    agent = Agent(FunctionModel(model), max_tool_concurrency=shared_limiter if shared else 2)
 
     @agent.tool_plain
     async def work() -> None:
         nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
-        await asyncio.sleep(0)
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
         active -= 1
 
-    await asyncio.gather(agent.run('first'), agent.run('second'))
+    runs = asyncio.gather(agent.run('first'), agent.run('second'))
+    # Hold every started call until the limits are saturated: with per-run limits both runs run two calls each; with
+    # the shared limiter all six calls have asked it for a slot and two got one, so none can start before release.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with changed:
+            if shared:
+                await changed.wait_for(lambda: attempts == 6 and active == 2)
+            else:
+                await changed.wait_for(lambda: active == 4)
+    release.set()
+    await runs
 
-    assert peak == expected_peak
+    assert peak == (2 if shared else 4)
 
 
 @pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
