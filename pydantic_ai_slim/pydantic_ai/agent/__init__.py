@@ -113,6 +113,7 @@ from ..capabilities._dynamic import (
 )
 from ..capabilities._ordering import collect_leaves, has_capability_type
 from ..capabilities._pending_messages import PendingMessageDrainCapability
+from ..capabilities._resolutions import recording_resolutions
 from ..capabilities.abstract import (
     _combine_duplicate_capabilities,  # pyright: ignore[reportPrivateUsage]
     _declares_default_id,  # pyright: ignore[reportPrivateUsage]
@@ -1290,11 +1291,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
         _reject_under_a_new_engine([self._root_capability], unbound=[self._root_capability])
-        self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
-        cap_toolset = self._root_capability.get_toolset()
-        if cap_toolset is not None:
-            self._cap_toolsets = [cap_toolset]
-        self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
+        # What binding replaced each configured capability with, seeding each run's record for its agent run span.
+        self._capability_resolutions: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        with recording_resolutions(self._capability_resolutions):
+            self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
+            cap_toolset = self._root_capability.get_toolset()
+            if cap_toolset is not None:
+                self._cap_toolsets = [cap_toolset]
+            self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=True)
 
         if model is not None and not defer_model_check and not self._root_capability.has_resolve_model_id:
             self._model = models.infer_model(model)
@@ -2110,7 +2114,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Run/spec capabilities that already exist before `for_run()` can participate in
         # bootstrap model selection and ID resolution. A capability function may only
         # contribute after a bootstrap model exists because its contract requires RunContext.
-        extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
+        # Binding and `for_run` replacements, so the agent run span can record the capabilities as configured.
+        capability_resolutions = dict(self._capability_resolutions)
+        with recording_resolutions(capability_resolutions):
+            extra_capabilities = self._bind_run_capabilities(_spec_and_run_capabilities(resolved, capabilities))
         model_layers: list[AbstractCapability[AgentDepsT]] = [base_capability, *extra_capabilities]
         bootstrap_capability: AbstractCapability[AgentDepsT] = (
             CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
@@ -2302,7 +2309,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         selected_workspace, called = await _select_capability_function_workspace(
             initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
-        with called_factories(called):
+        with called_factories(called), recording_resolutions(capability_resolutions):
             resolved_caps = await self._resolve_run_capabilities(
                 initial_ctx,
                 base_capability=base_capability,
@@ -2483,6 +2490,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             carried_workspace_ref=None if workspace == 'new' else historical_workspace_ref,
             durable_operations=durable_operations,
             run_capabilities_by_id=run_capabilities_by_id,
+            capability_resolutions=capability_resolutions,
             native_tools=cap_native_tools,
             tool_manager=tool_manager,
             display_banner=display_banner,
@@ -6407,6 +6415,8 @@ def _capabilities_from_spec(
 
 @dataclasses.dataclass(init=False)
 class _AgentFunctionToolset(FunctionToolset[AgentDepsT]):
+    _telemetry_internal = True
+
     output_schema: _output.OutputSchema[Any]
 
     def __init__(
