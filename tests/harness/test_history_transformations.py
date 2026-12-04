@@ -814,4 +814,8 @@ def test_a_note_holds_none_of_what_it_replaces(replaced: str, note: str, gains: 
     )
     compared = _Compared([UserPromptPart('go'), dropped], [UserPromptPart('go'), receipt], transform)
     assert compared.gained() == ([receipt] if gains else [])
-    assert _Compared(compared.native, compared.output, replace(transform, notes=lambda _: False)).gained() == [receipt]
+
+    def no_notes(_: ModelRequestPart) -> bool:
+        return False
+
+    assert _Compared(compared.native, compared.output, replace(transform, notes=no_notes)).gained() == [receipt]
