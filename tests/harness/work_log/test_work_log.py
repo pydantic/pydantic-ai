@@ -63,6 +63,8 @@ from .._recording_durability import RecordingDurability
 _CONVERSATION = 'conv'
 _SEARCH = TypeAdapter(WorkLogSearchResult)
 _READ = TypeAdapter(WorkLogRead)
+_CONVERSATIONS = 300
+"""More conversations than a persistent store keeps the keys of in memory."""
 
 
 def _record(
@@ -1414,6 +1416,25 @@ class TestWorkLogStores:
         entries = await FileWorkLogStore(tmp_path).read('log')
         assert sorted(entry['seq'] for entry in entries) == list(range(1, 21))
         assert len({entry['key'] for entry in entries}) == 20
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
+
+    async def test_file_store_keeps_bounded_state_across_conversations(self, tmp_path: Path) -> None:
+        """A store usually lives as long as the app, and gets a new log id per conversation.
+
+        The key index is observable through the store's API: with `conv-0`'s file gone, a store that still held its
+        keys would see `k1` as already written and write nothing, while one that dropped them reads the (empty)
+        storage and writes it again. The lock registry isn't observable, so that one is checked directly: it may not
+        keep an entry per conversation the store has seen.
+        """
+        store = FileWorkLogStore(tmp_path)
+
+        for index in range(_CONVERSATIONS):
+            assert await store.append(f'conv-{index}', _record('k1')) == 1
+
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
+        (tmp_path / f'{_name("conv-0")}.jsonl').unlink()
+        assert await store.append('conv-0', _record('k1')) == 1
+        assert [entry['key'] for entry in await store.read('conv-0')] == ['k1']
 
     async def test_workspace_store_keeps_the_log_in_the_run_workspace(self, tmp_path: Path) -> None:
         store = WorkspaceWorkLogStore()
@@ -1462,6 +1483,41 @@ class TestWorkLogStores:
 
         assert await store.append(workspace, 'log', _record('k3')) == 3
         assert [entry['key'] for entry in await store.read(workspace, 'log')] == ['k1', 'k2', 'k3']
+
+    async def test_workspace_store_keeps_bounded_state_across_conversations(self, tmp_path: Path) -> None:
+        """A store with a workspace of its own lives as long as the app, and gets a new log id per conversation.
+
+        The file-name cache is observable through the store's API: with `conv-0`'s entries gone, a store that still
+        held its names would see `k1` as already written and write nothing, while one that dropped them lists the
+        (empty) directory and writes it again. The lock registry isn't observable, so that one is checked directly:
+        it may not keep an entry per conversation the store has seen.
+        """
+        (tmp_path / 'logs').mkdir()
+        store = WorkspaceWorkLogStore(LocalWorkspaceBackend(tmp_path / 'logs'))
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path / 'run'))
+
+        for index in range(_CONVERSATIONS):
+            assert await store.append(workspace, f'conv-{index}', _record('k1')) == 1
+
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
+        directory = tmp_path / 'logs' / '.pydantic-ai-harness' / 'work-log' / _name('conv-0')
+        for entry_path in directory.iterdir():
+            entry_path.unlink()
+        assert await store.append(workspace, 'conv-0', _record('k1')) == 1
+        assert [entry['key'] for entry in await store.read(workspace, 'conv-0')] == ['k1']
+
+    async def test_workspace_store_appends_concurrently_without_gaps(self, tmp_path: Path) -> None:
+        workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+        store = WorkspaceWorkLogStore()
+
+        async with anyio.create_task_group() as group:
+            for index in range(20):
+                group.start_soon(store.append, workspace, 'log', _record(f'k{index}'))
+
+        entries = await WorkspaceWorkLogStore().read(workspace, 'log')
+        assert sorted(entry['seq'] for entry in entries) == list(range(1, 21))
+        assert len({entry['key'] for entry in entries}) == 20
+        assert len(store._locks) == 0  # pyright: ignore[reportPrivateUsage]
 
     async def test_workspace_store_with_its_own_workspace_needs_none_on_the_run(self, tmp_path: Path) -> None:
         (tmp_path / 'logs').mkdir()
