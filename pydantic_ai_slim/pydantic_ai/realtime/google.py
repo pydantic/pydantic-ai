@@ -165,6 +165,7 @@ LatestGoogleRealtimeModelNames = Literal[
     'gemini-3.1-flash-live-preview',
     'gemini-3.8-live',
     'gemini-3.8-live-extended-thinking',
+    'gemini-4-live',
 ]
 GoogleRealtimeModelName = str | LatestGoogleRealtimeModelNames
 
@@ -354,7 +355,8 @@ class GoogleRealtimeModelProfile(RealtimeModelProfile, total=False):
     A session that sets no [`thinking`][pydantic_ai.realtime.RealtimeModelSettings.thinking] still sends
     the cheapest level the model accepts, and `thinking=False` means "as little as possible" rather than a
     `thinking_budget=0` the model would reject. `gemini-3.8-live-extended-thinking` closes the handshake
-    with `1007 Thinking level must be specified for this model` without a level.
+    with `1007 Thinking level must be specified for this model` without a level. `gemini-4-live` doesn't
+    need one, but it rejects every `thinking_budget`, so it takes the same treatment.
     """
 
     google_async_tool_calls_by_default: bool
