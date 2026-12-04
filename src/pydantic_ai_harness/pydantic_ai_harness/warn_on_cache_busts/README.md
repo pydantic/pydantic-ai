@@ -252,3 +252,7 @@ logging.captureWarnings(True)  # warnings.warn(...) -> the 'py.warnings' logger 
 - **Marks are in-process memory.** They are held on the capability instance, so a
   conversation continued through a different instance, a different process, or a
   different worker starts from a clean mark; nothing is persisted or shared.
+
+## Telemetry
+
+`WarnOnCacheBusts` emits no spans of its own. It reads each response's cache usage, which core records on the model request span, and reports a collapse as a Python warning: `CacheBustWarning` for an unexpected or unknown reason, and `CacheNotEnabledWarning` when a request long enough to cache goes to a model whose prompt caching isn't configured. It adds no events or callbacks, and makes no model or network calls.

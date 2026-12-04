@@ -434,6 +434,76 @@ def test_capability_readme_links_source(package: Path) -> None:
     )
 
 
+# --- Telemetry sections ------------------------------------------------------
+#
+# Every capability README and its `docs/harness/` page has a `## Telemetry` section that lists what the capability
+# adds to a trace (spans, span attributes, decisions, `execute_tool` attributes), the events and callbacks it offers,
+# and any extra model or network calls, or says that it adds nothing and why (#9366).
+
+_TELEMETRY_HEADING = re.compile(r'^## Telemetry[ \t]*$', re.MULTILINE)
+
+# Capabilities whose README or docs page has no `## Telemetry` section yet. Each one's telemetry docs change in an open
+# PR; remove the entry when that PR merges, which `test_telemetry_allowlist_entries_are_still_missing` enforces.
+_TELEMETRY_PENDING = {
+    'ask_user': '#13153',
+    'background_tools': '#13152',
+    'code_mode': '#13154',
+    'compaction': '#13585',
+    'approval_reviewer': '#13585',
+    'dynamic_workflow': '#13154',
+    'guardrails': '#14249',
+    'playwright': '#13585',
+    'spend_limits': '#14250',
+    'sub_agents': '#13153',
+    'tool_call_judge': '#13585',
+    'tool_output_limits': '#13151',
+    # The internal-agent instrumentation work in #9366 rewrites these capabilities' telemetry docs.
+    'advisor': '#9366 internal-agent PR',
+    'model_router': '#9366 internal-agent PR',
+    'system_reminders': '#9366 internal-agent PR',
+    'trajectory_judge': '#9366 internal-agent PR',
+}
+
+_PAGE_OF_PACKAGE = {module: page for page, (module, _) in _CAPABILITY_PAGE_META.items()}
+
+
+def _missing_telemetry(package: Path) -> list[str]:
+    """The README and docs page of `package` that lack a `## Telemetry` heading."""
+    missing: list[str] = []
+    readme = package / 'README.md'
+    if not _TELEMETRY_HEADING.search(readme.read_text(encoding='utf-8')):
+        missing.append(str(readme.relative_to(_ROOT)))
+    page_name = _PAGE_OF_PACKAGE.get(package.relative_to(_PACKAGE).as_posix())
+    # The durability engines that re-export core's integrations (`dbos`, `prefect`, `temporal`) have no docs page here.
+    if page_name is not None:
+        page = _DOCS_DIR / page_name
+        if not _TELEMETRY_HEADING.search(page.read_text(encoding='utf-8')):
+            missing.append(f'docs/harness/{page_name}')
+    return missing
+
+
+@pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
+def test_capability_documents_its_telemetry(package: Path) -> None:
+    if package.name in _TELEMETRY_PENDING:
+        pytest.skip(f'telemetry docs change in an open PR: {_TELEMETRY_PENDING[package.name]}')
+    missing = _missing_telemetry(package)
+    assert not missing, (
+        f'{", ".join(missing)} must have a `## Telemetry` section listing the spans, span attributes, decisions, '
+        '`execute_tool` attributes, events, callbacks and extra model or network calls the capability adds, or saying '
+        'that it adds nothing and why. See "Telemetry" in src/pydantic_ai_harness/agent_docs/review-checklist.md.'
+    )
+
+
+@pytest.mark.parametrize('name', sorted(_TELEMETRY_PENDING))
+def test_telemetry_allowlist_entries_are_still_missing(name: str) -> None:
+    package = next((p for p in _CAPABILITY_PACKAGES if p.name == name), None)
+    assert package is not None, f'`{name}` is not a capability package: remove it from `_TELEMETRY_PENDING`.'
+    assert _missing_telemetry(package), (
+        f'`{name}` now documents its telemetry: remove it from `_TELEMETRY_PENDING` '
+        f'({_TELEMETRY_PENDING[name]} has merged).'
+    )
+
+
 @pytest.mark.parametrize('package', _CAPABILITY_PACKAGES, ids=lambda p: str(p.relative_to(_ROOT)))
 def test_capability_readme_names_models_not_aliases(package: Path) -> None:
     """GitHub and PyPI render READMEs as-is, so the docs site's `{{ provider:size }}` model aliases stay literal there."""
