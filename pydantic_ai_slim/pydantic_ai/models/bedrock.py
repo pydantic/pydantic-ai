@@ -77,7 +77,7 @@ from pydantic_ai import (
     _utils,
     usage,
 )
-from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
+from pydantic_ai._file_input import KNOWN_DOCUMENT_MEDIA_TYPES, KNOWN_IMAGE_MEDIA_TYPES, KNOWN_VIDEO_MEDIA_TYPES
 from pydantic_ai._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from pydantic_ai._run_context import RunContext
 from pydantic_ai._thinking_part import REDACTED_THINKING_PART_IDS, render_replayed_thinking
@@ -924,7 +924,13 @@ class BedrockConverseModel(Model[BaseClient]):
     # The Converse API has no audio content block, and names each image's and video's format, which only the media
     # types core knows have.
     _unsupported_file_inputs = frozenset({'audio'})
-    _supported_media_types = {'image': KNOWN_IMAGE_MEDIA_TYPES, 'video': KNOWN_VIDEO_MEDIA_TYPES}
+    _supported_media_types = {
+        'image': KNOWN_IMAGE_MEDIA_TYPES,
+        'video': KNOWN_VIDEO_MEDIA_TYPES,
+        # Converse has no PowerPoint document format.
+        'document': KNOWN_DOCUMENT_MEDIA_TYPES
+        - {'application/vnd.openxmlformats-officedocument.presentationml.presentation'},
+    }
     # A tool's files that a tool result can't carry here go on the user channel, framed.
     _relocates_tool_files = True
 

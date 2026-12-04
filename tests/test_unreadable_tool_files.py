@@ -193,7 +193,7 @@ async def test_note_names_the_file_and_what_the_model_cannot_read(profile: Model
     'url',
     [
         pytest.param('https://example.com/data.json', id='text'),
-        pytest.param('https://example.com/slides.pptx', id='powerpoint'),
+        pytest.param('https://example.com/slides.ppt', id='powerpoint'),
     ],
 )
 async def test_document_of_an_unlisted_media_type_is_left_to_the_adapter(url: str):
@@ -435,6 +435,7 @@ ALL_DOCUMENTS = [
     'application/msword',
     'application/pdf',
     'application/vnd.ms-excel',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'text/csv',
@@ -442,6 +443,7 @@ ALL_DOCUMENTS = [
     'text/markdown',
     'text/plain',
 ]
+DOCUMENTS_BUT_POWERPOINT = [media_type for media_type in ALL_DOCUMENTS if 'presentationml' not in media_type]
 
 
 def _anthropic() -> Model:
@@ -521,7 +523,15 @@ ALL_VIDEO = [
     'video/x-matroska',
     'video/x-ms-wmv',
 ]
-DOCUMENTS_BUT_OFFICE = ['application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain']
+# Gemini 2.5 answers Word and Excel with a 500; PowerPoint is left in, since nothing recorded it failing.
+GEMINI_2_5_DOCUMENTS = [
+    'application/pdf',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'text/csv',
+    'text/html',
+    'text/markdown',
+    'text/plain',
+]
 GEMINI_IMAGES = [
     'image/avif',
     'image/bmp',
@@ -621,7 +631,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': DOCUMENTS_BUT_OFFICE,
+                    'document_media_types': GEMINI_2_5_DOCUMENTS,
                     'audio': True,
                     'video': True,
                     'audio_media_types': ['audio/mpeg', 'audio/wav'],
@@ -714,7 +724,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_POWERPOINT,
                     'audio': False,
                     'video': True,
                     'image_media_types': COMMON_IMAGES,
@@ -730,7 +740,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': ALL_DOCUMENTS,
+                    'document_media_types': DOCUMENTS_BUT_POWERPOINT,
                     'audio': False,
                     'video': False,
                     'image_media_types': COMMON_IMAGES,
@@ -746,7 +756,7 @@ GEMINI_IMAGES = [
                 {
                     'image': True,
                     'document': True,
-                    'document_media_types': DOCUMENTS_BUT_OFFICE,
+                    'document_media_types': GEMINI_2_5_DOCUMENTS,
                     'audio': True,
                     'video': True,
                     'image_media_types': GEMINI_IMAGES,
