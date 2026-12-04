@@ -1576,6 +1576,11 @@ navigation:
             slug: "api/pydantic-ai/toolsets"
             aliases:
               - "api/toolsets"
+          - page: "transcription"
+            path: "api/transcription.md"
+            slug: "api/pydantic-ai/transcription"
+            aliases:
+              - "api/transcription"
           - section: "ui"
             slug: ""
             contents:

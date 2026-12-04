@@ -195,9 +195,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
                 if settings.get('openai_response_format') == 'verbose_json':
                     response = await create(**params, response_format='verbose_json')
                 else:
-                    # The SDK parses a `json` response as `Transcription`, but its overload is typed with the
-                    # union of every response shape, `TranscriptionDiarized` and `TranscriptionVerbose` included.
-                    response = cast(Transcription, await create(**params, response_format='json'))
+                    response = await create(**params, response_format='json')
         except APIStatusError as e:
             if (status_code := e.status_code) >= 400:
                 raise ModelHTTPError(
