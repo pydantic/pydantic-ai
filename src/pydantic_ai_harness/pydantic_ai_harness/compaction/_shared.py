@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from itertools import takewhile
 from json import dumps
 from typing import (
     TYPE_CHECKING,
@@ -1217,6 +1218,38 @@ def find_first_user_message(messages: list[ModelMessage]) -> ModelRequest | None
         if starts_user_turn(message):
             return message
     return None
+
+
+def keep_standing_system_prompt(
+    original: Sequence[ModelMessage], kept_tail: Sequence[ModelMessage], compacted: list[ModelMessage]
+) -> list[ModelMessage]:
+    """Keep the system prompt *original* opens with ahead of *compacted*, if the compaction dropped it.
+
+    The agent's system prompt goes in the run's first request, and a run doesn't add it again to a history that isn't
+    empty. When that request holds no user prompt, as in a run started without one, or it isn't kept, a compaction
+    that drops it would send every later request without the operator's instructions.
+
+    The parts *compacted* lacks go first in its first request when that request is the compaction's own, or in a
+    request of their own ahead of it when it's one of *kept_tail*, which are kept as they were.
+    """
+    present = {id(part) for message in compacted if isinstance(message, ModelRequest) for part in message.parts}
+    missing = [part for part in _opening_system_prompts(original) if id(part) not in present]
+    if not missing:
+        return compacted
+    first = compacted[0] if compacted else None
+    if isinstance(first, ModelRequest) and not any(first is message for message in kept_tail):
+        return [replace(first, parts=[*missing, *first.parts]), *compacted[1:]]
+    return [ModelRequest(parts=missing), *compacted]
+
+
+def _opening_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+    """The system prompt parts a history opens with, before its first response or other request part."""
+    requests = takewhile(lambda message: isinstance(message, ModelRequest), messages)
+    opening = takewhile(
+        lambda part: isinstance(part, SystemPromptPart) or is_pinned(part) or is_receipt_part(part),
+        (part for message in requests for part in message.parts),
+    )
+    return [part for part in opening if isinstance(part, SystemPromptPart)]
 
 
 def prepend_first_user_message(

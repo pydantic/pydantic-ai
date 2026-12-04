@@ -36,6 +36,7 @@ from pydantic_ai_harness.compaction._shared import (
     find_safe_cutoff,
     is_user_part,
     iter_tool_pairs,
+    keep_standing_system_prompt,
     prepend_first_user_message,
     record_compaction_reclaim,
     record_span_attributes,
@@ -364,6 +365,7 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         compacted = reinject_pinned(
             messages, [*head, ModelRequest(parts=parts), *turns, *tail], insert_at=len(head) + 1
         )
+        compacted = keep_standing_system_prompt(messages, tail, compacted)
         return keep_loaded_state(
             messages,
             compacted,

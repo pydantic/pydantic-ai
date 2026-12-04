@@ -29,6 +29,7 @@ from pydantic_ai_harness.compaction._shared import (
     exceeds,
     find_safe_cutoff,
     find_token_cutoff,
+    keep_standing_system_prompt,
     prepend_first_user_message,
     record_compaction_reclaim,
     require_trigger,
@@ -169,6 +170,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         if self.receipts:
             trimmed = self._prepend_receipt(messages, trimmed, protected_tail, ctx)
         kept = messages[cutoff:]
+        trimmed = keep_standing_system_prompt(messages, kept, trimmed)
         kept_from = next(
             (index for index, message in enumerate(trimmed) if any(message is k for k in kept)), len(trimmed) - 1
         )
