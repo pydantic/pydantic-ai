@@ -27,7 +27,7 @@ import httpx
 import httpx2
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
@@ -39,7 +39,7 @@ from pydantic_ai_pax.config.credential_store import load_codex_credentials
 from pydantic_ai_pax.mcp import OAuthSignIn, http_client
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     SUBCOMMANDS,
     run_subcommand,
@@ -47,7 +47,6 @@ from pydantic_ai_pax.plugins.sign_in import (
     status as sign_in_status,
     warn_if_signed_out,
 )
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 from pydantic_ai_pax.ui.rendering import theme
 
 KEY_NAME = 'POSTHOG_PERSONAL_API_KEY'
@@ -226,7 +225,7 @@ class PostHogPlugin(Plugin[PostHogSettings]):
             self.host.console.print(usable, style=theme.color(theme.WARNING), markup=False)
 
     async def _command(self, args: list[str]) -> str:
-        settings = self.host.settings(PostHogSettings)
+        settings = self.current_settings()
         if args in ([], ['status']):
             return await anyio.to_thread.run_sync(_status, settings, abandon_on_cancel=True)
         message = await run_subcommand(browser(settings), args)
@@ -383,19 +382,14 @@ _ROWS = (
 )
 
 
-class PostHogSource:
+class PostHogSource(ModelFieldSource[PostHogSettings]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'PostHog'
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Every edit goes through `host.save_settings`; the key reference goes to the credential store."""
-        self._host = host
-
-    @property
-    def settings(self) -> PostHogSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(PostHogSettings)
+        super().__init__(host, PostHogSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with the key marked when it needs attention."""
@@ -413,36 +407,13 @@ class PostHogSource:
             return '(none)' if reference is None else reference.name
         if row.key == 'features':
             return ','.join(self.settings.features) if self.settings.features else 'every group'
-        value: object = getattr(self.settings, row.key)
-        if value is None:
-            return '(not set)'
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
+        return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default."""
         if row.key == 'key':
             return 'The API key has no default: choose another one, or delete keys in /keys.'
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self.save(PostHogSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: PostHogSettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
+        return super().reset(row)
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The API key row: pick a saved key or save a new one in `/keys`; only its name is remembered."""
@@ -486,14 +457,6 @@ class PostHogSource:
             changed = True
             if group == EVERY_GROUP:
                 return [f'Saved {_FEATURES.label}.']
-
-    def _updated(self, row: FieldRow, raw: str) -> PostHogSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if row.key in ('read_only', 'include_instructions') and raw in ('true', 'false'):
-            value = raw == 'true'
-        data[row.key] = value
-        return PostHogSettings.model_validate(data)
 
 
 DONE = ':done'

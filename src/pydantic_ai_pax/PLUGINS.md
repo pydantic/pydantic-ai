@@ -500,6 +500,21 @@ the next title. AoE renames the tmux session to match.
 All file and process work runs off the event loop, and failures are logged at debug
 level, never raised into a turn. `/plugins disable aoe` stops reporting.
 
+## Scheduled wake-ups
+
+The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) binds harness
+`Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
+`list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
+timers survive between turns within the active conversation, the status row shows the pending timer
+count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
+to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
+`/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
+timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
+use their own conversation IDs and receive no foreground timer tools. In headless `-p` runs or non-TTY line-mode sessions
+(`host.can_wake` is `False`), the plugin exposes no timer tools so prompts that cannot be woken never
+promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurring_fires`
+(default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`).
+
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
@@ -1493,7 +1508,7 @@ and `turn_end` hooks receive empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
-[Settings that need a feature](#settings-that-need-a-feature-hostsettingsmodel-requires).
+[Settings that need a feature](#settings-that-need-a-feature-pluginrequires).
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
@@ -2144,7 +2159,9 @@ GitHub Enterprise Cloud.
 `GITHUB_TOKEN`, and their enterprise variants are removed from the environment
 `gh` sees. Without that, `gh` would hand back the variable's token instead of
 your login, and it refuses to sign in while one is set. If `gh` is not installed,
-the menu says so; install it from <https://cli.github.com> or use `/keys`.
+the menu says so; install it from <https://cli.github.com> or use `/keys`. On
+Windows, Pax looks for `gh.exe` only in absolute `PATH` directories other than its
+working directory.
 
 #### Using a token saved in `/keys`
 
@@ -3153,7 +3170,7 @@ class Standup(Plugin):
 `submit_prompt` raises `RuntimeError` on a host built without a shell, such as
 in a test, unless you pass `submit_prompt=` to `PluginHost`.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3175,6 +3192,13 @@ prompt the keyboard does:
   prompt to type at: one built without `send_input=`, or a Pax whose output is not a terminal,
   which reads its prompts line by line. A `PluginHost` you build yourself calls its `send_input=`
   callback with two arguments, the text and the images, `(text, images)`.
+- `self.host.wake()` wakes an idle interactive prompt to start an automated turn
+  (`agent.run(None, ...)`) with no user prompt, for a plugin whose capability delivers a
+  `DataCapabilityPart` asynchronously (such as a scheduled timer firing between turns). Unlike
+  `submit_prompt`, it adds no user prompt text to the conversation history. It returns `True` when
+  a wake was signalled, and `False` when the host cannot wake an idle prompt: a headless `-p` run,
+  a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
+  before exposing tools or instructions that depend on waking an idle prompt.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without
@@ -3410,7 +3434,9 @@ unchanged entry, or removes it if cleared; explicit Steer/send is a different ac
 
 Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
-through core's `RunContext.enqueue(priority='asap')`. Accepted steering messages
+through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
+steers the oldest queued follow-up while preserving the draft, and its hint
+appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
 without starting another turn, interrupting the current response, or cancelling
 tools. Each press sends one message. Slash commands, `!` shell
@@ -3530,22 +3556,32 @@ your plugin. A plugin with an agent dependency type names it second, as
 `self.settings` is what the plugin loaded with. To edit settings from inside the
 plugin, call `self.host.save_settings(model)` (see
 [settings menu](#offer-a-settings-menu-def-settings_menuself));
-`self.host.settings(Model)` returns them from then on. Read them per run (for
+`self.current_settings()` returns the latest validated settings from then on
+without repeating the settings model class (outside a `Plugin` method, such as
+in a `FieldSource`, call `host.settings(Model)`). Read them per run (for
 example in a capability function returned from `get_capabilities`) so an edit
 also reaches the next turn from a plugin command, without a reload.
 `google_workspace` is a worked example. Pax ignores unknown names in its own
 saved settings and preserves their values for other versions or branches. This
-does not relax validation of plugin declarations or `self.host.settings(Model)`.
+does not relax validation of plugin declarations, `self.current_settings()`, or
+`self.host.settings(Model)`.
 
-### Settings that need a feature: `host.settings(Model, requires=...)`
+### Settings that need a feature: `Plugin.requires`
 
 Every Pax on a machine shares one settings database, whatever code it runs: other
 worktrees, branches, and installs. When a setting's valid values or meaning depend
-on code that other builds may lack, tag it with the feature it needs:
+on code that other builds may lack, declare the feature tags on your `Plugin`
+subclass:
 
 ```python
-settings = host.settings(Options, requires={'mode': ['fancy-mode']})
+class Fancy(Plugin[Options]):
+    requires = {'mode': ['fancy-mode']}
 ```
+
+`Plugin.from_host` passes `cls.requires` to `host.settings(cls.settings_type, requires=...)`
+automatically, so subclasses do not need to override `from_host` just to tag
+settings. When tags depend on the saved values themselves (as in `MCPPlugin`),
+override `from_host` and call `host.settings(Options, requires=...)` directly.
 
 The contract:
 
@@ -3616,7 +3652,8 @@ than falling back to something else. To let the user choose a key, call `prompt_
 returns a `KeyReference` to a saved key, a masked new value for you to
 `save_key(name=..., value=...)`, or `None` when cancelled. Then call
 `self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.host.settings(Model)` returns the new
+declaration as `plugins add` would, and `self.current_settings()` (or
+`self.host.settings(Model)`) returns the new
 values from then on. From a settings menu, `choose_key` (below) asks through the
 menu's `Dialogs` and saves the new value for you.
 
@@ -3654,6 +3691,19 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins.menus`) has:
   value must stay hidden `secret=True`.
   `apply` and `reset` save the change with `self.host.save_settings(model)` as the
   user makes it and return a line to show.
+
+  For a Pydantic settings model, use `ModelFieldSource` (from `pydantic_ai_pax.plugins`
+  or `pydantic_ai_pax.plugins.menus`) instead of writing a `FieldSource` by hand:
+  `ModelFieldSource(self.host, MySettings, title='My Plugin', rows=...)` reads and
+  saves through `host.settings` and `host.save_settings`, formats `current`, validates
+  typed text in `problem`, coerces `bool` and JSON fields from the model's field types,
+  and implements `apply` and `reset`. In `current`, an unset (`None`) value shows the
+  row's `default` when the model field defaults to `None` and `(not set)` otherwise; a
+  non-`None` value on a `secret=True` row shows `(hidden)`; non-string values are
+  formatted as JSON (for example, `tags` shows as `["a", "b"]`). Pass `rows` as a
+  sequence or a zero-argument callable, or subclass `ModelFieldSource[MySettings]` and
+  override `rows`, `current`, `parse`, `updated`, `apply`, `reset`, or `save` for custom
+  rows.
 - `actions`, for rows that need more than one value typed or picked, such as
   choosing a `/keys` entry or signing in: the row's key maps to an async function
   that takes a `Dialogs`, asks through it, saves, and returns the lines to show.
@@ -3685,24 +3735,41 @@ A `FieldRow` with an action may set `button`, what the web UI's button for it sa
 `host.command_menu`'s actions, needs `view` and `text`'s `multiline` too.
 
 ```python
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from functools import partial
+
+from anyio import to_thread
+
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
+
+_SOUND = FieldRow(key='sound', label='Sound', description='Alert sound.', default='bell')
+_ROWS = (
+    _SOUND,
+    FieldRow(
+        key='enabled',
+        label='Enabled',
+        description='Play sound on completion.',
+        default='true',
+        choices=('true', 'false'),
+        allow_custom=False,
+    ),
+)
 
 
 class Notify(Plugin[NotifySettings]):
     def settings_menu(self) -> SettingsMenu:
-        # `NotifySource` is your `FieldSource`: rows, current values, validation, apply, and reset.
-        return SettingsMenu(source=NotifySource(self.host), actions={'sound': self._pick_sound})
+        source = ModelFieldSource(self.host, NotifySettings, title='Notify', rows=_ROWS)
+        return SettingsMenu(source=source, actions={'sound': partial(self._pick_sound, source)})
 
-    async def _pick_sound(self, dialogs: Dialogs) -> list[str]:
+    async def _pick_sound(self, source: ModelFieldSource[NotifySettings], dialogs: Dialogs) -> list[str]:
+        current = await to_thread.run_sync(lambda: source.settings.sound)
         sound = await dialogs.choose(
             title='Notification sound',
             options=[Option(value='bell', label='Bell'), Option(value='chime', label='Chime')],
-            current=self.settings.sound,
+            current=current,
         )
         if sound is None:
             return []
-        self.host.save_settings(self.settings.model_copy(update={'sound': sound}))
-        return [f'Sound set to {sound}.']
+        return [await to_thread.run_sync(source.apply, _SOUND, sound)]
 ```
 
 When the saved settings changed, Pax loads the plugin again after the menu closes,
@@ -4360,7 +4427,7 @@ What changes for a process-scoped plugin:
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
-  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and
+  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
   `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps

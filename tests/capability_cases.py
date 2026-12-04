@@ -896,7 +896,15 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None)
+DURABLE_DBOS = Contract(
+    'durable_dbos',
+    applies=lambda _, case: case.calls is not None,
+    exempt={
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
+        ),
+    },
+)
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
 
@@ -916,6 +924,9 @@ DURABLE_TEMPORAL = Contract(
         ),
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
+        ),
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
     },
 )
