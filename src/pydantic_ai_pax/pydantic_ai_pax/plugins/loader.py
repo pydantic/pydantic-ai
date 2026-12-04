@@ -43,6 +43,7 @@ from pydantic_ai_pax.plugins import (
     HostEvent,
     LoadedPlugin,
     ModelProvider,
+    ModelT,
     NoSettings,
     Plugin,
     PluginHost,
@@ -1035,6 +1036,13 @@ class SessionPlugins(Generic[DepsT]):
                 raise TypeError(f'Plugin {name} takes {model.__name__}, not {type(settings).__name__}.')
             _requested('configure', name)
             loaded.plugin.host.save_settings(settings)
+
+    def loaded_settings(self, model: type[ModelT]) -> ModelT | None:
+        """The settings of the first loaded plugin whose settings are a `model`, or `None` when none is."""
+        return next(
+            (loaded.plugin.settings for loaded in self._loaded.values() if isinstance(loaded.plugin.settings, model)),
+            None,
+        )
 
     def settings_menu(self, name: str) -> SettingsMenu | None:
         """A loaded plugin's declared settings menu, for `host.plugins`; see `PluginCatalog`."""

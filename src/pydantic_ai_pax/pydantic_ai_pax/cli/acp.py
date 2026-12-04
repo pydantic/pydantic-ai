@@ -14,15 +14,17 @@ from anyio import to_thread
 from pydantic import JsonValue
 
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.messages import Authority
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.experimental.acp import ACPSession, ACPSessionConfig, PydanticAIACPAgent
 from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_pax.builtin_plugins.coder import CoderSettings, operator_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
-from pydantic_ai_pax.runtime.session import global_files_authority, local_workspace
+from pydantic_ai_pax.runtime.session import global_files_authority, local_workspace, personal_files_authority
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -99,10 +101,20 @@ async def _session_config(
     if session.mcp_servers:
         names = ', '.join(server.name for server in session.mcp_servers)
         print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
+    # The stock `coder`'s settings, which `open_stock_agent` loads: yours stay at `'operator'` in an untrusted folder.
+    personal_files = personal_files_authority(
+        operator_paths(CoderSettings(), home=Path.home()),
+        workspace=folder,
+        scope=trust.scope,
+        authority=trust.authority,
+    )
     # With nothing configured beside it, this is the folder's `LocalWorkspace`, which replaces the launch directory's.
-    path_authority = global_files_authority(global_file_paths, working_dir=folder)
+    path_authority: dict[str, Authority] = {
+        **(global_files_authority(global_file_paths, working_dir=folder) or {}),
+        **personal_files,
+    }
     workspace: AgentCapability[None] | None = local_workspace(
-        [], folder, authority=trust.authority, path_authority=path_authority
+        [], folder, authority=trust.authority, path_authority=path_authority or None
     )
     # Cannot fail: with `configured` empty, `local_workspace` always returns a `LocalWorkspace` (a `WindowsWorkspace`
     # on Windows), never `None` or a capability function. The assert only narrows the declared return type.

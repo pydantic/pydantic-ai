@@ -64,6 +64,7 @@ from pydantic_ai_harness.step_persistence.conversations import (
     ensure_inactive,
 )
 from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
+from pydantic_ai_pax.config.project_settings import repository_directories
 from pydantic_ai_pax.models.context_window import ContextWindowModel
 from pydantic_ai_pax.plugins import ConversationChanged, ConversationDeleted, ConversationDeletedReason
 from pydantic_ai_pax.runtime.auxiliary_usage import (
@@ -81,7 +82,7 @@ from pydantic_ai_pax.runtime.project_identity import ProjectIdentity, git_checko
 from pydantic_ai_pax.runtime.project_instructions import ProjectInstructions
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.task_prompts import TASK_PROMPT, TaskPrompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import TrustScope, WorkspaceTrust
 from pydantic_ai_pax.ui import telemetry
 
 DepsT = TypeVar('DepsT')
@@ -518,6 +519,22 @@ def global_files_authority(paths: Sequence[str], *, working_dir: str | Path) -> 
     return authority or None
 
 
+def personal_files_authority(
+    paths: Sequence[str], *, workspace: str | Path, scope: TrustScope, authority: Authority
+) -> dict[str, Authority]:
+    """`path_authority` that keeps your own files at `'operator'` in a folder whose files have `authority`.
+
+    The longest matching path wins, so the folder, its repository root, and its trust scope are named at `authority`
+    too: a folder cloned inside one of `paths` (a skill repository in `~/.agents/skills`) stays at `authority`, while
+    `paths` beside it keep `'operator'`. Opening your home folder itself leaves your own files in it at `'operator'`.
+    """
+    if authority == 'operator':
+        return {}
+    folder = Path(workspace).resolve()
+    folders = {folder, repository_directories(folder)[-1], scope.key}
+    return {**dict.fromkeys(paths, 'operator'), **{str(path): authority for path in folders}}
+
+
 def local_workspace(
     configured: Sequence[AgentCapability[DepsT]],
     directory: str | Path,
@@ -528,7 +545,8 @@ def local_workspace(
 ) -> AgentCapability[DepsT] | None:
     """The workspace at `directory` that Pax adds beside `configured`; `None` when it adds none.
 
-    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`. None is
+    That is a `LocalWorkspace`, or a `WindowsWorkspace` on Windows, whose files have `authority`, except the
+    paths `path_authority` gives their own level. None is
     added when a capability loaded up front supplies the workspace of a run continuing `messages`, such as a
     sandbox. When only a capability function might, the local one defers to it.
     """
@@ -762,6 +780,11 @@ class Session(Generic[DepsT, OutputT]):
         """Whether you trust `workspace`, which sets the `authority` of the `LocalWorkspace` Pax adds to each run.
 
         `None` gives the folder's files `'operator'` authority, for a host that decides that itself.
+        """
+        self.operator_paths: Callable[[], Sequence[str]] = lambda: ()
+        """Your own files that stay at `'operator'` authority when `trust` makes the folder's `'none'`.
+
+        They are your home's skill and agent folders and instruction files: yours whatever folder you work in.
         """
         self.global_instruction_files: Callable[[], Sequence[str]] = lambda: ()
         """Active user-global instruction files granted `'operator'` `path_authority` on Pax's `LocalWorkspace`."""
@@ -1396,10 +1419,21 @@ class Session(Generic[DepsT, OutputT]):
         configured = [*(agent_capabilities(self.agent) or ()), *self.plugins]
         authority: Authority = 'operator' if self.trust is None else self.trust.authority
         _FOLDER_AUTHORITY.set((self.workspace, authority))
-        path_authority = global_files_authority(self.global_instruction_files(), working_dir=self.workspace)
+        # Only files below the folder's level need naming: a trusted folder's are all `'operator'` already.
+        personal_files: dict[str, Authority] = (
+            {}
+            if self.trust is None
+            else personal_files_authority(
+                self.operator_paths(), workspace=self.workspace, scope=self.trust.scope, authority=authority
+            )
+        )
+        path_authority: dict[str, Authority] = {
+            **(global_files_authority(self.global_instruction_files(), working_dir=self.workspace) or {}),
+            **personal_files,
+        }
         if (
             local := local_workspace(
-                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority
+                configured, self.workspace, self._messages, authority=authority, path_authority=path_authority or None
             )
         ) is None:
             return False
