@@ -61,6 +61,7 @@ from pydantic_ai.messages import (
     InstructionPart,
     OperatorSource,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    ToolResultSource,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
@@ -1347,3 +1348,26 @@ async def test_xai_notes_a_lookalike_in_a_user_prompt_documents_identifier(form:
     assert notes(document('report')) == []
     # An image isn't uploaded under a name.
     assert notes(BinaryContent(PNG, media_type='image/png', identifier=LOOKALIKE)) == []
+
+
+@pytest.mark.skipif(not xai_available(), reason='xai-sdk not installed')
+def test_xai_notes_a_lookalike_in_a_capability_part_documents_identifier():
+    """A document in a capability part's body is uploaded under its identifier too; the note names the part's author."""
+    model = XaiModel('grok-4', provider=XaiProvider(api_key='mock-api-key'))
+
+    def notes(item: UserContent) -> list[object]:
+        attached = AttachedFilesPart(content=['See:', item], source=ToolResultSource(tool_name='fetch'))
+        [request] = model.prepare_messages([ModelRequest(parts=[UserPromptPart(content='Go.'), attached])])
+        assert isinstance(request, ModelRequest)
+        contents = [getattr(part, 'content') for part in request.parts]
+        return [content for content in contents if isinstance(content, str)]
+
+    def document(identifier: str) -> BinaryContent:
+        return BinaryContent(PDF, media_type='application/pdf', identifier=identifier)
+
+    plain, in_text = notes('hello'), notes(LOOKALIKE)
+
+    [note] = [content for content in in_text if content not in plain]
+    assert 'tool result from `fetch`' in str(note)
+    assert notes(document(LOOKALIKE)) == in_text
+    assert notes(document('report')) == plain

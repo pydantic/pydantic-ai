@@ -5460,7 +5460,7 @@ def _with_capability_parts_rendered(
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
-            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file))
+            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts))
         else:
             sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, file_texts=file_texts)
             expanded.append((original, sources, part))
@@ -5468,10 +5468,10 @@ def _with_capability_parts_rendered(
 
 
 def _rendered_capability_part(
-    part: CapabilityPart, *, inlines_text_file: InlinesTextFile
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """The parts `part` renders as, each with its lookalikes, the way `_with_capability_parts_rendered` lists them."""
-    rendering = render_capability_part(part, inlines_text_file=inlines_text_file)
+    rendering = render_capability_part(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     if rendering.body is None:
         return [(new, [], new) for new in rendering.parts]
     request_scoped = is_downgraded_request_scoped(part)
