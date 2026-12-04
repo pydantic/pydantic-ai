@@ -3173,6 +3173,15 @@ def _short_circuited_response(task: asyncio.Task[_messages.ModelResponse]) -> _m
         return e.response
 
 
+def _validate_model_request_response(response: _messages.ModelResponse | None) -> _messages.ModelResponse:
+    if response is None:
+        raise exceptions.UserError(
+            'A `wrap_model_request` or `after_model_request` hook returned None instead of a `ModelResponse`. '
+            'Return a `ModelResponse`.'
+        )
+    return response
+
+
 def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> bool:
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
@@ -3649,6 +3658,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 # The consumer didn't iterate the stream far enough to see the failure.
                 raise error
             self._did_stream = True
+            model_response = _validate_model_request_response(model_response)
             model_response = _stamp_ui_visibility(model_response, wrap_request_context.model_request_parameters)
             replay_sr = CompletedStreamedResponse(
                 model_response,
@@ -3735,6 +3745,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                                     self._record_response_usage(ctx, model_response)
                                 self._append_response(ctx, model_response, record_usage=False)
                             raise
+                        model_response = _validate_model_request_response(model_response)
                     except exceptions.ModelRetry as e:
                         await _settle_pending(_pending, None)
                         self._enforce_usage_limits(ctx, accounted_responses)
@@ -3932,6 +3943,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 return self._end_after_compaction(ctx)
             except exceptions.ModelRetry:
                 raise  # Propagate to outer handler
+            model_response = _validate_model_request_response(model_response)
         except exceptions.ModelRetry as e:
             await _settle_pending(state.pending, None)
             self._enforce_usage_limits(ctx, state.accounted_responses)
