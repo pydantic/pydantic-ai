@@ -167,6 +167,10 @@ A cloud sandbox starts empty: have the agent clone your repository, bake your co
 The model is a string. Swap it for a model from [any provider](models/overview.md) Pydantic AI supports, install that provider's extra, and set its API key:
 
 ```python {lint="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai_harness.coder import Coder
+
 agent = Agent('{{ openai:large }}', name='coder', capabilities=[LocalWorkspace('.'), Coder()])
 ```
 
@@ -264,7 +268,9 @@ Install the `acp` extra and register `python /absolute/path/to/coding_agent_acp.
 
 [`agent.to_web()`][pydantic_ai.agent.Agent.to_web] serves a chat UI for the agent as an ASGI app:
 
-```python {lint="skip"}
+```python {requires="coding_agent.py" lint="skip"}
+from coding_agent import agent
+
 app = agent.to_web()
 ```
 
