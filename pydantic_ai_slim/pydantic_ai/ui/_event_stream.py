@@ -13,6 +13,7 @@ from opentelemetry.trace import get_current_span
 
 from pydantic_ai import _utils
 
+from .._approval_tickets import ApprovalTickets
 from .._instrumentation import record_exception
 from ..exceptions import RunCancelled
 from ..messages import (
@@ -193,6 +194,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     """`'private'` tool calls the client was sent nothing for, by `tool_call_id`, in case one defers."""
     _warns_on_hidden_tools: bool = field(default=False, init=False)
     """Whether to warn the first time a non-public tool part is hidden or redacted; set by an adapter run with client-held history."""
+
+    _approval_tickets: ApprovalTickets | None = field(default=None, init=False)
+    """What mints the ticket sent with each approval request; set by an adapter run with a `history_signer`."""
 
     _closeout_hid_tools: bool = field(default=False, init=False)
     """Whether the error path's closeout hid or redacted a tool result, so the warning goes out after the error."""

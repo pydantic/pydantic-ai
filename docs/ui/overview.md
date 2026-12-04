@@ -180,7 +180,7 @@ The adapters apply a few defaults so that the authoritative state stays on your 
 !!! warning "Tool approvals and results are submitted by the client"
     On the [human-in-the-loop resumption](../deferred-tools.md#human-in-the-loop-tool-approval) path, the [`DeferredToolResults`][pydantic_ai.tools.DeferredToolResults] passed to the run method — approvals, denials, and externally-executed tool results — are submitted by the client along with the history, and the adapter does not verify that an approved tool call is one the server actually issued. A client that can reach the endpoint can therefore approve a tool call of its own making, including one for an approval-gated tool. Approval guards against the *model* acting without human sign-off; it is not an authorization boundary against the client.
 
-    Authenticate the endpoint (as above) and enforce authorization for sensitive actions inside the tool function itself — against the authenticated user carried in your [dependencies](../dependencies.md#accessing-dependencies), not the client-supplied approval — for any call that reaches the tool function. For approval-gated tools, also [keep the history on the server](#keeping-the-history-on-the-server): with `manage_message_history='server'`, an approval or denial has to answer a tool call that the stored history is waiting on, so a request with an approval for a call that isn't pending, including a tool call the model didn't make, is rejected before any tool runs. Alternatively, persist paused runs server-side and pass your own `deferred_tool_results` rather than honoring the client's.
+    Authenticate the endpoint (as above) and enforce authorization for sensitive actions inside the tool function itself — against the authenticated user carried in your [dependencies](../dependencies.md#accessing-dependencies), not the client-supplied approval — for any call that reaches the tool function. For approval-gated tools, also [keep the history on the server](#keeping-the-history-on-the-server): with `manage_message_history='server'`, an approval or denial has to answer a tool call that the stored history is waiting on, so a request with an approval for a call that isn't pending, including a tool call the model didn't make, is rejected before any tool runs. Alternatively, persist paused runs server-side and pass your own `deferred_tool_results` rather than honoring the client's. If the client has to hold the history, [signing client-held approvals](#signing-client-held-approvals) narrows this: an approval is then only accepted for a call the server asked about.
 
 For stricter conversation integrity (e.g. ensuring prior assistant turns and tool returns match what the server actually produced), keep the history on the server, as described [below](#keeping-the-history-on-the-server) — caller-supplied `message_history` is trusted as coming from server-side persistence and isn't subject to this sanitization.
 
@@ -284,6 +284,59 @@ With a store, the adapter also uses what the store knows that the messages don't
 After saving, the stream sends the ids of the stored [`ConversationEntry`][pydantic_ai.conversation_store.ConversationEntry]s to the client, so it can record them next to its own messages, for a rating, say: a transient Vercel AI `data-conversation-saved` part, or an AG-UI `pydantic_ai_conversation_saved` custom event, each with a `conversation_id` and a list of `entry_ids`. An adapter instance drives one run at a time, as [`from_request`][pydantic_ai.ui.UIAdapter.from_request] builds one per request.
 
 A run that fails or is stopped isn't saved, so the rules under "Runs that don't complete" above still apply.
+
+### Signing client-held approvals
+
+Keeping the history on the server, ideally with a [conversation store](#saving-to-a-conversation-store), is the way to make sure an approval answers a call the server asked about. When the client has to hold the history, a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer] gives approvals some provenance without server-side state: the adapter signs a ticket for each call a run asks to have approved, and accepts an approval or denial only with its ticket.
+
+```py {title="signed_approvals.py"}
+from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.responses import Response
+
+from pydantic_ai import Agent
+from pydantic_ai.history_signing import HMACHistorySigner
+from pydantic_ai.ui.vercel_ai import VercelAIAdapter
+
+agent = Agent('{{ openai:medium }}')
+
+app = FastAPI()
+
+signer = HMACHistorySigner(keys={'2026-11': bytes.fromhex('11' * 32)})  # (1)!
+
+
+@app.post('/chat')
+async def chat(request: Request) -> Response:
+    user_id = 'user-123'  # (2)!
+    return await VercelAIAdapter.dispatch_request(
+        request,
+        agent=agent,
+        sdk_version=6,
+        history_signer=signer,
+        conversation_scope=user_id,
+    )
+```
+
+1. Load the keys from a secret store. The first key signs and all of them verify, so you can rotate keys by putting a new one first and dropping the old one once its tickets have expired.
+2. The user your own authentication identified.
+
+The Vercel AI adapter sends the ticket as the approval request's `signature`, which AI SDK v6 and later send back with the answer. The AG-UI adapter makes it the interrupt's `id`, which the `resume` entry sends back, and sets the interrupt's `expiresAt`. A ticket binds:
+
+- **the call**: its ID, tool name and arguments, so an approval only counts for a call the server asked about, with the arguments the model proposed. The user can still edit them, with `editedArgs` on AG-UI or [`ToolApproved.override_args`][pydantic_ai.tools.ToolApproved.override_args].
+- **the conversation**: the Vercel AI chat `id` or AG-UI `threadId`, or the `conversation_id` you pass.
+- **the user**: [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], which the signature covers without the ticket carrying it. Without a scope, a run warns, and tickets are bound to the conversation only.
+- **the time**: a ticket expires after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], 24 hours by default.
+
+A request whose approval or denial has no ticket, one this signer didn't issue for this user, or one for another call, conversation or arguments, is rejected with a protocol error event, and no tool runs. An approval whose ticket has expired is answered with a denial instead, so the model can ask again. Who answered is recorded in [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by]: the scope, or `'system:expiry'` for an expired ticket.
+
+This is best-effort provenance for client-held history, with limits:
+
+- **Replay.** Nothing records that a ticket was used, so a client can send a valid ticket again, after the call ran, until it expires. Only a server that holds the history can make an approval single-use: use a conversation store for that.
+- **Only approvals.** The rest of the history the client sends, including earlier tool calls and their results, is still under its control, as described above. Results for [external tools](../deferred-tools.md#external-tool-execution) aren't signed.
+- **Only the request's answers.** `deferred_tool_results` you pass to a run method yourself are trusted and not checked.
+- **Reloaded conversations.** [`dump_messages`][pydantic_ai.ui.UIAdapter.dump_messages] doesn't sign, so an approval of a call that a dumped conversation shows as awaiting one is rejected.
+
+With the history on the server, through `manage_message_history='server'` or a conversation store, approvals are checked against the stored history, and the signer is ignored with a warning.
 
 ## Tool visibility
 
