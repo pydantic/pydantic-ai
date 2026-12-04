@@ -6106,17 +6106,21 @@ def test_run_span_passes_an_override_the_whole_history(
 ) -> None:
     """An override of `messages_to_otel_messages` still converts the run's whole history in one call."""
 
-    def last_message(
+    recorded: list[Any] = []
+
+    def first_message(
         self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
     ) -> list[Any]:
-        return InstrumentationSettings.messages_to_otel_messages(self, messages[-1:], mcp_url_ids=mcp_url_ids)
+        # Refills one list, so the whole history's result has to be recorded before the tail is converted.
+        recorded[:] = InstrumentationSettings.messages_to_otel_messages(self, messages[:1], mcp_url_ids=mcp_url_ids)
+        return recorded
 
-    class LastMessageSettings(InstrumentationSettings):
-        messages_to_otel_messages = last_message
+    class FirstMessageSettings(InstrumentationSettings):
+        messages_to_otel_messages = first_message
 
-    settings = LastMessageSettings() if on == 'class' else InstrumentationSettings()
+    settings = FirstMessageSettings() if on == 'class' else InstrumentationSettings()
     if on == 'instance':
-        monkeypatch.setattr(settings, 'messages_to_otel_messages', last_message.__get__(settings))
+        monkeypatch.setattr(settings, 'messages_to_otel_messages', first_message.__get__(settings))
     agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=settings)])
     history = agent.run_sync('question 1').all_messages()
     capfire.exporter.clear()
@@ -6125,7 +6129,7 @@ def test_run_span_passes_an_override_the_whole_history(
 
     run_span = get_logfire_summary().attributes[0]
     assert json.loads(run_span['pydantic_ai.all_messages']) == snapshot(
-        [{'role': 'assistant', 'parts': [{'type': 'text', 'content': 'an answer'}]}]
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'question 1'}]}]
     )
     assert 'pydantic_ai.new_message_index' not in run_span
 
