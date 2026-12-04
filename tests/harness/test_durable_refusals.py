@@ -16,7 +16,7 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.durable_exec import BaseDurabilityCapability
+from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser
@@ -95,6 +95,16 @@ _REFUSING: dict[str, Callable[[], AbstractCapability[None]]] = {
 }
 """Each capability that refuses durable execution, built offline."""
 
+_REASONS: dict[str, Callable[[DurabilityEngineSpec], str]] = {
+    'PlaywrightBrowser': lambda spec: (
+        f'a live Chromium browser cannot survive {spec.durable_unit_noun} replay or worker restart'
+    ),
+    'CDPBrowser': lambda spec: f'a live Chrome cannot survive {spec.durable_unit_noun} replay or worker restart',
+    'Peers': lambda _: 'inbox reads and peer sends are not recorded, so a replay could deliver different messages',
+    'IPythonCodeMode': lambda _: "a kernel's state cannot be replayed",
+}
+"""Why each capability refuses, in the engine's words for its durable unit."""
+
 # `PlaywrightBrowser` and `IPythonCodeMode` need extras some lanes install the harness without.
 _CAPABILITIES = [
     pytest.param(
@@ -116,10 +126,12 @@ _CAPABILITIES = [
 @pytest.mark.parametrize('capability', _CAPABILITIES)
 def test_a_durable_agent_is_refused_when_it_is_built(engine: str, capability: str) -> None:
     durability = _durability(engine)
+    spec = durability.engine_spec
     message = (
-        f'^`{capability}` does not support durable execution with {re.escape(durability.engine_spec.engine_name)}: '
+        f'`{capability}` does not support durable execution with {spec.engine_name}: {_REASONS[capability](spec)}. '
+        f'Use it on an agent that runs outside the {spec.durable_container_noun}.'
     )
-    with pytest.raises(UserError, match=message):
+    with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
         Agent(
             TestModel(),
             name=f'{engine}_refusal',
@@ -135,7 +147,8 @@ class _WatchedNetwork(InMemoryPeerNetwork):
         super().__init__()
         self.joined: list[str] = []
 
-    def join(  # pragma: no cover - only a `Peers` that joins before it refuses calls it
+    # Only a `Peers` that joins its network before it refuses calls this.
+    def join(  # pragma: no cover
         self, *, handle: str, inbox: LocalPeerInbox | None = None, workspace: str = '', title: str = ''
     ) -> PeerConnection:
         self.joined.append(handle)
