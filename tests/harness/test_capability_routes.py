@@ -238,9 +238,9 @@ def _parts_seen(part: object, *, with_content: bool) -> Iterator[Seen]:
     if isinstance(part, ToolReturnPart):
         yield from _attachments_seen(part.attachments, with_content=with_content)
     elif not isinstance(part, _CARRIERS):
-        # Besides the prompt and the carriers, the calls put only capability parts in the history.
-        assert isinstance(part, CapabilityPart), part
-        yield _seen(part, with_content=with_content)
+        # Besides the prompt and the carriers, the calls put capability parts in the history, and `PlanMode`'s
+        # instructions at `'none'` an `InstructionDeltaPart`, which is compared by type.
+        yield _seen(part, with_content=with_content) if isinstance(part, CapabilityPart) else Seen(type(part).__name__)
 
 
 def typed_history(messages: Sequence[ModelMessage], *, with_content: bool = False) -> list[Seen]:
