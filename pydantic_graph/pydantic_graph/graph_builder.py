@@ -1435,7 +1435,7 @@ class GraphBuilder(Generic[StateT, DepsT, GraphInputT, GraphOutputT]):
 
         Args:
             reducer: Called with the current output and the new inputs from each path, and returns the new output.
-                When `takes_ctx` is set, `reducer` is called with a
+                A context reducer (see `takes_ctx`) is called with a
                 [`ReducerContext`][pydantic_graph.join.ReducerContext] first, and the current output and inputs after it.
             initial: The initial output passed to the reducer as `current` for the first path that reaches the join.
             initial_factory: Alternative to `initial` for creating a fresh initial output for each graph run, to avoid
