@@ -266,8 +266,10 @@ def test_infer_model(env: TestEnv):
     assert infer_provider_class('openrouter-decisions') is OpenRouterProvider
 
 
-def test_no_gateway_route():
+def test_no_gateway_route(env: TestEnv):
     """The Pydantic AI Gateway's OpenRouter route doesn't serve `/systemone` (a 404), so it has no decisions prefix."""
+    env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'test-key')
+    env.set('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.example.com/proxy')
     with pytest.raises(UserError, match='Unknown upstream provider: openrouter-decisions'):
         infer_model('gateway/openrouter-decisions:liquid/d1.2')
 
