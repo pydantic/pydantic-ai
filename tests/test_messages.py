@@ -3232,6 +3232,10 @@ INCOMPLETE_NOTE = "[This result is incomplete: it doesn't contain all the data t
 
 @pytest.mark.parametrize('complete', [None, True])
 def test_tool_return_part_complete_unset_or_true_renders_as_before(complete: bool | None):
+    """A result not marked partial renders exactly as before `complete` existed.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
     part = ToolReturnPart(tool_name='t', content={'rows': [1, 2]}, tool_call_id='c', complete=complete)
     assert part.model_response_str() == snapshot('{"rows":[1,2]}')
     assert part.model_response_object() == snapshot({'rows': [1, 2]})
@@ -3240,7 +3244,10 @@ def test_tool_return_part_complete_unset_or_true_renders_as_before(complete: boo
 
 
 def test_tool_return_part_incomplete_note():
-    """A result the tool said is partial gets one fixed note in every rendering the providers use."""
+    """A result the tool said is partial gets one fixed note in every rendering the providers use.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
     part = ToolReturnPart(tool_name='t', content={'rows': [1, 2]}, tool_call_id='c', complete=False)
     assert part.model_response_str() == snapshot(
         """\
@@ -3296,7 +3303,10 @@ See file d5a901.
 
 
 def test_tool_return_part_incomplete_error_gets_no_note():
-    """An errored result is about the failure, not the data, so `complete=False` adds nothing to it."""
+    """An errored result is about the failure, not the data, so `complete=False` adds nothing to it.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
     part = ToolReturnPart(tool_name='t', content='Disk full', tool_call_id='c', outcome='failed', complete=False)
     assert part.model_response_str() == snapshot('{"error":"Disk full"}')
     assert part.model_response_str(wrap_if_error=False) == snapshot('Disk full')
@@ -3306,13 +3316,20 @@ def test_tool_return_part_incomplete_error_gets_no_note():
 
 @pytest.mark.parametrize('outcome', ['denied', 'interrupted'])
 def test_tool_return_part_incomplete_without_a_result_gets_no_note(outcome: Literal['denied', 'interrupted']):
-    """A call that was denied or interrupted returned no data to be partial, so `complete=False` adds no note."""
+    """A call that was denied or interrupted returned no data to be partial, so `complete=False` adds no note.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
     part = ToolReturnPart(tool_name='t', content='Not run', tool_call_id='c', outcome=outcome, complete=False)
     assert part.model_response_str() == snapshot('Not run')
     assert part.model_response_object() == snapshot({'return_value': 'Not run'})
 
 
 def test_tool_return_part_complete_round_trips():
+    """`complete` survives a message-history dump and load.
+
+    Not a VCR test: it pins local serialization and makes no model request.
+    """
     part = ToolReturnPart(tool_name='t', content='rows', tool_call_id='c', complete=False)
     dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
     [loaded] = ModelMessagesTypeAdapter.validate_json(dumped)
@@ -3323,6 +3340,11 @@ def test_tool_return_part_complete_round_trips():
 
 
 async def test_tool_return_complete_reaches_the_part_and_the_model():
+    """A tool's `ToolReturn(complete=False)` lands on its `ToolReturnPart` and the model is sent the note.
+
+    Not a VCR test: a `FunctionModel` shows the exact request the framework builds, which is what this pins.
+    """
+
     def get_rows() -> ToolReturn:
         return ToolReturn(return_value=['row 1', 'row 2'], complete=False)
 
