@@ -674,13 +674,11 @@ class GoogleInteractionsModel(Model[Client]):
         video_resolution: MediaResolution | None = None,
     ) -> tuple[list[str], list[gi.StepParam | dict[str, JsonValue]]]:
         context = _MapMessagesContext(video_resolution=video_resolution)
+        first_request = True
         for message in messages:
             if isinstance(message, ModelRequest):
-                for part in _sendable_request_parts(message.parts):
-                    await self._map_request_part(part, context)
-                if context.tool_files:
-                    context.steps.append({'type': 'user_input', 'content': context.tool_files})
-                    context.tool_files = []
+                await self._map_request(message, context, first_request=first_request)
+                first_request = False
             elif isinstance(message, ModelResponse):
                 context.steps.extend(await self._map_model_response(message, context))
             else:
@@ -689,12 +687,49 @@ class GoogleInteractionsModel(Model[Client]):
             context.instructions.extend(part.content for part in parts)
         return context.instructions, context.steps
 
+    async def _map_request(self, message: ModelRequest, context: _MapMessagesContext, *, first_request: bool) -> None:
+        request_start = len(context.steps)
+        # The first request's opening system prompts are the standing prompt, which `system_instruction` carries.
+        context.in_standing_prompt = first_request
+        for part in _sendable_request_parts(message.parts):
+            await self._map_request_part(part, context)
+            if not isinstance(part, SystemPromptPart):
+                context.in_standing_prompt = False
+        if context.system_input:
+            self._add_system_input_step(context, request_start)
+        if context.tool_files:
+            context.steps.append({'type': 'user_input', 'content': context.tool_files})
+            context.tool_files = []
+
+    def _add_system_input_step(self, context: _MapMessagesContext, request_start: int) -> None:
+        """Send a request's mid-conversation system prompts as one `system_input` step, right before its `user_input`.
+
+        The API takes the step only directly before a `user_input` step, and
+        `Model.prepare_messages` leaves a system prompt in that position only (see the profile's
+        `supports_system_prompts_before_user_turn`); it renders every other one as a `<system>` block. This never
+        renders a block itself.
+        """
+        texts = [text for text in context.system_input if text]
+        context.system_input = []
+        if not texts:
+            return
+        at = next(
+            (i for i in range(request_start, len(context.steps)) if context.steps[i].get('type') == 'user_input'), None
+        )
+        if at is None:
+            raise UserError(
+                'A mid-conversation system prompt needs a user prompt after it in its request. '
+                'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
+            )
+        content: list[gi.ContentParam] = [{'type': 'text', 'text': '\n\n'.join(texts)}]
+        context.steps.insert(at, {'type': 'system_input', 'content': content})
+
     async def _map_request_part(self, part: ModelRequestPart, context: _MapMessagesContext) -> None:
         if isinstance(part, _UnpreparedPart):
             raise _unprepared_part_error(part)
         match part:
             case SystemPromptPart():
-                context.instructions.append(part.content)
+                (context.instructions if context.in_standing_prompt else context.system_input).append(part.content)
             case UserPromptPart():
                 if content := await self._map_user_prompt(part, context):
                     context.steps.append({'type': 'user_input', 'content': content})
@@ -920,6 +955,9 @@ _SKIP_THOUGHT_SIGNATURE = base64.b64encode(b'skip_thought_signature_validator').
 class _MapMessagesContext:
     video_resolution: MediaResolution | None = None
     instructions: list[str] = field(default_factory=list[str])
+    system_input: list[str] = field(default_factory=list[str])
+    """The current request's mid-conversation system prompts, sent as one `system_input` step."""
+    in_standing_prompt: bool = False
     steps: list[gi.StepParam | dict[str, JsonValue]] = field(default_factory=list[gi.StepParam | dict[str, JsonValue]])
     tool_files: list[gi.ContentParam] = field(default_factory=list[gi.ContentParam])
 
