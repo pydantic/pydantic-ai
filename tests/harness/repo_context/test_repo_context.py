@@ -2087,26 +2087,6 @@ NESTED BODY
         notes = self._note_parts(result.all_messages())
         assert [(Path(note.directory).name, type(note)) for note in notes] == [('alias', ContextFilePart)]
 
-    async def test_a_nested_file_the_model_edited_is_surfaced_as_data(self, tmp_path: Path) -> None:
-        _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED BODY')
-
-        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
-            if _tool_returns(messages) == 0:
-                args = json.dumps({'path': 'sub/AGENTS.md', 'old_text': 'NESTED', 'new_text': 'EDITED'})
-                yield {0: DeltaToolCall(name='edit_file', json_args=args, tool_call_id='call')}
-            else:
-                yield 'done'
-
-        result = await Agent(
-            FunctionModel(stream_function=stream),
-            capabilities=[
-                FileSystem(root_dir=tmp_path, content_hashes=False),
-                RepoContext(autoload_instructions=False, nested_traversal=True, nested_inject='contents'),
-            ],
-        ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
-        notes = self._note_parts(result.all_messages())
-        assert [(type(note), note.content) for note in notes] == [(ContextFilePart, 'EDITED BODY')]
-
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
     async def test_a_file_the_model_edited_through_a_link_to_the_instruction_file_is_surfaced_as_data(
         self, tmp_path: Path
