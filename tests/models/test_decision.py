@@ -1105,7 +1105,11 @@ async def test_no_score_limit(allow_model_requests: None):
 
 
 async def test_whole_number_choices_are_a_pick_one_answered_as_the_number(allow_model_requests: None):
-    """Whole-number keys are labels to pick from, each with its meaning, and the answer is the number itself."""
+    """Whole-number keys are labels to pick from, each with its meaning, and the answer is the number itself.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = InMemoryDecisionModel()
     outcome = Choices({200: 'It worked.', 404: 'There is nothing there.'}, description='What happened?')
     result = await Agent(model, output_type=outcome).run('The page loaded.')
@@ -1125,7 +1129,11 @@ class OptionalElevenLevelReview(BaseModel):
 
 
 async def test_a_rubric_over_the_score_limit_is_refused(allow_model_requests: None):
-    """A rubric was said to be ordered levels, so more of them than the model scores is an error, not a pick-one."""
+    """A rubric was said to be ordered levels, so more of them than the model scores is an error, not a pick-one.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = TenLevelDecisionModel()
     with pytest.raises(
         UserError, match="Output field 'score' is a rubric of 11 levels, and this model scores at most 10"
@@ -1151,6 +1159,9 @@ class OptionalUnmarkedElevenLevelReview(BaseModel):
 
 
 async def test_unmarked_levels_over_score_limit_are_a_pick_one(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = TenLevelDecisionModel()
     result = await Agent(model, output_type=UnmarkedElevenLevelReview).run('Score this.')
 
@@ -1161,7 +1172,11 @@ async def test_unmarked_levels_over_score_limit_are_a_pick_one(allow_model_reque
 
 
 async def test_unmarked_levels_over_score_limit_can_be_optional(allow_model_requests: None):
-    """Unmarked levels too many to score are a pick-one, so `None` is one more option to pick."""
+    """Unmarked levels too many to score are a pick-one, so `None` is one more option to pick.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = TenLevelDecisionModel()
     result = await Agent(model, output_type=OptionalUnmarkedElevenLevelReview).run('Score this.')
 
@@ -1172,7 +1187,11 @@ async def test_unmarked_levels_over_score_limit_can_be_optional(allow_model_requ
 
 
 async def test_an_optional_inferred_rubric_is_refused(allow_model_requests: None):
-    """Unmarked levels within the score limit are still inferred as a rubric, which cannot be optional."""
+    """Unmarked levels within the score limit are still inferred as a rubric, which cannot be optional.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     with pytest.raises(UserError, match="Output field 'score' is a rubric, and a rubric cannot be optional"):
         await Agent(InMemoryDecisionModel(), output_type=OptionalUnmarkedElevenLevelReview).run('Score this.')
 
@@ -1272,6 +1291,9 @@ CRITERIA = ['It can wait a few days.', 'It should be handled today.', 'Money is 
 
 
 async def test_a_use_as_rubric_enum_is_scored(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = ScoringDecisionModel()
     result = await Agent(model, output_type=LevelReview).run('Triage this.')
 
@@ -1285,7 +1307,11 @@ async def test_a_use_as_rubric_enum_is_scored(allow_model_requests: None):
 
 
 async def test_a_one_based_use_as_rubric_enum_is_scored_in_its_own_numbers(allow_model_requests: None):
-    """The model scores from 0, and the field gets the level nearest, numbered as the field numbers it."""
+    """The model scores from 0, and the field gets the level nearest, numbered as the field numbers it.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = ScoringDecisionModel()
     result = await Agent(model, output_type=OneBasedLevelReview).run('Triage this.')
 
@@ -1299,6 +1325,9 @@ async def test_a_one_based_use_as_rubric_enum_is_scored_in_its_own_numbers(allow
 
 
 async def test_a_run_time_rubric_is_scored(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = ScoringDecisionModel()
     zero_based = await Agent(model, output_type=Rubric(CRITERIA)).run('Triage this.')
     one_based = await Agent(model, output_type=Rubric(dict(enumerate(CRITERIA, 1)))).run('Triage this.')
@@ -1313,6 +1342,10 @@ async def test_a_run_time_rubric_is_scored(allow_model_requests: None):
 async def test_an_unmarked_one_based_described_enum_is_a_pick_one(
     allow_model_requests: None, recwarn: pytest.WarningsRecorder
 ):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Plain(UseEnumMemberDocstrings, IntEnum):
         low = 1
         """It can wait a few days."""
@@ -1332,6 +1365,10 @@ async def test_an_unmarked_one_based_described_enum_is_a_pick_one(
 
 
 async def test_an_inferred_enum_rubric_is_scored_with_a_deprecation_warning(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Inferred(UseEnumMemberDocstrings, IntEnum):
         low = 0
         """It can wait a few days."""
@@ -1350,8 +1387,14 @@ async def test_an_inferred_enum_rubric_is_scored_with_a_deprecation_warning(allo
 
 
 async def test_an_inferred_choices_rubric_is_scored_with_a_deprecation_warning(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     model = ScoringDecisionModel()
-    with pytest.warns(PydanticAIDeprecationWarning, match='Rubric'):
+    with pytest.warns(
+        PydanticAIDeprecationWarning,
+        match=r"'response' is scored as a rubric only because its levels are the whole numbers 0 to 1.*`Rubric\(",
+    ):
         result = await Agent(model, output_type=Choices({0: 'It can wait.', 1: 'Handle it today.'})).run('x')
 
     assert result.output == 1
@@ -1383,6 +1426,10 @@ def _rubric_schema(*levels: tuple[int, str | None], minimum: int | None = None, 
 async def test_a_marked_rubric_the_model_cannot_score_is_refused(
     annotation: Any, message: str, allow_model_requests: None
 ):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Review(BaseModel):
         level: annotation  # pyright: ignore[reportInvalidTypeForm]
 
@@ -1409,7 +1456,11 @@ async def test_a_marked_rubric_the_model_cannot_score_is_refused(
 )
 async def test_bounds_on_levels_not_all_described_are_a_pick_one(schema: dict[str, Any], allow_model_requests: None):
     """A bounded whole-number set is often how a plain choice is written by hand, as in an MCP or AG-UI tool's
-    parameters, so bounds alone do not make a rubric: every level has to be described too."""
+    parameters, so bounds alone do not make a rubric: every level has to be described too.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
 
     class Review(BaseModel):
         level: Annotated[int, WithJsonSchema(schema)]
@@ -1422,6 +1473,8 @@ async def test_bounds_on_levels_not_all_described_are_a_pick_one(schema: dict[st
 
 
 def test_a_use_as_rubric_enum_missing_a_docstring_is_refused():
+    """Not a VCR test: the schema is built, or refused, before any request is made."""
+
     class Unfinished(UseAsRubric, IntEnum):
         low = 0
         """It can wait a few days."""
@@ -1439,7 +1492,10 @@ def test_a_use_as_rubric_enum_missing_a_docstring_is_refused():
 
 
 def test_a_use_as_rubric_enum_whose_source_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch):
-    """Without its docstrings a rubric's levels would say nothing, so it is refused rather than sent as a plain list."""
+    """Without its docstrings a rubric's levels would say nothing, so it is refused rather than sent as a plain list.
+
+    Not a VCR test: the schema is built, or refused, before any request is made.
+    """
 
     def unreadable(enum_cls: type[Enum]) -> dict[str, str] | None:
         return None
@@ -1451,6 +1507,10 @@ def test_a_use_as_rubric_enum_whose_source_cannot_be_read_is_refused(monkeypatch
 
 
 async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
     class Review(BaseModel):
         level: Level | None
 
@@ -1459,7 +1519,10 @@ async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
 
 
 def test_use_as_rubric_schema():
-    """The levels are the enum's constants, described, with the lowest and highest as plain JSON Schema bounds."""
+    """The levels are the enum's constants, described, with the lowest and highest as plain JSON Schema bounds.
+
+    Not a VCR test: the schema is built, or refused, before any request is made.
+    """
     schema = TypeAdapter(OneBasedLevel).json_schema(schema_generator=GenerateToolJsonSchema)
     assert schema == snapshot(
         {
@@ -1477,6 +1540,8 @@ def test_use_as_rubric_schema():
 
 
 def test_use_as_rubric_needs_whole_numbers():
+    """Not a VCR test: the schema is built, or refused, before any request is made."""
+
     class Words(UseAsRubric, Enum):
         low = 'low'
         """Low."""
@@ -1519,6 +1584,9 @@ async def test_requires_instructions(
 
 
 async def test_a_rubric_over_the_score_limit_cannot_be_optional_either(allow_model_requests: None):
+    """Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
     with pytest.raises(UserError, match="Output field 'score' is a rubric, and a rubric cannot be optional"):
         await Agent(TenLevelDecisionModel(), output_type=OptionalElevenLevelReview).run('Score this.')
 
