@@ -14,10 +14,11 @@ import asyncio
 import contextvars
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Self
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 from pydantic_ai import Agent
@@ -2030,6 +2031,81 @@ async def test_capability_with_only_session_hooks_does_not_warn(capabilities: li
     `before_model_request`; `filterwarnings = error` turns any warning into a failure here.
     """
     await _drain(Agent[None, str](capabilities=capabilities, deps_type=type(None)), _RecordingModel())
+
+
+@dataclass
+class _ActivationLog(AbstractCapability[None]):
+    """A capability that records when it's activated and deactivated, to a log shared with its toolset."""
+
+    log: list[str] = field(default_factory=list[str])
+
+    def get_toolset(self) -> FunctionToolset[None]:
+        toolset = FunctionToolset[None](id=f'{self.id}-tools')
+
+        @toolset.tool_plain
+        async def get_forecast(city: str) -> str:
+            """Look up the weather forecast for a city."""
+            return f'Sunny in {city}.'
+
+        return toolset
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        self.log.append(f'{self.id}: activate')
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        self.log.append(f'{self.id}: deactivate')
+
+
+async def test_a_session_activates_when_it_opens_and_when_the_model_loads_and_deactivates_when_it_closes() -> None:
+    """A session is a run: always-on capabilities activate as it opens, a deferred one at the model's load, and every one deactivates as it closes."""
+    log: list[str] = []
+    connection = _ScriptedConnection()
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        capabilities=[
+            _ActivationLog(log=log, id='audit'),
+            _ActivationLog(log=log, id='weather', description='Weather.', defer_loading=True),
+        ],
+    )
+
+    async with agent.realtime(FakeRealtimeModel(connection, profile=_UPDATES)).session() as session:
+        assert log == ['audit: activate']
+        await _converse(
+            session,
+            connection,
+            [_call('load_capability', '{"id": "weather"}', call_id='load'), _ANSWER],
+        )
+        assert log == ['audit: activate', 'weather: activate']
+
+    assert log == ['audit: activate', 'weather: activate', 'weather: deactivate', 'audit: deactivate']
+
+
+async def test_a_session_cancelled_while_activating_deactivates_what_had_activated() -> None:
+    """Cancelling a session as it opens, while a later capability's `on_activate` waits, still deactivates the ones before it."""
+    log: list[str] = []
+    scope = anyio.CancelScope()
+
+    @dataclass
+    class _CancelsWhileActivating(_ActivationLog):
+        def get_toolset(self) -> None:
+            return None
+
+        async def on_activate(self, ctx: RunContext[None]) -> None:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+            raise NotImplementedError  # pragma: no cover
+
+    agent: Agent[None, str] = Agent(
+        deps_type=type(None),
+        capabilities=[_ActivationLog(log=log, id='audit'), _CancelsWhileActivating(log=log, id='slow')],
+    )
+
+    with scope:
+        async with agent.realtime(FakeRealtimeModel(_ScriptedConnection(), profile=_UPDATES)).session():
+            raise NotImplementedError  # pragma: no cover
+
+    assert scope.cancelled_caught
+    assert log == ['audit: activate', 'audit: deactivate']
 
 
 async def test_model_instructions_match_a_realtime_model() -> None:

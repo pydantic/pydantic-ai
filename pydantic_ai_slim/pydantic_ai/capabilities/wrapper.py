@@ -424,6 +424,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
         await self.wrapped.before_run(ctx)
 
+    async def on_activate(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self.wrapped.on_activate(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[AgentDepsT]) -> None:
+        await self.wrapped.on_deactivate(ctx)
+
     async def after_run(
         self,
         ctx: RunContext[AgentDepsT],

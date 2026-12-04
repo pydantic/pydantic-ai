@@ -3436,6 +3436,85 @@ async def test_durability_operation_called_from_a_tool_runs_in_the_tool_activity
     assert output == 'agent__operation_from_tool__toolset__operation_from_tool__call_tool'
 
 
+# --- Activation hooks decided from history, in workflow code ---
+
+
+class _ActivationOperations(AbstractCapability[Any]):
+    """A capability whose activation hooks each run a durable operation, so a replay shows where they fire."""
+
+    def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
+        self.id = capability_id
+        self.label = capability_id
+        self.defer_loading = defer_loading
+        if defer_loading:
+            self.description = 'Loaded by the model.'
+
+    @durable_operation('set_up')
+    async def set_up(self, ctx: RunContext[Any]) -> str:
+        return self.label
+
+    @durable_operation('tear_down')
+    async def tear_down(self, ctx: RunContext[Any]) -> str:
+        return self.label
+
+    async def on_activate(self, ctx: RunContext[Any]) -> None:
+        await self.set_up(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[Any]) -> None:
+        await self.tear_down(ctx)
+
+
+def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+_activation_agent = Agent(
+    FunctionModel(_activation_model_fn),
+    name='activation_agent',
+    capabilities=[
+        _ActivationOperations('audit'),
+        _ActivationOperations('ledger', defer_loading=True),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@workflow.defn
+class ActivationWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        return (await _activation_agent.run(prompt)).output
+
+
+async def test_durability_activation_hooks_fire_at_the_same_points_when_the_workflow_replays(client: Client):
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, in workflow code decided from history."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[ActivationWorkflow],
+        plugins=[AgentPlugin(_activation_agent)],
+    ):
+        handle = await client.start_workflow(
+            ActivationWorkflow.run, args=['hi'], id='activation-hooks', task_queue=TASK_QUEUE
+        )
+        assert await handle.result() == 'done'
+        history = await handle.fetch_history()
+
+    activities = [name.rsplit('__', 2)[-2:] for name in scheduled_activity_types(history)]
+    assert activities == [
+        ['audit', 'set_up'],
+        ['activation_agent', 'model_request'],
+        ['ledger', 'set_up'],
+        ['activation_agent', 'model_request'],
+        ['ledger', 'tear_down'],
+        ['audit', 'tear_down'],
+    ]
+    replay = await Replayer(workflows=[ActivationWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
+    assert replay.replay_failure is None
+
+
 # --- Durability outside workflow (transparent passthrough) ---
 
 

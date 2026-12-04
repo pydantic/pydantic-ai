@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
 
+from pydantic_ai._capability_activation import activate_capabilities
 from pydantic_ai._deferred_capabilities import (
     CAPABILITY_LOAD_KIND,
     LoadCapabilityArgs,
@@ -169,10 +170,11 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
     async def _enter_and_list_tools(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
     ) -> dict[str, ToolDefinition]:
-        """Enter the toolsets `capability` owns, which waited for the load, and list the tools the load reveals.
+        """Enter the toolsets `capability` owns, which waited for the load, list the tools the load reveals, and activate it.
 
-        If that fails, whatever was entered exits and the capability stays unloaded: the model reads why, and a later
-        load tries again.
+        Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
+        whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
+        why, and a later load tries again.
         """
         owned = owned_toolsets(self, capability)
         tool_defs: dict[str, ToolDefinition] = {}
@@ -181,6 +183,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
                 tool_defs.update(
                     {name: tool.tool_def for name, tool in (await toolset.activate_and_list_tools(ctx)).items()}
                 )
+            await activate_capabilities(ctx, loading=capability_id)
         except Exception as error:
             for toolset in owned:
                 await toolset.deactivate()

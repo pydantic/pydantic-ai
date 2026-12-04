@@ -3523,6 +3523,7 @@ def test_cache_key_run_context_projection_is_exhaustive():
         '_in_flight',  # runtime-only in-flight work registry; carries no run inputs and must not fork the cache key
         '_durable_operations',  # runtime callables are derived from the static agent and do not vary cache identity
         '_run_capabilities_by_id',  # live instances are represented by their projected capability state instead
+        '_activated_capabilities',  # live capability instances `on_activate` ran for, tracked workflow-side; not run inputs
         '_output_submitter',  # live view of the run's graph state; carries no inputs and must not fork the cache key
         # Toolsets the run holds entered, built from `deps`, which is projected: they carry no
         # input the task's own resolution wouldn't reach, so they must not fork the key.
@@ -7312,3 +7313,79 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+_activation_hook_calls: list[str] = []
+_activation_executions: list[str] = []
+
+
+class _ActivationOperations(AbstractCapability[None]):
+    """A capability whose activation hooks each run a durable operation, so a retry shows where they fire."""
+
+    def __init__(self, capability_id: str, *, defer_loading: bool = False) -> None:
+        self.id = capability_id
+        self.label = capability_id
+        self.defer_loading = defer_loading
+        if defer_loading:
+            self.description = 'Loaded by the model.'
+
+    @durable_operation('set_up')
+    async def set_up(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: set_up')
+        return self.label
+
+    @durable_operation('tear_down')
+    async def tear_down(self, ctx: RunContext[None]) -> str:
+        _activation_executions.append(f'{self.id}: tear_down')
+        return self.label
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: activate')
+        await self.set_up(ctx)
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        _activation_hook_calls.append(f'{self.id}: deactivate')
+        await self.tear_down(ctx)
+
+
+def _activation_model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'ledger'})])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+async def test_prefect_durability_activation_hooks_fire_at_the_same_points_when_the_flow_retries() -> None:
+    """`on_activate` runs at the run's first request and at the model's load, `on_deactivate` at the end, decided from history.
+
+    A retried flow replays its recorded tasks, so its hooks fire at the same points: their operations take the recorded
+    results and don't run again.
+    """
+    _activation_hook_calls.clear()
+    _activation_executions.clear()
+    agent: Agent[None, str] = Agent(
+        FunctionModel(_activation_model_fn),
+        name='prefect_activation_agent',
+        deps_type=type(None),
+        capabilities=[
+            _ActivationOperations('audit'),
+            _ActivationOperations('ledger', defer_loading=True),
+            PrefectDurability(),
+        ],
+    )
+    attempts = 0
+
+    @flow(retries=1, name='test_prefect_durability_activation_hooks_retry')
+    async def run_flow() -> str:
+        nonlocal attempts
+        attempts += 1
+        result = await agent.run('hi')
+        if attempts == 1:
+            raise RuntimeError('retried')
+        return result.output
+
+    assert await run_flow() == 'done'
+
+    assert attempts == 2
+    points = ['audit: activate', 'ledger: activate', 'ledger: deactivate', 'audit: deactivate']
+    assert _activation_hook_calls == points * 2
+    assert _activation_executions == ['audit: set_up', 'ledger: set_up', 'ledger: tear_down', 'audit: tear_down']

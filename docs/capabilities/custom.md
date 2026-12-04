@@ -869,8 +869,51 @@ A short-circuiting wrapper skips `before_*`, including policy hooks. Put mandato
 | [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, result: `[`AgentRunResult`][pydantic_ai.run.AgentRunResult]`) -> `[`AgentRunResult`][pydantic_ai.run.AgentRunResult] | Modify the final result |
 | [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, handler: `[`WrapRunHandler`][pydantic_ai.capabilities.WrapRunHandler]`) -> `[`AgentRunResult`][pydantic_ai.run.AgentRunResult] | Wrap the complete run lifecycle |
 | [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, error: BaseException) -> `[`AgentRunResult`][pydantic_ai.run.AgentRunResult] | Handle run-body errors (see [error hooks](#error-hooks)) |
+| [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`) -> None` | Set up what the capability needs, each time it becomes active, including when it's [loaded mid-run](#activation-hooks) |
+| [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`) -> None` | Release what `on_activate` set up, when the capability stops being active or the run ends |
 
 `wrap_run` supports error recovery: `on_run_error` first gets a chance to recover run-body failures inside `handler()`. If the error remains unrecovered and `handler()` raises, `wrap_run` can catch it and return a result instead. `on_run_error` only sees run-body failures: an exception from any capability's `before_run` or `after_run` reaches `wrap_run` but not `on_run_error`, so release resources acquired in `before_run` from `wrap_run`, in a `try`/`finally` around `handler()`. Don't acquire them in [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run], which runs before any run hook. This works with [`agent.run()`][pydantic_ai.agent.AbstractAgent.run], [`agent.iter()`][pydantic_ai.agent.Agent.iter], [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream] for a run that fails before it streams its final result, and [realtime sessions](../realtime/capabilities.md). A realtime session is a run, so all four hooks fire once around it, with `wrap_run`'s handler resolving when the session closes. Check [`ctx.realtime`][pydantic_ai.tools.RunContext.realtime] to branch behavior, and use [`ctx.realtime_session`][pydantic_ai.tools.RunContext.realtime_session] (set once the session is connected) to interact with the live session.
+
+#### Activation hooks
+
+[`before_run`][pydantic_ai.capabilities.AbstractCapability.before_run] and [`wrap_run`][pydantic_ai.capabilities.AbstractCapability.wrap_run] run once, when the run starts. A [deferred capability](on-demand.md) that the model or your code loads later in the run is still skipped by them, and they aren't run late for it. [`on_activate`][pydantic_ai.capabilities.AbstractCapability.on_activate] and [`on_deactivate`][pydantic_ai.capabilities.AbstractCapability.on_deactivate] are the pair that covers a capability's setup and teardown whenever it becomes *active* (in force on the current step, as in [`ctx.active_capability_ids`][pydantic_ai.tools.RunContext.active_capability_ids]), however that happens.
+
+| When | `on_activate` | `on_deactivate` |
+|---|---|---|
+| An always-on capability | As the run's first step begins, before its first model request | At the end of the run |
+| A deferred capability already loaded in the message history the run resumes from | As the run's first step begins | At the end of the run |
+| A deferred capability the model loads with `load_capability` | In the `load_capability` call, so before the model's next request | At the end of the run |
+| A deferred capability your code loads with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability] | Where the request that carries the load is prepared | At the end of the run |
+| A deferred capability that's unloaded, once [unloading](https://github.com/pydantic/pydantic-ai/issues/14594) is supported | Again, if it's loaded again | When it's unloaded |
+| A run that fails or is cancelled | | For every capability still active, shielded from the cancellation |
+
+Use them for anything a capability sets up for itself that must also work when it's loaded mid-run: opening a client or a background task, claiming a resource, registering state. Keep `before_run` for what belongs to the run as a whole, and `after_run` for the run's result. Unlike `after_run`, `on_deactivate` also runs when the run fails or is cancelled, so cleanup that must always happen belongs there. A capability in a [deferred group](on-demand.md) is activated and deactivated with the group.
+
+```python {test="skip" lint="skip"}
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability
+
+
+class Ledger(AbstractCapability[None]):
+    id = 'ledger'
+    description = 'Reads and updates the ledger.'
+    defer_loading = True
+
+    async def on_activate(self, ctx: RunContext[None]) -> None:
+        self.session = await open_ledger_session()
+
+    async def on_deactivate(self, ctx: RunContext[None]) -> None:
+        await self.session.close()
+```
+
+The details:
+
+- **Order.** The capability's toolsets are entered before `on_activate` runs, so the hook can use them, and exited after `on_deactivate`. At the end of the run, capabilities deactivate in the reverse order they were activated in, after the run's last model request and before [`after_run`][pydantic_ai.capabilities.AbstractCapability.after_run].
+- **Cancellation.** `on_deactivate` runs shielded from cancellation, so it finishes even when the run is being cancelled.
+- **Failure of `on_activate`.** If the model's `load_capability` call activates a capability whose hook raises, the load fails like a toolset that can't be entered: the model reads why in the result, the capability stays unloaded, and `on_deactivate` isn't called for it. A failure outside a `load_capability` call (as the run starts, or for a load from code) propagates and fails the run, as one from `before_run` does.
+- **Failure of `on_deactivate`.** Every capability is deactivated even if another's hook raises. The exceptions are raised once all of them ran, as an `ExceptionGroup` if there are several.
+- **Durable execution.** Like `before_run`, both hooks run in workflow code, so I/O goes through [durable operations](#durable-capability-operations). Whether they fire is decided from the message history, so a replay fires them at the same points.
+- **Realtime sessions.** A [realtime session](../realtime/capabilities.md) is a run: capabilities activate once the session's toolsets are entered, when the model loads one mid-session, and deactivate when the session closes.
 
 !!! warning "Tearing down tasks you spawn"
     A run is cancelled — via [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel], a [`CancellationToken`][pydantic_ai.CancellationToken], an `asyncio.wait_for` timeout, or an enclosing task group — by cancelling the single asyncio task that drives it. Work the run `await`s inline receives the `CancelledError` automatically; a task you start yourself with `asyncio.create_task(...)` runs on a **different** task and does **not**, so a capability that spawns tasks must tear them down itself.

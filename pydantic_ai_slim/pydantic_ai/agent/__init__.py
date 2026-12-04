@@ -82,6 +82,7 @@ from .._cancel import (
     provide_run_deadline,
     take_run_binding,
 )
+from .._capability_activation import activate_capabilities, deactivate_capabilities
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
@@ -4917,9 +4918,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 },
             )
             try:
-                yield resolution
+                # Inside the `try`, so a session cancelled mid-activation still deactivates what had activated.
+                await activate_capabilities(run_context)
+                try:
+                    yield resolution
+                finally:
+                    yielded = True
             finally:
-                yielded = True
+                await deactivate_capabilities(run_context)
 
         if yielded:
             # Reached on the normal path, and when the run-lifecycle hooks suppressed a caller-side
@@ -5619,6 +5625,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 finally:
                     if agent_run.result is not None:
                         self.resolve_metadata(agent_run.ctx)
+                    # Whether the run ended, failed or was cancelled, and before `after_run` and the toolset's exit.
+                    await deactivate_capabilities(_agent_graph.build_run_context(agent_run.ctx))
 
 
 @contextmanager
