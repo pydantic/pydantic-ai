@@ -102,7 +102,8 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
         # prompt support, even when the upstream profile lookup itself returns `None`.
         if not recognized:
             return route_profile
-        return merge_profile(profile, ModelProfile(supports_inline_system_prompts=True), route_profile)
+        # The fallback comes first so that a family profile that turns the role off, such as Qwen3.8's, keeps it off.
+        return merge_profile(ModelProfile(supports_inline_system_prompts=True), profile, route_profile)
 
     @overload
     def __init__(self, *, base_url: str, api_key: str | SecretStr | None = None) -> None: ...

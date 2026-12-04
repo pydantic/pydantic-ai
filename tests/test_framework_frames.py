@@ -66,6 +66,10 @@ with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as groq_available:
+    from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.providers.groq import GroqProvider
+
 with try_import() as mistral_available:
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.mistral import MistralProvider
@@ -692,6 +696,43 @@ async def test_gpt_oss_gets_a_mid_conversation_system_prompt_as_a_block_on_a_hos
         {'role': 'user', 'content': '<system>From now on, reply to every message with just the word YES.</system>'},
         {'role': 'user', 'content': 'Is the sky green?'},
     ]
+
+
+@pytest.mark.skipif(not groq_available(), reason='groq not installed')
+@pytest.mark.parametrize(
+    'model_name, native',
+    [
+        pytest.param('qwen/qwen3.8-27b', False, id='qwen3.8'),
+        pytest.param('qwen/qwen3-32b', True, id='qwen3-unchanged'),
+    ],
+)
+async def test_qwen3_8_gets_a_mid_conversation_system_prompt_as_a_block_on_groq(model_name: str, native: bool):
+    """Qwen3.8 on Groq gets a mid-conversation system prompt as a `<system>` block in a user turn, other Qwen models a native `system` message."""
+    model = GroqModel(model_name, provider=GroqProvider(api_key='mock-api-key'))
+    params = ModelRequestParameters()
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('You are a helpful assistant.'), UserPromptPart('Hi there.')]),
+        ModelResponse(parts=[TextPart('Hello! How can I help you today?')]),
+        ModelRequest(
+            parts=[
+                SystemPromptPart('From now on, reply to every message with just the word YES.'),
+                UserPromptPart('Is the sky green?'),
+            ]
+        ),
+    ]
+
+    messages = await model._map_messages(model.prepare_messages(history, params), params)  # pyright: ignore[reportPrivateUsage]
+
+    mid_conversation = {'role': 'system', 'content': 'From now on, reply to every message with just the word YES.'}
+    if native:
+        assert mid_conversation in messages
+        assert not any('<system>' in str(message.get('content')) for message in messages)
+    else:
+        assert mid_conversation not in messages
+        assert {
+            'role': 'user',
+            'content': '<system>From now on, reply to every message with just the word YES.</system>',
+        } in messages
 
 
 @pytest.mark.parametrize(
