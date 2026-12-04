@@ -151,9 +151,9 @@ async def test_a_shown_session_that_fails_alone_is_reported_once(
 def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
     """Replace `chat` with one that ends a saved session `abc` working in `folder`, then runs on `platform`."""
 
-    async def chat(*args: object, on_resumable_exit: Callable[[str, str], None], **kwargs: object) -> None:
+    async def chat(*args: object, on_resumable_exit: Callable[[str, Path], None], **kwargs: object) -> None:
         monkeypatch.setattr(sys, 'platform', platform)
-        on_resumable_exit('abc', str(folder))
+        on_resumable_exit('abc', folder)
 
     monkeypatch.setattr(app, 'chat', chat)
 

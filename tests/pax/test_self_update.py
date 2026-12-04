@@ -903,7 +903,7 @@ async def test_update_in_a_pydantic_clai2_environment_restarts_as_pax_with_the_s
 
     monkeypatch.setattr(session_runtime, 'Updates', build)
     inputs(monkeypatch, ['hello', '/update now', '/exit'])
-    resumable: list[tuple[str, str]] = []
+    resumable: list[tuple[str, Path]] = []
     with pytest.raises(Relaunch) as raised:
         await chat(
             Agent(TestModel()),

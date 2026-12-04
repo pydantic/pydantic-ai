@@ -257,7 +257,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     moved_to = _pop_env(_RELAUNCH_WORKSPACE, _LEGACY_RELAUNCH_WORKSPACE)
     handed_only = _pop_env(_RELAUNCH_ONLY, _LEGACY_RELAUNCH_ONLY)
     worktree = launched = launch_folder = None
-    resumable: list[tuple[str, str]] = []
+    resumable: list[tuple[str, Path]] = []
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
@@ -377,24 +377,24 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
 
 
 def _print_resume_commands(
-    sessions: 'Sequence[tuple[str, str]]', *, launch_folder: str | None, database: Path, agent: str | None
+    sessions: 'Sequence[tuple[str, Path]]', *, launch_folder: str | None, database: Path, agent: str | None
 ) -> None:
     """Print the command that resumes each of `sessions`, an ID and the directory it worked in, for this platform."""
     from pydantic_ai_pax.cli.install import resume_argv
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     for session_id, folder in sessions:
-        removed = not Path(folder).is_dir()
+        removed = not folder.is_dir()
         # `--resume ID` refuses a session from a folder that is gone; the browser can continue it elsewhere.
         argv = resume_argv(None if removed else session_id, database=database)
         if agent is not None:
             argv += ['--agent', agent]
         if (command := _shell_command(argv)) is None:
             continue
-        shown = terminal_text(folder, keep='')
+        shown = terminal_text(str(folder), keep='')
         if removed:
             heading = f'The folder of session {session_id}, {shown}, was removed. Select the session in the browser:'
-        elif folder != launch_folder:
+        elif str(folder) != launch_folder:
             heading = f'Resume this session from {shown} with:'
         else:
             heading = 'Resume this session with:'

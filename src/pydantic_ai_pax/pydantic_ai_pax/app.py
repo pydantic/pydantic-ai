@@ -128,7 +128,7 @@ async def chat(
     settings_for: Callable[[ProjectSettings], Settings] | None = None,
     only_plugins: Collection[str] | None = None,
     launch_plugins: Sequence[str] = (),
-    on_resumable_exit: Callable[[str, str], None] | None = None,
+    on_resumable_exit: Callable[[str, Path], None] | None = None,
 ) -> None:
     """Start an asyncio terminal conversation with a caller-supplied agent.
 
@@ -300,10 +300,10 @@ async def chat(
             _report_resumable(last, on_resumable_exit)
 
 
-def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, str], None] | None) -> None:
+def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, Path], None] | None) -> None:
     """Hand `report` the ID and directory of the conversation of `shell`, once saved: only then can it be resumed."""
     if report is not None and (session_id := saved_id(shell.session)) is not None:
-        report(session_id, shell.session.workspace)
+        report(session_id, Path(shell.session.workspace))
 
 
 def _terminal_background(console: Console) -> TerminalBackground:
@@ -442,7 +442,7 @@ async def _close_home_shell(
     completed: bool,
     transcript: TranscriptBuffer,
     console: Console,
-    on_resumable_exit: Callable[[str, str], None] | None,
+    on_resumable_exit: Callable[[str, Path], None] | None,
 ) -> SessionRuntime[DepsT, OutputT]:
     """Close `shell`, the session Pax started with, unless it closed already; return the session shown last."""
     # The session shown last restarts Pax: `/reload` and `/update` work in it.
