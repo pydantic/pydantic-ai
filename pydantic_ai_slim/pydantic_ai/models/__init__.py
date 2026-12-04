@@ -4333,7 +4333,8 @@ async def download_item(
     - Private/internal IP addresses are blocked by default
     - Cloud metadata endpoints (169.254.169.254) are always blocked
     - Hostnames are resolved before requests to prevent DNS rebinding
-    - Response bodies are limited to 50 MiB, and the files one model request downloads to 500 MiB in total
+    - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
+      for one realtime session's seeded history or tool result, to 500 MiB in total
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 
@@ -4392,6 +4393,40 @@ async def download_item(
         return DownloadedItem[str](data=data.decode('utf-8'), data_type=data_type)
     else:
         return DownloadedItem[bytes](data=data, data_type=data_type)
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['bytes'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[bytes]: ...
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str]: ...
+
+
+async def _download_item(  # pyright: ignore[reportUnusedFunction]
+    item: FileUrl,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
+    """`download_item` for the library's own callers, which must run inside a per-request download budget.
+
+    Raises a `RuntimeError` when none is open, so a caller that forgot to open one fails in its own tests instead of
+    downloading the per-file limit once per URL. Open one with `_open_request_download_budget()`.
+    """
+    if _request_download_budget.get() is None:
+        raise RuntimeError(
+            'File URLs must be downloaded within a per-request download budget; '
+            'open one with `_open_request_download_budget()`.'
+        )
+    return await download_item(item, data_format, type_format)
 
 
 @cache

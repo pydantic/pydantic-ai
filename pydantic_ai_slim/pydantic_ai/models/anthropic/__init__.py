@@ -102,6 +102,7 @@ from .. import (
     StreamedResponse,
     ToolVisibility,
     _declare_lone_newcomers,  # pyright: ignore[reportPrivateUsage]
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -113,7 +114,6 @@ from .. import (
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from .._anthropic_max_tokens import cap_max_tokens
 from .._anthropic_sampling import drop_conflicting_sampling_settings
@@ -4230,7 +4230,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     @staticmethod
     async def _map_image_url(item: ImageUrl, *, include_citations: bool = False) -> BetaImageBlockParam:
         if item.force_download:
-            downloaded = await download_item(item, data_format='bytes')
+            downloaded = await _download_item(item, data_format='bytes')
             return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
                 downloaded['data'], item.media_type, include_citations=include_citations
             )
@@ -4240,7 +4240,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     async def _map_document_url(item: DocumentUrl, *, include_citations: bool = False) -> BetaRequestDocumentBlockParam:
         if item.media_type == 'application/pdf':
             if item.force_download:
-                downloaded = await download_item(item, data_format='bytes')
+                downloaded = await _download_item(item, data_format='bytes')
                 return AnthropicModel._map_binary_data(  # pyright: ignore[reportReturnType]
                     downloaded['data'], item.media_type, include_citations=include_citations
                 )
@@ -4249,7 +4249,7 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                 include_citations,
             )
         elif item.media_type == 'text/plain':
-            downloaded_item = await download_item(item, data_format='text')
+            downloaded_item = await _download_item(item, data_format='text')
             return with_document_citations(
                 BetaRequestDocumentBlockParam(
                     source=BetaPlainTextSourceParam(

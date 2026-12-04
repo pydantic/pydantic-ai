@@ -973,7 +973,7 @@ async def test_non_pdf_document_url_mistral() -> None:
         ),
     ]
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': file_text, 'data_type': 'text/plain'}
         mapped = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
 
