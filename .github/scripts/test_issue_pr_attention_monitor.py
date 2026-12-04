@@ -2976,7 +2976,7 @@ _UNLOCKED_INSTALLS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r'pip install --python "[^"]+" (?:dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
+            r'pip install --python "[^"]+" (?:(?:--overrides "[^"]+" )?dist/(?:bleeding/)?\*\.(?:whl|tar\.gz)'
             r'|--no-deps --reinstall "\$RUNNER_TEMP"/clai2-web-dist/\*\.\$kind)'
         ),
         'a smoke install of the packages the run built',
