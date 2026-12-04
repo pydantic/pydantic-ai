@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     OperatorSource,
+    StructuredContent,
     TextContent,
     TextPart,
     ThinkingPart,
@@ -349,7 +350,8 @@ def context(part: ModelRequestPart | ModelResponsePart) -> tuple[str, str]:
     if isinstance(part, CapabilityPart):
         content = part.model_content()
         # Its first text, or none for a part that holds only files.
-        texts = [item for item in ([content] if isinstance(content, str) else content) if isinstance(item, str)]
+        items = [content] if isinstance(content, str | StructuredContent) else content
+        texts = [item for item in items if isinstance(item, str)]
         return kind, texts[0] if texts else ''
     assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     item = part.content[0]
@@ -1055,11 +1057,8 @@ def test_codex_import_keeps_the_history_compaction_replaced(tmp_path: Path) -> N
         [kept] = [p for p in requests if is_imported_context(p) and context(p)[1] == body]
         assert isinstance(kept, CodexContextPart) and kept.model_content() == [body, ImageUrl(image)]
     # An image kept without text is still context.
-    [only_image] = [
-        p
-        for p in requests
-        if isinstance(p, CodexContextPart) and p.model_content() == [ImageUrl('https://example.com/e.png')]
-    ]
+    only_image = [ImageUrl('https://example.com/e.png')]
+    assert len([p for p in requests if isinstance(p, CodexContextPart) and p.model_content() == only_image]) == 1
     # A boundary for OpenAI models, `openai-codex` or `openai`, which continue from the summary as Codex's did;
     # others read past it.
     compacted = messages[5]
@@ -2151,10 +2150,10 @@ def test_claude_code_attachments_become_data_parts(tmp_path: Path, attachment: s
     [_, typed, part, _] = flat(claude_code_sessions.messages(path))
     assert isinstance(typed, UserPromptPart) and typed.content == 'Hi'
     # A registered data kind with no authority, whose content is Claude Code's text as it rendered it.
+    assert is_imported_context(part) and imported_kind(part) == attachment and not is_typed_prompt(part)
     assert type(part) is cls and isinstance(part, ImportedPart)
     assert part.source == ImportedSource('Claude Code') and part.source.authority == 'none'
     assert part.model_content() == body and part.type == attachment
-    assert is_imported_context(part) and imported_kind(part) == attachment and not is_typed_prompt(part)
 
 
 def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> None:
@@ -2179,7 +2178,7 @@ def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> No
         (hand_back, ClaudeCodeAgentMessagePart),
         ('The scheduled prompt fired', ClaudeCodeNoticePart),
     ]
-    queued = [
+    queued: list[dict[str, object]] = [
         {'type': 'queued_command', 'commandMode': 'task-notification', 'prompt': notification},
         {'type': 'queued_command', 'commandMode': 'prompt', 'prompt': peer, 'origin': {'kind': 'peer'}},
     ]
@@ -2197,7 +2196,7 @@ def test_claude_code_messages_of_its_own_become_data_parts(tmp_path: Path) -> No
     assert [type(part) for part in found[:-2]] == expected
     for part in found[:-2]:
         assert isinstance(part, ImportedPart) and part.source == ImportedSource('Claude Code')
-    contents = [part.model_content() for part in found[:-2]]
+    contents = [part.model_content() for part in found[:-2] if isinstance(part, CapabilityPart)]
     # Verbatim, native tags and all.
     assert contents[:5] == [content for content, _ in user_messages]
     assert contents[5:10] == [content for content, _ in meta_messages]
@@ -2252,10 +2251,10 @@ def test_codex_context_becomes_data_parts(
         ],
     )
     [_, part, _] = flat(codex_sessions.messages(path))
+    assert is_imported_context(part) and not is_typed_prompt(part)
     assert type(part) is cls and isinstance(part, ImportedPart)
     assert part.source == ImportedSource('Codex') and part.source.authority == 'none'
     assert part.model_content() == body
-    assert is_imported_context(part) and not is_typed_prompt(part)
 
 
 def test_codex_agent_messages_and_compaction_notes_become_data_parts(tmp_path: Path) -> None:
