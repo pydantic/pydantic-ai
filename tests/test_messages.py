@@ -3279,7 +3279,12 @@ def test_tool_return_part_incomplete_note():
 [This result is incomplete: it doesn't contain all the data the tool could return.]\
 """
     )
-    assert len(user_content) == 3
+    # The file still goes out beside the text; the note doesn't take its place.
+    assert user_content == [
+        '<pyai:tool_result tool_name="t" tool_call_id="c" file_id="d5a901">',
+        img,
+        '</pyai:tool_result>',
+    ]
     file_only = ToolReturnPart(tool_name='t', content=img, tool_call_id='c', complete=False)
     assert file_only.model_response_str_and_user_content()[0] == snapshot(
         """\
