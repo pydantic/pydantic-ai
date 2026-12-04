@@ -906,6 +906,28 @@ def test_in_package_capabilities_prefix_their_namespace_with_pydantic_ai():
     assert (span.attributes or {})[CAPABILITY_NAMESPACE] == 'guardrail'
 
 
+@dataclass
+class AppGuard(InPackage):
+    """An application's subclass of a first-party capability: it inherits the namespace and the hooks recording under it."""
+
+
+def test_an_application_subclass_of_a_first_party_capability_keeps_its_prefix():
+    provider, exporter = _provider()
+    ctx = _context_of(AppGuard(id='guard'), provider)
+
+    ctx.instrumentation.record_decision('example decided', attributes={'pydantic_ai.guardrail.action': 'blocked'})
+    [span] = exporter.get_finished_spans()
+    assert (span.attributes or {})['pydantic_ai.guardrail.action'] == 'blocked'
+
+
+@pytest.mark.parametrize('namespace', ['', 'acme..x', '.acme'])
+def test_an_invalid_capability_namespace_is_rejected_at_class_definition(namespace: str):
+    with pytest.raises(UserError, match='invalid `capability_namespace`'):
+
+        class Bad(AbstractCapability[object]):  # pyright: ignore[reportUnusedClass]
+            capability_namespace = namespace
+
+
 def test_third_party_capabilities_do_not_get_the_pydantic_ai_prefix():
     provider, _ = _provider()
     ctx = _context_of(AcmeNoDeletes(id='deletes'), provider)

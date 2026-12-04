@@ -146,11 +146,21 @@ def _is_first_party(capability_type: type) -> bool:
     return any(module == package or module.startswith(f'{package}.') for package in _FIRST_PARTY_PACKAGES)
 
 
+def _namespace_owner(capability_type: type[AbstractCapability[Any]]) -> type:
+    """The class that declares `capability_namespace`.
+
+    A subclass that doesn't redeclare it inherits it along with the hooks that record under it.
+    """
+    return next((klass for klass in capability_type.__mro__ if 'capability_namespace' in vars(klass)), capability_type)
+
+
 def _allowed_prefixes(capability_type: type[AbstractCapability[Any]]) -> tuple[str, ...]:
     namespace = capability_type.capability_namespace
     if namespace is None:
         return _STANDARD_PREFIXES
-    own = f'pydantic_ai.{namespace}.' if _is_first_party(capability_type) else f'{namespace}.'
+    # Decided by the class that declares the namespace, so an application's subclass of a first-party capability keeps
+    # the `pydantic_ai.` prefix its inherited hooks record under.
+    own = f'pydantic_ai.{namespace}.' if _is_first_party(_namespace_owner(capability_type)) else f'{namespace}.'
     return (own, *_STANDARD_PREFIXES)
 
 

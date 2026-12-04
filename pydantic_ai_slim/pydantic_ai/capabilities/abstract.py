@@ -370,6 +370,13 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
     and with `<namespace>.` for any other.
     """
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        namespace = cls.__dict__.get('capability_namespace')
+        # An empty namespace, or one with an empty dotted segment, would make the attribute prefix `.` or `acme..`.
+        if namespace is not None and (not namespace or not all(namespace.split('.'))):
+            raise UserError(f'`{cls.__qualname__}` has an invalid `capability_namespace`: {namespace!r}.')
+
     _: KW_ONLY
 
     id: str | None = None
