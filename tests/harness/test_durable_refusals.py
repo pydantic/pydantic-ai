@@ -8,9 +8,12 @@ isn't installed.
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 from collections.abc import Callable
 from importlib.util import find_spec
+from typing import Literal, assert_never
 
 import pytest
 
@@ -29,8 +32,12 @@ with try_import() as imports_successful:
 with try_import() as playwright_installed:
     from pydantic_ai_harness.playwright import PlaywrightBrowser
 
+_Engine = Literal[
+    'dbos', 'temporal', 'prefect', 'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'
+]
+
 # The SDK each engine needs, which the durability capability's module imports.
-_SDKS = {
+_SDKS: dict[_Engine, str] = {
     'dbos': 'dbos',
     'temporal': 'temporalio',
     'prefect': 'prefect',
@@ -39,16 +46,17 @@ _SDKS = {
     'pgtask': 'pgtask',
     'azure_durable_task': 'durabletask',
     'render': 'render',
+    'hatchet': 'hatchet_sdk',
 }
 
 
-def _needs_sdk(engine: str) -> pytest.MarkDecorator:
+def _needs_sdk(engine: _Engine) -> pytest.MarkDecorator:
     """Skip the test before its body runs, so no import of the engine's SDK (or a helper using it) can fail it."""
     sdk = _SDKS[engine]
     return pytest.mark.skipif(find_spec(sdk) is None, reason=f'`{sdk}` not installed')
 
 
-def _durability(engine: str) -> BaseDurabilityCapability[None]:
+def _durability(engine: _Engine) -> BaseDurabilityCapability[None]:
     """The engine's durability capability, imported only once its SDK is known to be installed."""
     if engine == 'dbos':
         from pydantic_ai.durable_exec.dbos import DBOSDurability
@@ -78,11 +86,33 @@ def _durability(engine: str) -> BaseDurabilityCapability[None]:
         from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
 
         return AzureDurableTaskDurability()
-    from render.workflows import Workflows
+    if engine == 'render':
+        from render.workflows import Workflows
 
-    from pydantic_ai_harness.render import RenderWorkflows
+        from pydantic_ai_harness.render import RenderWorkflows
 
-    return RenderWorkflows(Workflows())
+        return RenderWorkflows(Workflows())
+    if engine == 'hatchet':
+        return _hatchet_durability()
+    assert_never(engine)
+
+
+def _hatchet_durability() -> BaseDurabilityCapability[None]:
+    """`HatchetDurability` on a client that connects to nothing: building an agent doesn't use the connection.
+
+    The client reads its tenant and server addresses from the token's claims, so the token only needs those.
+    """
+    from hatchet_sdk import ClientConfig, Hatchet
+    from hatchet_sdk.config import ClientTLSConfig
+
+    from pydantic_ai.durable_exec.hatchet import HatchetDurability
+
+    def encode(part: dict[str, str]) -> str:
+        return base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b'=').decode()
+
+    claims = {'sub': 'tenant', 'server_url': 'http://localhost:8080', 'grpc_broadcast_address': 'localhost:7077'}
+    token = f'{encode({"alg": "none"})}.{encode(claims)}.signature'
+    return HatchetDurability(Hatchet(ClientConfig(token=token, tls_config=ClientTLSConfig(strategy='none'))))
 
 
 ENGINES = [pytest.param(engine, marks=_needs_sdk(engine)) for engine in _SDKS]
@@ -124,7 +154,7 @@ _CAPABILITIES = [
 
 @pytest.mark.parametrize('engine', ENGINES)
 @pytest.mark.parametrize('capability', _CAPABILITIES)
-def test_a_durable_agent_is_refused_when_it_is_built(engine: str, capability: str) -> None:
+def test_a_durable_agent_is_refused_when_it_is_built(engine: _Engine, capability: str) -> None:
     durability = _durability(engine)
     spec = durability.engine_spec
     message = (
@@ -156,7 +186,7 @@ class _WatchedNetwork(InMemoryPeerNetwork):
 
 
 @pytest.mark.parametrize('engine', ENGINES)
-def test_peers_is_refused_before_it_joins_its_network(engine: str) -> None:
+def test_peers_is_refused_before_it_joins_its_network(engine: _Engine) -> None:
     """`Peers` refuses a durable agent before it takes a handle on the network, so no peer sees it."""
     network = _WatchedNetwork()
     with pytest.raises(UserError, match=r'^`Peers` does not support durable execution with '):
