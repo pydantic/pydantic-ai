@@ -2399,11 +2399,13 @@ def test_custom_operation_dict_return_raises_user_error_at_bind() -> None:
         id = 'dict_return'
 
         @durable_operation('rewrite_request')
-        async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> dict:
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> dict[str, Any]:
             request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
             return {}  # pragma: no cover
 
-    with pytest.raises(UserError, match=r"returning <class 'dict'> is not supported"):
+    with pytest.raises(UserError, match=r'returning dict\[str, typing\.Any\] is not supported'):
         Agent(
             TestModel(call_tools=[]),
             name='dict_return',
@@ -2416,7 +2418,9 @@ def test_custom_operation_none_return_raises_user_error_at_bind() -> None:
         id = 'none_return'
 
         @durable_operation('rewrite_request')
-        async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> None:
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> None:
             request.messages = [ModelRequest(parts=[UserPromptPart('custom replacement')])]  # pragma: no cover
 
     with pytest.raises(UserError, match=r"returning <class 'NoneType'> is not supported"):
@@ -2432,7 +2436,9 @@ def test_custom_operation_model_response_return_raises_user_error_at_bind() -> N
         id = 'model_response_return'
 
         @durable_operation('rewrite_request')
-        async def rewrite_request(self, ctx: RunContext[Any], request: ModelRequestContext) -> ModelResponse:
+        async def rewrite_request(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, ctx: RunContext[Any], request: ModelRequestContext
+        ) -> ModelResponse:
             return ModelResponse(parts=[TextPart('not a request context')])  # pragma: no cover
 
     with pytest.raises(UserError, match=r"returning <class 'pydantic_ai\.messages\.ModelResponse'> is not supported"):
