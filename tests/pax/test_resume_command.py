@@ -93,6 +93,49 @@ def test_the_command_is_quoted_for_the_platform(
     assert f'pax --resume abc --database {quote}{database}{quote}\n' in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ('platform', 'name', 'quoted'),
+    [
+        ('win32', 'R&D', '"{}"'),
+        ('win32', 'plain', '{}'),
+        ('win32', '100%', None),
+        ('win32', 'a$b', None),
+        ('linux', 'new\nline', None),
+        ('win32', 'esc\x1b', None),
+    ],
+)
+def test_a_command_a_shell_would_misread_is_quoted_or_left_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform: str,
+    name: str,
+    quoted: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / name / 'config.db'
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database)])
+    ending_in(monkeypatch, tmp_path, platform=platform)
+    cli.run()
+    output = capsys.readouterr().out
+    if quoted is None:
+        assert 'Resume this session' not in output
+    else:
+        assert output.endswith(f'pax --resume abc --database {quoted.format(database)}\n')
+
+
+def test_control_characters_in_the_named_folder_are_escaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path / 'esc\x1b'
+    folder.mkdir()
+    monkeypatch.setattr('sys.argv', ['pax'])
+    ending_in(monkeypatch, folder)
+    cli.run()
+    assert capsys.readouterr().out.endswith(f'Resume this session from {tmp_path}/esc\\x1b with:\npax --resume abc\n')
+
+
 def test_the_default_database_is_left_out_and_another_folder_is_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

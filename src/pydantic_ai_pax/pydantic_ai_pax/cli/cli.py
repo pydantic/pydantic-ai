@@ -7,7 +7,6 @@ import gc
 import os
 import re
 import shlex
-import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
@@ -43,6 +42,11 @@ _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 """Carries across `/update` the plugins a `--minimal` launch may load, one per line, with those enabled since."""
 _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 """The directory Pax was launched in, kept when `/update` restarts it in another one."""
+
+_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'")
+"""Characters cmd or PowerShell reads as syntax outside double quotes."""
+_EXPANDED_IN_QUOTES = frozenset('"%$`')
+"""Characters cmd or PowerShell still interprets inside double quotes."""
 
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
 _LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
@@ -377,6 +381,7 @@ def _print_resume_commands(
 ) -> None:
     """Print the command that resumes each of `sessions`, an ID and the directory it worked in, for this platform."""
     from pydantic_ai_pax.cli.install import resume_argv
+    from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
     for session_id, folder in sessions:
         removed = not Path(folder).is_dir()
@@ -384,14 +389,31 @@ def _print_resume_commands(
         argv = resume_argv(None if removed else session_id, database=database)
         if agent is not None:
             argv += ['--agent', agent]
-        command = subprocess.list2cmdline(argv) if sys.platform == 'win32' else shlex.join(argv)
+        if (command := _shell_command(argv)) is None:
+            continue
+        shown = terminal_text(folder, keep='')
         if removed:
-            heading = f'The folder of session {session_id}, {folder}, was removed. Select the session in the browser:'
+            heading = f'The folder of session {session_id}, {shown}, was removed. Select the session in the browser:'
         elif folder != launch_folder:
-            heading = f'Resume this session from {folder} with:'
+            heading = f'Resume this session from {shown} with:'
         else:
             heading = 'Resume this session with:'
         print(f'{heading}\n{command}')
+
+
+def _shell_command(argv: 'Sequence[str]') -> str | None:
+    """`argv` as a line to paste into this platform's shell; `None` when no quoting carries an argument intact."""
+    if not all(argument.isprintable() for argument in argv):
+        return None
+    if sys.platform != 'win32':
+        return shlex.join(argv)
+    # The line is pasted into cmd or PowerShell. Inside double quotes, one of the two still expands these.
+    if any(character in _EXPANDED_IN_QUOTES for argument in argv for character in argument):
+        return None
+    return ' '.join(
+        f'"{argument}"' if any(c.isspace() or c in _WINDOWS_SHELL_SYNTAX for c in argument) else argument
+        for argument in argv
+    )
 
 
 @contextmanager
