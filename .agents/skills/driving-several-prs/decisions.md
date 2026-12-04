@@ -18,8 +18,9 @@ the effort it takes. A defer needs a tracking issue (`file-followup-issue`). An 
 
 A new abstraction or public API needs evidence that more than one provider or surface needs it.
 Sibling consistency ("the other model class has one") is a shape, not evidence. With the evidence,
-ship it in the PR and name it in the body; do not park the PR for approval first. A change to an
-existing default stays Stage 2.
+build it in the PR and raise it with the maintainer in the PR comment that step 5 of
+`pushing-commits-to-the-repo` → "After you push — the loop" describes; do not park the PR for
+approval first. A change to an existing default stays Stage 2.
 
 Handle these without asking: every blocking finding; test placement within an existing file;
 commit, lint and push after agreed fixes; tearing down closed work; posting GitHub text other than

@@ -15,10 +15,11 @@ manager. It holds this lifecycle for its whole life, not only for its first task
 
 ## States
 
-A PR agent is always in exactly one of three states:
+A PR agent is always in exactly one of four states:
 
 - working a task the manager gave;
 - watching its open PR;
+- reported a blocker or a maintainer decision, and waiting for the manager;
 - reported its PR merged or closed, and stopped.
 
 Do not end a turn idle while the PR is open: the manager reads a silent idle PR agent as drifting.
@@ -76,4 +77,5 @@ merge or close" says. Act on each event:
   classified each, and your action to the manager.
 - A wait that outlives its expected time: check what the PR waits on. Act on what should have
   moved, such as a `CI Review` run, or report it to the manager.
-- The PR merged or closed: report exactly `MERGED — ready for teardown`, and stop watching.
+- The PR merged or closed: report the state you observed, `MERGED — ready for teardown` or
+  `CLOSED — ready for teardown`, and stop watching.

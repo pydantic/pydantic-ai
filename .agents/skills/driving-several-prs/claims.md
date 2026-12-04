@@ -29,4 +29,5 @@ A claim and a live agent together own a target.
   - A parked target keeps its claim while its PR is open (or its issue, when it has no PR), no
     worktree has its branch checked out, and your setup's park record for it exists.
 - A live agent without a claim owns the target. Back-fill the claim; do not contest it.
-- Neither, but live work exists: the manager who noticed the work owns it.
+- Neither, but live work exists, and the GitHub checks in step 2 of "Choose and claim" found no
+  other owner: the manager who noticed the work owns it.

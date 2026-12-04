@@ -45,7 +45,7 @@ label, files changed and rubric rung, then pick by the first row that matches:
 | The diff | Pick |
 |---|---|
 | changes behavior for inputs that work on main: a public API break, a changed default, a different request for a call that already succeeds on main, or a visible output change | any surface but `none`. When you would pick `none`, ask the maintainer. |
-| is size S and touches only tests, CI config or workflow scripts | `none` |
+| is size S and touches only tests, CI config or workflow scripts, unless it changes a workflow's triggers, permissions, secrets or authorization checks | `none` |
 | touches a shared production path, an error class users see, provider response handling, or a trust boundary | `pydanty:review-lite` |
 | anything else | the selection rule in that section |
 
