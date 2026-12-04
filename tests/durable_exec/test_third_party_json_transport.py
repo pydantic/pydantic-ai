@@ -214,6 +214,40 @@ async def test_secret_arguments_reach_a_third_party_transport_as_their_values() 
     ]
 
 
+async def test_a_tools_validation_unit_gets_json_and_secret_arguments_prepared_too() -> None:
+    """A tool with an `args_validator` runs it in its own durable unit, which revalidates the arguments as well.
+
+    So the dispatch prepares the arguments for that unit's transport too: both wires carry the JSON string and the
+    secret's value, and the validator and the tool both get the parsed list and the secret.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once('pay', {'amounts': '[1, 2]', 'token': 'hunter2'}),
+        name='third-party-validate',
+        capabilities=[durability],
+    )
+    validated: list[tuple[list[int], str]] = []
+    seen: list[tuple[list[int], str]] = []
+
+    def check(ctx: RunContext[None], amounts: Json[list[int]], token: SecretStr) -> None:
+        validated.append((amounts, token.get_secret_value()))
+
+    @agent.tool_plain(args_validator=check)
+    def pay(amounts: Json[list[int]], token: SecretStr) -> str:
+        seen.append((amounts, token.get_secret_value()))
+        return 'paid'
+
+    result = await agent.run('pay')
+
+    assert result.output == 'success: paid'
+    assert validated == [([1, 2], 'hunter2')]
+    assert seen == [([1, 2], 'hunter2')]
+    assert _wires(durability) == [
+        {'amounts': '[1,2]', 'token': 'hunter2'},
+        {'amounts': '[1,2]', 'token': 'hunter2'},
+    ]
+
+
 class Login(BaseModel):
     model_config = ConfigDict(validate_by_name=True)
 
