@@ -678,9 +678,12 @@ the `PR Review Checks` cases included:
   [Mistral's billing](https://docs.mistral.ai/admin/billing-usage/subscriptions). A spent API allowance answers 402
   `2303`, a spent Vibe allowance 402 `2304`; see Mistral's
   [error codes](https://docs.mistral.ai/resources/error-glossary). When the variable names a `mistral/` model,
-  `setup-douwebot-tools` installs the Vibe that its `vibe-requirements.txt` pins. DeepSeek V4.1 Flash on Mistral reasons
-  only when a request sets `reasoning_effort` ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the run's
-  Vibe config gives `deepseek-v4-1-flash-1017` `thinking = "high"`, which Vibe sends as `reasoning_effort: "high"`.
+  `setup-douwebot-tools` installs the Vibe that its `vibe-requirements.txt` pins. A `pull_request` run reads its
+  workflow file from the pull request merged into its base branch, so a stacked pull request whose base predates Vibe
+  installs none; such a run leaves the Mistral links out with a warning, and runs the chain's other links or the
+  default chain. DeepSeek V4.1 Flash on Mistral reasons only when a request sets `reasoning_effort`
+  ([Thinking](../../docs/capabilities/thinking.md#mistral)), so the run's Vibe config gives `deepseek-v4-1-flash-1017`
+  `thinking = "high"`, which Vibe sends as `reasoning_effort: "high"`.
   - Vibe runs headless with only `read_file`, which reads a file or lists a directory. Vibe 3.2.0 has no grep or glob
     tool: it searches through `bash`, which the run never gets. The review prompt names each CLI's own tools (`TOOLS`
     in `.github/scripts/run_pr_review_check.py`). Vibe still lists its other builtins to the model, but

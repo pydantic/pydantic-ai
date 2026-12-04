@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
@@ -488,7 +489,10 @@ def _handover(attempt: Attempt, restart_errors: frozenset[str]) -> str | None:
 
 
 def _keyed_links(configured_chain: str) -> list[Provider]:
-    """The links a `PR_REVIEW_MODEL_CHAIN` value names whose key is set, or none, with a warning, when it is invalid."""
+    """The links a `PR_REVIEW_MODEL_CHAIN` value names whose key is set and whose CLI is installed.
+
+    Returns none, with a warning, when the value is invalid.
+    """
     try:
         configured = [
             replace(CHAIN_LINKS[entry.model.partition('/')[0], entry.secret], model=entry.model, declares_model=True)
@@ -504,7 +508,21 @@ def _keyed_links(configured_chain: str) -> list[Provider]:
             '::warning::The `PR_REVIEW_MODEL_CHAIN` variable is invalid or names no secret that is set, so this '
             'run uses the default chain; see `.github/workflows/AGENTS.md` for its format.'
         )
-    return keyed
+        return keyed
+    # A workflow copy from a base branch that predates Vibe installs no `vibe`, while this default-branch runner would
+    # send a Mistral link to it, so such a run leaves those links out instead of failing.
+    installed = [link for link in keyed if link.cli != 'vibe' or _vibe_installed()]
+    if len(installed) < len(keyed):
+        print(
+            '::warning::Vibe is not installed, so this run leaves out the Mistral links of `PR_REVIEW_MODEL_CHAIN`; '
+            'a workflow whose chain names one passes `vibe: true` to `setup-douwebot-tools`.'
+        )
+    return installed
+
+
+def _vibe_installed() -> bool:
+    """Whether `setup-douwebot-tools` put Mistral's Vibe CLI on `PATH`."""
+    return shutil.which('vibe') is not None
 
 
 def _prepare_run(
@@ -582,10 +600,10 @@ def run_with_fallback(
     """Launch OpenCode on Go, then on the Z.AI Coding Plan, while Go refuses the run.
 
     `configured_chain`, a `PR_REVIEW_MODEL_CHAIN` value, replaces that chain with its own links, each one of
-    `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out. A value that is invalid, or
-    leaves no link, warns and leaves the chain as it is. A provider hands the run to the next link only when it refused
-    the run with one of its `handover_errors`, or answered 410 Gone, before the run finished a step, or, with
-    `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also
+    `CHAIN_LINKS` running its entry's model. A link whose secret is empty is left out, and so is a Mistral link when
+    `vibe` is not installed. A value that is invalid, or leaves no link, warns and leaves the chain as it is. A provider
+    hands the run to the next link only when it refused the run with one of its `handover_errors`, or answered 410 Gone,
+    before the run finished a step, or, with `restart_on_rate_limit`, rate-limited it after. A link with `restart_on_failure`, OpenCode Go's or Mistral's, also
     hands it on after an error in `restart_errors`, whether or not the run finished a step. Every link but the last
     passes the result it served to `validate`, which raises `AnswerRejected` to hand the run on too; the caller checks
     the last link's result itself. When `validate` raises `AnswerInvalid` and `correct` is set, the link first continues

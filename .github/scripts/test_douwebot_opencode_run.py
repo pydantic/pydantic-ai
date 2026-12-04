@@ -127,6 +127,8 @@ def review_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('GITHUB_RUN_NUMBER', '3188')
     monkeypatch.setenv('GH_TOKEN', 'fake-github-token')
     monkeypatch.delenv('LOGFIRE_TOKEN', raising=False)
+    # `setup-douwebot-tools` installs Vibe for a chain that names a Mistral link; the launches themselves are faked.
+    monkeypatch.setattr(douwebot_opencode_run, '_vibe_installed', lambda: True)
 
     def urlopen(request: urllib.request.Request, timeout: int) -> contextlib.nullcontext[None]:
         raise AssertionError('The review exported spans without LOGFIRE_TOKEN')
@@ -1050,6 +1052,29 @@ def test_mistral_rate_limit_after_a_step_restarts_the_review(
         f'{MISTRAL.model} rate-limited the run after it took steps; restarting the run on {GLM} on {ZAI.plan}.\n'
         f'OpenCode run served by {GLM} on {ZAI.plan}.\n'
     )
+
+
+VIBE_MISSING_WARNING = (
+    '::warning::Vibe is not installed, so this run leaves out the Mistral links of `PR_REVIEW_MODEL_CHAIN`; '
+    'a workflow whose chain names one passes `vibe: true` to `setup-douwebot-tools`.'
+)
+
+
+def test_mistral_link_is_left_out_when_vibe_is_not_installed(
+    review_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A workflow copy that did not install Vibe runs the chain's other links, and with none left, the default chain."""
+    monkeypatch.setattr(douwebot_opencode_run, '_vibe_installed', lambda: False)
+    vibe: list[VibeLaunch] = []
+    invoked = fake_opencode(monkeypatch, (FINISHED, None), (FINISHED, None), vibe=vibe)
+    assert review_on(review_env, MISTRAL_THEN_GLM) == replace(ZAI, declares_model=True)
+    assert_runs_on(invoked[0], replace(ZAI, declares_model=True))
+    assert capsys.readouterr().out == f'{VIBE_MISSING_WARNING}\nOpenCode run served by {GLM} on {ZAI.plan}.\n'
+    mistral_only = json.dumps([{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}])
+    assert review_on(review_env, mistral_only) == OPENCODE_GO
+    assert_runs_on(invoked[1], OPENCODE_GO)
+    assert capsys.readouterr().out.splitlines()[0] == VIBE_MISSING_WARNING
+    assert vibe == []
 
 
 @pytest.mark.parametrize(
