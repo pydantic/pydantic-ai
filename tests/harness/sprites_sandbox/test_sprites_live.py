@@ -3,8 +3,10 @@
 The fake-backed suites cover the harness-owned logic: deadline handling, cancellation, and
 exception mapping. This live tier admits only what a correctly written fake could not catch: real
 process execution in a Sprite, `env` layered on the Sprite's environment, output reaching the
-client before a command ends, a closed exec connection stopping a timed-out command, creation
-refusing an existing name with a 409, and deletion as the Sprites control plane reports it.
+client before a command ends, creation refusing an existing name with a 409, and deletion as the
+Sprites control plane reports it. The test that a closed exec connection stops a timed-out command
+is skipped: Sprites keeps a command running after a disconnect since 2026-12-03
+(https://github.com/pydantic/pydantic-ai/issues/15099).
 
 Admission rule:
   A test belongs here only when its docstring can name the fake-encoded assumption it
@@ -15,6 +17,8 @@ Gating:
   * skipped unless `PYDANTIC_AI_HARNESS_SPRITES_LIVE=1` opts in explicitly.
   * also requires a non-empty `SPRITE_TOKEN`; CI sets `SPRITES_REQUIRE_LIVE`, so there a
     missing token fails instead of skipping.
+  * `test_a_timed_out_command_is_killed` is skipped until Sprites stops commands after a
+    disconnect again (https://github.com/pydantic/pydantic-ai/issues/15099).
   * a module-scoped `anyio_backend` fixture keeps the shared Sprites client on one asyncio loop.
 
 Run locally:

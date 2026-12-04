@@ -5,7 +5,10 @@ local subprocesses under a temporary host directory. `TestLiveSpritesSandboxBack
 rules against a real Sprite and is gated like `test_sprites_live.py`.
 
 The backend implements `SupportsCommands` and `SupportsFilesystem`, so the suite's command,
-filesystem, reattach, and destroy rules all run here.
+filesystem, reattach, and destroy rules all run here, except one: the live tier skips the rule that
+destroying the environment during a command raises `WorkspaceUnavailableError`, and the fake tier has
+no destructive backend for it, so no tier checks it. Sprites keeps a command running after the
+Sprite is deleted since 2026-12-03 (https://github.com/pydantic/pydantic-ai/issues/15099).
 """
 
 from __future__ import annotations
