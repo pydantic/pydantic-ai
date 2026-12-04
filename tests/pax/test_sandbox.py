@@ -68,7 +68,12 @@ from pydantic_ai_harness.computer_use import (
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_pax import Session
 from pydantic_ai_pax.builtin_plugins import sandbox
-from pydantic_ai_pax.builtin_plugins.sandbox import SandboxPlugin, history_sandbox
+from pydantic_ai_pax.builtin_plugins.sandbox import (
+    SANDBOX_AUTHORITY,
+    SandboxPlugin,
+    _recorded_authority,  # pyright: ignore[reportPrivateUsage]
+    history_sandbox,
+)
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
     GITHUB_HOSTS,
     GitHubCredential,
@@ -3123,3 +3128,12 @@ async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
     await session.prompt('again')
 
     assert seen == [('operator' if started else 'none'), authority]
+
+
+def test_a_recorded_trust_that_is_not_a_level_is_skipped() -> None:
+    """A hand-edited saved session can't crash the run or raise the trust with an unhashable or unknown value."""
+    messages: list[ModelMessage] = [
+        ModelResponse(parts=[], metadata={SANDBOX_AUTHORITY: value}) for value in ([], {}, 1, 'root', 'user')
+    ]
+
+    assert _recorded_authority(messages) == ['user']

@@ -121,7 +121,8 @@ def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
         for message in messages
         if isinstance(message, ModelResponse)
         and message.metadata
-        and (level := message.metadata.get(SANDBOX_AUTHORITY)) in _RANK
+        and isinstance(level := message.metadata.get(SANDBOX_AUTHORITY), str)
+        and level in _RANK
     ]
 
 
