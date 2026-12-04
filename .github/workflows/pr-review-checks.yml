@@ -2,7 +2,8 @@ name: PR Review Checks
 
 # Default-branch code reviews each pull request head as data with a read-only model, and
 # publishes one `PR Review Checks` commit status on that head. A fork pull request gets no review:
-# its run holds no secrets and a read-only token. Each check is a config entry in
+# its run holds no secrets and a read-only token. A Dependabot GitHub Actions update gets no review
+# either. Each check is a config entry in
 # `.github/scripts/pr_review_checks.py`. `.github/workflows/AGENTS.md` documents the
 # trust boundaries, the run label and the acceptance label.
 
@@ -26,6 +27,7 @@ jobs:
     if: >-
       github.event_name == 'merge_group'
       || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
       && (github.event.action != 'labeled' || github.event.label.name == 'trusted:ci-run' || github.event.label.name == 'pr-review-checks:accepted')
       && (github.event.action != 'edited' || github.event.changes.base))
     runs-on: ubuntu-latest
