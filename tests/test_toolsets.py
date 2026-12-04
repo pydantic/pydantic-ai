@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC
 from importlib.util import find_spec
@@ -764,6 +765,27 @@ def in_process_mcp_toolset(transport: FastMCPTransport | None = None) -> MCPTool
     the handshake timing, so the deadline is the module's hang guard instead.
     """
     return MCPToolset(transport or FastMCPTransport(test_mcp_server), init_timeout=READINESS_WAIT_TIMEOUT)
+
+
+@pytest.mark.parametrize('depth', [1, 2, 3])
+async def test_combined_toolset_closes_nested_child_contexts(depth: int):
+    class CountingToolset(FunctionToolset[None]):
+        active_entries: int = 0
+
+        async def __aenter__(self) -> Self:
+            self.active_entries += 1
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            self.active_entries -= 1
+
+    child = CountingToolset()
+    toolset = CombinedToolset([child])
+    async with AsyncExitStack() as stack:
+        for _ in range(depth):
+            await stack.enter_async_context(toolset)
+        assert child.active_entries == depth
+    assert child.active_entries == 0
 
 
 @pytest.mark.skipif(not has_mcp, reason='mcp is not installed')

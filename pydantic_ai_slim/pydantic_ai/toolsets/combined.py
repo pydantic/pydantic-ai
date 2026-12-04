@@ -30,7 +30,7 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
 
     toolsets: Sequence[AbstractToolset[AgentDepsT]]
 
-    _exit_stack: AsyncExitStack | None = field(init=False, default=None)
+    _exit_stacks: list[AsyncExitStack] = field(init=False, default_factory=list[AsyncExitStack])
 
     @property
     def id(self) -> str | None:
@@ -54,13 +54,12 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
         async with AsyncExitStack() as exit_stack:
             for toolset in self.toolsets:
                 await exit_stack.enter_async_context(toolset)
-            self._exit_stack = exit_stack.pop_all()
+            self._exit_stacks.append(exit_stack.pop_all())
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        if self._exit_stack is not None:
-            await self._exit_stack.aclose()
-            self._exit_stack = None
+        if self._exit_stacks:
+            await self._exit_stacks.pop().aclose()
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         return self._merge_tools(await gather(*(toolset.get_tools(ctx) for toolset in self.toolsets)))
