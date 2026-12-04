@@ -224,7 +224,7 @@ def _texts(value: Any) -> list[str]:
     return []
 
 
-def _system_texts(value: Any, *, under_system: bool = False) -> list[str]:
+def _system_texts(value: Any) -> list[str]:
     """The text in every `system`, `instructions` or `system_instruction` field, and in every `system` or `developer` role."""
     if isinstance(value, dict):
         fields = cast(dict[str, Any], value)
