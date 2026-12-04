@@ -53,6 +53,52 @@ To get an answer inside the run instead of ending it, add `HandleDeferredToolCal
 
 Deferred batches also surface in the event stream: `DeferredToolRequestsEvent` carries the `DeferredToolRequests` once per batch, before any `HandleDeferredToolCalls` handler runs; `DeferredToolResultsEvent` carries the `DeferredToolResults` when a handler resolves requests inline (not when results are provided to a new run via `deferred_tool_results`). A realtime session emits both the same way, with each deferred call as its own batch.
 
+## Approve in the Background (Pause, Notify, Resume)
+
+When the approver answers minutes or days later (a background job, a queue worker, a webhook), end the run instead of waiting in it. Keep `DeferredToolRequests` in `output_type`, and when a run ends with it, store `result.conversation`: it carries the pending requests, which can't be rebuilt from the messages (approval vs external, per-call metadata).
+
+```python
+from collections.abc import Mapping
+
+from myapp.approvals import claim_paused, notify_approver, save_paused, save_resumed
+
+from pydantic_ai import Agent, ConversationTypeAdapter, DeferredToolRequests, ToolDenied
+
+agent = Agent('openai:gpt-5.2', output_type=[str, DeferredToolRequests])
+
+
+async def start(prompt: str) -> None:
+    result = await agent.run(prompt)
+    if isinstance(result.output, DeferredToolRequests):
+        save_paused(result.conversation_id, ConversationTypeAdapter.dump_json(result.conversation))  # your storage, with a created-at time
+        # Slack, email, a review queue: show each call's `validated_args`, which is what the tool will receive
+        notify_approver(result.conversation_id, result.output)
+
+
+async def on_decision(conversation_id: str, decisions: Mapping[str, bool | ToolDenied], approver: str) -> None:  # tool_call_id -> decision
+    # Atomically claim the paused record (conditional delete or status update, or a lock held for the whole run),
+    # so a second delivery of the same decision finds nothing and stops here.
+    paused = claim_paused(conversation_id)  # your storage; returns None if already claimed
+    if paused is None:
+        return
+    conversation = ConversationTypeAdapter.validate_json(paused)
+    assert conversation.deferred_tool_requests is not None
+    results = conversation.deferred_tool_requests.build_results(
+        approvals=decisions, answered_by=dict.fromkeys(decisions, approver)
+    )
+    result = await agent.run(conversation=conversation, deferred_tool_results=results)
+    # Persist result.conversation (or store a new paused record if it paused again), or release the claim on failure.
+    save_resumed(conversation_id, result)
+```
+
+- Resume with the same agent (same tools) and `conversation=`; no new prompt is needed. `build_results` raises `ValueError` for a tool call ID that isn't pending in the snapshot it was given, which catches unknown IDs but not a decision that was already applied: claiming the paused record before the run is what makes a decision single-use. Deny with `ToolDenied('reason')` instead of `False` to tell the model why. The resumed run can pause again, so handle `DeferredToolRequests` there too.
+- Expiry is yours: the framework doesn't expire pending requests. Store a timestamp with the paused conversation, and when the approver is too late, drop it or resume with `ToolDenied('Approval expired')` so the model can tell the user. Re-check that the world hasn't changed before applying a late approval.
+- Several workers may resume the same conversation, and a `ConversationStore` `revision` check only rejects the second *save* after `agent.run()`, not the second execution of the approved tool. Claim the paused record atomically before resuming, as above, and make the tool itself idempotent (for example with a key built from `ctx.tool_call_id`) so a retry after a crash past the claim doesn't repeat its side effect. See [Input and History](./INPUT-AND-HISTORY.md).
+- Put a Harness [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) in front to have a second model approve the low-risk calls inline, so only the rest pause for a person.
+- Full example: [Pausing a conversation](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#pausing-a-conversation). For a wait that must survive restarts inside one run, use the token form of `HandleDeferredToolCalls` above, with a durable engine.
+
+**Tool approval or a typed proposal?** Use deferred tools when the approver reviews a tool call: the same agent continues after the decision. When the approver reviews a business change (a refund, a plan, an edit to a record), have the agent return a typed `output_type` proposal instead and let your code apply it after approval: the approver sees a domain object rather than tool arguments, and nothing runs until your code applies it. Don't give the agent a tool for an action whose only job is to be approved.
+
 ## Make an Agent Resilient with Retries
 
 Raise `ModelRetry` from inside the tool when the model should correct and try again.

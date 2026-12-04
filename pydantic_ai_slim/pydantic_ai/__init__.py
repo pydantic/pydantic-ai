@@ -92,6 +92,7 @@ from .images import (
     ImageGenerationSettings,
     ImageGenerator,
 )
+from .in_flight import InFlightWorkEvent
 from .messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -426,6 +427,7 @@ __all__: tuple[str, ...] = (
     'DocumentMediaType',
     'DocumentUrl',
     'EnqueuedMessagesEvent',
+    'InFlightWorkEvent',
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',

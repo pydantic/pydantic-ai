@@ -32,6 +32,10 @@ REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
 }
+# The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
+# `.github/` gate guards them as well.
+PROTECTED_ROOT_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md'})
+PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
@@ -213,7 +217,7 @@ class ReviewGitHub(Protocol):
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
-    def github_dir_files(self, sha: str) -> dict[str, str]: ...
+    def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
 
@@ -253,30 +257,40 @@ def review_verdicts(
     return verdicts
 
 
+def is_protected(path: str) -> bool:
+    """Whether only a maintainer may change `path`."""
+    return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
+
+
 def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
-    A pull request runs its own copy of `protect-github-dir.yml`, which a fork can edit; this verdict comes from
-    default-branch code. It judges the author, then every account that pushed a change the head still carries.
-    Resolved permission is the trust signal: an app pushes branches into this repository without holding write
-    access, and `author_association` misreports private org members.
+    The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
+    of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
+    author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
+    an app pushes branches into this repository without holding write access, and `author_association` misreports
+    private org members.
     """
     protected = sorted(
         {
             path
             for file in github.changed_files()
             for path in (file.filename, file.previous_filename)
-            if path is not None and path.startswith('.github/')
+            if path is not None and is_protected(path)
         }
     )
     if not protected:
-        return Verdict(summary=['No file under `.github/` changed.'])
+        return Verdict(summary=[f'No file in {PROTECTED_DESCRIPTION} changed.'])
     author = pull.user
     if not may_change_github_dir(github, author):
-        return Verdict(failures=[f'Only a maintainer may change `.github/`; this PR changes {", ".join(protected)}.'])
+        return Verdict(
+            failures=[f'Only a maintainer may change {PROTECTED_DESCRIPTION}; this PR changes {", ".join(protected)}.']
+        )
     if failures := github_dir_push_failures(github, pull, protected):
         return Verdict(failures=failures)
-    return Verdict(summary=[f'@{author.login} and every account that pushed these changes may change `.github/`.'])
+    return Verdict(
+        summary=[f'@{author.login} and every account that pushed these changes may change {PROTECTED_DESCRIPTION}.']
+    )
 
 
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
@@ -287,7 +301,7 @@ def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
-    """Name each account that may not change `.github/` and pushed a change to `protected` that the head still carries.
+    """Name each account that may not change `protected` and pushed a change to it that the head still carries.
 
     The repository activity log names the account behind each update of the branch, by `git push` or through the
     API, while a commit's author and committer are whatever its creator wrote. The walk follows each update's
@@ -311,7 +325,7 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
         if not permitted[login]:
             before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
             for sha in {before, push.after, head} - files.keys():
-                files[sha] = github.github_dir_files(sha)
+                files[sha] = github.protected_files(sha)
             old, new, now = files[before], files[push.after], files[head]
             pushed.setdefault(login, set()).update(
                 path for path in protected if old.get(path) != new.get(path) and old.get(path) != now.get(path)
@@ -325,7 +339,7 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
                 'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
             ]
     return [
-        f'Only a maintainer may change `.github/`; @{login} pushed {", ".join(sorted(paths))}.'
+        f'Only a maintainer may change {PROTECTED_DESCRIPTION}; @{login} pushed {", ".join(sorted(paths))}.'
         for login, paths in sorted(pushed.items())
         if paths
     ]
@@ -824,16 +838,23 @@ class ReviewGhCli(GhCli):
         pages = _PUSH_PAGES.validate_json(self._api('--paginate', '--slurp', f'repos/{repo}/activity?{query}'))
         return [push for page in pages for push in page]
 
-    def github_dir_files(self, sha: str) -> dict[str, str]:
-        """The mode and blob of each file under `.github/` at a commit; a fork's commits resolve here too."""
+    def protected_files(self, sha: str) -> dict[str, str]:
+        """The mode and blob of each protected file at a commit; a fork's commits resolve here too."""
         root = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{sha}'))
+        files = {
+            entry.path: f'{entry.mode} {entry.sha}'
+            for entry in root.tree
+            if entry.path in PROTECTED_ROOT_FILES and entry.type != 'tree'
+        }
         directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
         if directory is None:
-            return {}
+            return files
         tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{directory}?recursive=1'))
         if tree.truncated:
             raise GateError(f'GitHub truncated the `.github/` tree at {sha}.')
-        return {f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'}
+        return files | {
+            f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'
+        }
 
     def issue_created_at(self, number: int) -> datetime | None:
         """The issues endpoint also serves pull requests; `None` when the number names neither."""
