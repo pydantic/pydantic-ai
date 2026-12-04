@@ -3204,7 +3204,7 @@ async def test_openrouter_null_choices_streaming_raises_model_api_error(allow_mo
     """Streaming parity: the same no-completion body is a mapped `ModelAPIError` on the stream too.
 
     `_OpenRouterChatCompletionChunk.choices` is required and non-null, so this chunk is rejected in
-    `OpenRouterStreamedResponse._validate_response` before `OpenAIStreamedResponse` reaches its tolerant
+    `OpenRouterStreamedResponse.validate_chunks` before `OpenAIStreamedResponse` reaches its tolerant
     `if not chunk.choices` guard. It already failed there; what this pins is that it now fails as
     `ModelAPIError` rather than as the raw `ValidationError` this PR removes from the non-streamed path.
 

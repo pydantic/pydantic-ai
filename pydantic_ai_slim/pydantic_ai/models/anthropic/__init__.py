@@ -3537,7 +3537,11 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         """Append a `ModelResponse`'s assistant turn to `map_context.anthropic_messages`."""
         assistant_content_params: list[_AssistantContentBlockParam] = []
         carried_thinking_params: list[BetaTextBlockParam] = []
+        late_return_ids = self._late_native_tool_return_ids(message)
+        # The blocks that open the content and are all results for native calls made in an earlier response.
+        late_results = 0
         for response_part in message.parts:
+            emitted = len(assistant_content_params)
             match response_part:
                 case TextPart():
                     self._map_text_part(message, response_part, assistant_content_params)
@@ -3561,14 +3565,21 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     raise _unconverted_speech_part_error()
                 case _:
                     assert_never(response_part)
+            if (
+                late_results == emitted
+                and isinstance(response_part, NativeToolReturnPart)
+                and response_part.tool_call_id in late_return_ids
+            ):
+                late_results = len(assistant_content_params)
         self._append_model_response_turns(
-            assistant_content_params, carried_thinking_params, map_context.anthropic_messages
+            assistant_content_params, carried_thinking_params, late_results, map_context.anthropic_messages
         )
 
     @staticmethod
     def _append_model_response_turns(
         assistant_content_params: list[_AssistantContentBlockParam],
         carried_thinking_params: list[BetaTextBlockParam],
+        late_results: int,
         anthropic_messages: list[BetaMessageParam],
     ) -> None:
         if carried_thinking_params:
@@ -3581,9 +3592,36 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             insert_at = len(anthropic_messages)
             while insert_at > 0 and anthropic_messages[insert_at - 1]['role'] == 'system':
                 insert_at -= 1
-            anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
+            if late_results:
+                # A response that opens with results for native calls made in an earlier
+                # response (e.g. a late `tool_search_tool_result`) can't have the carried
+                # thinking turn between that call and its result: Anthropic rejects the
+                # request (https://github.com/pydantic/pydantic-ai/issues/13239). Send the
+                # leading result blocks as their own assistant turn ahead of the
+                # carried-thinking user turn, so the call and its result stay adjacent and the
+                # thinking is still sent. The rest of the content follows as today.
+                anthropic_messages.insert(
+                    insert_at, {'role': 'assistant', 'content': assistant_content_params[:late_results]}
+                )
+                anthropic_messages.insert(insert_at + 1, {'role': 'user', 'content': carried_thinking_params})
+                assistant_content_params = assistant_content_params[late_results:]
+            else:
+                anthropic_messages.insert(insert_at, {'role': 'user', 'content': carried_thinking_params})
         if len(assistant_content_params) > 0:
             anthropic_messages.append({'role': 'assistant', 'content': assistant_content_params})
+
+    def _late_native_tool_return_ids(self, message: ModelResponse) -> set[str]:
+        """The ids of the native tool returns in `message` whose call isn't a replayed native tool call in `message`."""
+        call_ids = {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolCallPart) and self._replays_native_tool_part(message, part)
+        }
+        return {
+            part.tool_call_id
+            for part in message.parts
+            if isinstance(part, NativeToolReturnPart) and part.tool_call_id not in call_ids
+        }
 
     def _register_thread_computer_calls(
         self, thread_history: Sequence[ModelMessage], map_context: _MapMessagesContext

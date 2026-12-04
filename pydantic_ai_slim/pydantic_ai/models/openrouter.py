@@ -313,7 +313,11 @@ class OpenRouterProviderConfig(TypedDict, total=False):
     """Represents the 'Provider' object from the OpenRouter API."""
 
     order: list[OpenRouterProviderName]
-    """List of provider slugs to try in order (e.g. ["anthropic", "openai"]). [See details](https://openrouter.ai/docs/features/provider-routing#ordering-specific-providers)"""
+    """List of provider slugs or endpoint slugs to try in order (e.g. ["anthropic", "openai"]). [See details](https://openrouter.ai/docs/features/provider-routing#ordering-specific-providers)
+
+    A provider slug such as `'deepinfra'` matches all of that provider's endpoints. An endpoint slug such as
+    `'deepinfra/turbo'` matches only that endpoint. [See endpoint slugs](https://openrouter.ai/docs/features/provider-routing#targeting-specific-provider-endpoints)
+    """
 
     allow_fallbacks: bool
     """Whether to allow backup providers when the primary is unavailable. [See details](https://openrouter.ai/docs/features/provider-routing#disabling-fallbacks)"""
@@ -328,10 +332,18 @@ class OpenRouterProviderConfig(TypedDict, total=False):
     """Restrict routing to only ZDR (Zero Data Retention) endpoints. [See details](https://openrouter.ai/docs/features/provider-routing#zero-data-retention-enforcement)"""
 
     only: list[OpenRouterProviderName]
-    """List of provider slugs to allow for this request. [See details](https://openrouter.ai/docs/features/provider-routing#allowing-only-specific-providers)"""
+    """List of provider slugs or endpoint slugs to allow for this request. [See details](https://openrouter.ai/docs/features/provider-routing#allowing-only-specific-providers)
+
+    A provider slug such as `'deepinfra'` allows any of that provider's endpoints. To pin one endpoint, pass its
+    endpoint slug, such as `'deepinfra/turbo'`. [See endpoint slugs](https://openrouter.ai/docs/features/provider-routing#targeting-specific-provider-endpoints)
+    """
 
     ignore: list[str]
-    """List of provider slugs to skip for this request. [See details](https://openrouter.ai/docs/features/provider-routing#ignoring-providers)"""
+    """List of provider slugs or endpoint slugs to skip for this request. [See details](https://openrouter.ai/docs/features/provider-routing#ignoring-providers)
+
+    A provider slug such as `'deepinfra'` skips all of that provider's endpoints. An endpoint slug such as
+    `'deepinfra/turbo'` skips only that endpoint. [See endpoint slugs](https://openrouter.ai/docs/features/provider-routing#targeting-specific-provider-endpoints)
+    """
 
     quantizations: list[
         Literal['int4', 'int8', 'fp4', 'mxfp4', 'nvfp4', 'fp6', 'fp8', 'mxfp8', 'fp16', 'bf16', 'fp32', 'unknown']
@@ -1480,7 +1492,7 @@ class OpenRouterModel(OpenAIChatModel):
         return None
 
     @override
-    def _validate_completion(self, response: chat.ChatCompletion) -> _OpenRouterChatCompletion:
+    def validate_completion(self, response: chat.ChatCompletion) -> _OpenRouterChatCompletion:
         response_dict = response.model_dump(warnings=False)
 
         try:
@@ -1567,7 +1579,7 @@ class OpenRouterModel(OpenAIChatModel):
 
     @property
     @override
-    def _streamed_response_cls(self):
+    def streamed_response_cls(self):
         return OpenRouterStreamedResponse
 
     @override
@@ -1678,14 +1690,14 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
     _annotations: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]], init=False)
 
     @override
-    async def _validate_response(self):
+    async def validate_chunks(self):
         try:
             async for chunk in self._response:
                 chunk_dict = chunk.model_dump()
                 try:
                     validated = _OpenRouterChatCompletionChunk.model_validate(chunk_dict)
                 except ValidationError as exc:
-                    # Parity with `OpenRouterModel._validate_completion`: the same no-completion body can
+                    # Parity with `OpenRouterModel.validate_completion`: the same no-completion body can
                     # arrive mid-stream. `_OpenRouterChatCompletionChunk.choices` is required and non-null,
                     # so a null-`choices` chunk has always been terminal here — unlike `OpenAIStreamedResponse`,
                     # which skips such chunks (https://github.com/pydantic/pydantic-ai/issues/5165). This only
@@ -1694,7 +1706,7 @@ class OpenRouterStreamedResponse(OpenAIStreamedResponse):
                     # Classification only: `FallbackModel`'s window is `Model.request_stream`'s own
                     # `__aenter__`, which returns before any chunk is validated, so this never falls back.
                     # Only the no-completion shape is mapped here: it is the only one of the three shapes
-                    # `_validate_completion` knows that has been reproduced on a stream. An error-envelope
+                    # `validate_completion` knows that has been reproduced on a stream. An error-envelope
                     # chunk never reaches this branch — the openai SDK raises `APIError` at SSE decode for
                     # any body carrying a truthy `error`, handled below — and the nested-provider shape
                     # carries `message`, not `delta`, so it cannot arrive as a chunk at all.
