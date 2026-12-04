@@ -98,6 +98,7 @@ from pydantic_ai.models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_suffix_start,  # pyright: ignore[reportPrivateUsage]
     _request_scoped_tail_texts,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
@@ -107,7 +108,6 @@ from pydantic_ai.models import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from pydantic_ai.models._anthropic_max_tokens import cap_max_tokens
 from pydantic_ai.models._anthropic_sampling import drop_conflicting_sampling_settings
@@ -2276,7 +2276,7 @@ class BedrockConverseModel(Model[BaseClient]):
         if file.url.startswith('s3://'):
             source = _parse_s3_source(file.url)
         else:
-            downloaded = await download_item(file, data_format='bytes', type_format='extension')
+            downloaded = await _download_item(file, data_format='bytes', type_format='extension')
             source = (
                 _make_document_source(downloaded['data'], file.media_type, include_citations=include_citations)
                 if isinstance(file, DocumentUrl)
