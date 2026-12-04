@@ -604,6 +604,43 @@ code before it runs, add `ToolGuardrail(guard=lambda call: GuardrailResult.appro
 tools=['author_capability'])` with `output_type=[str, DeferredToolRequests]`. `guidance=''` drops the
 built-in system-prompt guidance. `CapabilityCreation` is not spec-serializable.
 
+## DynamicOutput
+
+Requires the `dynamic-output` extra (`uv add "pydantic-ai-harness[dynamic-output]"`). Gives the model
+`author_output_schema(name, json_schema)`, `list_output_schemas()`, and `deactivate_output_schema(name)`.
+Drafts are lint-checked (valid JSON Schema, root `type: 'object'`, no external `$ref`/`$dynamicRef`
+or extension keywords), compiled into a Pydantic v2 `BaseModel`, verified against an AST allowlist,
+saved to `<directory>/<name>.v<version>.py`, indexed in `manifest.json`, and activated immediately in
+the same run when the agent carries `dynamic_output.placeholder_output_type()` (`ToolOutput[BaseModel]`):
+
+```python {test="skip"}
+from pathlib import Path
+
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import DynamicOutput
+
+dynamic_output = DynamicOutput(directory=Path('.output_models'))
+agent = Agent(
+    'anthropic:claude-sonnet-5-5',
+    capabilities=[LocalWorkspace('.'), dynamic_output],
+    output_type=[str, dynamic_output.placeholder_output_type()],
+)
+```
+
+Gotchas: layers on tool output mode only via `dynamic_output.placeholder_output_type()` (`NativeOutput` and
+`PromptedOutput` have no output tools). Only that instance's placeholder slot is hidden while inactive or
+rewritten to the active model's `snake_case` schema; other output types stay untouched, runs are isolated from
+each other so concurrent runs over one directory do not overwrite each other's in-flight output slot, validation
+errors surface as normal output retries, and other capabilities' output hooks still run. Re-authoring under the
+same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up on the next
+load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
+`await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
+each selected `.py` module (and its symlink target) `'operator'` authority (loading via
+`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
+
 ## Harness capabilities in agent specs
 
 Core resolves spec capability names from a closed built-in registry. A harness class loads only when
@@ -630,7 +667,7 @@ agent = Agent.from_spec(spec, custom_capability_types=[Planning, StepPersistence
 `pydantic-ai-slim[spec]` for YAML). Capability entries take the forms `Name`, `{Name: positional_arg}`,
 or `{Name: {kwargs}}`, and each class's `from_spec` builds the instance. Opted out (they hold callables
 or live agents, and raise `ValueError` if listed): `AWSLambdaDurability`, `AbsurdDurability`,
-`PGTaskDurability`, `CapabilityCreation`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
+`PGTaskDurability`, `CapabilityCreation`, `DynamicOutput`, `DynamicWorkflow`, `InputGuardrail`, `OutputGuardrail`, `SubAgents`,
 `SystemReminders`, `ToolGuardrail`, `TrajectoryJudge`. A spec can set `AskUser`'s
 `answerer`, and with it `timeout`, only to `null`, which pauses the run for the host's answer; an
 `AskUser` with an answerer callable is passed in code. `CompactOnRequest`, `DeduplicateFileReads`,
