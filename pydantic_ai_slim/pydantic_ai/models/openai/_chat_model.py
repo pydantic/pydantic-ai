@@ -51,6 +51,7 @@ from ..._utils import (
     now_utc as _now_utc,
     number_to_datetime,
 )
+from ..._warnings import alias_deprecated_hooks
 from ...exceptions import ModelEmptyResponseError, ModelInvalidResponseError, ModelRequestRejectedError, UserError
 from ...messages import (
     AudioUrl,
@@ -250,13 +251,20 @@ def backfill_sent_thinking_field(
             message[sent_field] = ''
 
 
+_DEPRECATED_HOOKS = {'_validate_completion': 'validate_completion', '_streamed_response_cls': 'streamed_response_cls'}
+"""The hooks `OpenAIChatModel` renamed from a private name, by their old name."""
+
+
 @dataclass(init=False)
 class OpenAIChatModel(Model[AsyncOpenAI]):
     """A model that uses the OpenAI API.
 
     Internally, this uses the [OpenAI Python client](https://github.com/openai/openai-python) to interact with the API.
 
-    Apart from `__init__`, all methods are private or match those of the base class.
+    Apart from `__init__`, all methods are private or match those of the base class, except the hooks
+    [`validate_completion`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion] and
+    [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls], which subclasses may
+    override to work with an OpenAI-compatible server whose responses don't match the OpenAI schema.
     """
 
     # Chat Completions has no video content part, and `input_audio` takes only WAV and MP3.
@@ -269,6 +277,10 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
 
     _model_name: OpenAIModelName = field(repr=False)
     _provider: Provider[AsyncOpenAI] = field(repr=False)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        alias_deprecated_hooks(cls, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
     def __init__(
         self,
@@ -646,10 +658,21 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                     return model_response
                 raise
 
-    def _validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
-        """Hook that validates chat completions before processing.
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+        """Validate a non-streamed chat completion before it's mapped to a `ModelResponse`.
 
-        This method may be overridden by subclasses of `OpenAIChatModel` to apply custom completion validations.
+        Override this in a subclass when an OpenAI-compatible server returns a response that doesn't match the OpenAI
+        schema even after the leniency of [`LenientChatCompletion`][pydantic_ai.models.openai.LenientChatCompletion]:
+        repair the payload, then validate it. The default validates `response.model_dump(warnings=False)` as a
+        `LenientChatCompletion`, which raises a `ValidationError` that ends the run with a
+        [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError] if the payload doesn't match.
+
+        Args:
+            response: The chat completion as parsed by the OpenAI SDK, which doesn't validate it.
+
+        Returns:
+            A `LenientChatCompletion` (or a subclass) built from the possibly repaired payload, for example with
+            `LenientChatCompletion.model_validate(payload)` after editing `response.model_dump(warnings=False)`.
         """
         return LenientChatCompletion.model_validate(response.model_dump(warnings=False))
 
@@ -727,7 +750,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         content_parts = raw_non_text_content_parts(response)
 
         try:
-            response = self._validate_completion(response)
+            response = self.validate_completion(response)
         except ValidationError as e:
             raise ModelInvalidResponseError(
                 self.model_name,
@@ -819,7 +842,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         """Fill in the finish reason of a response that came without one, and say whether it did."""
         # Some OpenAI-compatible providers omit the finish reason (e.g. local Ollama) or send an empty one (e.g. Snowflake
         # Cortex), which fails validation. The response is treated as `_missing_finish_reason` says, like a stream that
-        # ends without one (subclasses may also handle an empty one in `_validate_completion`), but that's not reported
+        # ends without one (subclasses may also handle an empty one in `validate_completion`), but that's not reported
         # as the provider's value.
         if not response.choices or (choice := response.choices[0]).finish_reason:
             return False
@@ -912,7 +935,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         # so we set it from a later chunk in `OpenAIChatStreamedResponse`.
         model_name = first_chunk.model or self.model_name
 
-        streamed_response = self._streamed_response_cls(
+        streamed_response = self.streamed_response_cls(
             model_request_parameters=model_request_parameters,
             _model_name=model_name,
             _model_profile=self.profile,
@@ -926,10 +949,12 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         return streamed_response
 
     @property
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
-        """Returns the `StreamedResponse` type that will be used for streamed responses.
+    def streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
+        """The `StreamedResponse` type used for streamed responses.
 
-        This method may be overridden by subclasses of `OpenAIChatModel` to provide their own `StreamedResponse` type.
+        Override this in a subclass to return your own subclass of
+        [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], for example one that repairs
+        non-conforming chunks in [`validate_chunks`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks].
         """
         return OpenAIStreamedResponse
 
@@ -1685,6 +1710,9 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             text=self._format_inlined_text_file(text, media_type=media_type, identifier=identifier),
             type='text',
         )
+
+
+alias_deprecated_hooks(OpenAIChatModel, _DEPRECATED_HOOKS)  # TODO(v3): remove
 
 
 def _chat_extra_body(
