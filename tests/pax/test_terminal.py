@@ -134,6 +134,7 @@ async def test_coder_is_a_builtin_plugin(tmp_path: Path) -> None:
         )
     text = output.getvalue()
     assert 'coder: pydantic_ai_pax.builtin_plugins.coder (built-in) (enabled, loaded)' in text
+    assert 'terminal_status: pydantic_ai_pax.builtin_plugins.terminal_status (built-in) (enabled, loaded)' in text
     assert 'Disabled coder.' in text
     assert 'coder is built in; restored its defaults.' in text
     assert store.plugins() == []

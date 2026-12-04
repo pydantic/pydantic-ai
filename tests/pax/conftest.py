@@ -73,6 +73,7 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 def no_native_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy out through OSC 52 only: the local clipboard command would replace the developer's clipboard."""
     monkeypatch.setattr('pydantic_ai_pax.ui.prompt.text_clipboard.copy_command', lambda: None)
+    monkeypatch.setattr('pydantic_ai_pax.ui.prompt.image_input.windows_powershell', lambda: None)
 
 
 @pytest.fixture(autouse=True)
