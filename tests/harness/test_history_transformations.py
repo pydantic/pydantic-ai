@@ -28,7 +28,7 @@ import re
 import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -785,3 +785,33 @@ def test_a_created_part_of_a_kept_kind(dropped: ModelRequestPart, gains: bool) -
     compared = _Compared([UserPromptPart('go'), dropped], [UserPromptPart('go'), receipt], transform)
     assert (compared.lost(), compared.new(), compared.created) == (Counter(), Counter(), [receipt])
     assert compared.gained() == ([receipt] if gains else [])
+
+
+_REPLACED = 'the fetched page, long enough to be carried'
+
+
+@pytest.mark.parametrize(
+    ('replaced', 'note', 'gains'),
+    [
+        pytest.param(_REPLACED, 'the history before this point was dropped', False, id='fixed-note'),
+        pytest.param(_REPLACED, f'summary: {_REPLACED}', True, id='carries-replaced-text'),
+        pytest.param('data', 'summary: data', False, id='short-text-by-chance'),
+    ],
+)
+def test_a_note_holds_none_of_what_it_replaces(replaced: str, note: str, gains: bool) -> None:
+    """`notes` exempts a fixed note from the authority cap, so it gains only if it carries the replaced text.
+
+    The note has the user's authority, more than the data it replaces, so without `notes` every case would gain.
+    """
+    receipt = UserPromptPart(note)
+    dropped = ToolReturnPart('fetch', replaced, tool_call_id='call_0')
+    transform = Transform(
+        'summarizing',
+        _type_adapter,
+        drops=lambda part: part is dropped,
+        creates_part=lambda part: part is receipt,
+        notes=lambda part: part is receipt,
+    )
+    compared = _Compared([UserPromptPart('go'), dropped], [UserPromptPart('go'), receipt], transform)
+    assert compared.gained() == ([receipt] if gains else [])
+    assert _Compared(compared.native, compared.output, replace(transform, notes=lambda _: False)).gained() == [receipt]
