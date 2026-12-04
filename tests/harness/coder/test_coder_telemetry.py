@@ -65,6 +65,9 @@ async def test_a_coder_run_records_coder_with_its_members(tmp_path: Path) -> Non
                     'defer_loading': False,
                     'active': True,
                     'members': {
+                        'pydantic_ai_harness.detect_loops.DetectLoops': [
+                            {'id': '<detect_loops:*>', 'defer_loading': False, 'active': True}
+                        ],
                         'pydantic_ai.capabilities.AbstractCapability': [
                             {'id': 'coder_instructions', 'defer_loading': False, 'active': True}
                         ],
@@ -98,6 +101,9 @@ async def test_a_coder_run_records_coder_with_its_members(tmp_path: Path) -> Non
                         'pydantic_ai_harness.repair_tool_arguments.RepairToolArguments': [
                             {'id': '<repair_tool_arguments:*>', 'defer_loading': False, 'active': True}
                         ],
+                        'pydantic_ai_harness.wrap_up_at_limits.WrapUpAtLimits': [
+                            {'id': 'wrap_up_at_limits', 'defer_loading': False, 'active': True}
+                        ],
                     },
                 }
             ],
@@ -123,6 +129,7 @@ async def test_a_coder_run_without_content_records_only_chosen_ids(tmp_path: Pat
                     'defer_loading': False,
                     'active': True,
                     'members': {
+                        'pydantic_ai_harness.detect_loops.DetectLoops': [{'defer_loading': False, 'active': True}],
                         'pydantic_ai.capabilities.AbstractCapability': [
                             {'id': 'coder_instructions', 'defer_loading': False, 'active': True}
                         ],
@@ -148,6 +155,9 @@ async def test_a_coder_run_without_content_records_only_chosen_ids(tmp_path: Pat
                         ],
                         'pydantic_ai_harness.repair_tool_arguments.RepairToolArguments': [
                             {'defer_loading': False, 'active': True}
+                        ],
+                        'pydantic_ai_harness.wrap_up_at_limits.WrapUpAtLimits': [
+                            {'id': 'wrap_up_at_limits', 'defer_loading': False, 'active': True}
                         ],
                     },
                 }
