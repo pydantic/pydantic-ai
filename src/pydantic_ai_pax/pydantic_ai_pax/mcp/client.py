@@ -5,9 +5,9 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from functools import partial
-from typing import Unpack
+from typing import Concatenate, ParamSpec, TypeVar
 
 import anyio
 import fastmcp
@@ -15,15 +15,13 @@ import httpx2
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
-from fastmcp.client.transports.base import SessionKwargs, TransportOptions
-from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
 from pydantic_ai_pax.runtime.processes import program_executable
 
-__all__ = ['Client', 'PathStdioTransport', 'SSETransport', 'SignIn', 'StreamableHttpTransport', 'http_client']
+__all__ = ['Client', 'SSETransport', 'SignIn', 'StreamableHttpTransport', 'http_client']
 
 # FastMCP logs the OAuth URL and callback server at INFO through its own handler, over the prompt.
 # The browser opening is the signal; an explicit `FASTMCP_LOG_LEVEL` still wins for debugging. (FastMCP sets
@@ -51,6 +49,23 @@ def http_client(
     return client
 
 
+_Params = ParamSpec('_Params')
+_Result = TypeVar('_Result')
+
+
+def _from_path(
+    connect: Callable[Concatenate[StdioTransport, _Params], Coroutine[object, object, _Result]],
+) -> Callable[Concatenate[StdioTransport, _Params], Coroutine[object, object, _Result]]:
+    """`connect`, run after the transport's command is looked up. It takes whatever the installed FastMCP's does."""
+
+    async def connect_from_path(transport: StdioTransport, *args: _Params.args, **kwargs: _Params.kwargs) -> _Result:
+        lookup = partial(program_executable, transport.command, pathext=True)
+        transport.command = await anyio.to_thread.run_sync(lookup)
+        return await connect(transport, *args, **kwargs)
+
+    return connect_from_path
+
+
 class PathStdioTransport(StdioTransport):
     """A stdio transport that looks up a bare command on `PATH` as it connects, never in Pax's working directory.
 
@@ -59,11 +74,9 @@ class PathStdioTransport(StdioTransport):
     not found fails the connection with `FileNotFoundError`.
     """
 
-    async def connect(
-        self, *, transport_options: TransportOptions | None = None, **session_kwargs: Unpack[SessionKwargs]
-    ) -> ClientSession | None:
-        self.command = await anyio.to_thread.run_sync(partial(program_executable, self.command, pathext=True))
-        return await super().connect(transport_options=transport_options, **session_kwargs)
+    # Not a `def`: `connect` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3.
+    # Pyright reports only that the wrapper takes `self` by position.
+    connect = _from_path(StdioTransport.connect)  # pyright: ignore[reportAssignmentType]
 
 
 class SignIn(OAuth):

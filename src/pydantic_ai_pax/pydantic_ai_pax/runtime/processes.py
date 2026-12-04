@@ -6,7 +6,6 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 
@@ -25,8 +24,18 @@ def windows_program(name: str, *, pathext: bool = False) -> str | None:
     turn instead, as `shutil.which` does, unless `name` already ends in one.
     """
     files = _program_files(name, pathext=pathext)
-    candidates = (directory / file for directory in _search_directories() for file in files)
-    return next((str(candidate) for candidate in candidates if candidate.is_file()), None)
+    current = Path.cwd().resolve()
+    for directory in os.get_exec_path():
+        path = Path(directory)
+        if not path.is_absolute() or not path.is_dir():
+            continue
+        path = path.resolve()
+        if path == current:
+            continue
+        for file in files:
+            if (path / file).is_file():
+                return str(path / file)
+    return None
 
 
 def _program_files(name: str, *, pathext: bool) -> list[str]:
@@ -39,22 +48,11 @@ def _program_files(name: str, *, pathext: bool) -> list[str]:
     return [name] if name.lower().endswith(extensions) else [name + ext for ext in extensions]
 
 
-def _search_directories() -> Iterator[Path]:
-    """The absolute `PATH` directories, resolved, but the working directory."""
-    current = Path.cwd().resolve()
-    for directory in os.get_exec_path():
-        path = Path(directory)
-        if not path.is_absolute() or not path.is_dir():
-            continue
-        path = path.resolve()
-        if path != current:
-            yield path
-
-
 def program_executable(program: str, *, pathext: bool = False, windows: bool = os.name == 'nt') -> str:
-    """How to start `program`: a bare name from `windows_program` on Windows; a path, or any program elsewhere, as written.
+    """How to start `program`: on Windows, a bare name from `windows_program`; otherwise `program` as written.
 
-    Raises `FileNotFoundError`, as starting a missing program does, when Windows has none.
+    A program written with a folder, and any program on POSIX, is returned unchanged. Raises `FileNotFoundError`,
+    as starting a missing program does, when Windows has none.
     """
     if not windows or ntpath.dirname(program):
         return program
@@ -70,11 +68,7 @@ def git_executable(*, windows: bool = os.name == 'nt') -> str:
 
     Raises `FileNotFoundError`, as starting a missing `git` does, when Windows has none.
     """
-    if not windows:
-        return 'git'
-    if (executable := windows_program('git')) is None:
-        raise FileNotFoundError('git.exe was not found in an absolute PATH directory outside the working directory.')
-    return executable
+    return program_executable('git', windows=windows)
 
 
 def signal_process_group(pid: int, signum: int) -> None:
