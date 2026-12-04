@@ -754,7 +754,7 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     async def _resolved_verdict(
         self, workspace: Workspace, directory: Path, real_working_dir: Path
     ) -> Literal['surface', 'data', 'skip', 'stop']:
-        """Whether `directory`, after symlinks, is surfaced (as data only or not), skipped as outside the working directory, or excluded.
+        """Whether `directory`, after symlinks, is surfaced, surfaced as data only, skipped as outside, or excluded.
 
         Exclusion stops the chain, since every deeper directory is beneath the excluded one. A directory beneath a
         nested clone, a directory holding a `.git` directory, is a separate repository like a submodule, but its file

@@ -1673,7 +1673,10 @@ NESTED RULE TWO
         _write(tmp_path / 'two' / 'AGENTS.md', 'T' * 10)
         _write(tmp_path / 'one' / 'x.py', 'x')
         _write(tmp_path / 'two' / 'x.py', 'x')
-        first = await self._read_files(tmp_path, ['one/x.py'], nested_max_chars=25)
+        first = await self._read_files(tmp_path, ['one/x.py'], nested_max_chars=150)
+        assert _repo_notes(first.new_messages()) == snapshot(
+            ['<context-file path="one/AGENTS.md">\nOOOOOOOOOO\n</context-file>']
+        )
         one.write_text('P' * 10, encoding='utf-8')
         history = first.all_messages()
 
@@ -1688,15 +1691,23 @@ NESTED RULE TWO
 
         agent = Agent(
             FunctionModel(stream_function=stream),
-            capabilities=[FileSystem(root_dir=tmp_path), RepoContext(autoload_instructions=False, nested_max_chars=25)],
+            capabilities=[
+                FileSystem(root_dir=tmp_path),
+                RepoContext(autoload_instructions=False, nested_max_chars=150),
+            ],
         )
         # One call at a time, so `two/` is weighed while `one/`'s new note is enqueued behind its stale one.
         with Agent.parallel_tool_call_execution_mode('sequential'):
             second = await agent.run(
                 'go', workspace=LocalWorkspaceBackend(working_dir=tmp_path), message_history=history
             )
-        # The stale note's 10 characters and the pending note's 10 leave no room for 10 more under 25.
-        assert _repo_notes(second.new_messages()) == snapshot(['<context_file_path>two/AGENTS.md</context_file_path>'])
+        # Each note renders to 62 characters: the stale one and its replacement fit under 150, a third doesn't.
+        assert _repo_notes(second.new_messages()) == snapshot(
+            [
+                '<context-file path="one/AGENTS.md">\nPPPPPPPPPP\n</context-file>',
+                '<context_file_path>two/AGENTS.md</context_file_path>',
+            ]
+        )
 
     @pytest.mark.parametrize('body', ['NESTED BODY', 'EDITED BODY'])
     async def test_a_note_an_earlier_version_saved_is_not_repeated(self, tmp_path: Path, body: str) -> None:
