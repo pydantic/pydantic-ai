@@ -87,7 +87,7 @@ Enqueue it after the final metadata check.
 - A maintainer enqueued it, or you enqueued it as a flake fix.
 - The removal's `reason` is `failed_checks`, or one of these with its condition:
   - `branch_protection_failure`: every check on the merge group succeeded, and no commit landed on `main` since the removal.
-  - `checks_timed_out`: the merge group's test jobs never started, the newest `CI` run on `main` succeeded, and no run in `actions/runs?status=queued` has waited more than 10 minutes.
+  - `checks_timed_out`: the merge group's test jobs never started, the newest `CI` run on `main` succeeded, and no queued run has waited more than 10 minutes: `gh api --paginate 'repos/pydantic/pydantic-ai/actions/runs?status=queued&per_page=100' --jq '.workflow_runs[].created_at'` prints no `created_at` older than 10 minutes.
 - No maintainer asked to hold the PR since that enqueue.
 - Since that enqueue, the PR changed only by merging `main` without conflicts, or by commits that meet the [Flake fixes](#flake-fixes) conditions other than the size label. Outside the flake-fixed test module and its cassettes and snapshots, `git diff main...<enqueued-head>` equals `git diff main...HEAD`, with `main` freshly fetched. If you cannot establish the head at enqueue, hand the PR to a maintainer.
 - You pushed every commit since that enqueue.
