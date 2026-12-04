@@ -1968,6 +1968,64 @@ async def test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools() -
     assert result.content != 'Sunny in Oslo.'
 
 
+@pytest.mark.parametrize('drop_the_load', [False, True])
+async def test_on_a_model_without_updates_a_processor_that_drops_the_load_refuses_the_session(
+    drop_the_load: bool,
+) -> None:
+    """On a model that keeps the tools it opened with, only a load the processed seed still shows exempts the capability.
+
+    The other side of `test_a_processor_that_drops_the_load_unloads_the_capabilitys_tools`: there the dropped load leaves
+    the capability's tools out; here, where tools can't arrive mid-session, it refuses to open, as for any deferred
+    capability that contributes tools.
+    """
+    toolset = FunctionToolset[None]()
+
+    @toolset.tool_plain
+    async def get_forecast(city: str) -> str:  # pragma: no cover
+        """Look up the weather forecast for a city."""
+        return f'Sunny in {city}.'
+
+    class Weather(AbstractCapability[None]):
+        id = 'weather'
+        defer_loading = True
+
+        def get_description(self) -> str:
+            return 'Weather forecasts.'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return toolset
+
+    def load_then_answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'weather'})])
+        return ModelResponse(parts=[TextPart('Loaded.')])
+
+    history = (
+        await Agent(FunctionModel(load_then_answer), deps_type=type(None), capabilities=[Weather()]).run('Hi.')
+    ).all_messages()
+
+    def keep_first(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return messages[:1]
+
+    capabilities: list[AbstractCapability[None]] = [Weather()]
+    if drop_the_load:
+        capabilities.append(ProcessHistory(keep_first))
+    model = FakeRealtimeModel(FakeRealtimeConnection([]), profile=_NO_UPDATES)
+    agent: Agent[None, str] = Agent(deps_type=type(None), capabilities=capabilities)
+    session = agent.realtime(model, message_history=history).session()
+    if drop_the_load:
+        with pytest.raises(
+            UserError,
+            match=r"deferred capabilities that contribute tools are not supported; remove `defer_loading=True` from: 'weather'",
+        ):
+            async with session:
+                pass  # pragma: no cover
+    else:
+        async with session:
+            assert model.last_tools is not None
+            assert 'get_forecast' in [tool.name for tool in model.last_tools]
+
+
 async def test_a_loaded_capabilitys_prepare_tools_shapes_the_update() -> None:
     """The update carries the tools as the loaded capability's own `prepare_tools` hook prepares them, as a run's next request does."""
     toolset = FunctionToolset[None]()
