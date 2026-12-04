@@ -771,7 +771,9 @@ def _build_choices(
                     )
                 # `Annotated[float, MyRubric]` is the position along the scale, between the levels, so the
                 # levels are only its bounds.
-                return core_schema.float_schema(ge=min(choice_values), le=max(choice_values))
+                # A rubric's keys are its whole-number levels, which `Rubric()` checked.
+                levels = cast('list[int]', list(choice_values))
+                return core_schema.float_schema(ge=min(levels), le=max(levels))
             if ordered and source_type is not int and source_type is not _Choices:
                 raise exceptions.UserError(
                     f'A `Rubric` can only be used as `int` or `float`, not {source_type!r}: '
