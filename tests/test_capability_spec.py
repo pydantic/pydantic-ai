@@ -912,6 +912,10 @@ def test_agent_from_spec_model_with_custom_provider(monkeypatch: pytest.MonkeyPa
             'Unknown model: sentence-transformers:all-MiniLM-L6-v2',
         ),
         (
+            _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'apikey': {'env': 'MY_UNSET_API_KEY'}}}),
+            "Invalid arguments for provider 'OpenAICompatible': 1 validation error for ProviderArguments\napikey\n  Extra inputs are not permitted",
+        ),
+        (
             _model_spec({'OpenAICompatible': {**_GATEWAY_PROVIDER, 'openai_client': 'not-a-client'}}),
             "Invalid arguments for provider 'OpenAICompatible': 1 validation error for ProviderArguments\nopenai_client\n  Extra inputs are not permitted",
         ),

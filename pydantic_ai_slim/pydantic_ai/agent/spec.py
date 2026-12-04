@@ -815,8 +815,11 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
         target = _provider_spec_factory(provider_class)
         params = _provider_spec_params(_provider_spec_target(provider_class))
 
+    # An argument the provider doesn't take is left for the validation below to report as unknown.
     kwargs = {
-        param: _resolve_env_var(name, param, value, secret=param in params and _is_secret_type(params[param][0]))
+        param: _resolve_env_var(name, param, value, secret=_is_secret_type(params[param][0]))
+        if param in params
+        else value
         for param, value in spec.kwargs.items()
     }
     params_typed_dict, _ = _provider_params_typed_dict(params, 'ProviderArguments', for_schema=False)
