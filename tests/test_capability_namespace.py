@@ -1,12 +1,14 @@
-"""Tests for `CapabilityNamespace`: where an agent spec's capability names resolve to classes.
+"""Tests for `CapabilityNamespace` and `SpecPolicy`: where an agent spec's capability names resolve to
+classes, and which of them, with which arguments, the code loading the spec allows.
 
-These are not VCR tests: a namespace is resolved while the spec is loaded, before any model request,
-so there is nothing for a cassette to record.
+These are not VCR tests: both apply while the spec is loaded, before any model request, so there is nothing
+for a cassette to record.
 """
 
 from __future__ import annotations
 
 import importlib
+import re
 import sys
 import textwrap
 import warnings
@@ -16,10 +18,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from inline_snapshot import snapshot
+from pydantic import BaseModel, ConfigDict, Field
 
-from pydantic_ai import Agent, CapabilityNamespace
+from pydantic_ai import Agent, CapabilityNamespace, SpecPolicy
 from pydantic_ai.agent.spec import AgentSpec, get_capability_registry
-from pydantic_ai.capabilities import AbstractCapability, PrefixTools, Thinking
+from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, SetToolMetadata, Thinking
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.template import TemplateStr
 
 _CAPABILITY_MODULE = """
 from dataclasses import dataclass
@@ -520,3 +526,473 @@ def test_modules_with_an_empty_all_offer_nothing(write_module: ModuleWriter):
     registry = get_capability_registry(namespace=CapabilityNamespace(modules=[module]))
 
     assert registry['Thinking'] is Thinking
+
+
+_RAISES_ON_IMPORT = """
+raise RuntimeError('imported')
+"""
+
+
+def test_a_policy_refuses_a_target_before_importing_it(write_module: ModuleWriter):
+    """Module-level code runs at import, so a target the policy refuses is never imported."""
+    module = write_module('ns_policy_refused', _RAISES_ON_IMPORT)
+
+    with pytest.raises(
+        UserError,
+        match=rf"Capability 'Greeting' resolves to `{module}:Greeting`, which the spec policy does not allow",
+    ):
+        Agent.from_spec(
+            _spec('Greeting'),
+            capability_namespace=CapabilityNamespace(names={'Greeting': f'{module}:Greeting'}),
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+    assert module not in sys.modules
+
+
+def test_a_policy_refuses_an_entry_point_before_importing_it(write_module: ModuleWriter, tmp_path: Path):
+    module = write_module('ns_policy_entry_point', _RAISES_ON_IMPORT)
+    _install_entry_points(tmp_path, 'ns_policy_dist', 'pydantic_ai_tests.policy', f'Greeting = {module}:Greeting')
+
+    with pytest.raises(UserError, match='which the spec policy does not allow'):
+        Agent.from_spec(
+            _spec('Greeting'),
+            capability_namespace=CapabilityNamespace(entry_points='pydantic_ai_tests.policy'),
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+    assert module not in sys.modules
+
+
+def test_a_policy_allows_targets_its_patterns_match(write_module: ModuleWriter):
+    module = _capability_module(write_module, 'ns_policy_allowed')
+    namespace = CapabilityNamespace(names={'Greeting': f'{module}:Greeting'})
+
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': ['Greeting', 'Thinking']},
+        capability_namespace=namespace,
+        spec_policy=SpecPolicy(allow=['ns_policy_*:Greeting', 'pydantic_ai.capabilities:*']),
+    )
+
+    loaded = _loaded(agent)
+    assert type(loaded[0]).__module__ == module
+    assert isinstance(loaded[1], Thinking)
+
+
+def test_a_policy_pattern_star_stays_within_one_part_of_the_target():
+    """`*` doesn't cross a `.`, so `*:*` matches only top-level modules; `**` matches across them."""
+    with pytest.raises(
+        UserError, match=re.escape("Capability 'Thinking' resolves to `pydantic_ai.capabilities:Thinking`")
+    ):
+        Agent.from_spec(_spec('Thinking'), spec_policy=SpecPolicy(allow=['*:*']))
+
+    agent = Agent.from_spec(_spec('Thinking'), spec_policy=SpecPolicy(allow=['pydantic_ai.**:*']))
+    assert [type(c) for c in _loaded(agent)] == [Thinking]
+
+
+def test_a_policy_checks_a_class_passed_in_by_where_it_is_defined():
+    with pytest.raises(UserError, match=rf'resolves to `{__name__}:Greeting`'):
+        Agent.from_spec(
+            _spec('Greeting'),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+    agent = Agent.from_spec(
+        _spec('Greeting'),
+        custom_capability_types=[Greeting],
+        spec_policy=SpecPolicy(allow=[f'{__name__}:Greeting']),
+    )
+    assert [type(c) for c in _loaded(agent)] == [Greeting]
+
+
+def test_a_policy_checks_a_module_capability_once_the_module_is_imported(write_module: ModuleWriter):
+    module = _capability_module(write_module, 'ns_policy_module')
+
+    with pytest.raises(UserError, match=rf'resolves to `{module}:Greeting`'):
+        Agent.from_spec(
+            _spec('Greeting'),
+            capability_namespace=CapabilityNamespace(modules=[module]),
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+
+def test_a_policy_applies_to_a_nested_capability(write_module: ModuleWriter):
+    """The nested capability is checked like a top-level one; the error reaches the caller through the wrapper's."""
+    module = write_module('ns_policy_nested', _RAISES_ON_IMPORT)
+
+    with pytest.raises(
+        ValueError, match="Failed to instantiate capability 'PrefixTools': Capability 'Greeting' resolves to"
+    ):
+        Agent.from_spec(
+            _spec({'PrefixTools': {'prefix': 'greet', 'capability': 'Greeting'}}),
+            capability_namespace=CapabilityNamespace(names={'Greeting': f'{module}:Greeting'}),
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+    assert module not in sys.modules
+
+
+class _ShortGreeting(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    greeting: str = Field(max_length=5)
+
+
+def test_a_policy_checks_arguments_with_a_model():
+    policy = SpecPolicy(config={'Greeting': _ShortGreeting})
+
+    agent = Agent.from_spec(
+        _spec({'Greeting': {'greeting': 'hi'}}), custom_capability_types=[Greeting], spec_policy=policy
+    )
+    assert [c.greeting for c in _loaded(agent) if isinstance(c, Greeting)] == ['hi']
+
+    with pytest.raises(UserError, match="does not allow the arguments of capability 'Greeting'"):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hello there'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=policy,
+        )
+    # An argument the capability doesn't take is refused before the model sees it.
+    with pytest.raises(UserError, match="got an unexpected keyword argument 'extra'"):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi', 'extra': 1}}),
+            custom_capability_types=[Greeting],
+            spec_policy=policy,
+        )
+
+
+def test_a_policy_checks_positional_arguments_by_parameter_name():
+    """The short form `- Greeting: hi` passes `hi` positionally; the check sees it as `greeting`."""
+    seen: list[dict[str, Any]] = []
+
+    def check(arguments: dict[str, Any]) -> dict[str, Any]:
+        seen.append(arguments)
+        return {'greeting': arguments['greeting'].upper()}
+
+    agent = Agent.from_spec(
+        _spec({'Greeting': 'hi'}),
+        custom_capability_types=[Greeting],
+        spec_policy=SpecPolicy(config={'Greeting': check}),
+    )
+
+    assert seen == [{'greeting': 'hi'}]
+    assert [c.greeting for c in _loaded(agent) if isinstance(c, Greeting)] == ['HI']
+
+
+def test_a_policy_refuses_templates_in_checked_arguments():
+    with pytest.raises(UserError, match=re.escape("Capability 'Greeting' has a `{{ ... }}` template in its arguments")):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi {{name}}'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: arguments}),
+        )
+
+
+def test_the_strict_policy_allows_only_built_ins():
+    agent = Agent.from_spec(_spec('Thinking'), spec_policy=SpecPolicy.strict())
+    assert [type(c) for c in _loaded(agent)] == [Thinking]
+
+    with pytest.raises(UserError, match='which the spec policy does not allow'):
+        Agent.from_spec(_spec('Greeting'), custom_capability_types=[Greeting], spec_policy=SpecPolicy.strict())
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        'LocalWorkspace',
+        'WindowsWorkspace',
+        'WebFetch',
+        'NativeTool',
+        'MCP',
+        'Instrumentation',
+        'ModelFallback',
+        'FileUnderstanding',
+        'ImageGeneration',
+        'XSearch',
+    ],
+)
+def test_the_strict_policy_refuses_built_ins_that_reach_past_the_model(name: str):
+    """A spec could otherwise run commands here, connect where it names, or pick models the application didn't."""
+    with pytest.raises(UserError, match=re.escape(f'resolves to `pydantic_ai.capabilities:{name}`')):
+        Agent.from_spec(_spec(name), spec_policy=SpecPolicy.strict())
+
+
+def test_a_policy_refuses_arguments_its_function_refuses():
+    def refuse(arguments: dict[str, Any]) -> dict[str, Any]:
+        raise ValueError('not this greeting')
+
+    with pytest.raises(UserError, match="does not allow the arguments of capability 'Greeting': not this greeting"):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': refuse}),
+        )
+
+
+def test_a_policy_passes_keyword_arguments_through_as_the_capability_takes_them():
+    """`SetToolMetadata.from_spec` takes `**metadata`: a check sees, and returns, its entries at the top level."""
+    seen: list[dict[str, Any]] = []
+
+    def check(arguments: dict[str, Any]) -> dict[str, Any]:
+        seen.append(arguments)
+        return arguments
+
+    agent = Agent.from_spec(
+        _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True}}),
+        spec_policy=SpecPolicy(config={'SetToolMetadata': check}),
+    )
+
+    assert seen == [{'tools': ['search'], 'code_mode': True}]
+    [capability] = [c for c in _loaded(agent) if isinstance(c, SetToolMetadata)]
+    assert capability.metadata == {'code_mode': True}
+
+
+class _DefaultGreeting(BaseModel):
+    greeting: str = 'policy default'
+
+
+def test_a_policy_model_s_defaults_reach_the_capability():
+    """A default in the policy's model is a value it chose, so leaving the argument out doesn't skip it."""
+    agent = Agent.from_spec(
+        _spec({'Greeting': {}}),
+        custom_capability_types=[Greeting],
+        spec_policy=SpecPolicy(config={'Greeting': _DefaultGreeting}),
+    )
+
+    assert [c.greeting for c in _loaded(agent) if isinstance(c, Greeting)] == ['policy default']
+
+
+@dataclass
+class Listing(AbstractCapability):
+    names: tuple[str, ...] = ()
+
+    @classmethod
+    def from_spec(cls, *names: str) -> Listing:
+        return cls(names)
+
+
+def test_a_policy_refuses_to_check_positional_only_arguments():
+    agent = Agent.from_spec(_spec({'Listing': 'a'}), custom_capability_types=[Listing])
+    assert [c.names for c in _loaded(agent) if isinstance(c, Listing)] == [('a',)]
+
+    with pytest.raises(UserError, match='takes keyword arguments only'):
+        Agent.from_spec(
+            _spec({'Listing': 'a'}),
+            custom_capability_types=[Listing],
+            spec_policy=SpecPolicy(config={'Listing': lambda arguments: arguments}),
+        )
+
+
+def test_a_policy_leaves_an_unknown_name_to_the_usual_error():
+    """A name nothing provides still says so, rather than the policy failing to look it up."""
+    with pytest.raises(ValueError, match="Capability 'Missing' is not in the provided"):
+        Agent.from_spec(_spec('Missing'), spec_policy=SpecPolicy(allow=['*:*']))
+
+
+def test_from_file_applies_a_policy(write_module: ModuleWriter, tmp_path: Path):
+    module = write_module('ns_policy_file', _RAISES_ON_IMPORT)
+    spec_path = tmp_path / 'tenant.yaml'
+    AgentSpec.model_validate(_spec('Greeting')).to_file(spec_path)
+
+    with pytest.raises(UserError, match='which the spec policy does not allow'):
+        Agent.from_file(
+            spec_path,
+            capability_namespace=CapabilityNamespace(names={'Greeting': f'{module}:Greeting'}),
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*']),
+        )
+
+    assert module not in sys.modules
+
+
+def test_a_policy_pattern_question_mark_matches_one_character_within_a_part():
+    agent = Agent.from_spec(_spec('Thinking'), spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:Th?nking']))
+    assert [type(c) for c in _loaded(agent)] == [Thinking]
+
+    with pytest.raises(UserError, match='which the spec policy does not allow'):
+        Agent.from_spec(_spec('Thinking'), spec_policy=SpecPolicy(allow=['pydantic_ai?capabilities:Thinking']))
+
+
+def test_the_strict_policy_allows_exactly_its_listed_built_ins():
+    """The list is a security decision, so any change to it shows up here; each entry is a real built-in."""
+    from pydantic_ai.capabilities import CAPABILITY_TYPES
+
+    allow = SpecPolicy.strict().allow
+    assert allow == snapshot(
+        [
+            'pydantic_ai.capabilities:BatchModelRequests',
+            'pydantic_ai.capabilities:Caching',
+            'pydantic_ai.capabilities:Citations',
+            'pydantic_ai.capabilities:IncludeToolReturnSchemas',
+            'pydantic_ai.capabilities:NativeCompaction',
+            'pydantic_ai.capabilities:PrefixTools',
+            'pydantic_ai.capabilities:RaiseContentFilterError',
+            'pydantic_ai.capabilities:ReinjectSystemPrompt',
+            'pydantic_ai.capabilities:RetryOnModelErrors',
+            'pydantic_ai.capabilities:SetToolMetadata',
+            'pydantic_ai.capabilities:Thinking',
+            'pydantic_ai.capabilities:ToolSearch',
+            'pydantic_ai.capabilities:WebSearch',
+        ]
+    )
+    built_ins = {f'pydantic_ai.capabilities:{cls.__name__}' for cls in CAPABILITY_TYPES.values()}
+    assert set(allow or ()) <= built_ins
+
+
+def test_the_strict_policy_allows_a_nested_built_in():
+    agent = Agent.from_spec(
+        _spec({'PrefixTools': {'prefix': 'deep', 'capability': 'Thinking'}}),
+        spec_policy=SpecPolicy.strict(),
+    )
+    assert [type(c) for c in _loaded(agent)] == [PrefixTools]
+
+
+def test_the_strict_policy_takes_more_patterns_and_checks():
+    def corporate_mcp_only(arguments: dict[str, Any]) -> dict[str, Any]:
+        if set(arguments) != {'url'}:
+            # Other arguments, like `local` or `native`, can connect somewhere else.
+            raise ValueError('only a server URL may be set')
+        if not arguments['url'].startswith('https://mcp.corp.example/'):
+            raise ValueError('only the corporate MCP servers are allowed')
+        return arguments
+
+    policy = SpecPolicy.strict(allow=['pydantic_ai.capabilities:MCP'], config={'MCP': corporate_mcp_only})
+
+    agent = Agent.from_spec(_spec({'MCP': {'url': 'https://mcp.corp.example/search'}}), spec_policy=policy)
+    assert [type(c) for c in _loaded(agent)] == [MCP]
+    assert isinstance(_loaded(Agent.from_spec(_spec('Thinking'), spec_policy=policy))[0], Thinking)
+    with pytest.raises(UserError, match='only the corporate MCP servers are allowed'):
+        Agent.from_spec(_spec({'MCP': {'url': 'https://elsewhere.example/mcp'}}), spec_policy=policy)
+    with pytest.raises(UserError, match='only a server URL may be set'):
+        Agent.from_spec(
+            _spec({'MCP': {'url': 'https://mcp.corp.example/search', 'local': 'http://127.0.0.1:8765/mcp'}}),
+            spec_policy=policy,
+        )
+    with pytest.raises(UserError, match='does not allow'):
+        Agent.from_spec(_spec({'WebFetch': {}}), spec_policy=policy)
+
+
+def test_a_config_check_cannot_be_skipped_by_naming_the_class_differently():
+    """A name must match its class's own name, so a check keyed by name reaches the class under any target."""
+
+    with pytest.raises(ValueError, match="whose serialization name is 'MCP', not 'Corp'"):
+        Agent.from_spec(
+            _spec({'Corp': {'url': 'https://mcp.corp.example/search'}}),
+            capability_namespace=CapabilityNamespace(names={'Corp': 'pydantic_ai.capabilities:MCP'}),
+            spec_policy=SpecPolicy(allow=['pydantic_ai.capabilities:*'], config={'MCP': _ShortGreeting}),
+        )
+
+
+def test_a_policy_checks_a_re_exported_target_the_same_way_every_time(write_module: ModuleWriter):
+    """A lookup imports the class, but the name keeps its configured target for every later check."""
+    implementation = _capability_module(write_module, 'ns_policy_impl')
+    package = write_module('ns_policy_reexport', f'from {implementation} import Greeting\n\n__all__ = ["Greeting"]\n')
+
+    agent = Agent.from_spec(
+        {'model': 'test', 'capabilities': ['Greeting', {'PrefixTools': {'prefix': 'again', 'capability': 'Greeting'}}]},
+        capability_namespace=CapabilityNamespace(names={'Greeting': f'{package}:Greeting'}),
+        spec_policy=SpecPolicy(allow=[f'{package}:*', 'pydantic_ai.capabilities:PrefixTools']),
+    )
+
+    loaded = _loaded(agent)
+    assert isinstance(loaded[1], PrefixTools)
+    assert type(loaded[0]).__module__ == implementation
+
+
+class _CodeModeOnly(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    tools: list[str]
+    code_mode: bool
+
+
+def test_a_policy_model_refuses_keyword_arguments_it_does_not_list():
+    """With `**metadata`, the capability takes any key; the model's `extra='forbid'` is what refuses one."""
+    policy = SpecPolicy(config={'SetToolMetadata': _CodeModeOnly})
+
+    agent = Agent.from_spec(_spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True}}), spec_policy=policy)
+    [capability] = [c for c in _loaded(agent) if isinstance(c, SetToolMetadata)]
+    assert capability.metadata == {'code_mode': True}
+
+    with pytest.raises(UserError, match='Extra inputs are not permitted'):
+        Agent.from_spec(
+            _spec({'SetToolMetadata': {'tools': ['search'], 'code_mode': True, 'secret': 'x'}}),
+            spec_policy=policy,
+        )
+
+
+@pytest.mark.parametrize('returned', [None, ['x'], 42, ('hi', 'there')])
+def test_a_policy_check_must_return_a_dict(returned: object):
+    with pytest.raises(UserError, match=r"check for capability 'Greeting' returned \w+, not a dict"):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: returned}),  # pyright: ignore[reportArgumentType]
+        )
+
+
+@pytest.mark.parametrize(
+    'greeting',
+    [{'{{name}}': 'hi'}, {'{{name}}'}, frozenset({'{{name}}'})],
+    ids=['mapping-key', 'set', 'frozenset'],
+)
+def test_a_policy_refuses_a_template_in_any_part_of_the_checked_arguments(greeting: object):
+    with pytest.raises(UserError, match='template in its checked arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: {'greeting': greeting}}),
+        )
+
+
+def test_a_policy_refuses_a_template_str_its_check_returns():
+    pytest.importorskip('pydantic_handlebars')
+    with pytest.raises(UserError, match='template in its checked arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: {'greeting': TemplateStr('hi {{name}}')}}),
+        )
+
+
+def test_a_policy_refuses_a_bare_string_of_patterns():
+    with pytest.raises(TypeError, match=r"use `\['pydantic_ai.capabilities:\*'\]`"):
+        SpecPolicy(allow='pydantic_ai.capabilities:*')
+    with pytest.raises(TypeError, match='not a string'):
+        SpecPolicy.strict(allow='pydantic_ai.capabilities:MCP')
+
+
+def test_a_policy_checks_aliased_arguments_once_per_object():
+    """YAML aliases share one object across many paths; the template check visits it once, not once per path."""
+    levels = ['l0: &l0 ["a"]'] + [f'l{i}: &l{i} [*l{i - 1}, *l{i - 1}]' for i in range(1, 60)]
+    spec = AgentSpec.from_text(
+        'model: test\ncapabilities:\n  - Greeting:\n      greeting: hi\n      extra:\n'
+        + ''.join(f'        {level}\n' for level in levels),
+        fmt='yaml',
+    )
+
+    with pytest.raises(UserError, match='does not allow the arguments'):
+        Agent.from_spec(
+            spec,
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: arguments}),
+        )
+
+
+def test_a_policy_refuses_a_template_hidden_in_bytes():
+    """YAML's `!!binary` gives bytes, which a `str` field would decode to a template."""
+    with pytest.raises(UserError, match='template in its arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': b'{{name}}'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: arguments}),
+        )
+
+
+def test_a_policy_refuses_a_template_its_check_produces():
+    with pytest.raises(UserError, match='template in its checked arguments'):
+        Agent.from_spec(
+            _spec({'Greeting': {'greeting': 'hi'}}),
+            custom_capability_types=[Greeting],
+            spec_policy=SpecPolicy(config={'Greeting': lambda arguments: {'greeting': '{{name}}'}}),
+        )

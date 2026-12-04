@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.metadata
+import inspect
 import pkgutil
+import re
 import warnings
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Union, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
 from pydantic_core import from_json, to_json
@@ -32,7 +35,7 @@ from pydantic_ai.template import TemplateStr
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import AbstractCapability
 
-__all__ = ['CapabilityNamespace', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
+__all__ = ['CapabilityNamespace', 'SpecPolicy', 'CapabilitySpec']  # `CapabilitySpec` is re-exported from _spec
 
 DEFAULT_SCHEMA_PATH_TEMPLATE = './{stem}_schema.json'
 """Default template for schema file paths, where {stem} is replaced with the spec filename stem."""
@@ -316,6 +319,202 @@ class CapabilityNamespace:
     `__all__`, or else the public ones it defines itself."""
 
 
+CapabilityArgumentCheck: TypeAlias = 'type[BaseModel] | Callable[[dict[str, Any]], dict[str, Any]]'
+"""What a `SpecPolicy` checks a capability's spec arguments with: see `SpecPolicy.config`."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SpecPolicy:
+    """Which capabilities an agent spec may load, and with which arguments, for the code loading it.
+
+    A [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace] decides what each capability name in
+    a spec means; a policy decides what the caller allows, so one process can load specs from callers it
+    trusts differently. Pass it as `spec_policy` to
+    [`Agent.from_spec`][pydantic_ai.agent.Agent.from_spec] or
+    [`Agent.from_file`][pydantic_ai.agent.Agent.from_file]. It applies to every capability in the spec,
+    including ones nested in another, like the capability [`PrefixTools`][pydantic_ai.capabilities.PrefixTools]
+    wraps.
+
+    A capability the policy doesn't allow raises a [`UserError`][pydantic_ai.exceptions.UserError] before
+    anything is imported for it, as long as its name resolves to a `module:attribute` target: through
+    `names` or `entry_points`, or as a built-in or a class passed in. A capability from `modules` is
+    checked after its module is imported, since finding it meant importing the module.
+    """
+
+    allow: Sequence[str] | None = None
+    """Patterns for the `module:attribute` targets that capability names may resolve to, or `None` to allow
+    any. `*` matches within one part of the target, not across a `.` or `:`, `?` matches one character
+    within a part, and `**` matches across parts:
+    `pydantic_ai.capabilities:*` allows the built-in capabilities, and `my_package.**:*` every capability in
+    `my_package`'s submodules. A built-in capability's target is `pydantic_ai.capabilities:<Name>`, and a
+    class's is the module that defines it and its name."""
+
+    config: Mapping[str, CapabilityArgumentCheck] = field(default_factory=dict[str, CapabilityArgumentCheck])
+    """Checks for the arguments a spec gives a capability, by capability name.
+
+    A Pydantic model validates them, and all of its fields, dumped to JSON-compatible values and defaults
+    included, are what the capability gets, so a field defaulting to `None` passes `None` explicitly: set
+    `extra='forbid'` on it to refuse arguments it doesn't list. A function gets them
+    as a dict of keyword arguments and returns the ones to use, or raises a `ValueError` or `TypeError` to
+    refuse them. Arguments given positionally are passed by the names of the capability's `from_spec`
+    parameters. A checked capability's arguments can't be `{{ ... }}` templates, which render per run,
+    after the check. A name always resolves to a class of that name, so a check for `MCP` applies to `MCP`
+    whichever target it's loaded from."""
+
+    def __post_init__(self) -> None:
+        # A bare string is a `Sequence[str]` of its characters, which would refuse every target.
+        if isinstance(self.allow, str):
+            raise TypeError(f'`allow` takes a list of patterns, not a string: use `[{self.allow!r}]`.')
+
+    @classmethod
+    def strict(
+        cls, *, allow: Sequence[str] = (), config: Mapping[str, CapabilityArgumentCheck] | None = None
+    ) -> SpecPolicy:
+        """A policy that allows only the built-in capabilities that shape the model's requests.
+
+        It allows the built-ins that can't pick a model, a network endpoint or a way onto this machine, and
+        nothing else. That leaves out `MCP`, `NativeTool` and `WebFetch`, which connect to what the spec names;
+        `ModelFallback`, `FileUnderstanding`, `ImageGeneration` and `XSearch`, which take the models to call;
+        `LocalWorkspace` and `WindowsWorkspace`, which run commands here; and `Instrumentation`, which decides
+        where traces go. A built-in added later isn't allowed until it's added here.
+
+        Args:
+            allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
+                together with a `config` check of the servers you trust.
+            config: Checks for the arguments of capabilities, as in
+                [`config`][pydantic_ai.agent.SpecPolicy.config].
+        """
+        if isinstance(allow, str):
+            raise TypeError(f'`allow` takes a list of patterns, not a string: use `[{allow!r}]`.')
+        return cls(
+            allow=[*(f'pydantic_ai.capabilities:{name}' for name in _STRICT_BUILT_INS), *allow],
+            config=config or {},
+        )
+
+
+def _admit(policy: SpecPolicy, name: str, target: str) -> None:
+    if policy.allow is not None and not any(_target_pattern(pattern).fullmatch(target) for pattern in policy.allow):
+        raise UserError(
+            f'Capability {name!r} resolves to `{target}`, which the spec policy does not allow.'
+            f' Allowed: {list(policy.allow)}.'
+        )
+
+
+def _checked_arguments(
+    policy: SpecPolicy, name: str, cls: type[AbstractCapability[Any]], spec: CapabilitySpec
+) -> CapabilitySpec:
+    check = policy.config.get(name)
+    if check is None:
+        return spec
+    from pydantic_ai.capabilities.abstract import AbstractCapability
+
+    # The default `from_spec` takes `*args, **kwargs` and passes them to the class, so its parameters are the class's.
+    uses_default = next(c for c in cls.__mro__ if 'from_spec' in c.__dict__) is AbstractCapability
+    if _has_template((spec.args, spec.kwargs)):
+        raise UserError(
+            f'Capability {name!r} has a `{{{{ ... }}}}` template in its arguments, which the capability'
+            ' policy checks: a template renders per run, after the check, so it is not allowed here.'
+        )
+    try:
+        # Arguments the capability doesn't take are refused here, like ones the check refuses.
+        arguments = _keyword_arguments(cls if uses_default else cls.from_spec, spec)
+        if isinstance(check, type) and issubclass(check, BaseModel):
+            # Every field, defaults included: a policy model's default is a value it chose, not one it left open.
+            checked = check.model_validate(arguments).model_dump(mode='json')
+        else:
+            checked = check(arguments)
+    except (ValueError, TypeError) as e:
+        raise UserError(f'The spec policy does not allow the arguments of capability {name!r}: {e}') from e
+    if not isinstance(checked, dict):
+        raise UserError(
+            f'The spec policy check for capability {name!r} returned {type(checked).__name__},'
+            ' not a dict of keyword arguments.'
+        )
+    # Checked again as the capability will get it: a check can turn bytes or another value into a template.
+    if _has_template(checked):
+        raise UserError(
+            f'Capability {name!r} has a `{{{{ ... }}}}` template in its checked arguments, which is not allowed.'
+        )
+    return CapabilitySpec.model_construct(name=spec.name, arguments=checked)
+
+
+_STRICT_BUILT_INS = (
+    'BatchModelRequests',
+    'Caching',
+    'Citations',
+    'IncludeToolReturnSchemas',
+    'NativeCompaction',
+    'PrefixTools',
+    'RaiseContentFilterError',
+    'ReinjectSystemPrompt',
+    'RetryOnModelErrors',
+    'SetToolMetadata',
+    'Thinking',
+    'ToolSearch',
+    'WebSearch',
+)
+"""The built-in capabilities `SpecPolicy.strict()` allows."""
+
+
+def _keyword_arguments(target: Callable[..., Any], spec: CapabilitySpec) -> dict[str, Any]:
+    """The spec's arguments by parameter name, with `**kwargs` ones at the top level, as `target` would take them."""
+    signature = inspect.signature(target)
+    arguments: dict[str, Any] = {}
+    for parameter, value in signature.bind_partial(*spec.args, **spec.kwargs).arguments.items():
+        kind = signature.parameters[parameter].kind
+        if kind is inspect.Parameter.VAR_KEYWORD:
+            arguments.update(value)
+        elif kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_POSITIONAL):
+            raise TypeError(f'a checked capability takes keyword arguments only, and `{parameter}` is positional-only')
+        else:
+            arguments[parameter] = value
+    return arguments
+
+
+@functools.cache
+def _target_pattern(pattern: str) -> re.Pattern[str]:
+    parts = re.split(r'(\*\*|\*|\?)', pattern)
+    wildcards = {'**': '.*', '*': '[^.:]*', '?': '[^.:]'}
+    return re.compile(''.join(wildcards.get(part, re.escape(part)) for part in parts))
+
+
+def _has_template(value: Any) -> bool:
+    # YAML anchors and aliases make the arguments a graph that shares objects, so each container is
+    # visited once: walking every path through it can take exponential time.
+    seen: set[int] = set()
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if _is_template(item):
+            return True
+        if id(item) not in seen and (children := _template_children(item)) is not None:
+            seen.add(id(item))
+            pending.extend(children)
+    return False
+
+
+def _is_template(item: Any) -> bool:
+    if isinstance(item, TemplateStr):
+        # A check can return one directly; it renders per run like a `{{ ... }}` string.
+        return True
+    if isinstance(item, str):
+        return '{{' in item
+    if isinstance(item, bytes):
+        # YAML's `!!binary` gives bytes, which a `str` field decodes.
+        return b'{{' in item
+    return False
+
+
+def _template_children(item: Any) -> Collection[Any] | None:
+    if isinstance(item, Mapping):
+        # A key can be a template too, for a capability that takes a mapping of templates.
+        mapping = cast(Mapping[Any, Any], item)
+        return [*mapping.keys(), *mapping.values()]
+    if isinstance(item, list | tuple | set | frozenset):
+        return cast(Collection[Any], item)
+    return None
+
+
 @dataclass(frozen=True)
 class _Clash:
     """Two different installed capabilities under one name: an error only for a spec that uses the name."""
@@ -336,6 +535,9 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
 
     def __init__(self, entries: dict[str, _Target], installed: frozenset[str] = frozenset()) -> None:
         self._entries = entries
+        # The targets as configured, which a lookup doesn't replace: a class re-exported from a package's
+        # `__init__` keeps the package's target, not that of the module defining it.
+        self._targets = {name: entry for name, entry in entries.items() if isinstance(entry, str)}
         # Names whose entry comes from an installed entry point, which the caller did not write.
         self._installed = installed
 
@@ -358,6 +560,15 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
     def __len__(self) -> int:
         return sum(1 for _ in self)
 
+    def target(self, name: str) -> str:
+        """The `module:attribute` target `name` resolves to, without importing it."""
+        if (target := self._targets.get(name)) is not None:
+            return target
+        entry = self._entries[name]
+        # Only called for a name the registry contains, which a clash isn't, and a target is in `_targets`.
+        assert not isinstance(entry, _Clash | str)
+        return _class_target(entry)
+
     def loadable(self) -> dict[str, type[AbstractCapability[Any]]]:
         """Every capability, imported, for the JSON schema.
 
@@ -372,6 +583,15 @@ class _CapabilityRegistry(Mapping[str, 'type[AbstractCapability[Any]]']):
                 if name not in self._installed:
                     raise
         return loaded
+
+
+def _class_target(cls: type[AbstractCapability[Any]]) -> str:
+    """A class's `module:attribute` target: `pydantic_ai.capabilities:<Name>` for a built-in it exports."""
+    import pydantic_ai.capabilities
+
+    if getattr(pydantic_ai.capabilities, cls.__name__, None) is cls:
+        return f'pydantic_ai.capabilities:{cls.__name__}'
+    return f'{cls.__module__}:{cls.__qualname__}'
 
 
 def _validate_capability_type(cls: object) -> type[AbstractCapability[Any]]:
@@ -536,19 +756,40 @@ def _entry_point_tier(group: str, protected_names: Collection[str]) -> dict[str,
 
 
 class CapabilitySpecContext:
-    """Holds the registry and instantiation callback for the current spec-loading scope."""
+    """Holds the registry, instantiation callback and policy for the current spec-loading scope."""
 
-    __slots__ = ('registry', 'instantiate')
+    __slots__ = ('registry', 'instantiate', 'policy')
 
     def __init__(
         self,
-        registry: Mapping[str, type[AbstractCapability[Any]]],
+        registry: _CapabilityRegistry,
         instantiate: Callable[
             [type[AbstractCapability[Any]], tuple[Any, ...], dict[str, Any]], AbstractCapability[Any]
         ],
+        policy: SpecPolicy | None = None,
     ) -> None:
         self.registry = registry
         self.instantiate = instantiate
+        self.policy = policy
+
+    def load(self, spec: CapabilitySpec) -> AbstractCapability[Any]:
+        """Load a capability, top-level or nested, checking it against the policy first.
+
+        The target is checked before the registry imports it, and the arguments before templates in them
+        are compiled.
+        """
+        from pydantic_ai._spec import load_from_registry
+
+        if self.policy is not None and spec.name in self.registry:
+            _admit(self.policy, spec.name, self.registry.target(spec.name))
+            spec = _checked_arguments(self.policy, spec.name, self.registry[spec.name], spec)
+        return load_from_registry(
+            self.registry,
+            spec,
+            label='capability',
+            custom_types_param=('custom_capability_types', 'capability_namespace'),
+            instantiate=self.instantiate,
+        )
 
 
 capability_spec_context: ContextVar[CapabilitySpecContext | None] = ContextVar('capability_spec_context', default=None)
@@ -570,13 +811,7 @@ def load_capability_from_nested_spec(spec: CapabilitySpec | dict[str, Any] | str
     cap_spec = spec if isinstance(spec, CapabilitySpec) else CapabilitySpec.model_validate(spec)
     ctx = capability_spec_context.get()
     if ctx is not None:
-        return load_from_registry(
-            ctx.registry,
-            cap_spec,
-            label='capability',
-            custom_types_param=('custom_capability_types', 'capability_namespace'),
-            instantiate=ctx.instantiate,
-        )
+        return ctx.load(cap_spec)
     else:
         return load_from_registry(
             get_capability_registry(),

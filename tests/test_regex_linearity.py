@@ -56,6 +56,10 @@ PATTERN_TABLES: dict[str, dict[str, tuple[str, int]]] = {
 `_data_tag_openers` is compiled here from the built-in tags alone, as it is before any `register_tag` call."""
 
 RUNTIME_PATTERNS: dict[str, tuple[str, ...]] = {
+    'agent/spec.py::_target_pattern': (
+        "an `allow` pattern of the application's `SpecPolicy`, escaped except for its wildcards, full-matched"
+        ' against a `module:attribute` target',
+    ),
     '_framing.py::_lookalike_pattern': (
         'an alternation of the escaped system-voice and data frame tags, and of any `add_system_voice_tag` added',
     ),

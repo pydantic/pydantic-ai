@@ -22,6 +22,7 @@
             - EventStreamHandler
             - AgentSpec
             - CapabilityNamespace
+            - SpecPolicy
             - AgentModelSettings
             - AgentInstructions
             - UserPromptNode
