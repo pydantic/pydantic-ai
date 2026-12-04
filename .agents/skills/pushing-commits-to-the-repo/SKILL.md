@@ -742,7 +742,7 @@ maintainers run them, not something this repo can show you.
     passed. Pydanty posts no review and removes `pydanty:reviewed`. Re-apply the label that started
     the run once. If the re-run also ends with no verdict, report both runs, and ask the author to
     choose the second opinion again from the surface table above without the `pydanty:*` rows.
-    Recommend `local`: douwebot already reviewed this head.
+    Recommend `local`.
     Do not wait for a pydanty fix.
   - `Review analysis did not produce an accepted result.` or `Review publication withheld:`: the run
     failed or was withheld, and posts no review. Stop and hand the PR back with the run.
