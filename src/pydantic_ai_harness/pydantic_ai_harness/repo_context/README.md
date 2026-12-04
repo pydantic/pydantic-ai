@@ -275,9 +275,9 @@ vendored directory or a checkout someone else wrote, is sent as a
 `ContextFilePart`: repository data on the user channel. A file at `'operator'`
 whose text looks like one of Pydantic AI's frames, such as a `<system>` tag,
 can't speak in the application's voice, so it is sent as a `ContextFilePart`
-too. So is a file below a nested repository's `.git` directory, and a file the
-conversation wrote or edited itself, since where a file lives says nothing about
-who wrote it. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in
+too. So is a file below a nested repository's `.git` directory. A file the model
+writes or edits in the run is sent like any other, at its own folder's
+authority. A `'pointer'` note is a `ContextFilePathPart` that sends the file's path in
 a `<context_file_path>` tag, with a note in the application's voice asking the
 model to read the file if it's relevant (a system message where the model
 supports one mid-conversation, and `<system>`-tagged user text otherwise). Every

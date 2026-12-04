@@ -687,13 +687,11 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # Only a full write shows the model a whole file: a read can return a window of it, and an edit changes part.
         full_write = isinstance(event, FileWrittenEvent) and not isinstance(event, FileEditedEvent)
         written_file = path if full_write else None
-        # A write or an edit makes the model an author of the file, whatever its location says about who wrote it.
-        authored_file = path if isinstance(event, FileWrittenEvent) else None
         try:
             directory.relative_to(working_dir)
         except ValueError:
             return
-        await self._enqueue_context(ctx, directory, written_file=written_file, authored_file=authored_file)
+        await self._enqueue_context(ctx, directory, written_file=written_file)
 
     async def _enqueue_context(
         self,
@@ -702,7 +700,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         *,
         confine_target: bool = True,
         written_file: Path | None = None,
-        authored_file: Path | None = None,
     ) -> None:
         """Surface the instruction file of `directory` and of each directory between it and the working directory.
 
@@ -737,7 +734,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
                 current,
                 in_history,
                 written_file=written_file if is_target else None,
-                authored_file=authored_file if is_target else None,
                 lowered=verdict == 'data',
             )
 
@@ -786,7 +782,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         in_history: dict[str, str | None],
         *,
         written_file: Path | None = None,
-        authored_file: Path | None = None,
         lowered: bool = False,
     ) -> None:
         key = str(directory)
@@ -806,9 +801,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         assert self._cached_working_dir is not None, 'a note is only rendered once the directory is resolved'
         label = context_file_label(context_file.path, self._cached_working_dir)
         raw = context_file_part_content(context_file)
-        # The model wrote or edited the file, so it is data however much authority its location has.
-        if authored_file is not None and await self._same_file(ctx.workspace, authored_file, context_file.path):
-            lowered = True
         operator_text = None if lowered else _inline_text(context_file, source, label)
         content = raw if operator_text is None else operator_text
         # A note an earlier version, or the other kind, left holds the file's text as it was sent then.

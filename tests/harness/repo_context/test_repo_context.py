@@ -1089,7 +1089,8 @@ NESTED BODY
             ),
             pytest.param(
                 ('edit_file', {'path': 'sub/AGENTS.md', 'old_text': 'NESTED', 'new_text': 'EDITED'}),
-                snapshot(['<context_file path="sub/AGENTS.md">EDITED BODY</context_file>']),
+                # The model's own edit doesn't lower the file: it surfaces at its folder's authority.
+                snapshot(['<context-file path="sub/AGENTS.md">\nEDITED BODY\n</context-file>']),
                 id='edit',
             ),
         ],
@@ -2088,7 +2089,7 @@ NESTED BODY
         assert [(Path(note.directory).name, type(note)) for note in notes] == [('alias', ContextFilePart)]
 
     @pytest.mark.skipif(sys.platform == 'win32', reason='symlinks need privileges on Windows')
-    async def test_a_file_the_model_edited_through_a_link_to_the_instruction_file_is_surfaced_as_data(
+    async def test_a_file_the_model_edited_through_a_link_to_the_instruction_file_is_surfaced_at_its_folders_authority(
         self, tmp_path: Path
     ) -> None:
         _write(tmp_path / 'sub' / 'CLAUDE.md', 'NESTED BODY')
@@ -2115,7 +2116,9 @@ NESTED BODY
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
         notes = self._note_parts(result.all_messages())
-        assert [(type(note), note.content) for note in notes] == [(ContextFilePart, 'EDITED BODY')]
+        assert [(type(note), note.content) for note in notes] == [
+            (ContextFileInstructionPart, '<context-file path="sub/CLAUDE.md">\nEDITED BODY\n</context-file>')
+        ]
 
     async def test_filesystem_rooted_above_the_workspace_resolves_against_its_own_root(self, tmp_path: Path) -> None:
         project = tmp_path / 'project'
