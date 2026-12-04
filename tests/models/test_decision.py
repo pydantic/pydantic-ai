@@ -1440,7 +1440,11 @@ def test_a_use_as_rubric_enum_missing_a_docstring_is_refused():
 
 def test_a_use_as_rubric_enum_whose_source_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch):
     """Without its docstrings a rubric's levels would say nothing, so it is refused rather than sent as a plain list."""
-    monkeypatch.setattr(_utils, 'enum_member_docstrings', lambda enum_cls: None)
+
+    def unreadable(enum_cls: type[Enum]) -> dict[str, str] | None:
+        return None
+
+    monkeypatch.setattr(_utils, 'enum_member_docstrings', unreadable)
 
     with pytest.raises(UserError, match='the source its level docstrings are read from is not available'):
         TypeAdapter(Level).json_schema(schema_generator=GenerateToolJsonSchema)
