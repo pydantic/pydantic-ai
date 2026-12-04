@@ -44,6 +44,7 @@ from pydantic_ai.agent.abstract import (
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -61,8 +62,6 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from .._runtime_toolsets import (
     realtime_in_container_error,
-    reject_durable_unsupported_capabilities,
-    reject_durable_unsupported_run_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
@@ -75,6 +74,7 @@ from ._run_context import (
     TemporalRunContext,
     deserialize_run_context,
 )
+from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import (
     temporalize_toolset,
     toolset_temporal_activities,
@@ -117,7 +117,7 @@ class _EventStreamHandlerParams:
 # through activities: a hook would do provider I/O in the workflow and each tool activity would
 # create an environment of its own. `TemporalDurability` handles workspaces; the wrapper refuses them.
 _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
-    engine='Temporal', container_noun='workflow', capability='TemporalDurability'
+    spec=TEMPORAL_ENGINE_SPEC, capability='TemporalDurability'
 )
 
 
@@ -199,7 +199,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 The function takes the toolset, the activity name prefix, the toolset-specific activity config, the tool-specific activity configs and the run context type.
         """
         super().__init__(wrapped)
-        reject_durable_unsupported_capabilities(wrapped, wrapper='TemporalAgent')
+        reject_durable_unsupported([wrapped.root_capability], TEMPORAL_ENGINE_SPEC, wrapper='TemporalAgent')
 
         self._name = name
         self._event_stream_handler = event_stream_handler
@@ -1401,9 +1401,6 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 unsupported_kinds=frozenset({'function', 'mcp', 'dynamic'}),
                 engine='Temporal',
                 tool_config_key='temporal',
-            )
-            reject_durable_unsupported_run_capabilities(
-                self.wrapped, capabilities, wrapper='TemporalAgent', container_noun='Temporal workflow'
             )
 
             resolved_model = None

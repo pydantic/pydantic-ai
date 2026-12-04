@@ -405,10 +405,12 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   completes, so there is no channel to stream tokens to a caller while it runs. An
   `event_stream_handler` works: model events are handled live inside the model step and each
   agent-level event is checkpointed in its own step.
-- **`ctx.enqueue()` is not available inside a durable step**, whether a checkpointed tool or an
-  `event_stream_handler` (which runs inside the model step for model events and its own step for
-  agent events), because a resumed execution serves the recorded step output and would drop the
-  enqueued messages. Enqueue from handler-level code instead.
+- **A checkpointed tool's `ctx.enqueue()` is carried by its checkpoint**: the message is queued
+  when the tool step returns, on the first invocation and on resume alike. Other durable steps,
+  such as an `event_stream_handler` (which runs inside the model step for model events and its own
+  step for agent events), don't carry it: a resumed execution serves the recorded step output and
+  would drop the enqueued messages, so `ctx.enqueue()` raises there. Enqueue from handler-level
+  code instead.
 - **Checkpoints hold run data.** Model responses, tool results, and the error messages of failed
   steps (which can include a provider's error response body) are stored in the execution's durable
   state for the `RetentionPeriodInDays` of the durable configuration. Anyone who can read the

@@ -353,6 +353,9 @@ durable execution, use the default `'call'` scope so each tool invocation owns
 its browser, and validate that composition for the durability integration you
 use; the capability does not currently include durability integration tests.
 
+The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
+engine such as Temporal names the toolset's activities after it.
+
 ## Instructions
 
 The capability contributes short delegation guidance to the system prompt:
