@@ -1,4 +1,4 @@
-"""Pull requests leave the built `clai2` web UI bundle to `main`, and everything that ships it builds it first (#11554)."""
+"""Pull requests leave the built Pax web UI bundle to `main`, and everything that ships it builds it first (#11554)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 WORKFLOWS = Path(__file__).parents[1] / 'workflows'
-BUILD_ACTION = './.github/actions/build-clai2-web-ui'
+BUILD_ACTION = './.github/actions/build-pax-web-ui'
 STATIC = 'src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static'
 STATIC_PATHS = (STATIC, '${{ env.STATIC }}')
 SOURCE = 'src/pydantic_ai_pax/web-ui/src/App.tsx'
@@ -124,7 +124,7 @@ GUARD = 'Check the pull request leaves the built web UI to `main`'
 def test_pull_requests_leave_the_bundle_to_main(
     tmp_path: Path, committed: dict[str, str], built: dict[str, str], error: str | None
 ):
-    step = _step('clai2-web.yml', 'web-ui', GUARD)
+    step = _step('pax-web.yml', 'web-ui', GUARD)
     repo = _repo(tmp_path, committed)
     # The workflow builds the web UI into the working tree before this step runs.
     _write(repo, built)
@@ -142,10 +142,10 @@ def test_pull_requests_leave_the_bundle_to_main(
 
 
 def test_the_guard_runs_on_pull_requests_after_the_build():
-    steps = _steps('clai2-web.yml', 'web-ui')
+    steps = _steps('pax-web.yml', 'web-ui')
     names = [step.get('uses') or step.get('name') for step in steps]
     assert names.index(BUILD_ACTION) < names.index(GUARD)
-    assert _step('clai2-web.yml', 'web-ui', GUARD)['if'] == (
+    assert _step('pax-web.yml', 'web-ui', GUARD)['if'] == (
         "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
     )
 
@@ -162,8 +162,8 @@ def _provides_the_build(step: dict[str, object]) -> bool:
     ('workflow', 'job', 'packaging'),
     [
         ('ci.yml', 'release-build', 'uv build --all-packages'),
-        ('clai2-bleeding.yml', 'publish', 'build_bleeding.sh'),
-        ('clai2-web.yml', 'web-ui', 'uv build --no-sources --package pydantic-ai-pax'),
+        ('pax-bleeding.yml', 'publish', 'build_bleeding.sh'),
+        ('pax-web.yml', 'web-ui', 'uv build --no-sources --package pydantic-ai-pax'),
     ],
 )
 def test_packages_ship_a_bundle_built_from_source(workflow: str, job: str, packaging: str):
@@ -178,7 +178,7 @@ def test_packages_ship_a_bundle_built_from_source(workflow: str, job: str, packa
 
 @pytest.mark.parametrize(
     ('workflow', 'job'),
-    [('ci.yml', 'release-build'), ('clai2-bleeding.yml', 'publish'), ('clai2-web-bundle.yml', 'pull-request')],
+    [('ci.yml', 'release-build'), ('pax-bleeding.yml', 'publish'), ('pax-web-bundle.yml', 'pull-request')],
 )
 def test_a_downloaded_build_replaces_the_committed_bundle(workflow: str, job: str):
     steps = _steps(workflow, job)
@@ -187,7 +187,7 @@ def test_a_downloaded_build_replaces_the_committed_bundle(workflow: str, job: st
     assert str(steps[download - 1]['run']) in (f'rm -rf {STATIC}', 'rm -rf "$STATIC"')
 
 
-@pytest.mark.parametrize(('workflow', 'job'), [('clai2-web.yml', 'web-ui'), ('clai2-web-bundle.yml', 'build')])
+@pytest.mark.parametrize(('workflow', 'job'), [('pax-web.yml', 'web-ui'), ('pax-web-bundle.yml', 'build')])
 def test_the_build_is_handed_over_as_an_artifact(workflow: str, job: str):
     steps = _steps(workflow, job)
     build = next(index for index, step in enumerate(steps) if step.get('uses') == BUILD_ACTION)
@@ -199,7 +199,7 @@ def test_the_build_is_handed_over_as_an_artifact(workflow: str, job: str):
     assert options['name'] == ARTIFACT
     assert options['path'] in STATIC_PATHS
     assert options['overwrite'] == 'true'
-    if workflow == 'clai2-web.yml':
+    if workflow == 'pax-web.yml':
         # `release-build` downloads it, also on a rerun of a failed release days later.
         assert options['retention-days'] == "${{ github.ref_type == 'tag' && 30 || 1 }}"
 
@@ -223,26 +223,26 @@ def test_no_job_that_runs_npm_holds_credentials():
             permissions = TypeAdapter(dict[str, str]).validate_python(job.get('permissions', default))
             assert 'write' not in permissions.values(), (path.name, name)
             assert 'secrets.' not in yaml.safe_dump(raw), (path.name, name)
-    assert sorted(builds) == [('clai2-web-bundle.yml', 'build'), ('clai2-web.yml', 'web-ui')]
+    assert sorted(builds) == [('pax-web-bundle.yml', 'build'), ('pax-web.yml', 'web-ui')]
 
 
 def test_the_bundle_is_rebuilt_after_each_web_ui_change_on_main():
-    workflow = _workflow('clai2-web-bundle.yml')
+    workflow = _workflow('pax-web-bundle.yml')
     push = STEP_ADAPTER.validate_python(workflow['on']['push'])
     assert push['branches'] == ['main']
     assert 'src/pydantic_ai_pax/web-ui/**' in TypeAdapter(list[str]).validate_python(push['paths'])
     for job in ('build', 'pull-request'):
-        assert _job('clai2-web-bundle.yml', job).get('env', {})['STATIC'] == STATIC
+        assert _job('pax-web-bundle.yml', job).get('env', {})['STATIC'] == STATIC
 
 
 def _run_rebuild(tmp_path: Path, *, built: dict[str, str], open_pr: str = '', auto_merge: str = 'false'):
     """Run the build job's check and the pull request job's push against a stub `gh` and a `git` that records pushes."""
     job_env = {
-        **_job('clai2-web-bundle.yml', 'build').get('env', {}),
-        **_job('clai2-web-bundle.yml', 'pull-request').get('env', {}),
+        **_job('pax-web-bundle.yml', 'build').get('env', {}),
+        **_job('pax-web-bundle.yml', 'pull-request').get('env', {}),
     }
-    check = _step('clai2-web-bundle.yml', 'build', 'Check whether the committed bundle is current')
-    push = _step('clai2-web-bundle.yml', 'pull-request', 'Push the rebuilt bundle and queue its pull request')
+    check = _step('pax-web-bundle.yml', 'build', 'Check whether the committed bundle is current')
+    push = _step('pax-web-bundle.yml', 'pull-request', 'Push the rebuilt bundle and queue its pull request')
     repo = _repo(tmp_path, {})
     _write(repo, built)
     bin_dir = tmp_path / 'bin'
