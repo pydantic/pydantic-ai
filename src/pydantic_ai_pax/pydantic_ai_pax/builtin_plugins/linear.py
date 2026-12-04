@@ -18,7 +18,7 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
@@ -29,9 +29,8 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
-from pydantic_ai_pax.ui.menus.field_menu import shown
 
 KEY_NAME = 'LINEAR_API_KEY'
 """The `/keys` label a new Linear key is saved under, and the one used until the menu picks another."""
@@ -133,16 +132,15 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
             self.host.warn(f'Linear: {exc}')
 
 
-class _Settings(Generic[DepsT]):
+class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
     """The rows of the Linear settings menu; a `plugins.menus.FieldSource`."""
 
     title = 'Linear settings'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
-        self._host = host
+        super().__init__(host, LinearSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
-        saved = self._saved()
         rows = [
             FieldRow(
                 key='auth',
@@ -154,7 +152,7 @@ class _Settings(Generic[DepsT]):
                 allow_custom=False,
             )
         ]
-        if saved.auth == 'api_key':
+        if self.settings.auth == 'api_key':
             rows.append(
                 FieldRow(
                     key='api_key',
@@ -195,21 +193,17 @@ class _Settings(Generic[DepsT]):
                 return reference().name
             except UserError:
                 return '(invalid choice)'
-        return shown(self._saved().model_dump()[row.key])
-
-    def problem(self, row: FieldRow, text: str) -> str | None:  # pragma: no cover -- no row opens a text editor.
-        """Nothing here is typed: every row is a fixed choice or the `/keys` picker."""
-        return None
+        return super().current(row)
 
     def apply(self, row: FieldRow, raw: str) -> str:
-        self._host.save_settings(self._validated(row, raw))
+        self.save(self.updated(row, raw))
         return f'Linear {row.label}: {row.display(raw)}.'
 
     def reset(self, row: FieldRow) -> str:
         if row.key == 'api_key':
             _KEY_SLOT.clear()
             return f'Linear uses {KEY_NAME} from /keys from the next run.'
-        self._host.save_settings(self._validated(row, row.default))
+        self.save(self.updated(row, row.default))
         return f'Linear {row.label}: {row.display(row.default)} (default).'
 
     async def choose(self, dialogs: Dialogs, *, key: str) -> list[str]:
@@ -227,21 +221,12 @@ class _Settings(Generic[DepsT]):
         if picked is None:
             return []
         messages = [await to_thread.run_sync(self.apply, row, picked)]
-        settings = await to_thread.run_sync(self._saved)
+        settings = await to_thread.run_sync(lambda: self.settings)
         if settings.auth == 'oauth':
             method = sign_in(settings.read_only)
             if not await is_signed_in(method):
                 messages.append(await sign_in_now(method, dialogs))
         return messages
-
-    def _saved(self) -> LinearSettings:
-        # Settings that fail validation fail the load, so the menu of a loaded plugin never sees them.
-        return self._host.settings(LinearSettings)
-
-    def _validated(self, row: FieldRow, text: str) -> LinearSettings:
-        settings: dict[str, JsonValue] = self._saved().model_dump()
-        settings[row.key] = text == 'true' if isinstance(settings[row.key], bool) else text
-        return LinearSettings.model_validate(settings)
 
     def _key_note(self) -> str:
         try:

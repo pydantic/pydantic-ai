@@ -17,7 +17,7 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.tools import RunContext
@@ -27,9 +27,8 @@ from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
 from pydantic_ai_pax.plugins.keys import choose_key
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 DAY_AI_MCP_URL = 'https://day.ai/api/mcp'
 """The hosted MCP endpoint harness `DayAI` connects to; Day AI has no other."""
@@ -131,19 +130,14 @@ _INSTRUCTIONS = FieldRow(
 )
 
 
-class DayAISource(Generic[DepsT]):
+class DayAISource(ModelFieldSource[DayAISettings], Generic[DepsT]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
     title = 'Day AI'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Every edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> DayAISettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(DayAISettings)
+        super().__init__(host, DayAISettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with a chosen key marked when it is gone from `/keys`."""
@@ -153,45 +147,15 @@ class DayAISource(Generic[DepsT]):
 
     def current(self, row: FieldRow) -> str:
         """The value as the menu shows it: a key's name or `oauth`."""
-        settings = self.settings
         if row.key == 'auth':
-            auth = settings.auth
+            auth = self.settings.auth
             return auth.name if isinstance(auth, KeyReference) else auth
-        return str(settings.include_instructions).lower()
+        return super().current(row)
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
-
-    def reset(self, row: FieldRow) -> str:
-        """Restore one option's default."""
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self.save(DayAISettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: DayAISettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
-
-    def _updated(self, row: FieldRow, raw: str) -> DayAISettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
+    def parse(self, row: FieldRow, raw: str) -> JsonValue:
         if row.key == 'auth':
-            value = raw if raw == 'oauth' else {'name': raw}
-        elif raw in ('true', 'false'):
-            value = raw == 'true'
-        data[row.key] = value
-        return DayAISettings.model_validate(data)
+            return raw if raw == 'oauth' else {'name': raw}
+        return super().parse(row, raw)
 
 
 async def _choose_auth(source: DayAISource[DepsT], dialogs: Dialogs) -> list[str]:

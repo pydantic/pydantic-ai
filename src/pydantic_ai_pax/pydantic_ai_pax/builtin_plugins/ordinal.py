@@ -26,7 +26,7 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
@@ -37,7 +37,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference, load_keys, resolve_key
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     SUBCOMMANDS,
     is_signed_in,
@@ -46,7 +46,6 @@ from pydantic_ai_pax.plugins.sign_in import (
     status as sign_in_status,
     warn_if_signed_out,
 )
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 URL = 'https://app.tryordinal.com/mcp'
 """Harness `Ordinal`'s endpoint, which this plugin needs to build its own signed-in client."""
@@ -230,19 +229,14 @@ INSTRUCTIONS = FieldRow(
 )
 
 
-class OrdinalSource(Generic[DepsT]):
+class OrdinalSource(ModelFieldSource[OrdinalSettings], Generic[DepsT]):
     """The settings menu's rows. Options save to plugin settings; the key's name saves to the credential store."""
 
     title = 'Ordinal'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Every option edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> OrdinalSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(OrdinalSettings)
+        super().__init__(host, OrdinalSettings, title=self.title)
 
     def rows(self) -> list[FieldRow]:
         """Every option, with the key marked when it is gone from `/keys`."""
@@ -254,35 +248,14 @@ class OrdinalSource(Generic[DepsT]):
         """The value as the user would pick it."""
         if row.key == KEY.key:
             return self._key_name()
-        value = getattr(self.settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self.save(self._updated(row, raw))
-        return f'Saved {row.label}.'
+        return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
         """Restore an option's default, or stop using the `/keys` entry."""
         if row.key == KEY.key:
             _KEY_SLOT.clear()
             return 'Ordinal uses no /keys entry.'
-        data = self.settings.model_dump()
-        del data[row.key]
-        self.save(OrdinalSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def save(self, settings: OrdinalSettings) -> None:
-        """Persist to the plugin's declaration."""
-        self._host.save_settings(settings)
+        return super().reset(row)
 
     async def pick_method(self, dialogs: Dialogs) -> list[str]:
         """The Sign-in row: choosing the browser signs in now, behind a waiting screen, unless a sign-in is stored."""
@@ -322,7 +295,3 @@ class OrdinalSource(Generic[DepsT]):
         except UserError:
             return INVALID
         return KEY.default if reference is None else reference.name
-
-    def _updated(self, row: FieldRow, raw: str) -> OrdinalSettings:
-        value: object = raw == 'true' if row.key == INSTRUCTIONS.key and raw in ('true', 'false') else raw
-        return OrdinalSettings.model_validate({**self.settings.model_dump(), row.key: value})

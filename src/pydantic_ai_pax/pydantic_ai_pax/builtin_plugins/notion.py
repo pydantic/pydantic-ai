@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from typing import Generic, Literal
 
 import anyio
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AgentCapability
@@ -27,7 +27,7 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
 from pydantic_ai_pax.plugins.sign_in import (
     is_signed_in,
     sign_in_now,
@@ -36,7 +36,6 @@ from pydantic_ai_pax.plugins.sign_in import (
     status as sign_in_status,
     warn_if_signed_out,
 )
-from pydantic_ai_pax.ui.menus.field_menu import first_error
 
 NOTION_MCP_URL = 'https://mcp.notion.com/mcp'
 KEY_NAME = 'NOTION_API_KEY'
@@ -198,23 +197,14 @@ _ROWS = (
 )
 
 
-class NotionSource(Generic[DepsT]):
+class NotionSource(ModelFieldSource[NotionSettings], Generic[DepsT]):
     """The settings menu's rows, read from and saved straight to the plugin's settings and `/keys` choice."""
 
     title = 'Notion'
 
     def __init__(self, host: PluginHost[DepsT]) -> None:
         """Every option edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> NotionSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(NotionSettings)
-
-    def rows(self) -> tuple[FieldRow, ...]:
-        """Every option, in display order."""
-        return _ROWS
+        super().__init__(host, NotionSettings, title=self.title, rows=_ROWS)
 
     def current(self, row: FieldRow) -> str:
         """The value as the user would type it."""
@@ -224,21 +214,7 @@ class NotionSource(Generic[DepsT]):
             except UserError:
                 return '(invalid; choose again)'
             return reference.name if reference else row.default
-        value: object = getattr(self.settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
-
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self._host.save_settings(self._updated(row, raw))
-        return f'Saved {row.label}.'
+        return super().current(row)
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default, or forget the chosen key (the key itself stays in `/keys`)."""
@@ -247,10 +223,7 @@ class NotionSource(Generic[DepsT]):
             if self.settings.auth == 'key':
                 self.apply(_AUTH, 'oauth')
             return 'Notion no longer uses a saved key and uses the browser sign-in. The key itself stays in /keys.'
-        data = self.settings.model_dump(mode='json')
-        del data[row.key]
-        self._host.save_settings(NotionSettings.model_validate(data))
-        return f'Reset {row.label}.'
+        return super().reset(row)
 
     async def pick_key(self, dialogs: Dialogs) -> list[str]:
         """The Key row: pick a saved key or save a new one in `/keys`, then switch Sign-in to key only."""
@@ -280,11 +253,3 @@ class NotionSource(Generic[DepsT]):
 
     def _uses_key(self) -> bool:
         return self.settings.auth == 'key'
-
-    def _updated(self, row: FieldRow, raw: str) -> NotionSettings:
-        data = self.settings.model_dump(mode='json')
-        value: JsonValue = raw
-        if raw in ('true', 'false'):
-            value = raw == 'true'
-        data[row.key] = value
-        return NotionSettings.model_validate(data)
