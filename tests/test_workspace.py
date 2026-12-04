@@ -71,7 +71,7 @@ from pydantic_ai.workspaces import (
     _host as host_module,
     lowest_authority_under,
 )
-from pydantic_ai.workspaces.authority import layered_authority_workspace
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .workspace_fakes import (
@@ -888,7 +888,7 @@ def test_authority_is_the_lowest_through_the_wrappers() -> None:
     assert Workspace(ReadOnlyWorkspace(AuthorityWorkspace(users, lower_all='none'))).authority == 'none'
     # An outer wrapper can't raise what an inner one capped.
     assert AuthorityWorkspace(AuthorityWorkspace(plain, lower_all='none'), lower_all='operator').authority == 'none'
-    assert users.durable_policy() == ('user', {})
+    assert users.durable_policy() == ('lower', 'user', {})
 
 
 @pytest.fixture
@@ -1196,11 +1196,22 @@ async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) ->
     inner = AuthorityWorkspace(plain, lower_all='user')
     assert await AuthorityWorkspace(inner, lower={'trusted': 'operator'}).authority_of('trusted/AGENTS.md') == 'user'
 
-    # A path outside the working directory is part of the workspace once `lower` names it.
+    # A path inside a lowered directory can't raise it back.
+    nested = AuthorityWorkspace(plain, lower={'vendor': 'none', 'vendor/trusted': 'operator'})
+    assert await nested.authority_of('vendor/trusted/AGENTS.md') == 'none'
+
+    # A path outside the working directory is not the workspace's, and `lower` can't bring it in.
     outside = str(root.parent / 'elsewhere' / 'AGENTS.md')
     assert await lowered.authority_of(outside) == 'none'
-    named = AuthorityWorkspace(plain, lower={str(root.parent / 'elsewhere'): 'operator'})
-    assert await named.authority_of(outside) == 'operator'
+    named = AuthorityWorkspace(plain, lower={str(root.parent / 'elsewhere'): 'none'})
+    with pytest.raises(UserError, match=r'outside the workspace.*`LocalWorkspace\(path_authority=\.\.\.\)`'):
+        await named.authority_of(outside)
+    # Unless the wrapped workspace covers it, as the operator's own `path_authority` does.
+    covered = _authority_workspace(root, path_authority={str(root.parent / 'elsewhere'): 'operator'})
+    assert (
+        await AuthorityWorkspace(covered, lower={str(root.parent / 'elsewhere'): 'user'}).authority_of(outside)
+        == 'user'
+    )
 
     with pytest.raises(UserError, match=r"`~` is not expanded: got '~/.config/app'"):
         AuthorityWorkspace(plain, lower={'~/.config/app': 'none'})

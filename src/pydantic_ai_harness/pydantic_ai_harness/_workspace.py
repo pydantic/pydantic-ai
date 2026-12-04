@@ -27,7 +27,7 @@ from pydantic_ai.workspaces import (
     WorkspaceUnavailableError,
     WrapperWorkspace,
 )
-from pydantic_ai.workspaces.authority import layered_authority_workspace
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai.workspaces.unavailable import NO_WORKSPACE
 
 READ_ONLY_FAILURE = 'The workspace is read-only; the change was refused.'

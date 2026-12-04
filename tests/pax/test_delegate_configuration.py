@@ -20,6 +20,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest
 from pydantic_ai_pax import open_stock_agent
@@ -164,7 +165,9 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         with owner.bind():
             # `policy` is outside the session's directory, so the operator names it for its `AGENTS.md` to stay
             # instructions in Review.
-            workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(candidate)), lower={str(policy): 'operator'})
+            workspace = layered_authority_workspace(
+                Workspace(LocalWorkspaceBackend(candidate)), 'operator', {str(policy): 'operator'}
+            )
             result = await agent.run('PRIVATE_PARENT_PROMPT', workspace=workspace)
         (record,) = owner.records.values()
         assert record.working_directory == str(policy)

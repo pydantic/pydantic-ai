@@ -30,12 +30,12 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import (
-    AuthorityWorkspace,
     SupportsCommands,
     SupportsRealpath,
     Workspace,
     lowest_authority_under,
 )
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness._warn import (
     SET_WORKING_DIR_ON_THE_WORKSPACE,
     HarnessDeprecationWarning,
@@ -902,7 +902,7 @@ def _autoload_view(
     paths.extend(path.as_posix() for path in extra_paths)
     if not paths:
         return workspace
-    return AuthorityWorkspace(workspace, lower=dict.fromkeys(paths, 'operator'))
+    return layered_authority_workspace(workspace, 'operator', dict.fromkeys(paths, 'operator'))
 
 
 def _sync_and_enqueue_data_parts(

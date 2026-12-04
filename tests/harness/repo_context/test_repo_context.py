@@ -38,7 +38,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
-from pydantic_ai.workspaces.authority import layered_authority_workspace
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.file_system import FileSystem
@@ -2083,9 +2083,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_an_operator_workspace_can_lower_its_own_file(self, tmp_path: Path) -> None:
         # The docs case: an `'operator'` workspace whose `path_authority` lowers the working directory's own file.
         working_dir = self._repo(tmp_path)
-        workspace = AuthorityWorkspace(
+        workspace = layered_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            lower={str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
+            'operator',
+            {str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         assert 'repo rules' in instructions and parts == []
@@ -2096,9 +2097,10 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_a_lowered_subdirectory_leaves_out_the_precedence_sentence(self, tmp_path: Path) -> None:
         # Every walk-up file is the operator's, but nested traversal can surface `vendor/AGENTS.md` below it.
         working_dir = self._repo(tmp_path)
-        workspace = AuthorityWorkspace(
+        workspace = layered_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
-            lower={str(tmp_path / 'AGENTS.md'): 'operator', 'vendor': 'none'},
+            'operator',
+            {str(tmp_path / 'AGENTS.md'): 'operator', 'vendor': 'none'},
         )
         instructions, parts, _ = await self._run(tmp_path, workspace, nested_traversal=True)
         assert 'repo rules' in instructions and parts == []

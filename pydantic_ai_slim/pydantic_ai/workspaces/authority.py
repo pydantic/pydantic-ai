@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from .._warnings import PydanticAIDeprecationWarning
 from ..exceptions import UserError
 from ..messages import Authority
-from ._authority_paths import AuthorityLayer, lowest_authority
+from ._authority_paths import AuthorityLayer, is_within
 from .workspace import Workspace, WrapperWorkspace
 
 __all__ = ('AuthorityWorkspace',)
@@ -32,8 +32,10 @@ class AuthorityWorkspace(WrapperWorkspace):
     has no effect, and `lower_all='none'` with `lower={'docs': 'user'}` leaves `docs` at `'none'`. To raise a level
     for the operator's own files, use [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]'s `path_authority`.
     Paths resolve against the working directory (`~` is not expanded, so a path starting with it raises `UserError`),
-    and the longest matching path wins. A path outside the working directory is part of the workspace only when some
-    `lower` entry names it, so naming it at `'operator'` includes it at the wrapped workspace's own level. Wrapping
+    and the longest matching path wins. A `lower` path must be in the workspace
+    the wrapper wraps: one outside its working directory that the wrapped workspace doesn't cover makes `authority_of`
+    raise `UserError`, since naming a path brings it into the workspace, which only the operator may do, with
+    [`LocalWorkspace`][pydantic_ai.capabilities.LocalWorkspace]'s `path_authority`. Wrapping
     never raises a level: with several wrappers, a file gets the lowest level any of them gives it.
 
     Args:
@@ -54,10 +56,13 @@ class AuthorityWorkspace(WrapperWorkspace):
         path_authority: Mapping[str, Authority] | None = None,
     ):
         super().__init__(wrapped)
-        if authority is None and path_authority is None:
-            level: Authority = lower_all or 'operator'
-            # A path is capped by `lower_all` too, so a level in `lower` never raises one.
-            paths = {path: lowest_authority((path_level, level)) for path, path_level in (lower or {}).items()}
+        self._strict = authority is None and path_authority is None
+        if self._strict:
+            # One layer per path, so no entry can raise another's level, and `lower_all` caps them all.
+            paths: dict[str, Authority] = dict(lower or {})
+            self._layers: list[AuthorityLayer] = [(lower_all or 'operator', {})]
+            self._layers.extend(('operator', {path: level}) for path, level in paths.items())
+            self._policy: tuple[object, ...] = ('lower', lower_all or 'operator', paths)
         else:
             if lower is not None or lower_all is not None:
                 raise UserError(
@@ -72,10 +77,9 @@ class AuthorityWorkspace(WrapperWorkspace):
                 PydanticAIDeprecationWarning,
                 stacklevel=2,
             )
-            level = authority or 'operator'
             paths = dict(path_authority or {})
-        self._authority: Authority = level
-        self._path_authority: dict[str, Authority] = paths
+            self._layers = [(authority or 'operator', paths)]
+            self._policy = (authority or 'operator', paths)
         if home_relative := [path for path in paths if path.startswith('~')]:
             # Read as relative, `~/x` would name `<working_dir>/~/x`, which the workspace's files can create.
             raise UserError(
@@ -83,22 +87,24 @@ class AuthorityWorkspace(WrapperWorkspace):
                 'Pass an absolute path, or use `LocalWorkspace(path_authority=...)`, which expands `~` on this machine.'
             )
 
+    async def _resolved_authority_layers(self, root: str) -> list[AuthorityLayer]:
+        layers = await super()._resolved_authority_layers(root)
+        if self._strict:
+            # `lower` only lowers: a path it names outside what the wrapped workspace covers would join the workspace.
+            paths = self.paths
+            own = len(self._layers)
+            zones = [root, *(key for _, entries in layers[:-own] for key in entries)]
+            for path in (key for _, entries in layers[-own:] for key in entries):
+                if not any(is_within(path, zone, sep=paths.sep) for zone in zones):
+                    raise UserError(
+                        f'`lower` names {path!r}, which is outside the workspace: it can only lower the level of a '
+                        'path the wrapped workspace covers. An operator declares its own files outside the '
+                        'working directory with `LocalWorkspace(path_authority=...)`.'
+                    )
+        return layers
+
     def _authority_layers(self) -> list[AuthorityLayer]:
-        return [*super()._authority_layers(), (self._authority, self._path_authority)]
+        return [*super()._authority_layers(), *self._layers]
 
     def durable_policy(self) -> tuple[object, ...]:
-        return (self._authority, self._path_authority)
-
-
-def layered_authority_workspace(
-    wrapped: Workspace, authority: Authority, path_authority: Mapping[str, Authority] | None
-) -> AuthorityWorkspace:
-    """`wrapped` in an `AuthorityWorkspace` whose `path_authority` can raise a level within its own `authority`.
-
-    This is for the operator's own `authority` and `path_authority` settings on a workspace capability, such as
-    `LocalWorkspace`'s, where naming a path at a higher level declares the operator's own files. Everything else
-    states levels with `AuthorityWorkspace(lower=..., lower_all=...)`, which can only lower.
-    """
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', PydanticAIDeprecationWarning)
-        return AuthorityWorkspace(wrapped, authority=authority, path_authority=path_authority or {})
+        return self._policy

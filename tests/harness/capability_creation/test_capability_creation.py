@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -1405,7 +1406,7 @@ class TestLoadActive:
             await creation.load_active(backend)
         assert not (tmp_path / 'ran').exists()
 
-        named = AuthorityWorkspace(Workspace(backend), lower={str(store): 'operator'})
+        named = layered_authority_workspace(Workspace(backend), 'operator', {str(store): 'operator'})
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
 

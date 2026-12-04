@@ -16,7 +16,7 @@ from pydantic_ai.workspaces import (
 )
 from pydantic_ai.workspaces._authority_paths import merge_path_authority
 from pydantic_ai.workspaces._host import HostWorkspaceBackend
-from pydantic_ai.workspaces.authority import layered_authority_workspace
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 
 from .abstract import AbstractCapability
 
