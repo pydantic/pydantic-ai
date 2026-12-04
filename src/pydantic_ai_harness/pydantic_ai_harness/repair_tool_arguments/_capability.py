@@ -15,6 +15,7 @@ except ImportError as _import_error:
     ) from _import_error
 
 from pydantic_ai import RunContext
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, RawToolArgs
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
@@ -53,7 +54,7 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         """
         current = _repair_syntax(ctx, args) if isinstance(args, str) else args
         parsed = _load(current)
-        if isinstance(parsed, dict):
+        if is_str_dict(parsed):
             schema = tool_def.parameters_json_schema
             try:
                 decoded = _decode(parsed, schema, _Schemas(schema.get('$defs', {})))
@@ -92,21 +93,54 @@ def _repair_syntax(ctx: RunContext[Any], args: str) -> str:
 
 @dataclass
 class _Schemas:
-    """The tool schema's `$defs`, and the effective schema of each schema node, resolved once per call.
+    """The tool schema's `$defs`, and the effective schema of each schema node, resolved at most once per call.
 
-    The same node describes every item of an array, so resolving it once keeps a long `$ref` chain from being
-    walked again for each item.
+    The same node describes every item of an array, and unions can reach the same definition along many paths, so
+    each node is resolved once, keeping the walk linear in the size of the schema.
     """
 
     defs: dict[str, Any]
-    resolved: dict[int, dict[str, Any] | None] = field(default_factory=dict)
+    resolved: dict[int, dict[str, Any] | None] = field(default_factory=dict[int, 'dict[str, Any] | None'])
 
     def effective(self, schema: dict[str, Any]) -> dict[str, Any] | None:
-        """The schema that *schema* resolves to, as `_effective_schema` gives it."""
-        key = id(schema)
-        if key not in self.resolved:
-            self.resolved[key] = _effective_schema(schema, self.defs)
-        return self.resolved[key]
+        """Resolve local `$ref`s and unions to the one schema a string may be decoded for, or `None` if unsure.
+
+        A node is marked `None` while it's being resolved, so a schema that refers back to itself, directly or
+        through a union, is left alone rather than followed forever.
+        """
+        chain: list[int] = []
+        node = schema
+        while (key := id(node)) not in self.resolved:
+            self.resolved[key] = None
+            chain.append(key)
+            ref = node.get('$ref')
+            if ref is None:
+                result = self._union(node)
+                break
+            target = self.defs.get(str(ref).removeprefix('#/$defs/'))
+            if not is_str_dict(target):
+                result = None
+                break
+            node = target
+        else:
+            result = self.resolved[key]
+        for key in chain:
+            self.resolved[key] = result
+        return result
+
+    def _union(self, schema: dict[str, Any]) -> dict[str, Any] | None:
+        """*schema* itself, or the one object or array branch of a union no branch of which could take a string.
+
+        `null` branches are ignored; a branch typed `string`, untyped or with several types makes the union unsure.
+        """
+        branches = schema.get('anyOf', schema.get('oneOf'))
+        if branches is None:
+            return schema
+        members = [self.effective(branch) if is_str_dict(branch) else None for branch in branches]
+        if any(m is None or m.get('type') in (None, 'string') or isinstance(m['type'], list) for m in members):
+            return None
+        candidates = [m for m in members if m is not None and m['type'] in ('object', 'array')]
+        return candidates[0] if len(candidates) == 1 else None
 
 
 def _decode(value: Any, schema: dict[str, Any], schemas: _Schemas) -> Any:
@@ -117,10 +151,10 @@ def _decode(value: Any, schema: dict[str, Any], schemas: _Schemas) -> Any:
     kind = node.get('type')
     if isinstance(value, str) and kind in ('object', 'array'):
         value = _load_kind(value, dict if kind == 'object' else list)
-    if isinstance(value, dict) and kind == 'object':
+    if is_str_dict(value) and kind == 'object':
         return _decode_properties(value, node.get('properties', {}), schemas)
     if isinstance(value, list) and kind == 'array' and isinstance(node.get('items'), dict):
-        return _decode_items(value, node['items'], schemas)
+        return _decode_items(cast(list[Any], value), node['items'], schemas)
     return value
 
 
@@ -136,7 +170,7 @@ def _load_kind(value: str, kind: type[dict[str, Any]] | type[list[Any]]) -> Any:
         decoded = json.loads(value)
     except (ValueError, RecursionError):
         return value
-    return decoded if isinstance(decoded, kind) else value
+    return cast(Any, decoded) if isinstance(decoded, kind) else value
 
 
 def _decode_properties(value: dict[str, Any], properties: dict[str, Any], schemas: _Schemas) -> dict[str, Any]:
@@ -147,45 +181,6 @@ def _decode_properties(value: dict[str, Any], properties: dict[str, Any], schema
         if key in value and (new := _decode(value[key], sub, schemas)) is not value[key]
     }
     return {**value, **changes} if changes else value
-
-
-def _effective_schema(
-    schema: dict[str, Any], defs: dict[str, Any], seen: frozenset[str] = frozenset()
-) -> dict[str, Any] | None:
-    """Resolve local `$ref`s and unions to the one schema a string may be decoded for, or `None` if unsure.
-
-    A union resolves only when no branch could take a string (typed `string`, or untyped) and exactly
-    one branch is an object or array; `null` branches are ignored. *seen* holds the `$ref`s followed on
-    the way here, so a schema that refers back to itself is left alone rather than followed forever.
-    """
-    resolved = _resolve_ref(schema, defs, seen)
-    if resolved is None:
-        return None
-    resolved, seen = resolved
-    branches = resolved.get('anyOf', resolved.get('oneOf'))
-    if branches is None:
-        return resolved
-    members = [_effective_schema(branch, defs, seen) if isinstance(branch, dict) else None for branch in branches]
-    if any(m is None or m.get('type') in (None, 'string') or isinstance(m['type'], list) for m in members):
-        return None
-    candidates = [m for m in members if m is not None and m['type'] in ('object', 'array')]
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def _resolve_ref(
-    schema: dict[str, Any], defs: dict[str, Any], seen: frozenset[str]
-) -> tuple[dict[str, Any], frozenset[str]] | None:
-    """Follow local `$ref`s into `$defs`, or return `None` for an unresolvable or cyclic reference.
-
-    Returns the schema reached and *seen* extended with the `$ref`s followed.
-    """
-    followed = set(seen)
-    while (ref := schema.get('$ref')) is not None:
-        if ref in followed or not isinstance(target := defs.get(str(ref).removeprefix('#/$defs/')), dict):
-            return None
-        followed.add(ref)
-        schema = cast(dict[str, Any], target)
-    return schema, frozenset(followed)
 
 
 def _write_back(call: ToolCallPart, *, original: RawToolArgs, repaired: RawToolArgs) -> None:

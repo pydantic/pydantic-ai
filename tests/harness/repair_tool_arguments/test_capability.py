@@ -513,17 +513,27 @@ class TestRepairToolArguments:
         await agent.run('Go')
         assert received == [{'group': '{"name": "x"}' if with_string_branch else {'name': 'x'}}]
 
-    async def test_cyclic_ref_in_a_union_is_left_alone(self) -> None:
+    @pytest.mark.parametrize(
+        ('loop', 'decoded'),
+        [
+            ({'$ref': '#/$defs/Loop'}, False),
+            ({'anyOf': [{'$ref': '#/$defs/Loop'}, {'type': 'null'}]}, False),
+            ({'type': 'null'}, True),
+        ],
+        ids=['direct', 'through-a-union', 'no-cycle'],
+    )
+    async def test_cyclic_ref_in_a_union_is_left_alone(self, loop: dict[str, object], decoded: bool) -> None:
+        """A union whose other branch is an object decodes only when the cyclic branch is not a cycle."""
         schema = {
             'type': 'object',
-            'properties': {'x': {'anyOf': [{'$ref': '#/$defs/A'}, {'type': 'string'}]}},
-            '$defs': {'A': {'anyOf': [{'$ref': '#/$defs/A'}]}},
+            'properties': {'x': {'anyOf': [{'$ref': '#/$defs/Loop'}, {'$ref': '#/$defs/Group'}]}},
+            '$defs': {'Loop': loop, 'Group': {'type': 'object', 'properties': {'name': {'type': 'string'}}}},
         }
         received: list[object] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             if len(messages) == 1:
-                return ModelResponse(parts=[ToolCallPart('take', {'x': 'ok'})])
+                return ModelResponse(parts=[ToolCallPart('take', {'x': '{"name": "x"}'})])
             return ModelResponse(parts=[TextPart('done')])
 
         def take(**kwargs: object) -> str:
@@ -536,7 +546,33 @@ class TestRepairToolArguments:
             tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
         )
         await agent.run('Go')
-        assert received == [{'x': 'ok'}]
+        assert received == [{'x': {'name': 'x'} if decoded else '{"name": "x"}'}]
+
+    async def test_unions_reaching_a_definition_along_many_paths_resolve_each_once(self) -> None:
+        """Each of 40 nested unions refers to the next definition twice: resolved per path, that is 2**39 walks."""
+        defs: dict[str, object] = {
+            f'A{i}': {'anyOf': [{'$ref': f'#/$defs/A{i + 1}'}, {'$ref': f'#/$defs/A{i + 1}'}]} for i in range(40)
+        }
+        defs['A40'] = {'type': 'object'}
+        schema = {'type': 'object', 'properties': {'x': {'$ref': '#/$defs/A0'}}, '$defs': defs}
+        received: list[object] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', {'x': '{}'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        def take(**kwargs: object) -> str:
+            received.append(kwargs)
+            return 'ok'
+
+        agent = Agent(
+            model_for(respond),
+            capabilities=[RepairToolArguments()],
+            tools=[Tool.from_schema(take, name='take', description='Take', json_schema=schema)],
+        )
+        await agent.run('Go')
+        assert received == [{'x': '{}'}]
 
     async def test_arguments_nested_too_deep_to_decode_are_left_as_they_are(self) -> None:
         """Arguments nested deeper than the decoder can walk through a recursive schema are left alone, not a crash."""
