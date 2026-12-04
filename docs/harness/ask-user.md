@@ -213,7 +213,9 @@ makes the wait durable on an engine that supports it:
   so that isn't emitted; `AskUserAnsweredEvent` is.
 - On [Prefect](../durable_execution/prefect.md#waiting-for-approvals-and-answers), the answerer runs in a
   cached task, so a retried flow run doesn't ask again, and the flow polls the Prefect API, in its own
-  process, for an answer sent through a resume token. The same rule applies: return quickly.
+  process, for an answer sent through a resume token. The same rule applies: return quickly. The tool runs
+  in a task, which can't carry an event dispatched immediately, so `AskUserRequestedEvent` isn't emitted;
+  `AskUserAnsweredEvent` is.
 - On DBOS and other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the
@@ -224,7 +226,8 @@ resume token. It can answer right away as the other forms do, or hand the token 
 Slack message, and return `None`. The answer then arrives when your code resolves the token with the
 JSON form of an `AskUserResponse`: with `resolve_external_event` from `pydantic_ai.external_events` in
 process, or through the engine's API, such as `resolve_external_event(client, token, payload)` from
-`pydantic_ai.durable_exec.temporal` or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
+`pydantic_ai.durable_exec.temporal`, `resolve_external_event(token, payload)` from
+`pydantic_ai.durable_exec.prefect`, or AWS Lambda's `SendDurableExecutionCallbackSuccess`.
 
 ```python
 from pydantic import TypeAdapter

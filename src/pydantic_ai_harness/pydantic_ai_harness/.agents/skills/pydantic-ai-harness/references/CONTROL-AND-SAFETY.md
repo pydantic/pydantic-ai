@@ -638,7 +638,7 @@ print(agent.run_sync('Set up storage').output)
   immediately, so `AskUserRequestedEvent` isn't emitted there); journaled on Prefect
   (`PrefectDurability`: the answerer runs in a cached task, the token is resolved with
   `pydantic_ai.durable_exec.prefect.resolve_external_event(token, payload)`, and the flow polls for it in
-  its own process); on DBOS the engine refuses it with `UserError`
+  its own process; the tool runs in a task, so `AskUserRequestedEvent` isn't emitted there either); on DBOS the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the

@@ -76,7 +76,13 @@ def _delete_then_report(records: _Records) -> Callable[[list[ModelMessage], Agen
     return model_fn
 
 
-def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None = None) -> Agent[None, str]:
+def _agent(
+    records: _Records,
+    *,
+    answer: bool = False,
+    timeout: timedelta | None = None,
+    model_fn: Callable[[list[ModelMessage], AgentInfo], ModelResponse] | None = None,
+) -> Agent[None, str]:
     async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults | None:
         records.asked_about.append([call.tool_call_id for call in requests.approvals])
         records.tokens.append(token)
@@ -91,7 +97,7 @@ def _agent(records: _Records, *, answer: bool = False, timeout: timedelta | None
         return f'deleted {path}'
 
     agent = Agent(
-        FunctionModel(_delete_then_report(records)),
+        FunctionModel(model_fn or _delete_then_report(records)),
         name=f'approvals_{uuid.uuid4().hex[:8]}',
         deps_type=type(None),
         capabilities=[PrefectDurability[None](), HandleDeferredToolCalls[None](ask, timeout=timeout)],
@@ -239,6 +245,52 @@ async def test_a_retried_flow_replays_the_wait_without_asking_again() -> None:
     assert len(records.tokens) == 1
     assert records.deleted == ['a.txt']
     assert records.model_calls == 2
+
+
+def _delete_twice_then_report(records: _Records) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    """Ask to delete `a.txt`, then, once that call returns, `b.txt`: two waits under the same name."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        records.model_calls += 1
+        returned = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+        if len(returned) < 2:
+            path = ['a.txt', 'b.txt'][len(returned)]
+            return ModelResponse(
+                parts=[ToolCallPart('delete', {'path': path}, tool_call_id=f'call-{len(returned) + 1}')]
+            )
+        return ModelResponse(parts=[TextPart(', '.join(f'{part.outcome}: {part.content}' for part in returned))])
+
+    return model_fn
+
+
+async def test_two_waits_under_one_name_each_replay_their_own_answer() -> None:
+    """The second wait under a name gets the next ordinal, so it draws its own key and a retry replays each answer."""
+    records = _Records()
+
+    async def approve_the_call_asked_about(token: str) -> None:
+        [call_id] = records.asked_about[-1]
+        await resolve_external_event(token, {'approvals': {call_id: True}})
+
+    records.respond = approve_the_call_asked_about
+    agent = _agent(records, model_fn=_delete_twice_then_report(records))
+    outputs: list[str] = []
+
+    @flow(retries=1, name=f'two_waits_flow_{uuid.uuid4().hex[:8]}')
+    async def approval_flow() -> str:
+        outputs.append((await agent.run('delete a.txt and b.txt')).output)
+        if len(outputs) == 1:
+            raise RuntimeError('the process died after both answers arrived')
+        return outputs[-1]
+
+    both_deleted = 'success: deleted a.txt, success: deleted b.txt'
+    assert await approval_flow() == both_deleted
+    assert outputs == [both_deleted] * 2
+    assert records.asked_about == [['call-1'], ['call-2']]
+    first, second = records.tokens
+    assert first != second
+    # The retry replays both waits' keys and answers, and both tool calls, instead of asking or deleting again.
+    assert records.deleted == ['a.txt', 'b.txt']
+    assert records.model_calls == 3
 
 
 async def test_a_retried_flow_keeps_the_denial_after_a_late_answer(monkeypatch: pytest.MonkeyPatch) -> None:
