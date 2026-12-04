@@ -62,7 +62,7 @@ result = agent.run_sync('Find out why tests/test_parser.py fails and fix the bug
 print(result.output)
 ```
 
-File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, or boxd); the rest of the code stays the same.
+File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, boxd, or Vercel); the rest of the code stays the same.
 
 With [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/), for example:
 

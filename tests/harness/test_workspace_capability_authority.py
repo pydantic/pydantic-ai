@@ -29,6 +29,7 @@ CAPABILITIES: dict[str, dict[str, str]] = {
     'RenderSandbox': {},
     'SmolSandbox': {},
     'SpritesSandbox': {},
+    'VercelSandbox': {},
     'SSHWorkspace': {'destination': 'user@host', 'working_dir': '/work'},
 }
 """Each capability's name, with the spec arguments it requires."""
