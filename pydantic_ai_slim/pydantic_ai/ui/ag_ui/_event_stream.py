@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import re
 import warnings
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from contextlib import aclosing
 from dataclasses import KW_ONLY, dataclass, field
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
+from pydantic import ValidationError
 from pydantic_core import to_json
 
 from ..._mcp_apps import get_mcp_app_tool_result
-from ..._utils import now_utc
+from ..._utils import is_str_dict, now_utc
 from ..._uuid import uuid7
 from ...exceptions import RunCancelled
 from ...messages import (
@@ -27,6 +29,7 @@ from ...messages import (
     EnqueuedMessagesEvent,
     FilePart,
     FunctionToolResultEvent,
+    ModelResponseRejectedEvent,
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -41,12 +44,14 @@ from ...messages import (
     ToolReturnPart,
 )
 from ...output import OutputDataT
+from ...run import AgentRunResult
 from ...tools import AgentDepsT, DeferredToolRequests
-from .. import SSE_CONTENT_TYPE, NativeEvent, UIEventStream
+from .. import SSE_CONTENT_TYPE, NativeEvent, OnCancelFunc, OnCompleteFunc, UIEventStream
 from .._adapter import (
     capability_load_delta_payload,
     compaction_payload,
     enqueued_messages_for_client,
+    model_response_rejected_payload,
     model_settings_delta_payload,
     tool_availability_delta_payload,
 )
@@ -72,6 +77,7 @@ from ._utils import (
     ENQUEUED_MESSAGES_ACTIVITY_TYPE,
     INTERRUPTS_VERSION,
     LIFECYCLE_1_0_VERSION,
+    MODEL_RESPONSE_REJECTED_EVENT_NAME,
     MODEL_SETTINGS_DELTA_ACTIVITY_TYPE,
     REASONING_VERSION,
     TOOL_AVAILABILITY_DELTA_ACTIVITY_TYPE,
@@ -89,6 +95,8 @@ try:
         RunErrorEvent,
         RunFinishedEvent,
         RunStartedEvent,
+        StateDeltaEvent,
+        StateSnapshotEvent,
         TextMessageContentEvent,
         TextMessageEndEvent,
         TextMessageStartEvent,
@@ -322,6 +330,28 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
                 return RunFinishedSuccessOutcome(pending_tool_call_ids=[call.tool_call_id for call in output.calls])
         return RunFinishedSuccessOutcome()
 
+    def _closing_events(
+        self, exc: Exception, cancelled: RunCancelled | None, on_cancel: OnCancelFunc[BaseEvent] | None
+    ) -> AsyncGenerator[BaseEvent, None]:
+        return self._mark_run_error(super()._closing_events(exc, cancelled, on_cancel))
+
+    def _dispatch_on_complete(
+        self, on_complete: OnCompleteFunc[BaseEvent] | None, result: AgentRunResult[Any]
+    ) -> AsyncGenerator[BaseEvent, None]:
+        return self._mark_run_error(super()._dispatch_on_complete(on_complete, result))
+
+    async def _mark_run_error(self, events: AsyncGenerator[BaseEvent, None]) -> AsyncGenerator[BaseEvent, None]:
+        """Forward `events`, marking the run errored when one is a `RUN_ERROR`, so no `RUN_FINISHED` follows it.
+
+        `RUN_ERROR` is terminal whoever emits it, such as an `on_error` override that doesn't call `super()`, or an
+        `on_complete` callback on a run that succeeded.
+        """
+        async with aclosing(events):
+            async for event in events:
+                if event.type == EventType.RUN_ERROR:
+                    self._error = True
+                yield event
+
     async def on_error(self, error: Exception) -> AsyncIterator[BaseEvent]:
         self._error = True
         yield RunErrorEvent(message=str(error), timestamp=self._get_timestamp())
@@ -488,6 +518,16 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
         async for e in self._handle_tool_result(event.part):
             yield e
 
+    async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[BaseEvent]:
+        value = model_response_rejected_payload(event)
+        # Names the assistant message that streamed the rejected response, when it streamed one: a response with no
+        # text or tool calls announced none, and `message_id` may still name an earlier response's message. Every ID
+        # the stream references has to have been announced, so it's left out rather than pointing at a message the
+        # rejected response doesn't own. The next response gets a message of its own either way.
+        if self._turn == 'response' and self._started_message_id == self.message_id:
+            value = {'message_id': self.message_id, **value}
+        yield AGUICustomEvent(name=MODEL_RESPONSE_REJECTED_EVENT_NAME, value=value)
+
     async def handle_capability_load_delta(self, event: CapabilityLoadDeltaEvent) -> AsyncIterator[BaseEvent]:
         if parse_ag_ui_version(self.ag_ui_version) < ACTIVITY_EVENTS_VERSION:
             return
@@ -626,15 +666,46 @@ class AGUIEventStream(UIEventStream[RunAgentInput, BaseEvent, AgentDepsT, Output
 
         # Check for AG-UI events returned by tool calls.
         possible_event = result.metadata or result.content
-        if isinstance(possible_event, BaseEvent):
-            yield possible_event
+        from_metadata = bool(result.metadata)
+        if (event := self._tool_result_event(possible_event, from_metadata)) is not None:
+            yield event
         elif isinstance(possible_event, str | bytes):  # pragma: no branch
             # Avoid iterable check for strings and bytes.
             pass
         elif isinstance(possible_event, Iterable):  # pragma: no branch
-            for item in possible_event:  # type: ignore[reportUnknownMemberType]
-                if isinstance(item, BaseEvent):  # pragma: no branch
-                    yield item
+            for item in possible_event:  # pyright: ignore[reportUnknownVariableType]
+                if (event := self._tool_result_event(item, from_metadata)) is not None:  # pyright: ignore[reportUnknownArgumentType]
+                    yield event
+
+    def _tool_result_event(self, value: object, from_metadata: bool) -> BaseEvent | None:
+        """Return the AG-UI event a tool attached to its result, or `None` if `value` isn't one.
+
+        A JSON round trip, such as a durable engine journaling the tool result, turns a metadata event into
+        a dict, so a metadata dict whose `type` names a state, custom or activity event is validated back
+        into that event. Lifecycle and message events (`RUN_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`,
+        `MESSAGES_SNAPSHOT`, ...) are never rebuilt, as the stream itself writes the run and its messages.
+        Tool content is model-facing output, so it is never rebuilt.
+        """
+        if isinstance(value, BaseEvent):
+            return value
+        if not (from_metadata and is_str_dict(value) and isinstance(event_type := value.get('type'), str)):
+            return None
+        event_classes: dict[str, type[BaseEvent]] = {
+            EventType.STATE_SNAPSHOT.value: StateSnapshotEvent,
+            EventType.STATE_DELTA.value: StateDeltaEvent,
+            EventType.CUSTOM.value: AGUICustomEvent,
+        }
+        if parse_ag_ui_version(self.ag_ui_version) >= ACTIVITY_EVENTS_VERSION:
+            from ag_ui.core import ActivityDeltaEvent, ActivitySnapshotEvent
+
+            event_classes[EventType.ACTIVITY_SNAPSHOT.value] = ActivitySnapshotEvent
+            event_classes[EventType.ACTIVITY_DELTA.value] = ActivityDeltaEvent
+        if (event_class := event_classes.get(event_type)) is None:
+            return None
+        try:
+            return event_class.model_validate(value)
+        except ValidationError:
+            return None
 
     async def _handle_tool_return_outcome(
         self, part: NativeToolReturnPart | ToolReturnPart, message_id: str

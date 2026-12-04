@@ -51,6 +51,8 @@ from .abstract import (
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent, AgentModelSettings
+    from pydantic_ai.capabilities.compaction import CompactionRequest, CompactionResult
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
     from pydantic_ai.models import KnownModelName, Model, ModelRequestContext, ModelResolutionContext
     from pydantic_ai.output import OutputContext
     from pydantic_ai.run import AgentRunResult
@@ -221,6 +223,22 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _has_after_model_request(self) -> bool:
+        return (
+            type(self).after_model_request is not WrapperCapability.after_model_request
+            or self.wrapped._has_after_model_request
+        )
+
+    @property
+    def _has_compact_history(self) -> bool:
+        return type(self).compact_history is not WrapperCapability.compact_history or self.wrapped._has_compact_history
+
+    def _handles_compact_history(self, ctx: RunContext[AgentDepsT]) -> bool:
+        if type(self).compact_history is not WrapperCapability.compact_history:
+            return True
+        return self.wrapped._handles_compact_history(ctx)
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return (
             type(self).wrap_run_event_stream is not WrapperCapability.wrap_run_event_stream
@@ -284,6 +302,12 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
 
     def _validate_override_capabilities(self, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> None:
         self.wrapped._validate_override_capabilities(capabilities)
+
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        return self.wrapped.durable_unsupported_reason(spec)
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec | None:
+        return self.wrapped._durable_container_spec()
 
     # --- Get methods ---
 
@@ -514,6 +538,9 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
         handler: WrapModelRequestHandler,
     ) -> ModelResponse:
         return await self.wrapped.wrap_model_request(ctx, request_context=request_context, handler=handler)
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        return await self.wrapped.compact_history(ctx, request)
 
     async def on_model_request_error(
         self,

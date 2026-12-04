@@ -1,7 +1,8 @@
 """Record what streamed model responses, UI adapters and realtime connections emit, the requests tests send, the tool
-hooks their runs call, the event streams their runs hand consumers, what `AgentStream` methods yield and return, the
-spans tests end, the exceptions they catch and warnings they raise, and the names durable execution registers, the
-workflows it runs and the cache keys it computes, per test node, to prove a refactor keeps them.
+hooks their runs call, the event streams their runs hand consumers, what `AgentStream` methods yield and return, what
+their runs end with, the spans tests end, the exceptions they catch and warnings they raise, and the names durable
+execution registers, the workflows it runs and the cache keys it computes, per test node, to prove a refactor keeps
+them.
 
 The capture is off unless pytest loads this module as a plugin, `-p tests.refactor_capture --refactor-capture=DIR`, so
 other runs never import it. To compare a base commit with the working tree, run this from the repository root, over
@@ -25,9 +26,9 @@ defined before the capture starts or after; one that overrides `__init_subclass_
 assigns `__aiter__` once it's defined, escapes it. A stream whose `__aiter__` iterates other streams, like the
 continuation composite in `models/_continuation.py`, is recorded once itself and once for each stream it iterates.
 When a capture starts, it runs an instrumented agent over a streamed canary response and stops the run if that stream,
-the run's event stream, its `AgentStream` calls or its spans weren't recorded, so a consumer that stops iterating
-through `__aiter__`, or a run that stops reaching the other methods the capture wraps, fails loudly instead of recording
-nothing.
+the run's event stream, its `AgentStream` calls, its results or its spans weren't recorded, so a consumer that stops
+iterating through `__aiter__`, or a run that stops reaching the other methods the capture wraps, fails loudly instead of
+recording nothing.
 
 Each request is one JSON line of kind `request`. A request an `httpx` or `httpx2` `AsyncClient` sends is recorded from
 `send`, once per attempt except for Prefect's client, below, and one a botocore client sends, like Bedrock's, from
@@ -134,8 +135,8 @@ the `EnqueuedMessagesEvent`s that delivering a message adds. The stream of each 
 the root's, so it isn't recorded again. A call with a run context that has no root capability, as a test makes to call
 a capability directly, is recorded too, and so is each call a capability called that way makes on the capabilities it
 combines. The capture wraps `wrap_run_event_stream` where `AbstractCapability` or a subclass defines it, whether the
-subclass is defined before the capture starts or after, and closes the stream it wraps, when that's a generator, as
-the consumer closes the recording.
+subclass is defined before the capture starts or after, and hands the consumer a stream that has the attributes of the
+one it wraps, so closing it closes that one, whatever its class.
 
 Each call on a method `AGENT_STREAM_ITERATORS` or `AGENT_STREAM_CALLS` lists, on `AgentStream`, is one line of kind
 `agent_stream`, with its arguments, defaults filled in, and what it yields, in order, or returns, or the error it raises:
@@ -147,15 +148,29 @@ the order the calls started, so one a call makes, like `get_output`'s on `valida
 `debounce_by`, which `stream_text` and `stream_output` default to, groups what arrives within it into one yield, so
 what a test that leaves it set records depends on how fast the stream arrives.
 
+Each agent run is one line of kind `run_result`, in the order the runs started, with what it holds once `Agent.iter`,
+which every run goes through, exits: its output, if it has one, with its class, all its messages, how many of them are
+new, its usage, and the error it raises, described as an exception's line describes it. A run that raises has no output
+unless it ended first, and its messages are the ones it got to. A run that raises before it starts, like one handed an
+invalid argument, holds only the error, and one still open once its test ends holds none of it. A run handed a usage to
+count into, like a sub-agent's `ctx.usage`, has no usage recorded, since other runs can count into it too, so what it
+holds depends on how far they got. The result `run_stream` yields has its own copy of the messages, so what it holds
+once `AbstractAgent.run_stream` exits is a line of its own, without the output, since reading it would read the rest of
+the stream. A run a durable engine executes again, like one a recovered workflow makes, is recorded again. Timestamps
+are normalized, so a part made anew with a later one doesn't show. The capture's wrapper is one more frame on the stack,
+which the inference of an agent's name skips as it skips a subclass's override that calls `super()`.
+
 Each span the OpenTelemetry SDK ends is one line of kind `span`, with its name, number, parent, kind, the name of its
-instrumentation scope, its attributes, its status, and its events, each with its name and attributes. An exception
-event's stack trace is left out, since a refactor moves the lines it names. A test's spans are numbered in the order
-they started, and a parent is named by its number; a parent that didn't start in the test the span ends in, like a
-remote one, is `external`. Concurrent tool calls end their spans in any order, so a test's span lines come after its
-others, ahead of the durable execution ones below, in the order the spans started. A span ended again is recorded once.
-Span IDs, timestamps and durations aren't recorded; the ones its attributes hold are normalized, below. The capture wraps
-`start` and `end` on the SDK's `Span`, so a span that isn't recording, like one a sampler drops or a tracer other than
-the SDK's starts, records nothing, and only its absence shows.
+instrumentation scope, its attributes, its status, and its events, each with its name and attributes. The stack trace an
+exception event holds is left out, since a refactor moves the lines it names, and so is the exception fingerprint
+Logfire sets on a span, which hashes the function and source line of each frame in it: neither is recorded from a span
+or an event. A test's spans are numbered in the order they started, and a parent is named by its number; a parent that
+didn't start in the test the span ends in, like a remote one, is `external`. Concurrent tool calls end their spans in
+any order, so a test's span lines come after its others, ahead of the durable execution ones below, in the order the
+spans started. A span ended again is recorded once. Span IDs, timestamps and durations aren't recorded; the ones its
+attributes hold are normalized, below. The capture wraps `start` and `end` on the SDK's `Span`, so a span that isn't
+recording, like one a sampler drops or a tracer other than the SDK's starts, records nothing, and only its absence
+shows.
 
 Each exception a `pytest.raises` or `pytest.RaisesGroup` block catches is one line of kind `exception`, with its class,
 message and notes, whether it suppresses its context, and, described alike, the exceptions it groups, its `__cause__`
@@ -212,23 +227,24 @@ each kind sorted, a policy's calls kept together.
 Each test starts with `random` seeded from its node id, so a test that draws from it draws the same values on both
 sides, and both sides run with one `PYTHONHASHSEED`, so a set, like the tool names in model request parameters, is
 recorded in the same order. Lines, and the id of each test node run, are written per `pytest-xdist` worker when each
-test ends. Generated tool call ids, UUIDs (version 4 ones without dashes too), the trace and span ids of a W3C trace
-context, like the `traceparent` an MCP client or Prefect puts in a request body, object addresses (the decimal one a
-`unittest.mock` repr gives, and the hex one anyio names a cancel scope by, too), timestamps within a day of the capture
-(ones in the basic format of a SigV4 `x-amz-date` header, an AG-UI event's milliseconds since the epoch, a naive
-datetime's `str()`, like the local time the `clai` agent's system prompt states, and ones in JSON a value holds as text,
-like an AG-UI message's `encryptedValue` or a web API response's event stream, too), history digests (which hash those
-timestamps), attempt durations, local server ports, multipart boundaries, pytest's numbered temporary directories, the
-random suffix of the key a capability without an `id` gets, `PromptInjectionDefender`'s measured `latency_ms`,
-`Planning`'s step ids where its plan and its reply to an added step render them, the code hash a Prefect `task_key` ends
-in, which hashes the file the task function was compiled from, the digest of a run's inputs that keys the task
-`PrefectDurability` draws the run's default ID from, which hashes the timestamps of the history the run is handed,
-the process ID a Temporal worker's identity starts with, the trace and span IDs an online evaluation's dispatch
+test ends. Generated tool call ids, UUIDs (version 4 and 5 ones without dashes too, like a sub-agent task's ID, which
+hashes the run's), the number asyncio names a task by, which counts the tasks the process created, the trace and span
+ids of a W3C trace context, like the `traceparent` an MCP client or Prefect puts in a request body, object addresses
+(the decimal one a `unittest.mock` repr gives, and the hex one anyio names a cancel scope by, too), timestamps within a
+day of the capture (ones in the basic format of a SigV4 `x-amz-date` header, an AG-UI event's milliseconds since the
+epoch, a naive datetime's `str()`, like the local time the `clai` agent's system prompt states, and ones in JSON a value
+holds as text, like an AG-UI message's `encryptedValue` or a web API response's event stream, too), history digests
+(which hash those timestamps), attempt durations, local server ports, multipart boundaries, pytest's numbered temporary
+directories, the random suffix of the key a capability without an `id` gets, `PromptInjectionDefender`'s measured
+`latency_ms`, `Planning`'s step ids where its plan and its reply to an added step render them, the code hash a Prefect
+`task_key` ends in, which hashes the file the task function was compiled from, the digest of a run's inputs that keys
+the task `PrefectDurability` draws the run's default ID from, which hashes the timestamps of the history the run is
+handed, the process ID a Temporal worker's identity starts with, the trace and span IDs an online evaluation's dispatch
 references, durations a clock measured, like the evaluated call's in that dispatch and a delegation's that
 `DelegationFinishedEvent` reports, the time a streamed request's chat span records its first chunk took, the id a
 sub-agent's question to its parent gets, Temporal timers computed from a clock reading, and the `custom_id` of each batch
 request `InMemoryBatchModel` encodes, which hashes a random token, are normalized, so two runs of the same code compare
-equal. A
+equal. A version 5 UUID is normalized even where it hashes a fixed name, so a change to what it hashes doesn't show. A
 step id a model echoes back isn't, in a tool call's arguments or where `Planning` renders it from them, as a subtask's
 parent or a dependency. Cassette playback hands a response's headers back in a different order each run, so the
 `HTTPHeaders` botocore copies into an error response's `ResponseMetadata` are sorted where an error message renders
@@ -239,12 +255,12 @@ The comparison lists the test nodes whose records differ or that only one captur
 any. It refuses two captures that imported `pydantic_ai` from the same file, since the base run then didn't load the
 base commit, and a capture that recorded nothing, since it proves nothing. It also counts the nodes whose streams reach
 each module that defines a `StreamedResponse` subclass, the nodes that send to each request target and the nodes with a
-UI, realtime, session, hook, Temporal, DBOS, durable name or cache key record from each of their targets, the nodes
-with each run event kind, `AgentStream` method and span name, and names the selected nodes that recorded no request,
-realtime or session record, so the capture's reach over the changed code
-shows. It first names the nodes that failed on each side: a test that fails records only what it did before it failed,
-so matching records don't prove it. A test that waits on a fixed timeout, like the five seconds an MCP server started from `--mcp-config` has to
-initialize, can fail on both sides on a loaded machine; run it again once the load is down.
+UI, realtime, session, hook, run result, Temporal, DBOS, durable name or cache key record from each of their targets,
+the nodes with each run event kind, `AgentStream` method and span name, and names the selected nodes that recorded no
+request, realtime or session record, so the capture's reach over the changed code shows. It first names the nodes that
+failed on each side: a test that fails records only what it did before it failed, so matching records don't prove it. A
+test that waits on a fixed timeout, like the five seconds an MCP server started from `--mcp-config` has to initialize,
+can fail on both sides on a loaded machine; run it again once the load is down.
 """
 
 from __future__ import annotations
@@ -284,7 +300,7 @@ from collections.abc import (
     Sequence,
     Set,
 )
-from contextlib import contextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from importlib.machinery import ModuleSpec
@@ -310,6 +326,7 @@ import pydantic_ai.realtime.model as realtime_model
 import pydantic_ai.ui._web.api as web_api
 import pydantic_ai.ui._web.app as web_app
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.agent import AbstractAgent, AgentRun, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Instrumentation
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
@@ -335,7 +352,7 @@ from pydantic_ai.realtime import RealtimeModel, RealtimeSession
 from pydantic_ai.realtime._core import SessionCore
 from pydantic_ai.realtime.codec import RealtimeConnection
 from pydantic_ai.realtime.lifecycle import InferredLifecycle, RealtimeFrame, StaleEvent
-from pydantic_ai.result import AgentStream
+from pydantic_ai.result import AgentStream, StreamedRunResult
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.ui import UIAdapter, UIEventStream
@@ -393,14 +410,22 @@ GENERATED_VALUES = [
     (re.compile(r'(pytest-of-[^/"]+/pytest-)\d+(?:/popen-gw\d+)?'), r'\1N'),
     # The `uuid4().hex[:12]` id a sub-agent's question to its parent gets, which its task question and answer carry.
     (re.compile(r'("question_id":")[0-9a-f]{12}"'), r'\1QUESTION_ID"'),
-    # `uuid4().hex` ids, like `AskUserQuestion.id`; the version and variant digits spare most other hex digests.
-    (re.compile(r'(?<![0-9a-f])[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}(?![0-9a-f])'), 'UUID'),
+    # `uuid4().hex` ids, like `AskUserQuestion.id`, and `uuid5().hex` ones, like a sub-agent task's ID, which is also its
+    # conversation's and hashes the run's ID. A task's ID is rendered in many forms, so it's matched by its shape. The
+    # version and variant digits spare all but one in 32 other hex digests, and a `uuid5()` of a fixed name is
+    # normalized too, so a change to what it hashes doesn't show.
+    (re.compile(r'(?<![0-9a-f])[0-9a-f]{12}[45][0-9a-f]{3}[89ab][0-9a-f]{15}(?![0-9a-f])'), 'UUID'),
+    # asyncio numbers the tasks it names by default in the order the process created them, like the cancelling task
+    # anyio's cancellation message renders.
+    (re.compile(r'(?<![\w-])Task-\d+(?![\w-])'), 'Task-N'),
     # The key the framework gives a capability without an `id` ends in a random suffix.
     (re.compile(r'<(\w+):[0-9a-f]{6}>'), r'<\1:ID>'),
-    # `PromptInjectionDefender` times each screening it runs.
-    (re.compile(r'"latency_ms":[0-9.eE+-]+'), '"latency_ms":"LATENCY"'),
+    # `PromptInjectionDefender` times each screening it runs. Also in JSON a value holds as text, like the output
+    # `TestModel` makes of what its tools return.
+    (re.compile(r'(\\?)"latency_ms\1":[0-9.eE+-]+'), r'\1"latency_ms\1":\1"LATENCY\1"'),
     # A streamed model request's chat span records how long its first chunk took to arrive.
     (re.compile(r'("gen_ai\.client\.operation\.time_to_first_chunk":)[0-9.eE+-]+'), r'\1"DURATION"'),
+    (re.compile(r'("gen_ai\.response\.time_to_first_chunk":)[0-9.eE+-]+'), r'\1"DURATION"'),
     # `Planning`'s `uuid4().hex[:8]` step ids, in a plan line after the status marker and in the reply that adds a step.
     (re.compile(r'(\[[ ~x!-]\] \[)[0-9a-f]{8}(?=\])'), r'\1STEP_ID'),
     (re.compile(r'(with id: )[0-9a-f]{8}(?![0-9a-f])'), r'\1STEP_ID'),
@@ -523,15 +548,18 @@ AGENT_STREAM_CALLS = ('get_output', 'validate_response_output')
 # The `AgentStream` method arguments a call's record leaves out: the response a call validates is the stream's own,
 # which its stream record holds.
 UNRECORDED_AGENT_STREAM_ARGUMENTS = frozenset({'self', 'message'})
-# What a canary agent run makes that a capture records, by record kind.
+# What a canary agent run makes that a capture records, by record kind, or a run result's target.
 CANARY_RECORDS = {
     'stream': 'stream events',
     'run_event_stream': 'run event stream',
     'agent_stream': '`AgentStream` calls',
+    'pydantic_ai.agent.Agent.iter': '`Agent.iter` result',
+    'pydantic_ai.agent.abstract.AbstractAgent.run_stream': '`run_stream` result',
     'span': 'spans',
 }
-# The span event attributes left out of a capture: a stack trace names the lines a refactor moves.
-UNRECORDED_SPAN_EVENT_ATTRIBUTES = frozenset({'exception.stacktrace'})
+# The span and span event attributes left out of a capture: a stack trace names the lines a refactor moves, and Logfire's
+# exception fingerprint hashes the function and source line of each frame in it.
+UNRECORDED_SPAN_ATTRIBUTES = frozenset({'exception.stacktrace', 'logfire.exception.fingerprint'})
 # The capability hooks the tool manager runs a tool call through, whose calls a capture records.
 TOOL_HOOKS = (
     'wrap_tool_validate',
@@ -599,6 +627,48 @@ class CacheKeyCall:
 
 
 _COMPUTING_CACHE_KEY: ContextVar[CacheKeyCall | None] = ContextVar('_COMPUTING_CACHE_KEY', default=None)
+
+
+class RecordedRunEvents(AsyncIterable[AgentStreamEvent]):
+    """A run event stream that records what iterating it yields or raises, and is otherwise the stream it wraps.
+
+    Each attribute it doesn't define is the stream's, like the `aclose` of a generator or of a capability's own class,
+    so its consumer closes it, or can't, as it would the stream.
+    """
+
+    def __init__(
+        self, stream: AsyncIterable[AgentStreamEvent], record: dict[str, object], events: list[object]
+    ) -> None:
+        self._stream = stream
+        self._record = record
+        self._events = events
+
+    def __aiter__(self) -> AsyncIterator[AgentStreamEvent]:
+        return RecordedRunEventIterator(aiter(self._stream), self._record, self._events)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+
+class RecordedRunEventIterator(RecordedRunEvents, AsyncIterator[AgentStreamEvent]):
+    """A `RecordedRunEvents` whose stream is an iterator."""
+
+    def __init__(
+        self, stream: AsyncIterator[AgentStreamEvent], record: dict[str, object], events: list[object]
+    ) -> None:
+        super().__init__(stream, record, events)
+        self._iterator = stream
+
+    async def __anext__(self) -> AgentStreamEvent:
+        try:
+            event = await anext(self._iterator)
+        except StopAsyncIteration:
+            raise
+        except Exception as e:
+            self._record['error'] = error_text(e)
+            raise
+        self._events.append(normalized(event))
+        return event
 
 
 class ImportWatcher(importlib.abc.MetaPathFinder):
@@ -787,10 +857,11 @@ class RefactorCapture:
         `RealtimeConnection` or a subclass defines them, the realtime doubles' send methods, the public methods of
         `RealtimeSession`, the methods `SESSION_CORE_METHODS` and `LIFECYCLE_METHODS` list where `SessionCore`,
         `InferredLifecycle` or a subclass defines them, `infer_realtime_model`, the hooks `TOOL_HOOKS` lists where
-        `AbstractCapability` or a subclass defines them, `MCPSamplingModel.request`, the point where `pytest.raises` and
-        `pytest.RaisesGroup` keep the exception they caught, and the one where a warning is shown or recorded. Once
-        Temporal, DBOS or Prefect runs, wrap what registers a durable name, Temporal's bridge worker, DBOS's system
-        database, and `compute_key` where Prefect's `CachePolicy` or a subclass defines it.
+        `AbstractCapability` or a subclass defines them, `Agent.iter`, `AbstractAgent.run_stream`,
+        `MCPSamplingModel.request`, the point where `pytest.raises` and `pytest.RaisesGroup` keep the exception they
+        caught, and the one where a warning is shown or recorded. Once Temporal, DBOS or Prefect runs, wrap what
+        registers a durable name, Temporal's bridge worker, DBOS's system database, and `compute_key` where Prefect's
+        `CachePolicy` or a subclass defines it.
         """
         self.wrap_on_import(
             {
@@ -807,6 +878,8 @@ class RefactorCapture:
         self._wrap_subclasses(StreamedResponse, self._wrap_aiter)
         self._wrap_subclasses(AbstractCapability, self._wrap_capability)
         self._wrap_agent_stream()
+        self._wrap_iter()
+        self._wrap_run_stream()
         self._wrap_spans()
         self._wrap_sampling_request()
         self._wrap_raises()
@@ -828,8 +901,8 @@ class RefactorCapture:
                 self._wrap_model(model_class, name)
 
     def check_stream_hook(self) -> None:
-        """Stop the run unless the streams, run event stream, `AgentStream` calls and spans of an instrumented
-        agent's streamed run are recorded.
+        """Stop the run unless the streams, run event stream, `AgentStream` calls, run results and spans of an
+        instrumented agent's streamed run are recorded.
         """
 
         async def run() -> None:
@@ -840,8 +913,13 @@ class RefactorCapture:
                 await result.get_output()
 
         asyncio.run(run())
-        # A stream or run event stream counts only with the events it handed the consumer.
-        recorded = {record['kind'] for record in self.records if record.get('events', True)}
+        # A stream or run event stream counts only with the events it handed the consumer, and a run result with the
+        # messages the run ended with.
+        recorded = {
+            record['target' if record['kind'] == 'run_result' else 'kind']
+            for record in self.records
+            if record.get('messages' if record['kind'] == 'run_result' else 'events', True)
+        }
         if self._spans:
             recorded.add('span')
         self.clear()
@@ -877,10 +955,10 @@ class RefactorCapture:
                     ('`BedrockConverseModel` over `botocore`', bedrock_canary_model()),
                 ]
                 for label, model in models:
-                    recorded = len(self.records)
+                    self.records.clear()
                     with override_allow_model_requests(True), suppress(ModelHTTPError):
                         await Agent(model).run('canary')
-                    if len(self.records) == recorded:
+                    if not any(record['kind'] == 'request' for record in self.records):
                         missed.append(label)
             return missed
 
@@ -1704,27 +1782,13 @@ class RefactorCapture:
 
         self._monkeypatch.setattr(cls, 'wrap_run_event_stream', recording_wrap_run_event_stream)
 
-    def _recorded_run_events(self, stream: AsyncIterable[AgentStreamEvent]) -> AsyncIterator[AgentStreamEvent]:
+    def _recorded_run_events(self, stream: AsyncIterable[AgentStreamEvent]) -> AsyncIterable[AgentStreamEvent]:
         events: list[object] = []
         record: dict[str, object] = {'kind': 'run_event_stream', 'node': self.node, 'events': events}
         self.records.append(record)
-
-        async def recorded() -> AsyncIterator[AgentStreamEvent]:
-            iterator = aiter(stream)
-            try:
-                async for event in iterator:
-                    events.append(normalized(event))
-                    yield event
-            except Exception as e:
-                record['error'] = error_text(e)
-                raise
-            finally:
-                # The consumer closes the stream once it's done, which closes the streams of the capabilities inside
-                # it, so it's closed with this.
-                if isinstance(iterator, AsyncGenerator):
-                    await iterator.aclose()
-
-        return recorded()
+        if isinstance(stream, AsyncIterator):
+            return RecordedRunEventIterator(stream, record, events)
+        return RecordedRunEvents(stream, record, events)
 
     def _wrap_agent_stream(self) -> None:
         """Wrap the methods `AGENT_STREAM_ITERATORS` and `AGENT_STREAM_CALLS` list on `AgentStream`."""
@@ -1798,6 +1862,65 @@ class RefactorCapture:
 
         self._monkeypatch.setattr(AgentStream, name, recording_call)
 
+    @contextmanager
+    def _run_record(self, owner: type, name: str) -> Generator[dict[str, object]]:
+        """A new record of the run the `owner` method `name` opens, with the error the method raises, if any."""
+        record: dict[str, object] = {'kind': 'run_result', 'node': self.node, 'target': method_target(owner, name)}
+        self.records.append(record)
+        try:
+            yield record
+        except BaseException as e:
+            record['error'] = described_exception(e)
+            raise
+
+    def _wrap_iter(self) -> None:
+        original: Callable[..., AbstractAsyncContextManager[AgentRun[object, object]]] = vars(Agent)['iter']
+        run_record = self._run_record
+
+        # The inference of an agent's name skips a frame whose first parameter is the agent as `self`.
+        @asynccontextmanager
+        @functools.wraps(original)
+        async def recording_iter(
+            self: Agent[object, object], *args: object, **kwargs: object
+        ) -> AsyncGenerator[AgentRun[object, object]]:
+            agent_run: AgentRun[object, object] | None = None
+            with run_record(Agent, 'iter') as record:
+                try:
+                    async with original(self, *args, **kwargs) as agent_run:
+                        yield agent_run
+                finally:
+                    if agent_run is not None:
+                        result = agent_run.result
+                        if result is not None:
+                            record['output'] = recorded_value(result.output, tagged)
+                        usage_handed = kwargs.get('usage') is not None
+                        record.update(held_by_run(agent_run if result is None else result, usage_handed=usage_handed))
+
+        self._monkeypatch.setattr(Agent, 'iter', recording_iter)
+
+    def _wrap_run_stream(self) -> None:
+        original: Callable[..., AbstractAsyncContextManager[StreamedRunResult[object, object]]] = vars(AbstractAgent)[
+            'run_stream'
+        ]
+        run_record = self._run_record
+
+        # `self` as in `recording_iter`.
+        @asynccontextmanager
+        @functools.wraps(original)
+        async def recording_run_stream(
+            self: AbstractAgent[object, object], *args: object, **kwargs: object
+        ) -> AsyncGenerator[StreamedRunResult[object, object]]:
+            result: StreamedRunResult[object, object] | None = None
+            with run_record(AbstractAgent, 'run_stream') as record:
+                try:
+                    async with original(self, *args, **kwargs) as result:
+                        yield result
+                finally:
+                    if result is not None:
+                        record.update(held_by_run(result, usage_handed=kwargs.get('usage') is not None))
+
+        self._monkeypatch.setattr(AbstractAgent, 'run_stream', recording_run_stream)
+
     def _wrap_spans(self) -> None:
         """Number each span the OpenTelemetry SDK starts, in the order they start, and record each once it ends.
 
@@ -1832,6 +1955,12 @@ class RefactorCapture:
 
     def _span_record(self, span: ReadableSpan, number: int) -> dict[str, object]:
         """A record of `span`, which has ended, numbered `number`, with its parent named by its number."""
+
+        def recorded_attributes(attributes: Mapping[str, object] | None) -> object:
+            return normalized(
+                {key: value for key, value in (attributes or {}).items() if key not in UNRECORDED_SPAN_ATTRIBUTES}
+            )
+
         parent = span.parent
         return {
             'kind': 'span',
@@ -1842,20 +1971,10 @@ class RefactorCapture:
             'parent': None if parent is None else self._span_numbers.get(parent.span_id, 'external'),
             'span_kind': span.kind.name,
             'scope': None if span.instrumentation_scope is None else span.instrumentation_scope.name,
-            'attributes': normalized(dict(span.attributes or {})),
+            'attributes': recorded_attributes(span.attributes),
             'status': {'code': span.status.status_code.name, 'description': normalized(span.status.description)},
             'events': [
-                {
-                    'name': event.name,
-                    'attributes': normalized(
-                        {
-                            key: value
-                            for key, value in (event.attributes or {}).items()
-                            if key not in UNRECORDED_SPAN_EVENT_ATTRIBUTES
-                        }
-                    ),
-                }
-                for event in span.events
+                {'name': event.name, 'attributes': recorded_attributes(event.attributes)} for event in span.events
             ],
         }
 
@@ -2420,6 +2539,22 @@ def recorded_value(value: object, decode: Callable[[object], object] | None = No
         return {'unrecorded': error_text(e)}
 
 
+def held_by_run(
+    run: AgentRun[object, object] | AgentRunResult[object] | StreamedRunResult[object, object], *, usage_handed: bool
+) -> dict[str, object]:
+    """All of `run`'s messages, how many are new, and its usage, each the error reading it raised when it can't be.
+
+    A run handed a usage holds no usage, since other runs can count into it while it runs.
+    """
+    held: dict[str, object] = {
+        'messages': recorded_value(run, lambda _: run.all_messages()),
+        'new_messages': recorded_value(run, lambda _: len(run.new_messages())),
+    }
+    if not usage_handed:
+        held['usage'] = recorded_value(run, lambda _: run.usage)
+    return held
+
+
 def built_response(stream: StreamedResponse) -> object:
     """The response `stream` builds, or the error building it raised, which is left to the consumer, who reads it
     again, rather than raised into the code under test. It's normalized when the test ends, so what the run sets on it
@@ -2685,9 +2820,9 @@ def compare(base_dir: Path, head_dir: Path) -> int:
     base, head = _load(base_dir), _load(head_dir)
     if empty := [d for d, nodes in ((base_dir, base), (head_dir, head)) if not nodes]:
         print(
-            f'Nothing recorded in {", ".join(map(str, empty))}; the selected tests may not stream, send requests, '
-            'run a UI adapter, a realtime connection or session or a tool hook, catch an exception, warn, end a span, '
-            'or run durable execution code.',
+            f'Nothing recorded in {", ".join(map(str, empty))}; the selected tests may not run an agent, stream, send '
+            'requests, run a UI adapter, a realtime connection or session or a tool hook, catch an exception, warn, '
+            'end a span, or run durable execution code.',
             file=sys.stderr,
         )
         return 2
@@ -2703,6 +2838,7 @@ def compare(base_dir: Path, head_dir: Path) -> int:
     print(f'hook records: head {sum(record["kind"] == "hook" for record in head_records)}')
     print(f'run event stream records: head {sum(record["kind"] == "run_event_stream" for record in head_records)}')
     print(f'agent stream records: head {sum(record["kind"] == "agent_stream" for record in head_records)}')
+    print(f'run result records: head {sum(record["kind"] == "run_result" for record in head_records)}')
     print(f'span records: head {sum(record["kind"] == "span" for record in head_records)}')
     print(f'exception records: head {sum(record["kind"] == "exception" for record in head_records)}')
     print(f'warning records: head {sum(record["kind"] == "warning" for record in head_records)}')
@@ -2717,6 +2853,7 @@ def compare(base_dir: Path, head_dir: Path) -> int:
     hook_targets: Counter[str] = Counter()
     run_events: Counter[str] = Counter()
     agent_stream_targets: Counter[str] = Counter()
+    run_result_targets: Counter[str] = Counter()
     span_names: Counter[str] = Counter()
     durable_targets: dict[str, Counter[str]] = {kind: Counter() for kind in DURABLE_KINDS}
     for records in head_nodes.values():
@@ -2735,6 +2872,7 @@ def compare(base_dir: Path, head_dir: Path) -> int:
             }
         )
         agent_stream_targets.update({record['target'] for record in records if record['kind'] == 'agent_stream'})
+        run_result_targets.update({record['target'] for record in records if record['kind'] == 'run_result'})
         span_names.update({record['name'] for record in records if record['kind'] == 'span'})
         for kind, counts in durable_targets.items():
             counts.update({str(record['target']) for record in records if record['kind'] == kind})
@@ -2747,6 +2885,7 @@ def compare(base_dir: Path, head_dir: Path) -> int:
         ('hook target', hook_targets),
         ('run event kind', run_events),
         ('agent stream target', agent_stream_targets),
+        ('run result target', run_result_targets),
         ('span name', span_names),
         *((f'{DURABLE_KINDS[kind]} target', counts) for kind, counts in durable_targets.items()),
     ):

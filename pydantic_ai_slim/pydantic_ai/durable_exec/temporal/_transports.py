@@ -29,7 +29,12 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
-from pydantic_ai.durable_exec._toolset import CallToolResult, DynamicToolsResult, Instructions, revalidate_function_call
+from pydantic_ai.durable_exec._toolset import (
+    CallToolResult,
+    DynamicToolsResult,
+    Instructions,
+    revalidate_function_call,
+)
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams, WorkspaceCallResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -216,6 +221,7 @@ class _RequestParams:
     telemetry_mcp_url_tool_names: set[str] | None = None
     serialized_run_context: Any
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -376,6 +382,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
                 telemetry_mcp_url_tool_names=params.model_request_parameters._telemetry_mcp_url_tool_names,  # pyright: ignore[reportPrivateUsage]
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
                 model_id=params.model_id,
+                attempt=params.attempt,
             ),
             ctx.deps,
         )
@@ -396,6 +403,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
             model_settings=cast(ModelSettings | None, request.model_settings),
             model_request_parameters=request.model_request_parameters,
             run_context=ctx,
+            attempt=request.attempt,
         )
 
 
@@ -538,6 +546,9 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
 
 class TemporalParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Temporal activity."""
+
+    # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+    _function_args_by_alias = True
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability

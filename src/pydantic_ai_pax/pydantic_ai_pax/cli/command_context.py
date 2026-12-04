@@ -11,7 +11,14 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
-from pydantic_ai_pax.config import SETTING_FIELDS, SETTING_KEYS, STRING_SETTINGS, Settings, resolve_settings
+from pydantic_ai_pax.config import (
+    NULLABLE_STRING_SETTINGS,
+    SETTING_FIELDS,
+    SETTING_KEYS,
+    STRING_SETTINGS,
+    Settings,
+    resolve_settings,
+)
 from pydantic_ai_pax.config.project_settings import ProjectSettings, repository_directories, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore, setting_json
 from pydantic_ai_pax.ui import telemetry
@@ -84,7 +91,7 @@ class CommandContext:
         project, root = self.project, self.project.root
         stored = self._stored_approvals()
         if root is None and not stored:
-            raise ValueError('No project file: Pax looks for .clai/settings.json from here up to the repository root.')
+            raise ValueError('No project file: Pax looks for .pax/settings.json from here up to the repository root.')
         match args:
             case [] | ['list']:
                 return _project_listing(project, stored)
@@ -181,7 +188,7 @@ class CommandContext:
         adapter: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
         value: JsonValue = (
             raw
-            if key in STRING_SETTINGS or (key == 'sessions.naming_model' and raw != 'null')
+            if key in STRING_SETTINGS or (key in NULLABLE_STRING_SETTINGS and raw != 'null')
             else adapter.validate_json(raw)
         )
         # Unset fields stay unset, so a field the user never chose keeps reading as Pax's default.
@@ -268,6 +275,8 @@ class CommandContext:
 
     def _when(self, key: str) -> str:
         when = 'Applies at next startup.' if key in ('display.splash', 'display.full_screen') else 'Applied.'
+        if key == 'run.decision_model':
+            when = 'Applies at next start or /reload.'
         if self.from_project(key):
             when += ' The project file sets it again at next start.'
         return when

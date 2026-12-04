@@ -61,6 +61,7 @@ ipython = ["ipykernel>=6.29.0", "ipykernel>=6.30.0 ; python_version >= '3.15'", 
 researcher = ["pydantic-ai-slim[duckduckgo,web-fetch]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 temporal = ["pydantic-ai-slim[temporal]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 dbos = ["pydantic-ai-slim[dbos]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
+prefect = ["pydantic-ai-slim[prefect]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 # `logfire.variables` needs `pydantic_handlebars.extract_dependencies` (0.2.1), which logfire does not require.
 logfire = ["logfire>=4.31.0", "pydantic-ai-slim[spec]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}", "pydantic-handlebars>=0.2.1"]
 render = ["render>=1.6.0"]
@@ -80,10 +81,12 @@ boxd = ["boxd>=0.3.3,<0.4"]
 opensandbox = ["opensandbox>=1.1.1,<2"]
 # Daytona's current SDK line is 0.x; the older 1.0.1 and the 2.0 pre-release are other APIs.
 daytona = ["daytona>=0.226.1,<1"]
-# smolmachines ships its microVM engine in platform wheels and has no sdist, so it installs only where a wheel exists.
-smol = ["smolmachines>=1.22.2,<2 ; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64'))"]
-# BoxLite ships its VM engine in platform wheels and has no sdist, so it installs only where a wheel exists.
-boxlite = ["boxlite>=0.10.7,<0.11 ; python_full_version < '3.15' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')))"]
+# smolmachines ships its microVM engine in CPython platform wheels and has no sdist, so it installs only where a wheel exists.
+smol = ["smolmachines>=1.22.2,<2 ; platform_python_implementation == 'CPython' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')))"]
+# BoxLite ships its VM engine in CPython platform wheels and has no sdist, so it installs only where a wheel exists.
+boxlite = ["boxlite>=0.10.7,<0.11 ; platform_python_implementation == 'CPython' and python_full_version < '3.15' and ((sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')))"]
+# 0.103.0 is the release the codegen preset and pre-`exec` AST allowlist are verified against (Python 3.11 through 3.15); cap per minor so emitted code shape changes cannot break or bypass the allowlist.
+dynamic-output = ["datamodel-code-generator>=0.103.0,<0.104", "pydantic-ai-slim[jsonschema]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 dynamic-workflow = ["pydantic-monty>=1.5.0,<2"]
 # The SDK breaks across minors, so cap per minor.
 acp = ["agent-client-protocol>=0.11,<0.12"]
@@ -125,6 +128,7 @@ prompt-injection-defender-ml = [
 github = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 slack = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 coder = ["json-repair>=0.58.0", "pillow>=12.3.0", "ripgrep==14.1.0 ; sys_platform != 'android'"]
+convert-files = ["pillow>=12.3.0", "pillow-heif>=1.8.1"]
 repair-tool-arguments = ["json-repair>=0.58.0"]
 logfire-mcp = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]
 linear = ["pydantic-ai-slim[mcp]=={{ major }}.{{ minor }}.{{ patch }}{% if distance %}.dev{{ distance }}+{{ commit }}{% endif %}"]

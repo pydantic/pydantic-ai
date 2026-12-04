@@ -17,16 +17,17 @@ loads the plugin again afterwards, so the next run uses it. Its first row runs t
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Thread
-from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 import logfire
 from anyio import CancelScope, to_thread
 from opentelemetry.propagate import get_global_textmap, set_global_textmap
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue
 
 from pydantic_ai.capabilities import AgentCapability, Instrumentation
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -46,11 +47,9 @@ from pydantic_ai_pax.plugins import (
     SidePanel,
     TurnEnd,
 )
-from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.menus.field_menu import first_error
-from pydantic_ai_pax.ui.rendering import theme
 
 if TYPE_CHECKING:
     from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor, HTTPXClientInstrumentor
@@ -72,7 +71,7 @@ class LogfireSettings(BaseModel):
     """Non-secret telemetry options; a token stays in `LOGFIRE_TOKEN`, Logfire's credential file, or `/keys`."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True, hide_input_in_errors=True)
-    service_name: str = Field(default='pydantic-clai2', min_length=1)
+    service_name: str = Field(default='pydantic-ai-pax', min_length=1)
     send_to_logfire: Literal[False, 'if-token-present'] = 'if-token-present'
     # Off unless chosen here, so a `LOGFIRE_TOKEN` set for another project never receives prompts or files.
     include_content: bool = False
@@ -179,16 +178,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         # UI records and plugin errors are Pax's own, so they share the session root's scope.
         self._pax = logfire.Logfire(config=self.instance.config, otel_scope=telemetry.SCOPE)
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        """Tag the identity settings so older builds sharing the database can ignore them."""
-        requires = {
-            'user_tag': ['logfire-user-tag'],
-            'account': ['logfire-user-tag'],
-            'httpx': ['logfire-httpx'],
-            'variables_key': ['logfire-variables-key'],
-        }
-        return cls(host, host.settings(LogfireSettings, requires=requires))
+    # Tag the identity settings so older builds sharing the database can ignore them.
+    requires = {
+        'user_tag': ['logfire-user-tag'],
+        'account': ['logfire-user-tag'],
+        'httpx': ['logfire-httpx'],
+        'variables_key': ['logfire-variables-key'],
+    }
 
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (self._session_tracing, self.instrumentation)
@@ -236,9 +232,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             ui_events=self.settings.ui_events,
         )
         if self.settings.ui_events:
-            model = event.settings.model or 'agent default'
+            model: JsonValue = None
+            with suppress(KeyError):
+                model = self.host.setting('model')
             with telemetry.parent_span(self._session_tracing.root()):
-                self._pax.log('info', 'session started', attributes={'model': model})
+                self._pax.log('info', 'session started', attributes={'model': model or 'agent default'})
 
     def _instrument_httpx(self) -> None:
         # Imported here: HTTPX instrumentation is off by default, and the instrumentors are slow to import.
@@ -291,10 +289,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         with CancelScope(shield=True):
             finished = await to_thread.run_sync(_shutdown, self.instance)
             if not finished:
-                self.host.console.print(
-                    'Logfire shutdown timed out; some telemetry may not have been sent.',
-                    style=theme.color(theme.WARNING),
-                )
+                self.host.warn('Logfire shutdown timed out; some telemetry may not have been sent.')
 
 
 async def _user_email(settings: LogfireSettings, *, workspace: Path) -> str | None:
@@ -365,7 +360,7 @@ _ROWS = (
         key='service_name',
         label='Service name',
         description='The OpenTelemetry service.name that Pax traces are filed under in Logfire.',
-        default='pydantic-clai2',
+        default='pydantic-ai-pax',
     ),
     FieldRow(
         key='include_content',
@@ -422,19 +417,14 @@ _ROWS = (
 )
 
 
-class LogfireSource:
+class LogfireSource(ModelFieldSource[LogfireSettings]):
     """The settings menu's rows, read from and saved straight to the plugin's settings; a `FieldSource`."""
 
     title = 'Observability (Logfire)'
 
     def __init__(self, host: PluginHost[None]) -> None:
         """Every edit goes through `host.save_settings`."""
-        self._host = host
-
-    @property
-    def settings(self) -> LogfireSettings:
-        """The saved settings, including edits made earlier in this menu."""
-        return self._host.settings(LogfireSettings)
+        super().__init__(host, LogfireSettings, title=self.title)
 
     def rows(self) -> Sequence[FieldRow]:
         """Every option; notes say where a token would come from without one chosen, and when a key is gone."""
@@ -456,35 +446,22 @@ class LogfireSource:
             return settings.token.name + where
         if row.key == VARIABLES_KEY:
             return settings.variables_key.name if settings.variables_key else row.default
-        value: object = getattr(settings, row.key)
-        return str(value).lower() if isinstance(value, bool) else str(value)
+        return super().current(row)
 
-    def problem(self, row: FieldRow, text: str) -> str | None:
-        """Validate against the whole settings model, as saving would."""
-        try:
-            self._updated(row, text)
-        except ValidationError as exc:
-            return first_error(exc)
-        return None
-
-    def apply(self, row: FieldRow, raw: str) -> str:
-        """Save immediately; the loader loads the plugin again when the menu closes."""
-        self._host.save_settings(self._updated(row, raw))
-        return f'Saved {row.label}.'
+    def parse(self, row: FieldRow, raw: str) -> JsonValue:
+        if row.key == VARIABLES_KEY:
+            return {'name': raw}
+        return super().parse(row, raw)
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default; the project row forgets the chosen key, server, and sign-in email."""
-        data = self.settings.model_dump(mode='json')
-        for key in ('token', 'base_url', 'account') if row.key == PROJECT else (row.key,):
-            data.pop(key, None)
-        self._host.save_settings(LogfireSettings.model_validate(data))
-        return f'Reset {row.label}.'
-
-    def _updated(self, row: FieldRow, raw: str) -> LogfireSettings:
-        value: JsonValue = raw == 'true' if row.choices and raw in _BOOLEAN else raw
-        if row.key == VARIABLES_KEY:
-            value = {'name': raw}
-        return LogfireSettings.model_validate({**self.settings.model_dump(mode='json'), row.key: value})
+        if row.key == PROJECT:
+            data = self.settings.model_dump(mode='json')
+            for key in ('token', 'base_url', 'account'):
+                data.pop(key, None)
+            self.save(LogfireSettings.model_validate(data))
+            return f'Reset {row.label}.'
+        return super().reset(row)
 
 
 SETUP = Setup()
@@ -530,11 +507,9 @@ def _destination(
         return None, config.send_to_logfire
     keys = load_keys()
     if config.token.name not in keys:
-        host.console.print(
+        host.warn(
             f'Logfire is not sending telemetry: {config.token.name} is not in /keys. Save it there, then run '
-            '/plugins reload observability.',
-            style=theme.color(theme.WARNING),
-            markup=False,
+            '/plugins reload observability.'
         )
         return None, False
     return keys[config.token.name].get_secret_value(), config.send_to_logfire
@@ -547,11 +522,9 @@ def _variables_key(config: LogfireSettings, host: PluginHost[None]) -> str | Non
     keys = load_keys()
     name = config.variables_key.name
     if name not in keys:
-        host.console.print(
+        host.warn(
             f'Logfire cannot read managed variables with {name}: it is not in /keys. Save it there, then run '
-            '/plugins reload observability.',
-            style=theme.color(theme.WARNING),
-            markup=False,
+            '/plugins reload observability.'
         )
         return None
     return keys[name].get_secret_value()
