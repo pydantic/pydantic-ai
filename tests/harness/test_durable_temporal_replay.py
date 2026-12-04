@@ -29,12 +29,23 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
 from ..append_only import skip_unless_installed
-from ..capability_cases import DURABLE_TEMPORAL
+from ..capability_cases import DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
 from ._contracts import CASES, assert_cell_holds, contract_cases
-from ._durable_cases import build_case, counting_requests, installed, journal_breaks
+from ._durable_cases import (
+    OBSERVED,
+    assert_scenario_cell,
+    build_case,
+    counting_requests,
+    installed,
+    journal_breaks,
+    observe_run,
+    scenario_agent,
+    scenario_breaks,
+)
 
 pytest.importorskip('temporalio')
 
+from temporalio import workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
@@ -58,6 +69,28 @@ _BUILD_ERRORS: dict[str, str] = {}
 """The refusal each case's agent raised when it was built, which the case's `refused` cell must name."""
 
 
+@workflow.defn(failure_exception_types=[Exception])
+class ScenarioWorkflow:
+    """Runs the agent of the scenario it's given, and returns what the run observed."""
+
+    @workflow.run
+    async def run(self, scenario: str) -> list[str]:
+        return await observe_run(AGENTS[scenario])
+
+
+@workflow.defn(name='ScenarioWorkflow')
+class ReplayedScenarioWorkflow:
+    """`ScenarioWorkflow` for a `Replayer`, without its `failure_exception_types`, as `ReplayedCaseWorkflow` is.
+
+    A `Replayer` (temporalio 1.31) hangs on a workflow that lists `Exception` as a failure type when the code raises
+    where the replayed history goes on, and reports the nondeterminism error on one that doesn't.
+    """
+
+    @workflow.run
+    async def run(self, scenario: str) -> list[str]:
+        return await observe_run(AGENTS[scenario])
+
+
 @dataclass
 class _Temporal:
     client: Client
@@ -77,12 +110,14 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
             _BUILD_ERRORS[name] = str(exc_info.value)
             continue
         AGENTS[name] = build_case_agent(name, capabilities, durability)
+    for scenario in SCENARIO_RUNS:
+        AGENTS[scenario] = scenario_agent(scenario, temporal_durability())
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
         async with Worker(
             client,
             task_queue=TASK_QUEUE,
-            workflows=[CaseWorkflow],
+            workflows=[CaseWorkflow, ScenarioWorkflow],
             plugins=[AgentPlugin(agent) for agent in AGENTS.values()],
             workflow_runner=RUNNER,
         ):
@@ -154,3 +189,29 @@ async def test_a_case_replays_equal_under_temporal(
     skip_unless_installed(name, CASES[name].requires)
     count_requests = counting_requests(monkeypatch, tmp_path)
     assert_cell_holds('temporal', DURABLE_TEMPORAL, name, await _breaks(name, temporal, count_requests))
+
+
+@pytest.mark.parametrize('scenario', sorted(SCENARIO_RUNS))
+async def test_a_scenario_observes_the_same_on_temporal_replay(scenario: Scenario, temporal: _Temporal) -> None:
+    """The events and enqueued messages a run observes come back the same, each once, when a `Replayer` replays it."""
+    workflow_id = f'{scenario}-{uuid.uuid4()}'
+    first = await temporal.client.execute_workflow(
+        ScenarioWorkflow.run,
+        scenario,
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+        execution_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
+    )
+    history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
+    agent = AGENTS[scenario]
+    assert agent.name is not None
+    OBSERVED.pop(agent.name, None)
+    replayer = Replayer(
+        workflows=[ReplayedScenarioWorkflow],
+        plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
+        workflow_runner=RUNNER,
+    )
+    replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
+    breaks = [] if replay.replay_failure is None else [f'the history does not replay: {replay.replay_failure!r}']
+    breaks += scenario_breaks(scenario, first, OBSERVED.get(agent.name, []))
+    assert_scenario_cell('temporal', scenario, breaks)

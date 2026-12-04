@@ -27,7 +27,13 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Text
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext
 from pydantic_ai_harness import BackgroundTools
-from tests.capability_cases import SCENARIO_SUPPORT, SCENARIOS, Engine, Scenario, Support
+from tests.capability_cases import (
+    SCENARIO_SUPPORT,
+    SCENARIOS,
+    Engine,
+    Scenario,
+    Support,
+)
 from tests.harness._temporal import ignore_source_reads_left_open
 
 from ...conftest import try_import
@@ -295,12 +301,19 @@ def _check_sync(
         trial.observed = run(trial.agent)
 
 
-parametrize_scenarios = pytest.mark.parametrize('scenario', SCENARIOS, ids=lambda scenario: scenario.split('.')[1])
+BACKGROUND_TOOLS_SCENARIOS: tuple[Scenario, ...] = tuple(
+    scenario for scenario in SCENARIOS if scenario.startswith('BackgroundTools.')
+)
+"""This module's scenarios; the D1 suites run the others."""
+
+parametrize_scenarios = pytest.mark.parametrize(
+    'scenario', BACKGROUND_TOOLS_SCENARIOS, ids=lambda scenario: scenario.split('.')[1]
+)
 
 
 def test_an_untested_cell_skips(monkeypatch: pytest.MonkeyPatch) -> None:
     """An `untested` cell skips its test with the issue that tracks it; a table check, so no request to record."""
-    cells = {scenario: dict(SCENARIO_SUPPORT[scenario]) for scenario in SCENARIOS}
+    cells = {scenario: dict(SCENARIO_SUPPORT[scenario]) for scenario in BACKGROUND_TOOLS_SCENARIOS}
     cells['BackgroundTools.runs_in_background']['render'] = Support('untested', 'no harness', issue=12291)
     monkeypatch.setattr(sys.modules[__name__], 'SCENARIO_SUPPORT', cells)
     with pytest.raises(pytest.skip.Exception, match='#12291: no harness'):
@@ -313,7 +326,10 @@ class _NoDurability(AbstractCapability[None]):
 
 
 async def test_an_unexpected_error_propagates() -> None:
-    """An error that isn't the engine's refusal fails the test instead of becoming the observed outcome; its runs raise before any request, so none to record."""
+    """An error that isn't the engine's refusal fails the test instead of becoming the observed outcome.
+
+    Its runs raise before any request, so there's none to record.
+    """
 
     async def run(agent: Agent[None, str], gate: _Gate) -> str:
         raise RuntimeError('unrelated')
