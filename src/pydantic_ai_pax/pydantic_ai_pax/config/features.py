@@ -20,6 +20,8 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'coder-task-control',
         'coder-delegate-models',
         'coder-review-agent',
+        'coder-require-verification',
+        'coder-session-recall',
         'logfire-variables-key',
         'compaction-background',
         'compaction-threshold-tokens',

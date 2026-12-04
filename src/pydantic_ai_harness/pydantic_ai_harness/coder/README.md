@@ -5,6 +5,9 @@ It works in the run's workspace, on this machine or in a sandbox. It is a regula
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+> [!WARNING]
+> **`LocalWorkspace(root)` does not confine `Coder`'s shell.** With `capabilities=[LocalWorkspace(root), Coder()]`, only `Coder`'s file tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`) stay inside `root` (unless you pass `unrestricted_filesystem=True`). The `shell` tool is not confined to `root`: commands run unrestricted on your machine as you and can reach paths outside it. When you need confinement, use a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) to require approval or rules for `shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/) without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file tools scoped to `root`.
+
 ```mermaid
 flowchart LR
     accTitle: Coder: a coding agent assembled from harness capabilities
@@ -59,7 +62,7 @@ result = agent.run_sync('Find out why tests/test_parser.py fails and fix the bug
 print(result.output)
 ```
 
-File paths resolve from the workspace's working directory, and commands start there. To work in an isolated cloud machine instead, swap `LocalWorkspace` for a sandbox capability (Modal, E2B, Render, Sprites, Daytona, boxd, or Vercel); the rest of the code stays the same. Commands run without an allowlist, and the file tools' path limits don't apply to them.
+File tools stay inside the workspace's working directory (unless you pass `unrestricted_filesystem=True`), while `shell` commands only start there and run unrestricted on the host. To isolate the agent instead, swap `LocalWorkspace` for a [sandbox workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/#supported-workspaces) (such as Modal, E2B, Render, Sprites, Daytona, boxd, or Vercel); the rest of the code stays the same.
 
 With [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/), for example:
 

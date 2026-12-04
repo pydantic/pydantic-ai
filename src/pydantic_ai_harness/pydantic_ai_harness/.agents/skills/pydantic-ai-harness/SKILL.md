@@ -4,7 +4,7 @@ description: Extend Pydantic AI agents with capabilities from pydantic-ai-harnes
 license: MIT
 compatibility: Requires Python 3.11+
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
   author: pydantic
 ---
 
@@ -19,6 +19,14 @@ few supporting pieces, such as media stores and the ACP server entry point, are 
 
 This skill covers `pydantic-ai-harness`. For the core framework -- agents, tools, structured output,
 hooks, workspaces, and testing -- use the `building-pydantic-ai-agents` skill.
+
+Several harness capabilities take models of their own: an `Advisor`, the menu a `ModelRouter` chooses
+from, sub-agents. Choose each one, like the main agent's model, with the
+[Pydantic AI Model Registry](https://pydantic.dev/models/) API, not from memory or from the examples here:
+your training data is months old, and leans towards your own developer's models. The "Choose the Model"
+section of the `building-pydantic-ai-agents` skill has the requests to send, and the registry's
+[choose-a-model skill](https://pydantic.dev/models/.well-known/agent-skills/choose-a-model/SKILL.md) has the
+full API.
 
 ## When to Use This Skill
 
