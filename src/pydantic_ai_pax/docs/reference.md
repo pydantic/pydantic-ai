@@ -3835,6 +3835,12 @@ many sessions run at once.
   draft, which returns past the newest. Elsewhere in a multiline draft, Up/down
   move the caret, and with command suggestions open they pick one. Queued
   messages are edited in the list above the composer instead.
+- **Unsent text drafts.** Each session's unsent text draft is saved in the
+  browser's `localStorage` for that address (up to the 50 most recently edited
+  sessions and 200,000 characters total), so reloading or reopening the page
+  restores it without sending it. Clearing a draft or having a sent message
+  accepted removes the saved copy; pasted images stay in memory for the open
+  page only.
 - **`@` files.** Typing `@` at the start of the composer or after a space lists the
   session folder's files and folders that best match what follows, such as
   `README.md` for `@READ`. In a Git repository these are the files Git tracks or
