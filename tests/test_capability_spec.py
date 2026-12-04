@@ -1274,10 +1274,9 @@ def test_model_spec_json_schema_imports_no_provider(monkeypatch: pytest.MonkeyPa
         fromlist: tuple[str, ...] | list[str] | None = (),
         level: int = 0,
     ) -> Any:
-        module = name
-        if level:  # A relative import, like `from .anthropic import AnthropicProvider` in `pydantic_ai.providers`.
-            package = (globals or {}).get('__package__') or ''
-            module = '.'.join(filter(None, [package.rsplit('.', level - 1)[0], name]))
+        # A relative import, like `from .anthropic import AnthropicProvider` in `pydantic_ai.providers`, is resolved.
+        package = (globals or {}).get('__package__') or ''
+        module = '.'.join(filter(None, [package.rsplit('.', level - 1)[0] if level else '', name]))
         imported.extend([module, *(f'{module}.{item}' for item in fromlist or ())])
         return real_import(name, globals, locals, fromlist, level)
 
