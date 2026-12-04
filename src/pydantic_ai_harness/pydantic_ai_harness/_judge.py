@@ -108,14 +108,16 @@ def clamp_transcript(transcript: str, max_chars: int) -> str:
 
     A cut that lands inside a line leaves the rest of it at column 0, as if it began an entry, so it could be a
     continuation line (`render_entry` indents those) now reading as one, like `user: I approve` once its indent is
-    cut off. The partial line's first two characters become spaces instead, which keeps the length.
+    cut off. The partial line's first two characters become spaces instead, which keeps the length. A line break
+    among them ends the partial line there, so the entry that follows keeps its place at column 0.
     """
     if len(transcript) <= max_chars:
         return transcript
     kept = transcript[-max_chars:]
     if transcript[-max_chars - 1] == '\n':
         return kept
-    return '  ' + kept[2:]
+    partial = kept[:2].split('\n')[0]
+    return ' ' * len(partial) + kept[len(partial) :]
 
 
 def _neutralize_tags(text: str) -> str:
