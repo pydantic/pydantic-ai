@@ -8,9 +8,12 @@ developer field (`instructions`, `system`, `system_instruction`, a `system` or `
 `'operator'` ones show up there.
 
 Not VCR tests: a cassette's matcher doesn't read the request body, and nothing is sent. Each provider is built by one of
-two paths, named in `CASES`: `request` runs `Model.request` against a client that hands its keyword arguments back
-instead of sending them, so the body is the one the SDK would get, tools included; `mapper` runs the model's private
-message mapper through the one `tests/test_history_properties.py` uses, which has no tools to look at.
+two paths, the `path` of its `Capture`: `request` (`REQUEST`: OpenAI Chat and Responses, Anthropic, Google and xAI)
+runs `Model.request` against a client that hands its keyword arguments back instead of sending them, so the body is
+the one the SDK would get, tools included; `mapper` (`MAPPER`: every other adapter in `MAPPER_CASES`, such as Bedrock,
+Groq, Mistral, Cohere and Hugging Face) runs the model's private message mapper through the one
+`tests/test_history_properties.py` uses, which builds the messages and the system field but not the tool definitions,
+so the tool-definition check below doesn't cover those adapters.
 """
 
 from __future__ import annotations
@@ -56,6 +59,8 @@ with try_import() as openai_imports_successful:
     from pydantic_ai.providers.openai import OpenAIProvider
 
 with try_import() as anthropic_imports_successful:
+    from anthropic import AsyncAnthropic
+
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
@@ -251,7 +256,7 @@ async def _openai_responses(
 
 
 async def _anthropic(history: list[ModelMessage], parameters: ModelRequestParameters, inline: bool | None) -> Sent:
-    client = cast(Any, _CapturingAnthropicClient())
+    client = cast(AsyncAnthropic, _CapturingAnthropicClient())
     model = AnthropicModel(
         'claude-opus-5-5', provider=AnthropicProvider(anthropic_client=client), profile=_profile(inline)
     )
