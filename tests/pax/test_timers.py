@@ -115,12 +115,14 @@ async def _wait_until_idle(shell: SessionRuntime[None, str]) -> None:
 
 
 def test_timers_in_default_plugins() -> None:
+    """Not a VCR test: inspects the static `DEFAULT_PLUGINS` tuple with no model request."""
     entry = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'timers')
     assert entry.factory == 'pydantic_ai_pax.builtin_plugins.timers'
     assert entry.enabled is True
 
 
 def test_timers_settings_validation() -> None:
+    """Not a VCR test: validates `TimersSettings` field defaults and bounds with no model request."""
     defaults = TimersSettings()
     assert defaults.max_timers == 10
     assert defaults.max_recurring_fires == 10
@@ -131,6 +133,7 @@ def test_timers_settings_validation() -> None:
 
 
 async def test_prompt_inbox_wake_and_take_wake() -> None:
+    """Not a VCR test: pins `PromptInbox` wake flag and `PromptWakeup` queue mechanics with no model request."""
     inbox = PromptInbox()
     inbox.wake()
     assert inbox.take_wake() is True
