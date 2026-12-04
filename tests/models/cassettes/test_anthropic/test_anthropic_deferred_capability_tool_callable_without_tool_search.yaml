@@ -11,7 +11,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "1321"
+      - "1529"
       content-type:
       - application/json
       host:
@@ -53,6 +53,12 @@ interactions:
             required:
             - id
             type: object
+        - name: pydantic_ai_deferred_tools
+          description: Placeholder that lets deferred tools be added later; never callable.
+          input_schema:
+            type: object
+            properties: {}
+          defer_loading: true
         - name: lookup_refund_policy
           description: ""
           input_schema:
@@ -67,6 +73,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -76,11 +84,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=99
+      - x-originResponse;dur=90
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-d9f31fae689ba27f51a204b1f3ff6329-3286bb37d1f9a4e2-01
+      - 00-cd64c20c1db10c3e53fa7aa6a59a62e6-20a6318c62bfe969-01
       transfer-encoding:
       - chunked
       vary:
@@ -89,36 +97,36 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPFq1TgRcT2xaghVAkno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":689,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011ChcLs8LKtyT7umYg9DLx3","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":701,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}   }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01FbBhZEVfKD3eK3TAR8ZH2N","name":"load_capability","input":{},"caller":{"type":"direct"}}              }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01JZ2aXbXYn1rp19fwc3Noiu","name":"load_capability","input":{},"caller":{"type":"direct"}}        }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}  }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\": "}             }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"id\": "}       }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"refund"}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"refund"}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"s\"}"}       }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"s\"}"}        }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0      }
+        data: {"type":"content_block_stop","index":0 }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":689,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50,"output_tokens_details":{"thinking_tokens":0}} }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":701,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50,"output_tokens_details":{"thinking_tokens":0}}     }
 
         event: message_stop
-        data: {"type":"message_stop"           }
+        data: {"type":"message_stop"             }
 
-  recorded_at: 2026-10-25T16:17:24.899367+00:00
+  recorded_at: 2026-12-02T05:25:38.557711+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -130,7 +138,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "1735"
+      - "2021"
       content-type:
       - application/json
       host:
@@ -148,17 +156,17 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - id: toolu_01JZ2aXbXYn1rp19fwc3Noiu
             type: tool_use
             name: load_capability
             input:
               id: refunds
         - role: user
           content:
-          - tool_use_id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - tool_use_id: toolu_01JZ2aXbXYn1rp19fwc3Noiu
             type: tool_result
             content:
-            - text: "{}"
+            - text: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
               type: text
             is_error: false
         - role: system
@@ -193,6 +201,12 @@ interactions:
             required:
             - id
             type: object
+        - name: pydantic_ai_deferred_tools
+          description: Placeholder that lets deferred tools be added later; never callable.
+          input_schema:
+            type: object
+            properties: {}
+          defer_loading: true
         - name: lookup_refund_policy
           description: ""
           input_schema:
@@ -207,6 +221,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -216,11 +232,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=120
+      - x-originResponse;dur=69
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-139b6d58236b7e250e8697619b87a775-42a337398adf3330-01
+      - 00-3a27b0638fefb4b66a9e285a8c876c28-c0d9e86e94dbe7be-01
       transfer-encoding:
       - chunked
       vary:
@@ -229,39 +245,39 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPFq5bEGxoprejSU1msF","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":865,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":24,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}         }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011ChcLsB347yQpPhXkXJmwR","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":906,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":24,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}       }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01MEtfBE9CFhZwA8v58U7iGY","name":"lookup_refund_policy","input":{},"caller":{"type":"direct"}}              }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_013bSiSXAirEqy7aZTUK2P3y","name":"lookup_refund_policy","input":{},"caller":{"type":"direct"}}           }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}        }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}               }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"order"}      }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"order"} }
 
         event: content_block_delta
         data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_id\": \""}     }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"order-1"}              }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"order-1"}        }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"23\"}"}               }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"23\"}"}             }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0    }
+        data: {"type":"content_block_stop","index":0       }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":865,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":57,"output_tokens_details":{"thinking_tokens":0}}         }
+        data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":906,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":57,"output_tokens_details":{"thinking_tokens":0}}        }
 
         event: message_stop
-        data: {"type":"message_stop"         }
+        data: {"type":"message_stop"}
 
-  recorded_at: 2026-10-25T16:17:25.956239+00:00
+  recorded_at: 2026-12-02T05:25:39.129469+00:00
 - request:
     method: POST
     uri: https://api.anthropic.com/v1/messages?beta=true
@@ -273,7 +289,7 @@ interactions:
       connection:
       - keep-alive
       content-length:
-      - "2067"
+      - "2353"
       content-type:
       - application/json
       host:
@@ -291,17 +307,17 @@ interactions:
             type: text
         - role: assistant
           content:
-          - id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - id: toolu_01JZ2aXbXYn1rp19fwc3Noiu
             type: tool_use
             name: load_capability
             input:
               id: refunds
         - role: user
           content:
-          - tool_use_id: toolu_01FbBhZEVfKD3eK3TAR8ZH2N
+          - tool_use_id: toolu_01JZ2aXbXYn1rp19fwc3Noiu
             type: tool_result
             content:
-            - text: "{}"
+            - text: "{\"message\":\"Capability 'refunds' loaded. Its instructions, if any, follow.\"}"
               type: text
             is_error: false
         - role: system
@@ -312,14 +328,14 @@ interactions:
               name: lookup_refund_policy
         - role: assistant
           content:
-          - id: toolu_01MEtfBE9CFhZwA8v58U7iGY
+          - id: toolu_013bSiSXAirEqy7aZTUK2P3y
             type: tool_use
             name: lookup_refund_policy
             input:
               order_id: order-123
         - role: user
           content:
-          - tool_use_id: toolu_01MEtfBE9CFhZwA8v58U7iGY
+          - tool_use_id: toolu_013bSiSXAirEqy7aZTUK2P3y
             type: tool_result
             content:
             - text: "order-123: refund allowed"
@@ -351,6 +367,12 @@ interactions:
             required:
             - id
             type: object
+        - name: pydantic_ai_deferred_tools
+          description: Placeholder that lets deferred tools be added later; never callable.
+          input_schema:
+            type: object
+            properties: {}
+          defer_loading: true
         - name: lookup_refund_policy
           description: ""
           input_schema:
@@ -365,6 +387,8 @@ interactions:
   response:
     status: 200
     headers:
+      accept-encoding:
+      - gzip, identity
       cache-control:
       - no-cache
       connection:
@@ -374,11 +398,11 @@ interactions:
       content-type:
       - text/event-stream; charset=utf-8
       server-timing:
-      - x-originResponse;dur=117
+      - x-originResponse;dur=68
       strict-transport-security:
       - max-age=31536000; includeSubDomains; preload
       traceresponse:
-      - 00-1218c927bf6a7b7097cf02d438e1d561-aca6cf42592e1428-01
+      - 00-563208397a0ca21c57c490217b4c6d23-62810c7826855999-01
       transfer-encoding:
       - chunked
       vary:
@@ -387,27 +411,27 @@ interactions:
       type: text
       content: |+
         event: message_start
-        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011CgPFqAEHKUeuahM8JvWTQ","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":11,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}              }
+        data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_011ChcLsDPw12yNiL6LYftxL","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":977,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":11,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}  }
 
         event: content_block_start
-        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}               }
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}            }
 
         event: ping
         data: {"type": "ping"}
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"order-123: refund allow"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"order-123: refund allow"}   }
 
         event: content_block_delta
-        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ed"}    }
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ed"}            }
 
         event: content_block_stop
-        data: {"type":"content_block_stop","index":0        }
+        data: {"type":"content_block_stop","index":0   }
 
         event: message_delta
-        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":936,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":11,"output_tokens_details":{"thinking_tokens":0}}   }
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":null},"usage":{"input_tokens":977,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":11,"output_tokens_details":{"thinking_tokens":0}}           }
 
         event: message_stop
-        data: {"type":"message_stop"          }
+        data: {"type":"message_stop"              }
 
-  recorded_at: 2026-10-25T16:17:26.952566+00:00
+  recorded_at: 2026-12-02T05:25:39.681050+00:00

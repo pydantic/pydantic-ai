@@ -762,6 +762,30 @@ async def test_load_capability_tool_name_conflict_raises() -> None:
     )
 
 
+async def test_deferred_tools_placeholder_tool_name_conflict_raises() -> None:
+    """The placeholder name some models declare in a run with a deferred capability is reserved, like `load_capability`."""
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    def pydantic_ai_deferred_tools() -> str:
+        return 'user-defined'  # pragma: no cover
+
+    hidden = Capability[object](
+        id='hidden',
+        description='Hidden instructions.',
+        instructions='Hidden instructions.',
+        defer_loading=True,
+    )
+    agent = Agent(TestModel(), toolsets=[toolset], capabilities=[hidden])
+
+    with pytest.raises(UserError) as exc_info:
+        await agent.run('hi')
+
+    assert str(exc_info.value) == snapshot(
+        "Tool name 'pydantic_ai_deferred_tools' is reserved for the placeholder some models declare in runs with a deferred capability. Rename your tool to avoid conflicts."
+    )
+
+
 def test_duplicate_capability_ids_raise() -> None:
     """Capability ids are used as a run registry, so duplicates must fail loudly — at construction."""
     with pytest.raises(UserError) as exc_info:

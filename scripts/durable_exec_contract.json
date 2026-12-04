@@ -6645,6 +6645,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::_legacy_url_ids"
       ]
     },
+    "ModelRequestParameters.may_add_deferred_tools": {
+      "engines": [
+        "prefect"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_cache_policies.py::_excluded_fields"
+      ]
+    },
     "ModelRequestParameters.native_tools": {
       "engines": [
         "temporal"

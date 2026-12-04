@@ -14770,7 +14770,7 @@ async def test_anthropic_callable_tool_search_is_stripped_for_capability_only_co
     requests = get_mock_chat_completion_kwargs(mock_client)
     for request in requests:
         assert [tool.get('name') or tool.get('type') for tool in request['tools']] == snapshot(
-            ['load_capability', 'lookup_refund_policy']
+            ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
         )
     # The gated tool is declared from the first turn with its schema withheld, so `tools` is
     # byte-identical across the reveal and the cached prefix survives it.
@@ -15387,6 +15387,11 @@ async def test_anthropic_deferred_capability_tool_callable_without_tool_search(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
             ('lookup_refund_policy', True, ''),
         ]
     )
@@ -15469,6 +15474,11 @@ async def test_anthropic_deferred_capability_without_tool_search_across_models(
                 None,
                 'Load a listed capability whenever it is plausibly relevant to the task. Loading makes the capability instructions and any tools it provides available.',
             ),
+            (
+                'pydantic_ai_deferred_tools',
+                True,
+                'Placeholder that lets deferred tools be added later; never callable.',
+            ),
             ('lookup_refund_policy', True, ''),
         ]
     )
@@ -15504,6 +15514,57 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)
     )
     assert called_revealed_tool
+
+
+@pytest.mark.vcr()
+async def test_anthropic_loading_a_deferred_capability_keeps_the_cached_prefix(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """The request after a capability load reads the whole prefix the first request wrote.
+
+    Cache-behavior check across a load: the capability's tool is already declared deferred from request 1 here, so
+    this passes with or without the placeholder. The placeholder is guarded by
+    `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder`, where no tool is deferred
+    on the first request.
+    """
+    model = anthropic_model('claude-sonnet-5-5', capture=True)
+    refunds = Capability[None](
+        id='refunds',
+        description='Refund policy tools. Load this capability before looking up refund policy.',
+        defer_loading=True,
+    )
+
+    @refunds.tool_plain
+    def lookup_refund_policy(order_id: str) -> str:
+        return f'{order_id}: refund allowed'
+
+    # Past the model's minimum cacheable prefix, so the instructions breakpoint caches the tools and system prompt.
+    policy_notes = ' '.join(
+        f'Policy note {i}: orders from region {i} are refundable within {10 + i} days of delivery.' for i in range(400)
+    )
+    agent: Agent[None, str] = Agent(
+        model,
+        deps_type=type(None),
+        instructions=f'You handle refund questions. {policy_notes}',
+        capabilities=[refunds],
+        model_settings=AnthropicModelSettings(anthropic_cache_instructions=True),
+    )
+    result = await agent.run(
+        'First load the refunds capability. Then call lookup_refund_policy for order-123. Return only the tool result.'
+    )
+
+    for body in request_capture.bodies('/v1/messages'):
+        assert [tool['name'] for tool in json_objects(body['tools'])] == [
+            'load_capability',
+            'pydantic_ai_deferred_tools',
+            'lookup_refund_policy',
+        ]
+    usages = [
+        (r.usage.cache_write_tokens, r.usage.cache_read_tokens)
+        for r in result.all_messages()
+        if isinstance(r, ModelResponse)
+    ]
+    assert usages == snapshot([(11799, 0), (0, 11799), (0, 11799)])
 
 
 def _refunds_loaded_from_code(model: AnthropicModel, *, keep_load_capability_tool: bool) -> Agent[None, str]:
