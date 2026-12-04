@@ -48,7 +48,6 @@ from pydantic_ai import (
     UserPromptPart,
     WebSearchTool,
     WebSearchUserLocation,
-    _run_user,
 )
 from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
@@ -2675,10 +2674,17 @@ async def test_temporal_cancel_activity_cancels_as_the_runs_user():
     """The cancel activity binds the serialized run's `user_id`, as the request activities do, so a cancel sent
     through the Gateway carries the end user; a payload without a run context has no user."""
     seen: list[str | None] = []
+    recorder: Agent[object, str] = Agent(TestModel(), name='recorder')
+
+    @recorder.instructions
+    def record(ctx: RunContext[object]) -> str:
+        seen.append(ctx.user_id)
+        return ''
 
     class RecordingModel(TestModel):
         async def cancel_suspended_response(self, response: ModelResponse) -> None:
-            seen.append(_run_user.resolve_user_id(None))
+            # A run started while cancelling inherits the user the activity bound.
+            await recorder.run('while cancelling')
 
     temporal_model = TemporalModel(
         RecordingModel(),

@@ -6,9 +6,12 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-__all__ = ('bind_user_id', 'resolve_user_id')
+__all__ = ('USER_ID_VAR', 'bind_user_id', 'resolve_user_id')
 
 _active: ContextVar[str | None] = ContextVar('pydantic_ai.run_user_id', default=None)
+
+USER_ID_VAR = _active
+"""The variable `bind_user_id` sets, for code that copies context variables between tasks and must leave it alone."""
 
 
 def resolve_user_id(user_id: str | None) -> str | None:

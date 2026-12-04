@@ -11279,6 +11279,41 @@ async def test_run_started_from_a_realtime_run_hook_inherits_the_session_user_id
     assert seen == ['u-rt']
 
 
+async def test_runs_started_by_realtime_setup_hooks_are_for_the_session_user_not_the_caller() -> None:
+    """A session opened from another user's run sets up as its own user: its `for_run` hooks run before it's handed out."""
+    seen: list[tuple[str, str | None]] = []
+    inner: Agent[object, str] = Agent(TestModel(), name='inner')
+
+    @inner.instructions
+    def record(ctx: RunContext) -> str:
+        seen.append((ctx.prompt or '', ctx.user_id))
+        return ''
+
+    @dataclass
+    class StartsRun(AbstractCapability[object]):
+        async def for_run(self, ctx: RunContext[object]) -> AbstractCapability[object]:
+            await inner.run('capability for_run')
+            return self
+
+    class StartsRunToolset(FunctionToolset[object]):
+        async def for_run(self, ctx: RunContext[object]) -> FunctionToolset[object]:
+            await inner.run('toolset for_run')
+            return self
+
+    session_agent: Agent[object, str] = Agent(capabilities=[StartsRun()], toolsets=[StartsRunToolset()])
+    caller: Agent[object, str] = Agent(TestModel(call_tools=['open_session']))
+
+    @caller.tool
+    async def open_session(ctx: RunContext) -> str:
+        conn = FakeRealtimeConnection([ResponseDone()])
+        async with session_agent.realtime(FakeRealtimeModel(conn), user_id='alice').session() as session:
+            _ = [e async for e in session]
+        return 'done'
+
+    await caller.run('go', user_id='bob')
+    assert sorted(seen) == [('capability for_run', 'alice'), ('toolset for_run', 'alice')]
+
+
 async def test_run_started_from_a_realtime_tool_inherits_the_session_user_id() -> None:
     inner: Agent[object, str] = Agent(TestModel(call_tools=['whoami']))
 
