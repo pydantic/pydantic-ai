@@ -1219,9 +1219,17 @@ def test_tool_call_args_delta_with_unmapped_vendor_id_attaches_by_tool_call_id()
     assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_2') == snapshot(
         PartDeltaEvent(index=1, delta=ToolCallPartDelta(args_delta='{}', tool_call_id='call_2'))
     )
+    # A delta that names a tool starts a new call even when its ID is known: it never falls back onto `call_1`.
+    event = manager.handle_tool_call_delta(
+        vendor_part_id=9, tool_name='get_time', args='{"x":1}', tool_call_id='call_1'
+    )
+    assert event == snapshot(
+        PartStartEvent(index=2, part=ToolCallPart(tool_name='get_time', args='{"x":1}', tool_call_id='call_1'))
+    )
     assert manager.get_parts() == [
         ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_1'),
         ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
+        ToolCallPart(tool_name='get_time', args='{"x":1}', tool_call_id='call_1'),
     ]
 
 
