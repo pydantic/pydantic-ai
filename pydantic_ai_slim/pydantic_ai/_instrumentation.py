@@ -1182,6 +1182,17 @@ def open_model_request_span(
                 attributes.update(getattr(span, 'attributes', {}))
                 attributes.update(request_attributes)
                 span.set_attributes(request_attributes)
+                request_messages = list(prepared.messages)
+                span.set_attributes(
+                    {
+                        'gen_ai.input.messages': settings._input_messages_json(
+                            request_messages, message_json_cache
+                        ).decode(),
+                        **settings.system_instructions_attributes(
+                            get_instructions(request_messages, prepared.model_request_parameters)
+                        ),
+                    }
+                )
                 span.update_name(f'{operation} {attributes[GEN_AI_REQUEST_MODEL_ATTRIBUTE]}')
                 prepared_request_context = prepared
                 return prepared

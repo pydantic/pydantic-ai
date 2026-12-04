@@ -2879,6 +2879,89 @@ async def test_instrumented_model_request_error(capfire: CaptureLogfire):
     assert 'gen_ai.usage.input_tokens' not in spans[0]['attributes']
 
 
+async def test_instrumented_model_request_error_records_input_content(capfire: CaptureLogfire):
+    class ErrorModel(MyModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise RuntimeError('model error')
+
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+    parameters = ModelRequestParameters(instruction_parts=[InstructionPart(content='System instruction')])
+    model = InstrumentedModel(ErrorModel())
+
+    with pytest.raises(RuntimeError, match='model error'):
+        await model.request(messages, model_settings=None, model_request_parameters=parameters)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert len(spans) == 1
+    attributes = spans[0]['attributes']
+    assert attributes['gen_ai.input.messages'] == [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
+    assert attributes['gen_ai.system_instructions'] == [{'type': 'text', 'content': 'System instruction'}]
+    assert 'gen_ai.output.messages' not in attributes
+
+
+async def test_instrumented_model_request_error_content_gated_by_include_content(capfire: CaptureLogfire):
+    class ErrorModel(MyModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            raise RuntimeError('model error')
+
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+    parameters = ModelRequestParameters(instruction_parts=[InstructionPart(content='System instruction')])
+    settings = InstrumentationSettings(include_content=False)
+    model = InstrumentedModel(ErrorModel(), options=settings)
+
+    with pytest.raises(RuntimeError, match='model error'):
+        await model.request(messages, model_settings=None, model_request_parameters=parameters)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert len(spans) == 1
+    attributes = spans[0]['attributes']
+    assert attributes['gen_ai.input.messages'] == [{'role': 'user', 'parts': [{'type': 'text'}]}]
+    assert 'gen_ai.system_instructions' not in attributes
+    assert 'gen_ai.output.messages' not in attributes
+
+
+async def test_instrumented_model_stream_request_error_before_response_records_input_content(
+    capfire: CaptureLogfire,
+):
+    class ErrorModel(MyModel):
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: RunContext | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            if model_settings is None:
+                raise RuntimeError('stream error')
+            yield MyResponseStream(model_request_parameters=model_request_parameters)
+
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('Hello')], timestamp=IsDatetime())]
+    parameters = ModelRequestParameters(instruction_parts=[InstructionPart(content='System instruction')])
+    model = InstrumentedModel(ErrorModel())
+
+    with pytest.raises(RuntimeError, match='stream error'):
+        async with model.request_stream(messages, model_settings=None, model_request_parameters=parameters):
+            pass
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert len(spans) == 1
+    attributes = spans[0]['attributes']
+    assert attributes['gen_ai.input.messages'] == [{'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]}]
+    assert attributes['gen_ai.system_instructions'] == [{'type': 'text', 'content': 'System instruction'}]
+    assert 'gen_ai.output.messages' not in attributes
+
+
 async def test_wrapped_model_receives_unprepared_request():
     """The wrapped model must be handed the originals, not the span's prepared context.
 
