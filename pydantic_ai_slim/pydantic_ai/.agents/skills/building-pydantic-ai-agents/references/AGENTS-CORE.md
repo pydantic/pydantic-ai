@@ -207,7 +207,7 @@ agent = Agent(
 @agent.tool_plain
 def search_articles(query: str) -> list[Article]:
     """Search the help center."""
-    ...  # your own search
+    return []  # your own search
 
 
 result = agent.run_sync('How do I rotate my API key?')
