@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .ask_user import AskUser
     from .azure_durable_task import AzureDurableTaskDurability
     from .background_tools import BackgroundTools
+    from .bedrock_agentcore_sandbox import BedrockAgentCoreSandbox, BedrockAgentCoreSandboxBackend
     from .boxd_sandbox import BoxdSandbox, BoxdSandboxBackend
     from .boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
     from .browser_use import BrowserUse
@@ -135,6 +136,8 @@ __all__ = [
     'AskUser',
     'AzureDurableTaskDurability',
     'BackgroundTools',
+    'BedrockAgentCoreSandbox',
+    'BedrockAgentCoreSandboxBackend',
     'BenchmarkInstructions',
     'BoxdSandbox',
     'BoxdSandboxBackend',
@@ -280,6 +283,8 @@ _LAZY_EXPORTS = {
     'AskUser': 'ask_user',
     'AzureDurableTaskDurability': 'azure_durable_task',
     'BackgroundTools': 'background_tools',
+    'BedrockAgentCoreSandbox': 'bedrock_agentcore_sandbox',
+    'BedrockAgentCoreSandboxBackend': 'bedrock_agentcore_sandbox',
     'BenchmarkInstructions': 'coder',
     'BoxdSandbox': 'boxd_sandbox',
     'BoxdSandboxBackend': 'boxd_sandbox',
