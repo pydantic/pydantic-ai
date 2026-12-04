@@ -28,7 +28,8 @@ Reading is bounded, and the variables are found line by line without parsing val
 startup before you can reject the folder.
 """
 
-_NAME = re.compile(r'(?:export\s+)?(?:\'([^\']*)\'|([^\s=#\'"]+))')
+# An empty quoted name doesn't match: python-dotenv can't parse one and skips the line, so it sets nothing.
+_NAME = re.compile(r'(?:export\s+)?(?:\'([^\']+)\'|([^\s=#\'"]+))')
 
 
 def untrusted_notice() -> str | None:

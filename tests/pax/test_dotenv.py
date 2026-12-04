@@ -352,6 +352,9 @@ def test_pending_variables_do_not_list_what_a_multiline_value_holds(
     (tmp_path / '.env').write_text('\'QUOTED KEY\'="\nmy-secret-token\n"\nE=5\n')
     assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['QUOTED KEY', 'E']
     assert pending_variables() == '`.env` sets QUOTED KEY, E. Answering Yes applies them to this session.'
+    (tmp_path / '.env').write_text("''=value\nF=6\n")
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['F']
+    assert pending_variables() == '`.env` sets F. Answering Yes applies it to this session.'
 
 
 async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
