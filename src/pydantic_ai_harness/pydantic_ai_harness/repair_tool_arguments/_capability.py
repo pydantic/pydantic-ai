@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 try:
@@ -55,7 +56,7 @@ class RepairToolArguments(AbstractCapability[AgentDepsT]):
         if isinstance(parsed, dict):
             schema = tool_def.parameters_json_schema
             try:
-                decoded = _decode(parsed, schema, schema.get('$defs', {}))
+                decoded = _decode(parsed, schema, _Schemas(schema.get('$defs', {})))
             except RecursionError:
                 decoded = parsed  # Nested deeper than the decoder can walk: validation reports it as it is.
             if decoded is not parsed:
@@ -89,24 +90,43 @@ def _repair_syntax(ctx: RunContext[Any], args: str) -> str:
     return args
 
 
-def _decode(value: Any, schema: dict[str, Any], defs: dict[str, Any]) -> Any:
+@dataclass
+class _Schemas:
+    """The tool schema's `$defs`, and the effective schema of each schema node, resolved once per call.
+
+    The same node describes every item of an array, so resolving it once keeps a long `$ref` chain from being
+    walked again for each item.
+    """
+
+    defs: dict[str, Any]
+    resolved: dict[int, dict[str, Any] | None] = field(default_factory=dict)
+
+    def effective(self, schema: dict[str, Any]) -> dict[str, Any] | None:
+        """The schema that *schema* resolves to, as `_effective_schema` gives it."""
+        key = id(schema)
+        if key not in self.resolved:
+            self.resolved[key] = _effective_schema(schema, self.defs)
+        return self.resolved[key]
+
+
+def _decode(value: Any, schema: dict[str, Any], schemas: _Schemas) -> Any:
     """Decode JSON strings where *schema* expects an object or array, returning *value* itself if nothing changed."""
-    node = _effective_schema(schema, defs)
+    node = schemas.effective(schema)
     if node is None:
         return value
     kind = node.get('type')
     if isinstance(value, str) and kind in ('object', 'array'):
         value = _load_kind(value, dict if kind == 'object' else list)
     if isinstance(value, dict) and kind == 'object':
-        return _decode_properties(value, node.get('properties', {}), defs)
+        return _decode_properties(value, node.get('properties', {}), schemas)
     if isinstance(value, list) and kind == 'array' and isinstance(node.get('items'), dict):
-        return _decode_items(value, node['items'], defs)
+        return _decode_items(value, node['items'], schemas)
     return value
 
 
-def _decode_items(value: list[Any], items_schema: dict[str, Any], defs: dict[str, Any]) -> list[Any]:
+def _decode_items(value: list[Any], items_schema: dict[str, Any], schemas: _Schemas) -> list[Any]:
     """Decode the items of an array *value* that *items_schema* describes."""
-    items = [_decode(item, items_schema, defs) for item in value]
+    items = [_decode(item, items_schema, schemas) for item in value]
     return items if any(new is not old for new, old in zip(items, value)) else value
 
 
@@ -119,12 +139,12 @@ def _load_kind(value: str, kind: type[dict[str, Any]] | type[list[Any]]) -> Any:
     return decoded if isinstance(decoded, kind) else value
 
 
-def _decode_properties(value: dict[str, Any], properties: dict[str, Any], defs: dict[str, Any]) -> dict[str, Any]:
+def _decode_properties(value: dict[str, Any], properties: dict[str, Any], schemas: _Schemas) -> dict[str, Any]:
     """Decode the fields of an object *value* that *properties* describes."""
     changes = {
         key: new
         for key, sub in properties.items()
-        if key in value and (new := _decode(value[key], sub, defs)) is not value[key]
+        if key in value and (new := _decode(value[key], sub, schemas)) is not value[key]
     }
     return {**value, **changes} if changes else value
 
@@ -159,12 +179,13 @@ def _resolve_ref(
 
     Returns the schema reached and *seen* extended with the `$ref`s followed.
     """
+    followed = set(seen)
     while (ref := schema.get('$ref')) is not None:
-        if ref in seen or not isinstance(target := defs.get(str(ref).removeprefix('#/$defs/')), dict):
+        if ref in followed or not isinstance(target := defs.get(str(ref).removeprefix('#/$defs/')), dict):
             return None
-        seen |= {ref}
+        followed.add(ref)
         schema = cast(dict[str, Any], target)
-    return schema, seen
+    return schema, frozenset(followed)
 
 
 def _write_back(call: ToolCallPart, *, original: RawToolArgs, repaired: RawToolArgs) -> None:

@@ -3,7 +3,7 @@ import json
 import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import json_repair
 import pytest
@@ -405,10 +405,10 @@ class TestRepairToolArguments:
         deep = '[[[[]]]]'
         real_loads = json.loads
 
-        def loads(s: str | bytes, **kwargs: Any) -> object:
+        def loads(s: str | bytes) -> object:
             if s == deep:
                 raise RecursionError
-            return real_loads(s, **kwargs)
+            return real_loads(s)
 
         monkeypatch.setattr(json, 'loads', loads)
         seen: list[object] = []
