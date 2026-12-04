@@ -765,6 +765,7 @@ BLOCKBUSTER_TEST_DOUBLES: tuple[str, ...] = (
     'tests/harness/opensandbox_sandbox/fake_opensandbox.py',
     'tests/harness/render_sandbox/workspace_helpers.py',
     'tests/harness/smol_sandbox/fake_smolvm.py',
+    'tests/harness/vercel_sandbox/fake_vercel.py',
 )
 
 

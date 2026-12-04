@@ -121,6 +121,7 @@ class FakeSandbox:
             start_new_session=True,
         )
         self.processes.append(process)
+        owner.processes.append(process)
         if on_start is not None:
             on_start(FakeCommand(process))
         assert process.stdout is not None and process.stderr is not None
@@ -137,6 +138,7 @@ class FakeSandbox:
             asyncio.create_task(read(process.stdout, 'stdout', stdout)),
             asyncio.create_task(read(process.stderr, 'stderr', stderr)),
         ]
+        owner.readers.extend(readers)
         try:
             # `Process.wait()` would also wait for a background child to close the pipes.
             # real-wait: polls a real subprocess's exit, which no event signals before its pipes close
@@ -291,6 +293,9 @@ class FakeVercel:
         # Raised by every `run_command` while set.
         self.run_error: Exception | None = None
         self.close_error: Exception | None = None
+        # Every command started and its pipe readers, which `reap` finishes before it reads the pipes itself.
+        self.processes: list[asyncio.subprocess.Process] = []
+        self.readers: list[asyncio.Task[None]] = []
 
     def create(self) -> FakeClient:
         """Stands in for `SandboxClient.create()`."""
@@ -314,9 +319,23 @@ class FakeVercel:
             raise self.call_error
 
     async def reap(self) -> None:
-        """Kill and wait for every command a test left running."""
-        for sandbox in [*self.sandboxes.values()]:
-            sandbox.end(sandbox.status)
-            for process in sandbox.processes:
-                with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-                    await process.wait()
+        """Kill what the test left running and close its pipes, so nothing outlives the test's event loop.
+
+        A command cancelled mid-run, as a timeout does, leaves its process and pipes behind. asyncio keeps
+        a pipe open until it is read to the end, so each one is read here.
+        """
+        if not self.processes:
+            return  # Nothing to close, and a test under Trio has no asyncio loop to close it on.
+        for task in self.readers:
+            task.cancel()
+        await asyncio.gather(*self.readers, return_exceptions=True)
+        for process in self.processes:
+            assert process.stdout is not None and process.stderr is not None
+            with suppress(ProcessLookupError, PermissionError):  # macOS reports EPERM for an exited group
+                os.killpg(process.pid, signal.SIGKILL)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await process.stdout.read()
+                await process.stderr.read()
+                await process.wait()
+        # real-wait: asyncio closes a finished process's transport in callbacks on the loop's next turns
+        await asyncio.sleep(_EXIT_POLL)
