@@ -274,7 +274,7 @@ orchestrator = Agent(
   (`SubAgent(can_ask_questions=False)` removes it; `SubAgent(resumable=False)` makes one one-shot, as
   `DelegationTasks(one_shot=...)` does by name for an owner the application binds).
 - Without a bound `DelegationTasks`, each run opens its own owner: background reports arrive as
-  `<task_output>` data and questions as `<task_question>` data, the top-level run waits for its background tasks before it ends, and
+  `<pyai:data kind="subagents.task_output">` data and questions as `<pyai:data kind="subagents.task_question">` data, the top-level run waits for its background tasks before it ends, and
   tasks still running when it ends are cancelled. Bind a `DelegationTasks` to keep tasks across runs;
   its observer then gets every task event as `DelegationTaskEvent(event=...)`.
 - `TaskControl` fields `auto_background_after=None`, `max_running_tasks=None`, `forward_events=False`
@@ -310,9 +310,9 @@ orchestrator = Agent(
 
 Delivers finished background-task reports from a `DelegationTasks` owner into a parent run. Each
 report is a `TaskOutputPart` (a `DataCapabilityPart` from `pydantic_ai_harness.sub_agents`): the child's
-output as `<task_output task_id=... agent_name=...>` data, with `outcome=...` only when the task didn't
+output as `<pyai:data kind="subagents.task_output" task_id=... agent_name=...>` data, with `outcome=...` only when the task didn't
 succeed, and a note naming the sub-agent as its author. A question is a `TaskQuestionPart`
-(`<task_question>`). The output goes out as written; text in it that looks like the frame's tag or an
+(`kind="subagents.task_question"`). The output goes out as written; text in it that looks like its `<pyai:data>` frame or an
 application frame gets a further note instead. Find both by type, or with `is_task_report(part)`, which
 also matches the metadata-marked user text an earlier version delivered, so hosts can keep them out of
 user-prompt listings. The Vercel AI and AG-UI message conversions leave capability parts out.
@@ -529,11 +529,11 @@ Each follow-up, including a handled failure notification, is a `BackgroundToolRe
 capability parts out. The tool's return value and files, then any `ToolReturn.content`, go in the same
 frame; `ToolReturn.metadata` is discarded.
 
-The follow-up wraps what the tool returned in `<tool_result tool_name="..." tool_call_id="...">`
-tags, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user channel, with a note that
+The follow-up wraps what the tool returned in a
+`<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame, like the `<pyai:tool_result>` tags Pydantic AI puts around tool files it sends on the user channel, with a note that
 the tool wrote it, not the user or the application. This tells the model the text is the tool's output
 rather than something the user said, and which pending call it completes. The output goes out as
-written: text in it that looks like `<tool_result>` or an application frame such as `<system>` gets a
+written: text in it that looks like `<pyai:data>` or an application frame such as `<system>` gets a
 further note naming the tool as its author, so it cannot end the frame early. A failed call is framed
 the same way with `outcome="failed"`, wrapping the message from `ModelRetry` or `ToolFailed`.
 

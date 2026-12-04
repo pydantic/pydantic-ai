@@ -154,7 +154,7 @@ for the next [`ModelRequest`][pydantic_ai.messages.ModelRequest].
   message conversions omit capability parts, so follow-ups stay in server-side history.
 - **Framing and return values:** Each follow-up wraps returned text, files, and
   [`ToolReturn.content`][pydantic_ai.messages.ToolReturn.content] (adjacent text joined on separate
-  lines) in `<tool_result tool_name="..." tool_call_id="...">` tags, adding `outcome="failed"` for
+  lines) in a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame, adding `outcome="failed"` for
   handled failures, with a note that the tool wrote it (not the user or the application) so the
   model reads it as the tool's output for that pending call rather than something the user said.
   Text that looks like the frame's own tag or an application frame such as `<system>` is left in
