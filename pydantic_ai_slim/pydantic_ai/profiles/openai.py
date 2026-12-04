@@ -831,8 +831,8 @@ def openai_model_profile(model_name: str) -> ModelProfile:
         profile['openai_chat_supports_multiple_system_messages'] = False
         # With plain `<system>` blocks, gpt-oss-120b often followed a `<system>` tag the user typed over the
         # application's mid-conversation change in our measurements. Sealed, it followed the application's change as
-        # reliably as with the rule in its system prompt from the start. Measured on every host, Bedrock Converse
-        # included, which builds its own profile for gpt-oss and copies this flag from here.
+        # reliably as with the rule in its system prompt from the start. Set for the family: measured on OpenRouter,
+        # Groq and Bedrock Converse, which builds its own profile for gpt-oss and copies this flag from here.
         profile['needs_sealed_system_blocks'] = True
     elif model_name.startswith('gpt-'):
         # OpenAI's own GPT models, not other models served through an OpenAI-compatible API (see the fields' docstrings).
