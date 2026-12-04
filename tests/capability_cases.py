@@ -768,7 +768,6 @@ _SKILLS_ID = (
     "has an id of its own, so a durable engine names their activities apart from `read_skill_file`'s"
 )
 _NO_DEFAULT_ID = f'it declares no default id, but its toolset has a fixed one: {_ISSUES}9233'
-_TOOLSET_WITHOUT_ID = f'its toolset has no id, so a durable engine refuses it: {_ISSUES}9233'
 _USERS_TOOLSET = 'its toolset is one the user built, which keeps the id the user gave it'
 _WRAPPED_TOOLSET = "it wraps another capability, whose toolset keeps that capability's id"
 _NO_DURABLE_TOOLSET_ID = (
@@ -805,7 +804,7 @@ UNSET_ID = Contract(
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'FileSystem': Exempt(_NO_DEFAULT_ID),
         'Shell': Exempt(_NO_DEFAULT_ID),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
+        'BrowserUse': Exempt(_NO_DEFAULT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'Skills': Exempt(_SKILLS_ID),
     },
@@ -823,8 +822,6 @@ CUSTOM_ID = Contract(
         'ConversationSearch': Exempt(_SEPARATE_TOOLSET_ID),
         'PlaywrightBrowser': Exempt(_SEPARATE_TOOLSET_ID),
         'Planning': Exempt(f'its toolset hardcodes the id `planning`: {_ISSUES}13968'),
-        'PydanticAIDocs': Exempt(_TOOLSET_WITHOUT_ID),
-        'BrowserUse': Exempt(_TOOLSET_WITHOUT_ID),
         'Peers': Exempt(_NO_DURABLE_TOOLSET_ID),
         'MCP': Exempt(_USERS_TOOLSET),
         'Toolset': Exempt(_USERS_TOOLSET),
@@ -916,7 +913,15 @@ system message in the history it's handed for the application's, so the second p
 into the history itself: the contract's agent has no system prompt, so the application wrote none.
 """
 
-DURABLE_DBOS = Contract('durable_dbos', applies=lambda _, case: case.calls is not None)
+DURABLE_DBOS = Contract(
+    'durable_dbos',
+    applies=lambda _, case: case.calls is not None,
+    exempt={
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
+        ),
+    },
+)
 """D1: in a DBOS workflow, a case's calls record the steps its `durable_steps.dbos` lists, and re-executing the
 workflow from after its last step, as recovering a committed run does, makes none of their requests again.
 
@@ -924,19 +929,21 @@ DBOS runs a function tool in workflow code, so a request the tool makes outside 
 workspace call is made again on every recovery.
 """
 
-ID_LESS_TOOLSETS = ('BrowserUse', 'PydanticAIDocs')
-"""The cases whose toolset has no id, which Temporal and Prefect refuse."""
-
 DURABLE_TEMPORAL = Contract(
     'durable_temporal',
     applies=lambda _, case: case.calls is not None,
     exempt={
-        **dict.fromkeys(ID_LESS_TOOLSETS, Exempt(_TOOLSET_WITHOUT_ID)),
+        'BrowserUse': Exempt(
+            'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
+        ),
+        'PydanticAIDocs': Exempt(
+            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
+        ),
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
-        'Planning': Exempt(
-            f'its tools emit plan events, which Temporal cannot deliver from an activity yet: {_ISSUES}7971'
+        'Timers': Exempt(
+            'in-process timers cannot survive replay or worker restart; `Timers.durable_unsupported_reason` refuses every durable engine'
         ),
     },
 )
