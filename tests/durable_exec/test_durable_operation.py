@@ -6,6 +6,7 @@ import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, assert_never, cast
 from unittest.mock import AsyncMock
 
@@ -31,6 +32,7 @@ from pydantic_ai import (
     Tool,
     ToolsetTool,
 )
+from pydantic_ai._model_request_attempts import AttemptTiming
 from pydantic_ai._utils import aclose_if_supported
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, ProcessEventStream
 from pydantic_ai.durable_exec import (
@@ -102,6 +104,7 @@ from pydantic_ai.durable_exec._utils import (
     ResolvedOutputModeResult,
     StreamedActivityResult,
     StreamedModelRequestResult,
+    TimedStreamResult,
 )
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
@@ -2105,6 +2108,26 @@ async def test_durable_model_replays_streamed_segment_results() -> None:
             (recorded.events, response),
         ]
     )
+
+
+def test_streamed_model_request_results_round_trip_through_the_json_codec() -> None:
+    """Each shape a streamed model request's unit returns decodes as itself, a `TimedStreamResult` included.
+
+    A `TimedStreamResult` with an output mode also validates as a `ResolvedOutputModeResult`, which would drop its
+    timing; the union picks the shape that sets the most fields.
+    """
+    response = ModelResponse(parts=[TextPart('Hello world')])
+    timing = AttemptTiming(datetime(2026, 1, 1, tzinfo=UTC), timedelta(seconds=1.5))
+    results: list[StreamedModelRequestResult] = [
+        response,
+        ResolvedOutputModeResult(response=response, output_mode='tool'),
+        TimedStreamResult(response=response, timing=timing),
+        TimedStreamResult(response=response, timing=timing, output_mode='native'),
+    ]
+    for result in results:
+        assert (
+            JSON_CODEC.load(StreamedModelRequestResult, JSON_CODEC.dump(StreamedModelRequestResult, result)) == result
+        )
 
 
 async def test_durable_model_replays_a_resolved_output_mode_as_the_answering_model_sent_it() -> None:
