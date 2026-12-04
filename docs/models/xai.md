@@ -108,23 +108,31 @@ A client you pass as `xai_client` is yours to close, for example with `async wit
 
 ## Cache sticky routing {#cache-sticky-routing}
 
-You can attach gRPC `metadata` to every request the provider's client makes. The canonical use is xAI prompt-cache sticky routing, which pins a conversation to a cache node via an `x-grok-conv-id` so repeated prefixes are served from cache instead of reprocessed:
+xAI caches prompts automatically, but a cached prefix lives on one server. Requests that carry the same routing key, sent as `x-grok-conv-id` gRPC metadata, go to the same server, so a conversation can read the instructions and tools that another conversation already cached there. See xAI's docs on [maximizing cache hits](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
+
+[`XaiModel`][pydantic_ai.models.xai.XaiModel] sends a key by default. It's derived from the model name, the static instructions and system prompts, and the tool definitions, so every conversation of an agent shares a key and agents with different instructions, system prompts or tools don't. [Dynamic instructions](../agent.md#instructions) and dynamic system prompts are left out, so they don't change it. A request without any of these gets no key.
+
+To use your own key, for example one per tenant so tenants don't share a cache server, or to send none, set [`xai_prompt_cache_key`][pydantic_ai.models.xai.XaiModelSettings.xai_prompt_cache_key]:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai.models.xai import XaiModel
-from pydantic_ai.providers.xai import XaiProvider
+from pydantic_ai.models.xai import XaiModel, XaiModelSettings
 
-provider = XaiProvider(
-    api_key='your-api-key',
-    metadata=(('x-grok-conv-id', 'my-conversation-id'),),
+model = XaiModel('{{ xai:medium.name }}')
+agent = Agent(model, instructions='You are a support agent for Acme.')
+tenant_agent = Agent(
+    model,
+    instructions='You are a support agent for Acme.',
+    model_settings=XaiModelSettings(xai_prompt_cache_key='support-agent:tenant-123'),
 )
-model = XaiModel('{{ xai:medium.name }}', provider=provider)
-agent = Agent(model)
-...
+keyless_agent = Agent(model, model_settings=XaiModelSettings(xai_prompt_cache_key=False))
 ```
 
-`metadata` is a sequence of `(key, value)` string tuples forwarded verbatim to the underlying `xai_sdk.AsyncClient`, so the xAI SDK's own documentation on [maximizing cache hits](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits) applies. Because it is client-scoped, it applies to *every* request made through the provider — a provider configured with a fixed `x-grok-conv-id` must not be shared between unrelated conversations, or those conversations will collide on the same cache node. Use a separate provider per conversation when the metadata is conversation-specific. Like `api_host` and `timeout`, it is omitted when left unset and ignored when a custom `xai_sdk.AsyncClient` is passed.
+The xAI SDK only sets gRPC metadata for a whole client, so the provider sends each key through a client of its own, built from its `api_key`, `api_host`, `timeout` and `metadata`. Each of those clients has its own gRPC channel; the provider keeps them for the 32 most recently used keys, and gRPC closes an evicted one's channel once no request is using it.
+
+A key you set wins, also over an `x-grok-conv-id` in `XaiProvider(metadata=...)`. `XaiModel` derives none when that metadata has one. A provider built from your own `xai_client` sends no key at all: `XaiModel` can't see that client's metadata, or build a client like it for the key. Setting `xai_prompt_cache_key` then warns that the key wasn't sent; put `x-grok-conv-id` in your client's `metadata` instead.
+
+`XaiProvider(metadata=...)` attaches gRPC metadata to every request the provider's client makes. It's a sequence of `(key, value)` string tuples forwarded verbatim to the underlying `xai_sdk.AsyncClient`. Like `api_host` and `timeout`, it is omitted when left unset and ignored when a custom `xai_sdk.AsyncClient` is passed.
 
 ## SDK retries {#sdk-retries}
 
