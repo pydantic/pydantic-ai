@@ -138,6 +138,9 @@ completed results from history. This shapes how you write agents for it:
   each model request runs as an activity.
 - **Rejected responses reach the handler in an activity.** With an `event_stream_handler`, each
   `ModelResponseRejectedEvent` is delivered to it in an activity.
+- **A retried model activity doesn't report its attempt.** The SDK doesn't tell a running activity which attempt it is,
+  so the [`execution_attempt`][pydantic_ai.messages.ModelResponseOrigin.execution_attempt] on the
+  [`origin`](../agent.md#replaced-responses) of its events stays `1`.
 - **Drain running orchestrations before upgrading.** A release can change which operations run as
   activities, which breaks replay for orchestrations already in flight.
 - **Replay cost grows with run length.** Each replay re-runs the agent up to its latest step, so

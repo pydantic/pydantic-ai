@@ -41,6 +41,7 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -54,8 +55,9 @@ from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
+    AbsurdOperationBackend,
 )
-from tests.harness._rate_limited_model import rate_limited_once
+from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
 from .._background_job import BackgroundJobModel
 from ._task import checkpoints, reenter_running_task, running_task_context, wake_sleeping_task
@@ -1146,3 +1148,54 @@ class TestRetryAfter:
             'unlimited__model.request.retry_after#2',
             'unlimited__model.request#3',
         ]
+
+
+class TestExecutionAttempt:
+    """A model request streamed again reports a higher `execution_attempt`.
+
+    These run against real Absurd tasks. There is no provider traffic to record: a `FunctionModel` fails its stream
+    on purpose, the one thing that makes the engine run the request again.
+    """
+
+    @staticmethod
+    def _agent(model: FunctionModel, origins: list[ModelResponseOrigin | None]) -> Agent[None, str]:
+        async def handler(run_ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                if isinstance(event, PartStartEvent):
+                    origins.append(event.origin)
+
+        return Agent(model, name='attempts', capabilities=[AbsurdDurability(event_stream_handler=handler)])
+
+    @staticmethod
+    def _assert_later_execution(origins: list[ModelResponseOrigin | None]) -> None:
+        first, second = origins
+        assert first is not None and second is not None
+        assert (first.execution_attempt, second.execution_attempt) == (1, 2)
+        assert first.response_id == second.response_id
+        assert second.supersedes(first)
+
+    async def test_retried_task_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        agent = self._agent(streaming_then_failing_once(RuntimeError('connection lost')), origins)
+
+        async with running_task_context(absurd, 'attempts') as ctx:
+            with pytest.raises(RuntimeError, match='connection lost'):
+                await agent.run('hi')
+        async with reenter_running_task(absurd, ctx.task_id):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+    async def test_retry_after_wait_streams_a_later_execution(self, absurd: AsyncAbsurd) -> None:
+        origins: list[ModelResponseOrigin | None] = []
+        error = ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        agent = self._agent(streaming_then_failing_once(error), origins)
+
+        # A wait that has already passed, so the sleep doesn't suspend the task.
+        async with running_task_context(absurd, 'attempts'):
+            assert (await agent.run('hi')).output == 'Hello'
+
+        self._assert_later_execution(origins)
+
+    async def test_outside_a_task_is_the_first_execution(self) -> None:
+        assert AbsurdOperationBackend(agent_name='a', default_model_id=None).execution_attempt() == 1

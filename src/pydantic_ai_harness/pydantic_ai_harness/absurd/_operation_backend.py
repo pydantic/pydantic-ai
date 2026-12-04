@@ -21,7 +21,13 @@ from .._non_retryable import (
     recorded_failure,
     step_recording_non_retryable,
 )
-from .._retry_after import MINIMUM_RETRY_AFTER_CAP, MODEL_OPERATION_IDS, Step, step_waiting_retry_after
+from .._retry_after import (
+    MINIMUM_RETRY_AFTER_CAP,
+    MODEL_OPERATION_IDS,
+    Step,
+    step_waiting_retry_after,
+    waits_before_attempt,
+)
 from ._context import current_async_task_context
 
 # A tool-call checkpoint holds the raw return value; a `ToolReturn` has no raw form, so it goes under this key.
@@ -114,6 +120,15 @@ def _retry_after_limits(task_ctx: AsyncTaskContext) -> tuple[int | None, float]:
 class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
     def __init__(self, *, agent_name: str, default_model_id: str | None) -> None:
         super().__init__(agent_name=agent_name, default_model_id=default_model_id, config=_NO_CONFIG)
+
+    def execution_attempt(self) -> int:
+        task_ctx = current_async_task_context()
+        if task_ctx is None:
+            return 1
+        # Absurd has no public accessor for the claimed task's attempt. It counts attempts of the whole task (a durable
+        # sleep keeps the attempt), so a model step may skip numbers, and a `retry_after` wait adds to it.
+        attempt = task_ctx._task['attempt']  # pyright: ignore[reportPrivateUsage]
+        return attempt + waits_before_attempt()
 
     async def execute(
         self,
