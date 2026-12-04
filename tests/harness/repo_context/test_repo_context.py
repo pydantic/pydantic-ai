@@ -1520,6 +1520,27 @@ class TestNestedTraversal:
             ['<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>']
         )
 
+        # Two copies of one file don't say which applies, so the re-sent one, unlike the first, says it replaces the
+        # earlier one.
+        def sent_with_notes(messages: list[ModelMessage]) -> list[str]:
+            texts = [
+                _user_text(part) if isinstance(part, UserPromptPart) else part.content
+                for message in sent_messages(messages)
+                for part in message.parts
+                if isinstance(part, UserPromptPart | SystemPromptPart)
+            ]
+            return [text for text in texts if 'context_file' in text]
+
+        assert sent_with_notes(first.all_messages()) == snapshot(
+            ['<context_file path="sub/AGENTS.md">NESTED RULE ONE</context_file>']
+        )
+        assert sent_with_notes(second.new_messages()) == snapshot(
+            [
+                'The accompanying <context_file path="sub/AGENTS.md"> is the current text of an instruction file this conversation showed before. It replaces the earlier copy of that file, which no longer applies.',
+                '<context_file path="sub/AGENTS.md">NESTED RULE TWO</context_file>',
+            ]
+        )
+
     async def test_an_edit_after_the_runs_check_waits_for_the_next_run(self, tmp_path: Path) -> None:
         nested = _write(tmp_path / 'sub' / 'AGENTS.md', 'NESTED RULE ONE')
         _write(tmp_path / 'sub' / 'one.py', 'one')
