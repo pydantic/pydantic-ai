@@ -6066,3 +6066,61 @@ def test_run_span_new_message_index(
     index = run_span.get('pydantic_ai.new_message_index')
     assert index == case.expected_index
     assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_converts_each_message_once(capfire: CaptureLogfire) -> None:
+    """The run span converts its history once, not again for the new messages it counts for the index.
+
+    Each conversion walks every tool result, which for a large one blocks the event loop.
+    """
+    converted: list[int] = []
+
+    class CountingSettings(InstrumentationSettings):
+        def messages_to_otel_messages(
+            self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+        ) -> list[Any]:
+            converted.extend(id(message) for message in messages)
+            return super().messages_to_otel_messages(messages, mcp_url_ids=mcp_url_ids)
+
+    agent = Agent(FunctionModel(_answer), tools=[a_tool], capabilities=[Instrumentation(settings=CountingSettings())])
+    result = agent.run_sync('call a tool')
+    converted.clear()
+
+    result = agent.run_sync('call a tool', message_history=result.all_messages())
+
+    # A message is converted for the `chat` span it goes into, for the run span's `pydantic_ai.all_messages`,
+    # and to check the `chat` span's cached copy is not stale. The run's new messages used to be converted
+    # once more, to count them for `pydantic_ai.new_message_index`.
+    assert [converted.count(id(message)) for message in result.all_messages()] == snapshot([3, 3, 3, 3, 3, 4, 3, 2])
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_result_walk_does_not_visit_plain_scalars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recording a tool result walks its containers, not each plain scalar in them.
+
+    A large result has far more scalars than containers, and the walk runs on the event loop.
+    """
+    from pydantic_ai import _instrumentation
+
+    walk = _instrumentation._replace_binary_content  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    def counting_walk(*args: Any, **kwargs: Any) -> object:
+        nonlocal calls
+        calls += 1
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting_walk)
+
+    def count_calls(width: int) -> int:
+        nonlocal calls
+        calls = 0
+        rows = [{f'k{i}': [i, f'v{i}', None] for i in range(width)} for _ in range(3)]
+        recorded = _instrumentation.tool_result_otel_value(rows, InstrumentationSettings(include_binary_content=False))
+        assert recorded == rows
+        return calls
+
+    # One call per container: the outer list, the three rows, and the list under each key.
+    assert count_calls(1) == 1 + 3 + 3
+    assert count_calls(8) == 1 + 3 + 3 * 8

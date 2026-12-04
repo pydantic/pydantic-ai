@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 from uuid import UUID
 
 import anyio
+import pydantic_core
 import pytest
 from inline_snapshot import snapshot
 from pydantic import BaseModel, create_model
@@ -499,6 +500,44 @@ class TestCodeMode:
         code = "labels = await get_labels()\n[labels['1'], list(labels.keys())]"
         result = await wrapper.call_tool('run_code', {'code': code}, ctx, tools['run_code'])
         assert result.return_value == ['one', ['1']]
+
+    async def test_result_key_checks_do_not_grow_with_mapping_width(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Plain `str` keys skip the per-key serialization when a result crosses into and out of the sandbox.
+
+        A per-key check made converting a large result several times slower than needed, and the
+        conversion runs on the event loop, blocking every other task on it.
+        """
+        calls = 0
+
+        def counting(original: Callable[..., Any]) -> Callable[..., Any]:
+            def count(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                return original(*args, **kwargs)
+
+            return count
+
+        monkeypatch.setattr(
+            'pydantic_ai_harness.code_mode._toolset.to_jsonable_python', counting(pydantic_core.to_jsonable_python)
+        )
+        monkeypatch.setattr('pydantic_ai_harness._monty_turns.to_json', counting(pydantic_core.to_json))
+
+        async def count_calls(width: int) -> int:
+            def get_rows() -> list[dict[str, int]]:
+                """Get rows."""
+                return [{f'k{i}': i for i in range(width)} for _ in range(3)]
+
+            wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(get_rows))
+            assert isinstance(wrapper, CodeModeToolset)
+            ctx = await build_ctx(None, wrapper)
+            tools = await wrapper.get_tools(ctx)
+            nonlocal calls
+            calls = 0
+            result = await wrapper.call_tool('run_code', {'code': 'await get_rows()'}, ctx, tools['run_code'])
+            assert result.return_value == get_rows()
+            return calls
+
+        assert await count_calls(1) == await count_calls(8)
 
     async def test_binary_survives_inside_a_set(self) -> None:
         """A `set` recurses like the other array containers, so its binary leaves stay `bytes`.

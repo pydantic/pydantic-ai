@@ -422,11 +422,6 @@ class Instrumentation(AbstractCapability[Any]):
             )
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
-        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
-        attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
-        }
 
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the
@@ -446,11 +441,17 @@ class Instrumentation(AbstractCapability[Any]):
                 len(message_history),
             )
             new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
-        # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-        # per role, so a system prompt and a user prompt make two.
-        new_message_index = len(otel_messages) - len(
-            settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+        # The history is converted in two pieces, so each message is converted once. The index is counted in
+        # `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry per role.
+        old_otel_messages = settings.messages_to_otel_messages(
+            message_history[: len(message_history) - len(new_messages)], mcp_url_ids=history_ids
         )
+        new_otel_messages = settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
+        attrs: dict[str, Any] = {
+            'pydantic_ai.all_messages': safe_to_json([*old_otel_messages, *new_otel_messages]).decode(),
+            **settings.system_instructions_attributes(last_instructions),
+        }
+        new_message_index = len(old_otel_messages)
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
