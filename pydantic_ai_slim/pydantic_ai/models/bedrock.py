@@ -1506,6 +1506,8 @@ class BedrockConverseModel(Model[BaseClient]):
         provider_details: dict[str, Any] = {'finish_reason': raw_finish_reason}
         if 'trace' in response:
             provider_details['trace'] = response['trace']
+        if response_fields := response.get('additionalModelResponseFields'):
+            provider_details['additional_model_response_fields'] = response_fields
         finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
 
         model_response = ModelResponse(
@@ -2607,6 +2609,11 @@ class BedrockStreamedResponse(StreamedResponse):
                 response_fields = message_stop.get('additionalModelResponseFields')
                 if (cost := gateway_reported_cost({'usage': response_fields})) is not None:
                     self._usage.cost = cost
+                if response_fields:
+                    self.provider_details = {
+                        **(self.provider_details or {}),
+                        'additional_model_response_fields': response_fields,
+                    }
             case {'metadata': metadata}:
                 if 'usage' in metadata:  # pragma: no branch
                     self._add_usage(

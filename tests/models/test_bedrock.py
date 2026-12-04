@@ -10162,3 +10162,89 @@ async def test_non_json_response_body_raises_model_api_error(
     assert exc_info.value.message.startswith(message)
     if call == 'stream':
         assert isinstance(exc_info.value.__cause__, EventStreamParserError)
+
+
+class _FakeEventStream:
+    """Event stream returned by `converse_stream`, exposing the `close()` botocore streams have."""
+
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        self._events = events
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return iter(self._events)
+
+    def close(self) -> None:
+        pass
+
+
+class _AdditionalResponseFieldsClient:
+    """Bedrock client that returns `additionalModelResponseFields` from both paths."""
+
+    def __init__(self) -> None:
+        self.meta = SimpleNamespace(endpoint_url='https://bedrock.stub', events=HierarchicalEmitter())
+        self.sent: dict[str, Any] = {}
+
+    def converse(self, **params: Any) -> Any:
+        self.sent = params
+        return {
+            'output': {'message': {'role': 'assistant', 'content': [{'text': 'one two three'}]}},
+            'stopReason': 'stop_sequence',
+            'usage': {'inputTokens': 5, 'outputTokens': 3, 'totalTokens': 8},
+            'additionalModelResponseFields': {'stop_sequence': 'four'},
+        }
+
+    def converse_stream(self, **params: Any) -> Any:
+        self.sent = params
+        events = [
+            {'messageStart': {'role': 'assistant'}},
+            {'contentBlockDelta': {'contentBlockIndex': 0, 'delta': {'text': 'one two three'}}},
+            {'contentBlockStop': {'contentBlockIndex': 0}},
+            {
+                'messageStop': {
+                    'stopReason': 'stop_sequence',
+                    'additionalModelResponseFields': {'stop_sequence': 'four'},
+                }
+            },
+            {
+                'metadata': {
+                    'usage': {'inputTokens': 5, 'outputTokens': 3, 'totalTokens': 8},
+                    'metrics': {'latencyMs': 1},
+                }
+            },
+        ]
+        return {'stream': _FakeEventStream(events)}
+
+
+def _additional_response_fields_model() -> tuple[BedrockConverseModel, _AdditionalResponseFieldsClient]:
+    client = _AdditionalResponseFieldsClient()
+    provider = _StubBedrockProvider(cast(Any, client))
+    model = BedrockConverseModel('us.anthropic.claude-sonnet-4-5-20250929-v1:0', provider=provider)
+    return model, client
+
+
+async def test_bedrock_additional_model_response_fields_are_returned(allow_model_requests: None):
+    """Response fields requested through `bedrock_additional_model_response_fields_paths` reach `provider_details`."""
+    settings = BedrockModelSettings(
+        stop_sequences=['four'],
+        bedrock_additional_model_response_fields_paths=['/stop_sequence'],
+    )
+
+    model, client = _additional_response_fields_model()
+    response = await model.request([ModelRequest.user_text_prompt('Count to five')], settings, ModelRequestParameters())
+    assert client.sent.get('additionalModelResponseFieldPaths') == ['/stop_sequence']
+    assert response.provider_details == {
+        'finish_reason': 'stop_sequence',
+        'additional_model_response_fields': {'stop_sequence': 'four'},
+    }
+
+    stream_model, stream_client = _additional_response_fields_model()
+    async with stream_model.request_stream(
+        [ModelRequest.user_text_prompt('Count to five')], settings, ModelRequestParameters()
+    ) as stream:
+        async for _ in stream:
+            pass
+    assert stream_client.sent.get('additionalModelResponseFieldPaths') == ['/stop_sequence']
+    assert stream.provider_details == {
+        'finish_reason': 'stop_sequence',
+        'additional_model_response_fields': {'stop_sequence': 'four'},
+    }
