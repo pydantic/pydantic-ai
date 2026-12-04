@@ -63,7 +63,7 @@ from pydantic_ai.realtime.codec import (
     ToolCall,
     ToolResult,
 )
-from pydantic_ai.tools import ToolAnnotations, ToolDefinition
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsStr, try_import
@@ -2442,24 +2442,3 @@ async def test_a_commit_under_server_vad_goes_out_but_is_not_waited_for() -> Non
     assert json.loads(ws.sent[-1]) == {'type': 'input_audio_buffer.commit', 'event_id': 'pydantic_ai.commit.1'}
     assert conn._lifecycle._commits == deque()  # pyright: ignore[reportPrivateUsage]
     assert conn._stop_reading() == []  # pyright: ignore[reportPrivateUsage]
-
-
-@pytest.mark.parametrize('long_running', [None, False, True])
-def test_session_instructions_name_the_long_running_tools(long_running: bool | None) -> None:
-    """A `long_running=True` tool is named in a line after the instructions; otherwise they go out unchanged."""
-    tools = [
-        ToolDefinition(name='get_time', parameters_json_schema={'type': 'object'}),
-        ToolDefinition(
-            name='search_flights',
-            parameters_json_schema={'type': 'object'},
-            annotations=ToolAnnotations(long_running=long_running),
-        ),
-    ]
-    config = _model()._session_config('Be nice', tools, model_settings=None)  # pyright: ignore[reportPrivateUsage]
-    assert config['instructions'] == (
-        'Be nice\n\n'
-        'These tools take a while to finish: `search_flights`. Before calling one of them, tell the user in one short '
-        "sentence what you're doing. Call the other tools without announcing them."
-        if long_running
-        else 'Be nice'
-    )

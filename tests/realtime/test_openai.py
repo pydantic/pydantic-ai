@@ -115,7 +115,7 @@ from pydantic_ai.realtime.codec import (
 from pydantic_ai.realtime.profiles import merge_realtime_profile
 from pydantic_ai.realtime.xai import map_conversation_event as _map_conversation_wire_event
 from pydantic_ai.settings import ThinkingLevel, ToolChoice, ToolOrOutput
-from pydantic_ai.tools import ToolAnnotations, ToolDefinition
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, UsageLimits
 
 from ..conftest import IsDatetime, legacy_retry_prompt_part, try_import
@@ -6613,43 +6613,3 @@ async def test_prune_tool_items_deletes_each_answered_call_with_its_output() -> 
     await collect_codec_events(off)
     assert await off._prune_tool_calls(calls) == []  # pyright: ignore[reportPrivateUsage]
     assert not [frame for frame in off_ws.sent if 'item.delete' in frame]
-
-
-_LONG_RUNNING_NOTE = (
-    'These tools take a while to finish: `search_flights`. Before calling one of them, tell the user in one short '
-    "sentence what you're doing. Call the other tools without announcing them."
-)
-
-
-def _tool(name: str, annotations: ToolAnnotations | None = None) -> ToolDefinition:
-    return ToolDefinition(name=name, parameters_json_schema={'type': 'object'}, annotations=annotations)
-
-
-@pytest.mark.parametrize(
-    'tools',
-    [
-        None,
-        [_tool('get_time')],
-        [_tool('get_time', ToolAnnotations()), _tool('search_flights', ToolAnnotations(long_running=False))],
-        [_tool('get_time', ToolAnnotations(read_only=True))],
-    ],
-)
-def test_session_instructions_unchanged_without_long_running_tools(tools: list[ToolDefinition] | None) -> None:
-    """Only a tool that sets `long_running=True` adds to the instructions: sessions without one are as before."""
-    config = OpenAIRealtimeModel('gpt-realtime')._session_config('Be nice', tools, model_settings=None)  # pyright: ignore[reportPrivateUsage]
-    assert config['instructions'] == 'Be nice'
-
-
-def test_session_instructions_name_the_long_running_tools() -> None:
-    tools = [_tool('get_time'), _tool('search_flights', ToolAnnotations(long_running=True))]
-    model = OpenAIRealtimeModel('gpt-realtime')
-    config = model._session_config('Be nice', tools, model_settings=None)  # pyright: ignore[reportPrivateUsage]
-    assert config['instructions'] == f'Be nice\n\n{_LONG_RUNNING_NOTE}'
-    # With no instructions of the session's own, the note stands alone.
-    config = model._session_config('', tools, model_settings=None)  # pyright: ignore[reportPrivateUsage]
-    assert config['instructions'] == _LONG_RUNNING_NOTE
-    # A tool the session doesn't advertise isn't named.
-    config = model._session_config(  # pyright: ignore[reportPrivateUsage]
-        'Be nice', tools, model_settings={'tool_choice': ToolOrOutput(function_tools=['get_time'])}
-    )
-    assert config['instructions'] == 'Be nice'

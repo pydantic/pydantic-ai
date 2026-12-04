@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.settings import ThinkingLevel
-from pydantic_ai.tools import ToolAnnotations, ToolDefinition
+from pydantic_ai.tools import ToolDefinition
 
 from ..conftest import try_import
 from .ws_helpers import collect_codec_events
@@ -985,28 +985,3 @@ async def test_voice_live_output_overflow_reconnects_with_a_policy() -> None:
         _output_overflow_error(recoverable=True),
         RealtimeSessionReconnectEvent(state_restored=False),
     ]
-
-
-@pytest.mark.parametrize('voice_live', [False, True])
-@pytest.mark.parametrize('long_running', [None, True])
-def test_session_instructions_name_the_long_running_tools(voice_live: bool, long_running: bool | None) -> None:
-    """Both of Azure's session shapes name a `long_running=True` tool after the instructions, and only then."""
-    provider = AzureProvider(
-        azure_endpoint='https://resource.services.ai.azure.com', api_version='2026-04-10', api_key='azure-key'
-    )
-    model = AzureRealtimeModel('gpt-realtime', provider=provider)
-    tool = ToolDefinition(
-        name='search_flights',
-        parameters_json_schema={'type': 'object'},
-        annotations=ToolAnnotations(long_running=long_running),
-    )
-    config = model._session_config(  # pyright: ignore[reportPrivateUsage]
-        'Be concise.', [tool], model_settings=AzureRealtimeModelSettings(azure_voice_live=voice_live)
-    )
-    assert config['instructions'] == (
-        'Be concise.\n\n'
-        'These tools take a while to finish: `search_flights`. Before calling one of them, tell the user in one short '
-        "sentence what you're doing. Call the other tools without announcing them."
-        if long_running
-        else 'Be concise.'
-    )

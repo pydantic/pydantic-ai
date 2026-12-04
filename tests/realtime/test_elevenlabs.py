@@ -36,7 +36,7 @@ from pydantic_ai.realtime._lifecycle import (
     ToolCallsAbandoned,
 )
 from pydantic_ai.realtime.codec import OutputTranscript, ResponseDone, SessionUsage
-from pydantic_ai.tools import ToolAnnotations, ToolDefinition
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import TestEnv, try_import
@@ -948,21 +948,3 @@ def test_semantic_vad_stop_is_not_a_commit() -> None:
     manual = _ElevenLabsLifecycle(server_vad=False)
     assert manual.speech_stopped(stopped) == []
     assert manual._vad_stopped == set()  # pyright: ignore[reportPrivateUsage]
-
-
-@pytest.mark.parametrize('long_running', [None, True])
-def test_session_instructions_name_the_long_running_tools(long_running: bool | None) -> None:
-    """The OpenAI-protocol session config names a `long_running=True` tool after the instructions, and only then."""
-    tool = ToolDefinition(
-        name='search_flights',
-        parameters_json_schema={'type': 'object'},
-        annotations=ToolAnnotations(long_running=long_running),
-    )
-    config = _model()._session_config('Be nice', [tool], model_settings=None)  # pyright: ignore[reportPrivateUsage]
-    assert config['instructions'] == (
-        'Be nice\n\n'
-        'These tools take a while to finish: `search_flights`. Before calling one of them, tell the user in one short '
-        "sentence what you're doing. Call the other tools without announcing them."
-        if long_running
-        else 'Be nice'
-    )

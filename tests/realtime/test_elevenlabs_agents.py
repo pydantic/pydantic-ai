@@ -1406,7 +1406,7 @@ def _sync_settings() -> ElevenLabsAgentsRealtimeModelSettings:
 
 
 @pytest.mark.parametrize('remote_setting', [{}, {'pre_tool_speech': 'auto'}], ids=['unset', 'default'])
-async def test_tool_sync_forces_pre_tool_speech_for_a_long_running_tool(remote_setting: dict[str, Any]) -> None:
+async def test_tool_sync_forces_pre_tool_speech_for_a_long_running_tool(remote_setting: dict[str, str]) -> None:
     # A `long_running` tool otherwise matching the agent's is updated, so the agent says something before calling it.
     recorder = RestRecorder(
         agent_json(tools=[dict(WEATHER_TOOL_REMOTE, **remote_setting)], tool_ids=['tool_1']),
