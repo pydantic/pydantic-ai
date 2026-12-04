@@ -54,12 +54,6 @@ _KEY_SLOT = builtin_key_slot(
 )
 
 
-class KeyChoice(BaseModel):
-    """The `/keys` entry Grain uses, by name. `key_users` reads this to stop renaming a key still in use."""
-
-    token: KeyReference
-
-
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen with `/grain key`, or `None` when there is none."""
     return _KEY_SLOT.load()

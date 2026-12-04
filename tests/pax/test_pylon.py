@@ -14,6 +14,7 @@ from mcp.shared.auth import OAuthToken
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
+from termflow.tui.completion import CompleteEvent, Document
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
@@ -461,6 +462,10 @@ class TestShellIntegration:
         assert list(registered.complete([])) == ['key', 'login', 'logout', 'status']
         assert list(registered.complete(['s'])) == ['key', 'login', 'logout', 'status']
         assert list(registered.complete(['key', ''])) == []
+        registry = Commands()
+        registry.register(registered)
+        assert [c.text for c in registry.get_completions(Document('/pylon s'), CompleteEvent())] == ['status']
+        assert [c.text for c in registry.get_completions(Document('/pylon lo'), CompleteEvent())] == ['login', 'logout']
 
     async def test_login_and_logout_apply_to_the_next_run_without_a_reload(
         self, monkeypatch: pytest.MonkeyPatch
