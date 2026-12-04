@@ -162,9 +162,8 @@ opt in. An explicit false remains an opt-out. To run without coding tools,
 /plugins disable coder; to stop reading the instruction file,
 /plugins disable repo_context. /plugins remove coder resets the
 built-in to its defaults rather than removing it. A repository's
-.clai/settings.json can declare plugins too; they show as (project), rank
-just above the built-ins, and start off until the user runs /plugins enable
-NAME, so repository code never runs without that approval. Its "hooks" table
+.pax/settings.json (or .clai/) declares plugins; they show as (project), rank
+above built-ins, and stay off until /plugins enable NAME. Its "hooks" table
 (commands run before and after tool calls and as a turn starts and ends) is the
 project plugin project_hooks, approved the same way; any change to the table,
 or to a program inside the project that a list command runs, such as
@@ -178,7 +177,7 @@ delete its source file yourself to remove it from disk.
 
 ### Repository instruction boundaries
 
-Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.clai/settings.json`; effective next run) configure `repo_context`:
+Three user-only `/set` JSON lists (absolute, `~`, or `~/...`, single-quoted; kept out of plugin JSON and `.pax/settings.json`; effective next run) configure `repo_context`:
 
 - `repo_context.walk_up_roots` (default `["~"]`): inclusive stops for `walk_up` (resolved through symlinks; nearest containing the workspace, else repo root).
 - `repo_context.autoload_symlink_roots` (default `[]`): authorized external symlink target directories (trusted instruction dirs only, not `/` or all of home).
@@ -729,11 +728,11 @@ module's top-level name (otherwise the installed package wins). Either runs with
 deps=None, so an agent with required deps_type or deps_schema is refused at
 launch. For that session only (without changing saved settings), Pax loads no
 plugins (no built-in Coder/ask_user, user, or project plugins) and /plugins
-reports them off. The agent keeps its model unless -m or CLAI_MODEL overrides it
-(saved/project models do not). Code mode starts off until /set run.code_mode
-true. -p, --resume, and --worktree work as usual; --agent cannot combine with
-the config or plugins subcommands. Use a launcher to pass deps, plugins, or
-builtin_plugins.
+reports them off. The agent keeps its model unless -m or PAX_MODEL/CLAI_MODEL
+overrides it (saved/project models do not). Code mode starts off until /set
+run.code_mode true. -p, --resume, and --worktree work as usual; --agent cannot
+combine with the config or plugins subcommands. Use a launcher to pass deps,
+plugins, or builtin_plugins.
 
 chat preserves a supplied agent's model when no settings override selects another
 one. /model or /set model changes subsequent turns to the selected core model
@@ -860,7 +859,7 @@ them. The tools work in `workspace` unless a passed capability supplies a worksp
 a sandbox. Model names resolve as in the CLI, with Pax's per-model defaults.
 `plugin_settings` merges settings over a built-in's stock ones, for example
 {'coder': {'sub_agents': False, 'agent_folders': []}}. Saved, drop-in, and project plugins,
-.clai/settings.json, saved model settings, and chain: fallback chains do not apply; nor do
+.pax/settings.json, saved model settings, and chain: fallback chains do not apply; nor do
 ask_user, observability, mcp, or this guide. When approvals end the run, as over ACP, set
 coder sub_agents to false: a delegated task's approval fails the run
 (https://github.com/pydantic/pydantic-ai/issues/4302).
