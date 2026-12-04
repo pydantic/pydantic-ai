@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import gc
 import itertools
 import json
@@ -71,6 +72,7 @@ from pydantic_ai.toolsets._instruction_collection import (
     make_contribution,
 )
 from pydantic_ai.usage import RunUsage
+from pydantic_graph import End
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
@@ -137,6 +139,7 @@ with try_import() as imports_successful:
         load_mcp_toolsets,
     )
     from pydantic_ai.messages import TextContent
+    from pydantic_ai.tools import ToolAnnotations as PaiToolAnnotations
     from pydantic_ai.toolsets.prefixed import PrefixedToolset
 
     from .mcp_task_server import TASK_SERVER_UNAVAILABLE, TaskConfig, fastmcp_tasks
@@ -1013,6 +1016,238 @@ class TestMCPToolsetIntegration:
             ):
                 await agent.run('Hello')
         assert limiter.running_count == 0
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_runs_in_the_calling_run(self):
+        """Sampling on a kept-alive stdio connection runs in the run whose tool call sent it.
+
+        Here a first run opened the session and still holds it, and a second run calls the tool.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_sample_text(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_text', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        opening_agent = Agent(FunctionModel(call_sample_text), deps_type=str, toolsets=[toolset])
+        calling_agent = Agent(FunctionModel(call_sample_text), deps_type=str, toolsets=[toolset])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with opening_agent.iter('Hello', deps='opening run') as opening_run:
+                node = opening_run.next_node
+                assert not isinstance(node, End)
+                await opening_run.next(node)
+                assert toolset.is_running
+                await calling_agent.run('Hello', deps='calling run')
+        await transport.close()
+        assert seen_deps == ['calling run']
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_runs_in_the_one_run_making_parallel_calls(self):
+        """Two parallel tool calls of one run are both that run, so each sampling request is served in it, unwarned.
+
+        The server's `sample_text_in_pairs` samples only once both calls are in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_twice(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('sample_text_in_pairs', {}, tool_call_id='first'),
+                        ToolCallPart('sample_text_in_pairs', {}, tool_call_id='second'),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_twice), deps_type=str, toolsets=[toolset])
+        with warnings.catch_warnings(), anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            warnings.simplefilter('error')
+            await agent.run('Hello', deps='only run')
+        await transport.close()
+        assert seen_deps == ['only run', 'only run']
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_falls_back_to_the_opening_run_when_several_runs_call_tools(self):
+        """stdio can't tell which of two runs' tool calls sent a sampling request, so the opening run serves both.
+
+        The toolset warns the first time, not for the second request. The server's `sample_text_in_pairs` samples
+        only once both runs' calls are in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_once(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('sample_text_in_pairs', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        agent = Agent(FunctionModel(call_once), deps_type=str, toolsets=[toolset])
+        with (
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection') as record,
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(agent.run, 'Hello', deps='first run'))
+                tg.start_soon(functools.partial(agent.run, 'Hello', deps='second run'))
+        await transport.close()
+        assert len(record) == 1
+        # Both requests were served in whichever run opened the session.
+        assert len(seen_deps) == 2 and seen_deps[0] == seen_deps[1] in {'first run', 'second run'}
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_for_the_opening_runs_read_runs_in_it_while_another_run_calls(self):
+        """A resource read by the run that opened the session isn't served in another run whose tool call is in flight.
+
+        stdio can't tell the two runs' requests apart, so the opening run serves it, with a warning. The server's
+        `sampled://text` samples only once `hold_until_sampled` is in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_tool(name: str) -> FunctionModel:
+            def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                if len(messages) == 1:
+                    return ModelResponse(parts=[ToolCallPart(name, {})])
+                return ModelResponse(parts=[TextPart('done')])
+
+            return FunctionModel(model)
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of another request.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        reading = anyio.Event()
+        opening_agent = Agent(call_tool('read_sampled_text'), deps_type=str, toolsets=[toolset])
+
+        @opening_agent.tool_plain
+        async def read_sampled_text() -> str:
+            reading.set()
+            return str(await toolset.read_resource('sampled://text'))
+
+        holding_agent = Agent(call_tool('hold_until_sampled'), deps_type=str, toolsets=[toolset])
+        with (
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection'),
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        ):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(opening_agent.run, 'Hello', deps='opening run'))
+                # The opening run has entered the toolset, so it opened the session.
+                await reading.wait()
+                await holding_agent.run('Hello', deps='holding run')
+        await transport.close()
+        assert seen_deps == ['opening run']
+
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_log_server` over stdio')
+    async def test_kept_alive_stdio_sampling_for_a_read_outside_any_run_runs_outside_any_run_while_a_run_calls(self):
+        """A resource read made outside any run isn't served in a run whose tool call is in flight.
+
+        The session was opened outside any run too, so it serves the read outside any run, with a warning. The
+        server's `sampled://text` samples only once `hold_until_sampled` is in flight.
+        """
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_hold(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('hold_until_sampled', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        transport = StdioTransport(command='python', args=['-m', 'tests.mcp_log_server'])
+        # Only a legacy session lets the server send a request in the middle of another request.
+        toolset = MCPToolset(make_legacy_client(transport), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        holding_agent = Agent(FunctionModel(call_hold), deps_type=str, toolsets=[toolset])
+        with (
+            pytest.warns(UserWarning, match='had requests in flight over one kept-alive stdio connection'),
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+        ):
+            async with toolset, anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(holding_agent.run, 'Hello', deps='holding run'))
+                await toolset.read_resource('sampled://text')
+        await transport.close()
+        assert seen_deps == [None]
+
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_in_process_sampling_for_a_read_outside_any_run_runs_outside_any_run_while_a_run_calls(self):
+        """An in-process resource read made outside any run isn't served in a run whose tool call is in flight.
+
+        Only a kept-alive stdio session falls back on the runs making requests, so nothing here warns.
+        """
+        server: FastMCP[None] = FastMCP('sampler')
+        hold_in_flight = anyio.Event()
+        resource_sampled = anyio.Event()
+
+        @server.tool()
+        async def hold_until_sampled() -> str:
+            hold_in_flight.set()
+            await resource_sampled.wait()
+            return 'held'
+
+        @server.resource('sampled://text')
+        async def sampled_text(ctx: Context) -> str:
+            await hold_in_flight.wait()
+            message = mcp_types.SamplingMessage(role='user', content=mcp_types.TextContent(type='text', text='Say hi'))
+            # A legacy session's server-initiated sampling request, which the 2026-07-28 protocol deprecates.
+            await ctx.session.create_message([message], max_tokens=5, related_request_id=ctx.request_id)  # pyright: ignore[reportDeprecated]
+            resource_sampled.set()
+            return 'sampled'
+
+        seen_deps: list[object] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            run_context = get_current_run_context()
+            seen_deps.append(run_context.deps if run_context is not None else None)
+            return ModelResponse(parts=[TextPart('hi')])
+
+        def call_hold(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('hold_until_sampled', {})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        # Only a legacy session lets the server send a request in the middle of another request.
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        holding_agent = Agent(FunctionModel(call_hold), deps_type=str, toolsets=[toolset])
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with toolset, anyio.create_task_group() as tg:
+                tg.start_soon(functools.partial(holding_agent.run, 'Hello', deps='holding run'))
+                await toolset.read_resource('sampled://text')
+        assert seen_deps == [None]
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     async def test_entered_connection_preserves_the_current_run_context(self, run_context: RunContext):
@@ -3772,3 +4007,57 @@ class TestMCPToolsetBackgroundTasks:
 
         assert result == 'cached'
         direct_call_tool.assert_not_awaited()
+
+
+class TestMCPToolAnnotations:
+    """`MCPToolset` surfaces each tool's MCP `ToolAnnotations` behavior hints on
+    [`ToolDefinition.annotations`][pydantic_ai.tools.ToolDefinition.annotations] so downstream policy
+    capabilities can reason about tool behavior without pattern-matching tool names."""
+
+    @pytest.fixture
+    async def annotations_server(self) -> FastMCP[None]:
+        server: FastMCP[None] = FastMCP('annotations_server')
+
+        @server.tool(
+            annotations={
+                'readOnlyHint': True,
+                'destructiveHint': False,
+                'idempotentHint': True,
+                'openWorldHint': False,
+            }
+        )
+        async def annotated_tool() -> str:
+            """A tool that declares all four MCP behavior hints."""
+            return 'ok'  # pragma: no cover
+
+        @server.tool()
+        async def unannotated_tool() -> str:
+            """A tool with no annotations at all."""
+            return 'ok'  # pragma: no cover
+
+        return server
+
+    async def test_annotations_are_surfaced(
+        self, annotations_server: FastMCP[None], run_context: RunContext[None]
+    ) -> None:
+        """MCP `ToolAnnotations` map onto the snake-cased `ToolDefinition.annotations` hints."""
+        toolset = MCPToolset(annotations_server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        annotations = tools['annotated_tool'].tool_def.annotations
+        assert annotations == snapshot(
+            PaiToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+        )
+        # MCP has no long-running hint, so an MCP tool never sets it.
+        assert annotations is not None and annotations.long_running is None
+
+    async def test_unannotated_tool_has_no_annotations(
+        self, annotations_server: FastMCP[None], run_context: RunContext[None]
+    ) -> None:
+        """A tool the server declares without annotations keeps the all-`None` default (`annotations is None`)."""
+        toolset = MCPToolset(annotations_server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['unannotated_tool'].tool_def.annotations is None

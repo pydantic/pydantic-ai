@@ -279,11 +279,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: lint
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install dependencies
         id: install
@@ -326,9 +328,12 @@ jobs:
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
           .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_release_path_caches.py
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
           .github/scripts/test_ci_matrix.py
+          .github/scripts/test_harness_integration_paths.py
+          .github/scripts/test_uv_caches.py
           scripts/test_gather_pydantic_ai_review_context.py
 
       - name: Test threat detector telemetry
@@ -523,7 +528,7 @@ jobs:
           #
           # Three workers in parallel fill the runner's 16 GB. A pull request gets here only when
           # pyright-rs did not pass, and keeps them with a 6 GB heap, and with that the risk of
-          # running out of memory and of flushing: the halves took up to 373 s, over its 370 s budget.
+          # running out of memory and of flushing.
           PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
           PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
           NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
@@ -558,7 +563,11 @@ jobs:
           # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
           # A pull request reaches this step only when pyright-rs did not run or did not pass. The
           # budget times this step alone, so a pyright-rs run before it never counts against it.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '370' || '' }}
+          # From 2026-11-28 to 30 the 23 pull request runs that reached this step took 125 to 598 s
+          # (median about 360 s), so 370 failed runs with zero type errors at 378 to 538 s. 600 is just
+          # above that maximum. pyright-rs's own budget above is the first check for a slowdown now,
+          # since a pull request only gets here when pyright-rs did not pass.
+          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '600' || '' }}
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
@@ -772,11 +781,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: docs-only
+          cache-suffix: all-extras
+          save-cache: false
 
       - name: Install documentation test dependencies
         run: uv sync --all-extras --all-packages
@@ -1219,6 +1230,11 @@ jobs:
             exit 1
           fi
 
+      # This environment's uv cache is about 3 GB below Python 3.14, mostly torch's CUDA wheels, so the
+      # jobs that install it, or all but a few packages of it, share this job's cache at each Python:
+      # `quality`, `docs-only`, `test-examples` and `test-harness-browser-use` restore it and never
+      # save it. The first save fixes a key's contents and an exact hit saves nothing, so only this
+      # job saves the key, and the cache holds this whole environment.
       - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
@@ -1530,6 +1546,19 @@ jobs:
           done
           exit 1
 
+      # Without a database URL, the embedded Hatchet engine that `tests/durable_exec/test_hatchet.py`
+      # starts downloads a bundled PostgreSQL from Maven Central, and any answer but 200 fails every
+      # test in the module at setup (https://github.com/pydantic/pydantic-ai/issues/15947). The
+      # `run tests` step points it at the image's PostgreSQL instead, through
+      # `HATCHET_CLIENT_EMBEDDED_DATABASE_URL`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: matrix.suite == 'durable-exec' && needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
       # `--all-extras` matches the all-extras matrix cell these tests used to run in, so
       # the module-level `try_import` skip-gating (logfire, mcp, openai, anthropic, ...)
       # behaves identically and coverage combination stays complete. The lowest leg was
@@ -1569,6 +1598,12 @@ jobs:
           SUITE: ${{ matrix.suite }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.${{ matrix.python-version }}-${{ matrix.suite }}-${{ matrix.resolution }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      # The engine creates `~/.embedded-postgres-go` only when it downloads its bundled PostgreSQL.
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # The Render Workflows integration runs nested agents in separate worker processes on the
       # keyless local runtime from the Render CLI. It adds about a minute, so one leg runs it; the
@@ -1821,11 +1856,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
-          cache-suffix: examples
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: uv run --all-extras python tests/import_examples.py
 
@@ -1849,11 +1886,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Restores `test-all-extras`'s cache, which only that job saves (see its `setup-uv` step).
       - uses: ./.github/actions/setup-uv
         with:
           python-version: "3.13"
           enable-cache: true
-          cache-suffix: harness-browser-use
+          cache-suffix: all-extras
+          save-cache: false
 
       - run: mkdir .coverage
 
@@ -1999,7 +2038,7 @@ jobs:
     uses: ./.github/workflows/clai2-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
-      npm-cache: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
+      use-caches: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
 
   # The workspace locks FastMCP 4 / MCP SDK v2; `[mcp]` still allows FastMCP 3 (MCP SDK v1), so the
   # tests whose behavior depends on the generation run here on its floor and on its newest release.
@@ -2079,6 +2118,15 @@ jobs:
         env:
           COVERAGE_PROCESS_START: ""
 
+      # `tests/durable_exec/test_hatchet.py` runs here too. See the matching step in `test-durable-exec`.
+      - name: start PostgreSQL for the embedded Hatchet engine
+        id: postgres
+        if: needs.classify.outputs.harness_only != 'true'
+        run: |
+          sudo systemctl start postgresql.service
+          pg_isready
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "ALTER ROLE postgres PASSWORD 'postgres'" -c 'CREATE DATABASE hatchet'
+
       # `--with` layers FastMCP 3 and the MCP SDK v1 it pins over the locked environment without
       # mutating it. `--no-extra mcp-tasks`: that extra is FastMCP 4's tasks extension, which FastMCP 3
       # doesn't use (it serves task-augmented tools itself).
@@ -2128,6 +2176,11 @@ jobs:
           COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.fastmcp-3-${{ matrix.fastmcp.name }}
           HARNESS_ONLY: ${{ needs.classify.outputs.harness_only }}
           SKIP: ${{ matrix.fastmcp.skip }}
+          HATCHET_CLIENT_EMBEDDED_DATABASE_URL: postgres://postgres:postgres@localhost:5432/hatchet?sslmode=disable
+
+      - name: check that the embedded Hatchet engine downloaded no PostgreSQL
+        if: steps.postgres.outcome == 'success'
+        run: test ! -e ~/.embedded-postgres-go
 
       # See the matching step in the `test` job. No `--with`: combining is
       # environment-independent, so the FastMCP 3 overlay isn't needed.
@@ -2168,9 +2221,11 @@ jobs:
 
       - id: detect
         env:
+          # A pull request's `base.sha` can predate the base its merge commit was built on, and then every base
+          # change since counts as the PR's: diff the merge commit against its first parent, that base.
           # A merge group has no `before`: diff it against the `main` commit it was built on.
           BASE_SHA: >-
-            ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha
+            ${{ github.event_name == 'pull_request' && format('{0}^1', github.sha)
                 || github.event_name == 'merge_group' && github.event.merge_group.base_sha
                 || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
@@ -2189,19 +2244,29 @@ jobs:
             fi
           }
           detect localstack "$H/pydantic_ai_harness/localstack" tests/harness/localstack "$H/integration_tests/localstack"
+          # `.github/scripts/test_harness_integration_paths.py` checks each line against the packages and
+          # `tests/` helpers its suite imports. The modules a store or backend imports, such as
+          # `_history.py`, are listed by hand.
           detect mongodb "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            tests/harness/step_persistence tests/harness/media "$H/integration_tests/mongodb"
+            "$H/pydantic_ai_harness/conversation_store" "$H/pydantic_ai_harness/_history.py" \
+            "$H/pydantic_ai_harness/_mongo_driver_info.py" tests/harness/step_persistence tests/harness/media \
+            tests/harness/conversation_store "$H/integration_tests/mongodb"
           detect postgres "$H/pydantic_ai_harness/step_persistence" "$H/pydantic_ai_harness/media" \
-            "$H/pydantic_ai_harness/spend_limits" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
-            tests/harness/_postgres_sqlite.py "$H/integration_tests/postgres"
+            "$H/pydantic_ai_harness/spend_limits" "$H/pydantic_ai_harness/conversation_store" \
+            "$H/pydantic_ai_harness/conversation_search" "$H/pydantic_ai_harness/memory" "$H/pydantic_ai_harness/planning" \
+            "$H/pydantic_ai_harness/_history.py" tests/harness/step_persistence tests/harness/media tests/harness/spend_limits \
+            tests/harness/conversation_store tests/harness/conversation_search tests/harness/memory tests/harness/planning \
+            tests/harness/_postgres_sqlite.py tests/harness/_postgres_live.py "$H/integration_tests/postgres"
           detect redis "$H/pydantic_ai_harness/spend_limits" tests/harness/spend_limits "$H/integration_tests/redis"
           detect azure_durable_task "$H/pydantic_ai_harness/azure_durable_task" tests/harness/azure_durable_task \
-            "$H/integration_tests/azure_durable_task"
+            "$H/pydantic_ai_harness/_retry_after.py" "$H/integration_tests/azure_durable_task"
           detect kubernetes "$H/pydantic_ai_harness/kubernetes_sandbox" tests/harness/kubernetes_sandbox \
             "$H/pydantic_ai_harness/_workspace_provider.py" "$H/pydantic_ai_harness/_workspace.py" \
             "$H/integration_tests/kubernetes" pydantic_ai_slim/pydantic_ai/workspaces
           detect bubblewrap "$H/pydantic_ai_harness/bubblewrap_sandbox" tests/harness/bubblewrap_sandbox \
-            tests/harness/_fake_remote_tools.py .github/actions/install-subprocess-isolation-deps
+            "$H/pydantic_ai_harness/ssh_workspace" tests/harness/ssh_workspace "$H/pydantic_ai_harness/_workspace_provider.py" \
+            tests/harness/_fake_remote_tools.py pydantic_ai_slim/pydantic_ai/workspaces \
+            .github/actions/install-subprocess-isolation-deps
 
   harness-localstack-integration:
     name: harness LocalStack integration tests
@@ -2857,13 +2922,14 @@ jobs:
   # `pypi-publish` against the already-built artifacts.
   release-build:
     name: build release artifacts
-    needs: [check]
+    needs: [check, test-clai2-web]
     if: ${{ !cancelled() && github.repository == 'pydantic/pydantic-ai' && github.ref_type == 'tag' && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
 
     outputs:
       package-version: ${{ steps.inspect_package.outputs.version }}
       harness-version: ${{ steps.inspect_package.outputs.harness-version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2882,7 +2948,8 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: clai2-web-static
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.test-clai2-web.outputs.artifact-id || 'none' }}
           path: src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - run: uv build --all-packages --no-sources
@@ -2909,6 +2976,7 @@ jobs:
           echo "harness-version=$harness_version" >> "$GITHUB_OUTPUT"
 
       - name: Upload distribution artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
@@ -2934,7 +3002,8 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dist
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.release-build.outputs.artifact-id || 'none' }}
           path: dist/
 
       - name: Publish to PyPI
@@ -2957,6 +3026,7 @@ jobs:
     outputs:
       lock-blob: ${{ steps.lock.outputs.blob }}
       lock-sha256: ${{ steps.lock.outputs.sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     # The workflow-level `GIT_CONFIG_*` would otherwise carry the token here. Nothing here installs
     # from git.
     env:
@@ -2995,7 +3065,8 @@ jobs:
             echo "sha256=$(sha256sum "$lock" | cut -d ' ' -f 1)"
           } >> "$GITHUB_OUTPUT"
 
-      - if: steps.lock.outputs.blob != ''
+      - id: upload
+        if: steps.lock.outputs.blob != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gh-aw-engine-lock
@@ -3057,7 +3128,8 @@ jobs:
       - if: steps.guard.outputs.bump == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: gh-aw-engine-lock
+          # `none` fails the download; an empty ID would download every artifact of the run.
+          artifact-ids: ${{ needs.gh-aw-engine-pin.outputs.artifact-id || 'none' }}
           path: ${{ runner.temp }}/gh-aw-engine-lock
 
       - name: Open the pin bump pull request

@@ -8,6 +8,7 @@ Detailed decision trees, comparison tables, and architecture overview for Pydant
 - [Decision Trees](#decision-trees)
   - [Choosing a Tool Registration Method](#choosing-a-tool-registration-method)
   - [Choosing an Output Mode](#choosing-an-output-mode)
+  - [Choosing How Many Agents](#choosing-how-many-agents)
   - [Choosing a Multi-Agent Pattern](#choosing-a-multi-agent-pattern)
   - [Choosing How to Extend Agent Behavior](#choosing-how-to-extend-agent-behavior)
   - [Choosing What to Load Eagerly](#choosing-what-to-load-eagerly)
@@ -71,6 +72,24 @@ Dynamic schema at runtime?
 │   └── Yes → Use Choices({key: description}) [Choice(description, value=...) to pick an action]
 └── Otherwise → Use StructuredDict(json_schema) [validate=True to check output against it; needs the jsonschema extra]
 ```
+
+### Choosing How Many Agents
+
+Ask this before choosing a multi-agent pattern. Take the first rung that does the job: each one down adds model calls that can disagree, and state that more than one place writes. Whichever rung you land on, cache model output when the input repeats.
+
+```
+Can plain code decide it (a rule, a lookup, a calculation)?
+├── Yes → Write the code; no model call
+└── No → Is it one call with no tools and no retries?
+    ├── Yes → Use model_request (pydantic_ai.direct)
+    └── No → Can one structured answer cover it?
+        ├── Yes → One agent with output_type=MyModel (field and model validators check it, and a failed check is a retry)
+        └── No → Do the steps need different models, instructions, tools/permissions or budgets?
+            ├── No → One agent with tools
+            └── Yes → Several agents → see Choosing a Multi-Agent Pattern
+```
+
+Several agents that each extract a different fact from the same input is the most common over-split: they disagree, and no one owns the combined decision. Use one agent whose `output_type` holds all the facts. When a later step decides something from them, keep that in code between a typed extraction and the next agent (programmatic hand-off), not in another agent reading the same input.
 
 ### Choosing a Multi-Agent Pattern
 
@@ -182,6 +201,7 @@ Need deterministic, fast tests?
 | OpenAI Decisions API (text and image input; structured output only) | `openai-decisions:` | `openai-decisions:gpt-6-luna` |
 | Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
+| Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
 | AWS Bedrock | `bedrock:` | `bedrock:anthropic.claude-sonnet-4-6` |
 | AWS Bedrock Mantle | `bedrock-mantle:` | `bedrock-mantle:openai.gpt-oss-120b` |
 | Azure | `azure:` | `azure:gpt-5.2` |
@@ -195,6 +215,7 @@ Need deterministic, fast tests?
 | GitHub Copilot | `github-copilot:` | `github-copilot:claude-haiku-4.5` |
 | Hugging Face | `huggingface:` | `huggingface:meta-llama/Llama-3.3-70B-Instruct` |
 | Cerebras | `cerebras:` | `cerebras:llama-4-scout-17b-16e-instruct` |
+| Cloudflare Workers AI (native chat; separate Embedder/ImageGenerator interfaces; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare:` | `cloudflare:@cf/meta/llama-4-scout-17b-16e-instruct` |
 | Heroku | `heroku:` | `heroku:claude-sonnet-4-6` |
 | Snowflake Cortex | `snowflake:` | `snowflake:claude-sonnet-4-6` |
 | Crusoe | `crusoe:` | `crusoe:zai/GLM-5.2` |
@@ -222,7 +243,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Hooks` | Decorator-based lifecycle hook registration | No |
 | `RaiseContentFilterError` | Raises `ContentFilterError` for model responses with `finish_reason='content_filter'` | Yes |
 | `WebSearch` | Web search — native only by default; `local='duckduckgo'`, `local=True` or a tool adds a local fallback for other models | Yes |
-| `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models | Yes |
+| `WebFetch` | URL fetching — native only by default; `local=True` or a tool adds a local fallback for other models, but with domain filters set on `WebFetch` only `local=True` does (see [Restrictions and `native=`](https://pydantic.dev/docs/ai/capabilities/overview/#restrictions-and-native)) | Yes |
 | `ImageGeneration` | Image generation — native when supported, direct fallback via an image model name or `ImageGenerator` | Yes |
 | `MCP` | MCP server — runs the server locally by default; `native=True` uses the provider's MCP tool where supported | Yes |
 | `LocalWorkspace` | A `ctx.workspace` on this machine (host subprocesses and files, no isolation); `read_only=True` refuses commands and changes; `authority='user'` or `'none'` marks its files as not the operator's, `path_authority={path: level}` per directory or file | Yes |
