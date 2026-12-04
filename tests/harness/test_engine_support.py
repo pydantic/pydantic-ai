@@ -130,13 +130,17 @@ def test_an_exempt_cell_links_its_issue() -> None:
 
 
 def test_every_scenario_has_a_cell_for_every_engine() -> None:
-    """Every scenario says what every engine does with it.
+    """Every scenario says what every engine does with it, at a level its tests can check.
 
-    It reads test tables, with no provider exchange to record, so it isn't a VCR test.
+    A scenario's tests check what a `supported`, `limited` or `refused` cell says, but nothing reproduces the bug a
+    `broken` cell names, so no scenario cell is `broken`. It reads test tables, with no provider exchange to record,
+    so it isn't a VCR test.
     """
     assert set(SCENARIO_SUPPORT) == set(SCENARIOS)
     for scenario, cells in SCENARIO_SUPPORT.items():
         assert set(cells) == set(ENGINES), scenario
+        broken = [engine for engine, cell in cells.items() if cell.level == 'broken']
+        assert not broken, f'{scenario} is `broken` under {broken}: a scenario cell is never `broken`'
 
 
 def test_every_scenario_names_its_owner() -> None:
