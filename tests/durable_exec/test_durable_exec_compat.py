@@ -1376,7 +1376,11 @@ class _StartOrderJournalDurability(JournalDurability):
 
 @pytest.mark.parametrize('start_order', [False, True])
 async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(start_order: bool) -> None:
-    """Choosing sequential tool execution yourself doesn't refuse `ctx.in_flight`; only the engine's start order does."""
+    """Choosing sequential tool execution yourself doesn't refuse `ctx.in_flight`; only the engine's start order does.
+
+    Not a VCR test: the outcome comes from a stub engine's spec flag, decided in a run hook before any model request,
+    so no provider exchange takes part.
+    """
     outcomes: list[str] = []
 
     class StartsWork(AbstractCapability[None]):
@@ -1405,7 +1409,11 @@ async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(st
 
 
 async def test_in_flight_follows_an_engine_passed_per_run() -> None:
-    """An engine passed to `run(capabilities=...)` refuses `ctx.in_flight` as one on the agent does."""
+    """An engine passed to `run(capabilities=...)` refuses `ctx.in_flight` as one on the agent does.
+
+    Not a VCR test: the outcome comes from a stub engine's spec flag, decided in a run hook before any model request,
+    so no provider exchange takes part.
+    """
     outcomes: list[str] = []
 
     class StartsWork(AbstractCapability[None]):
