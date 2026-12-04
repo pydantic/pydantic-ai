@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -40,7 +41,7 @@ from pydantic_ai._instrumentation import (
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
-from pydantic_ai._utils import UNSET, Unset, run_in_executor
+from pydantic_ai._utils import UNSET, Unset, run_in_executor_to_completion
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -354,7 +355,14 @@ class Instrumentation(AbstractCapability[Any]):
                 return result
             finally:
                 _otel_detach(token)
-                if self._finish_run_span(span, ctx, result):
+                if result is not None and span.is_recording():
+                    # Off the loop: serializing a long or large history takes long enough to stall every other task.
+                    mutated_history = await run_in_executor_to_completion(
+                        partial(self._finish_run_span, span, ctx, result)
+                    )
+                else:
+                    mutated_history = self._finish_run_span(span, ctx, result)
+                if mutated_history:
                     warnings.warn(
                         'In-place mutation of messages already in the history was detected during this run: '
                         "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
@@ -422,11 +430,6 @@ class Instrumentation(AbstractCapability[Any]):
             )
         )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
-        otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
-        attrs: dict[str, Any] = {
-            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
-        }
 
         if new_messages is None:
             # A failed run records the last request it sent, which ends with the run's own messages. They start at the
@@ -446,11 +449,17 @@ class Instrumentation(AbstractCapability[Any]):
                 len(message_history),
             )
             new_messages = message_history[max(min(first, self._run_start), len(message_history) - len(added)) :]
-        # Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one entry
-        # per role, so a system prompt and a user prompt make two.
-        new_message_index = len(otel_messages) - len(
-            settings.messages_to_otel_messages(list(new_messages), mcp_url_ids=history_ids)
-        )
+        # The new messages end the history, so converting each side of that point once gives every entry and where
+        # the new ones start. Counted in `pydantic_ai.all_messages` entries, not `ModelMessage`s: a request makes one
+        # entry per role, so a system prompt and a user prompt make two.
+        split = len(message_history) - len(new_messages)
+        earlier = settings.messages_to_otel_messages(message_history[:split], mcp_url_ids=history_ids)
+        otel_messages = earlier + settings.messages_to_otel_messages(message_history[split:], mcp_url_ids=history_ids)
+        attrs: dict[str, Any] = {
+            'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
+            **settings.system_instructions_attributes(last_instructions),
+        }
+        new_message_index = len(earlier)
         if new_message_index > 0:
             attrs['pydantic_ai.new_message_index'] = new_message_index
 
@@ -542,14 +551,18 @@ class Instrumentation(AbstractCapability[Any]):
                         self._record_cache_health(request_context, captured_response, segments)
                     raise
 
-                prepared_request_context = finish(
-                    response,
-                    time_to_first_chunk=captured_time_to_first_chunk,
-                    usage_response=_usage_response(request_context),
-                )
-                # Use the prepared parameters so prompted-output instructions match the model payload.
-                track_request(prepared_request_context)
-                self._record_cache_health(request_context, response, segments)
+                def record_response() -> None:
+                    prepared_request_context = finish(
+                        response,
+                        time_to_first_chunk=captured_time_to_first_chunk,
+                        usage_response=_usage_response(request_context),
+                    )
+                    # Use the prepared parameters so prompted-output instructions match the model payload.
+                    track_request(prepared_request_context)
+                    self._record_cache_health(request_context, response, segments)
+
+                # Off the loop: serializing a long or large history takes long enough to stall every other task.
+                await run_in_executor_to_completion(record_response)
                 return response
 
     def _record_cache_health(
@@ -801,10 +814,15 @@ class Instrumentation(AbstractCapability[Any]):
 
     async def _record_tool_result(self, span: Span, result: Any, serialize_result: Callable[[Any], str]) -> None:
         """Record a tool or output function's result, or a `SkipToolExecution` replacement, on its span."""
-        if self.settings.include_content and span.is_recording():
-            # A large result takes seconds to walk and serialize, which would stall every other task on the loop.
-            serialized = result if isinstance(result, str) else await run_in_executor(serialize_result, result)
+        if not (self.settings.include_content and span.is_recording()):
+            return
+
+        def record() -> None:
+            serialized = result if isinstance(result, str) else serialize_result(result)
             span.set_attribute(self._instrumentation_names.tool_result_attr, serialized)
+
+        # A large result takes seconds to walk and serialize, which would stall every other task on the loop.
+        await run_in_executor_to_completion(record)
 
     async def wrap_tool_execute(
         self,

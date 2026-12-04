@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import threading
+import time
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -6096,3 +6097,59 @@ async def test_tool_result_is_serialized_for_its_span_off_the_event_loop(capfire
         span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'execute_tool fetch_row'
     ]
     assert tool_span['attributes']['gen_ai.tool.call.result'] == '{"value":1}'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_message_history_is_serialized_for_spans_off_the_event_loop(capfire: CaptureLogfire) -> None:
+    """A large history takes seconds to serialize, so neither the model request span nor the run span may do it on the loop."""
+    loop_thread = threading.get_ident()
+    conversions: list[tuple[bool, int]] = []
+
+    class RecordingSettings(InstrumentationSettings):
+        def messages_to_otel_messages(
+            self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+        ) -> list[Any]:
+            conversions.append((threading.get_ident() != loop_thread, len(messages)))
+            return super().messages_to_otel_messages(messages, mcp_url_ids=mcp_url_ids)
+
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=RecordingSettings())])
+
+    result = await agent.run('go')
+
+    assert all(off_loop for off_loop, _ in conversions)
+    # The request span converts the response and the input message, the run span converts each message once, and the
+    # end-of-run check for in-place mutation converts the cached input message again.
+    assert sum(count for _, count in conversions) == 2 + len(result.all_messages()) + 1
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_cancelling_a_run_waits_for_its_tool_span_to_be_written(capfire: CaptureLogfire) -> None:
+    """An `anyio` shield doesn't stop a native `Task.cancel()`, which must not end a span a thread is still writing."""
+    loop = asyncio.get_running_loop()
+    cancelled = threading.Event()
+
+    class CancellingResult(BaseModel):
+        @model_serializer
+        def serialize(self) -> str:
+            if not cancelled.is_set():
+                cancelled.set()
+                loop.call_soon_threadsafe(run.cancel)
+                # Time for the cancellation to reach the task awaiting this thread, which the run forwards it to.
+                time.sleep(0.2)
+            return 'row'
+
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def fetch_row() -> Any:
+        return CancellingResult()
+
+    run = asyncio.create_task(agent.run('go'))
+
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    [tool_span] = [
+        span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'execute_tool fetch_row'
+    ]
+    assert tool_span['attributes']['gen_ai.tool.call.result'] == '"row"'
