@@ -33,7 +33,8 @@ from pydantic_ai.durable_exec.conformance import (
     _NESTED as _SUITE_COUNTS,  # pyright: ignore[reportPrivateUsage]
     DurableEngineSuite,
 )
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolSelector
 from pydantic_ai.toolsets import FunctionToolset
@@ -42,7 +43,14 @@ from pydantic_ai.toolsets import FunctionToolset
 # extra, and a suite skips only that capability's case.
 from .background_tools import BackgroundTools
 from .capability_creation import CapabilityCreation, CapabilityStore
-from .compaction import CompactOnRequest, DeduplicateFileReads, PruneToolResults, SlidingWindowCompaction
+from .compaction import (
+    ClearToolResults,
+    CompactOnRequest,
+    DeduplicateFileReads,
+    PruneToolResults,
+    SlidingWindowCompaction,
+    SummarizingCompaction,
+)
 from .conversation_search import ConversationSearch, SnapshotHistorySource
 from .dynamic_output import DynamicOutput, OutputModelStore
 from .file_system import FileSystem
@@ -57,9 +65,11 @@ from .repo_context import RepoContext
 from .report_tool_errors import ReportToolErrors
 from .shell import Shell
 from .step_persistence import InMemoryStepStore, StepPersistence
+from .system_reminders import Reminder, SystemReminders
 from .timers import Timers
 from .tool_bridge import ToolBridge
 from .tool_budgets import ToolBudgets
+from .trajectory_judge import AllGood, TrajectoryJudge
 from .work_log import InMemoryWorkLogStore, WorkLog, WorkLogEntry
 
 __all__ = ('CALLS', 'HarnessDurableEngineSuite')
@@ -220,6 +230,21 @@ def _repair_tool_arguments() -> AbstractCapability[None]:
     return RepairToolArguments()
 
 
+def _trajectory_judge() -> AbstractCapability[None]:
+    """`TrajectoryJudge` that judges once, after the run's second request, with a stand-in judge.
+
+    The stand-in finds the run on track, and counts each evaluation under `trajectory_judge.evaluate`.
+    """
+
+    def judge(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        del messages
+        _SUITE_COUNTS['trajectory_judge.evaluate'] += 1
+        [all_good] = [tool.name for tool in info.output_tools if tool.name.endswith(AllGood.__name__)]
+        return ModelResponse(parts=[ToolCallPart(all_good, {})])
+
+    return TrajectoryJudge(model=FunctionModel(judge), every=2, id='trajectory_judge')
+
+
 def snapshot() -> BinaryContent:
     """A BMP, an image type the case's model profile leaves out."""
     from PIL import Image  # `[convert-files]`
@@ -259,6 +284,8 @@ CALLS: Mapping[str, Calls] = {
         ),
         build=_capability_creation,
     ),
+    # The run's second request has the call and its result to clear, past `max_messages`.
+    'ClearToolResults': Calls(_ECHO, build=_with_echo(lambda: ClearToolResults(max_messages=2, keep_pairs=0))),
     'CodeMode': Calls(
         # The program calls `echo` through the sandbox, which dispatches it to the host tool.
         (('run_code', {'code': "await echo(text='hi')"}),),
@@ -347,6 +374,14 @@ CALLS: Mapping[str, Calls] = {
     'Shell': Calls((('run_command', {'command': 'echo hi'}),), build=_workspace(Shell)),
     'Skills': Calls((('list_skills', {}), ('load_skill', {'name': 'weather'})), build=_lowered_skills),
     'StepPersistence': Calls(_ECHO, build=_with_echo(StepPersistence)),
+    # The run's second request has the call and its result to summarize, past `max_messages`, with the run's model.
+    'SummarizingCompaction': Calls(
+        _ECHO, build=_with_echo(lambda: SummarizingCompaction(max_messages=2, keep_messages=1))
+    ),
+    # The reminder fires on the run's second request, after the call, and on no request a route adds past it.
+    'SystemReminders': Calls(
+        _ECHO, build=_with_echo(lambda: SystemReminders(reminders=[Reminder('Stay on task.', interval=2, tag=None)]))
+    ),
     'Timers': Calls((('list_timers', {}),), build=lambda _: [Timers()]),
     'ToolBridge': Calls(
         # The model finds `echo` behind the bridge, reads its schema, and calls it.
@@ -360,6 +395,7 @@ CALLS: Mapping[str, Calls] = {
     'ToolBudgets': Calls(_ECHO, build=_with_echo(ToolBudgets)),
     # It declares durable operations and no default id, so a durable agent needs one given.
     'ToolGuardrail': Calls(_ECHO, build=_with_echo(lambda: ToolGuardrail(id='tool_guardrail'))),
+    'TrajectoryJudge': Calls(_ECHO, build=_with_echo(_trajectory_judge)),
     'WorkLog': Calls(
         (
             ('search_work_log', {'query': 'tabs'}),
