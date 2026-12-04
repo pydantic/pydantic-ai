@@ -128,7 +128,7 @@ async def _iter_buffered_once_waiting(
     A buffer that can't signal appends degrades to not yielding anything until `task` finishes.
     """
     if not isinstance(event_stream_buffer, EventStreamBuffer):
-        await asyncio.wait({task})
+        await asyncio.wait({task})  # workflow-nondeterminism-ok: waits on one task, so no completion order exists
         return
     waiters = event_stream_buffer.waiters
     signal = asyncio.Event()  # noqa: TID251  (raced with an asyncio task in `asyncio.wait`)
@@ -140,7 +140,10 @@ async def _iter_buffered_once_waiting(
             signal.clear()
             signal_wait: asyncio.Task[Any] = asyncio.ensure_future(signal.wait())
             try:
-                await asyncio.wait({task, signal_wait}, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(  # workflow-nondeterminism-ok: discards `done` and checks task and buffer state
+                    {task, signal_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
             finally:
                 signal_wait.cancel()
     finally:
