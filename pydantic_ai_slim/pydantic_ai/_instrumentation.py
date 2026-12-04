@@ -996,6 +996,7 @@ def response_price_calculation(response: ModelResponse) -> PriceCalculation | No
         model_name=response.model_name,
         provider_api_url=response.provider_url,
         provider_name=response.provider_name,
+        pricing_provider=response.pricing_provider,
         genai_request_timestamp=response.timestamp,
         price_context=response.provider_details,
     )
