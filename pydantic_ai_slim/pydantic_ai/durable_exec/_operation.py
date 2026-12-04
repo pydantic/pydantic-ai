@@ -390,7 +390,9 @@ class ParameterTransports:
     # When a subclass overrides `prepare_function_call`, the shared dispatch dumps function tool
     # arguments whose schema takes a `Json` value or a secret before `function_call`'s transport
     # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
-    # own engines set these; see `_engine_support.dump_function_call_args`.
+    # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
+    # defaults, `TypeAdapter.dump_python`'s: a model nested in such an argument dumps by field name,
+    # unless its config sets `serialize_by_alias`.
     _function_args_by_alias: ClassVar[bool | None] = None
     _function_args_round_trip: ClassVar[bool] = False
 

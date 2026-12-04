@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 
-from pydantic import BeforeValidator, Json, Secret, SecretBytes, SecretStr
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, Json, Secret, SecretBytes, SecretStr
 from pydantic_core import to_json
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
@@ -216,6 +216,35 @@ async def test_secret_arguments_reach_a_third_party_transport_as_their_values() 
     assert _wires(durability) == [
         {'token': 'hunter2', 'key': 'k3y', 'pin': 1234, 'derived': 'vault:ref', 'session': 's3ss10n'}
     ]
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(validate_by_name=True)
+
+    token: SecretStr = Field(alias='apiToken')
+
+
+async def test_a_third_party_transport_gets_a_nested_model_by_field_name() -> None:
+    """A third-party engine gets Pydantic's default `by_alias`, so a model nested in a secret argument dumps by name.
+
+    The tool's schema reads it back here because the model also validates by name.
+    """
+    durability = ThirdPartyJsonDurability()
+    agent = Agent(
+        _call_once('sign_in', {'login': {'apiToken': 'hunter2'}}), name='third-party-alias', capabilities=[durability]
+    )
+    seen: list[str] = []
+
+    @agent.tool_plain
+    def sign_in(login: Login) -> str:
+        seen.append(login.token.get_secret_value())
+        return 'ok'
+
+    result = await agent.run('sign in')
+
+    assert result.output == 'success: ok'
+    assert seen == ['hunter2']
+    assert _wires(durability) == [{'login': {'token': 'hunter2'}}]
 
 
 async def test_arguments_without_json_or_secrets_reach_a_third_party_transport_as_they_are() -> None:
