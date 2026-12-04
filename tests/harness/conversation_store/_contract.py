@@ -327,10 +327,11 @@ class ConversationStoreContract:
             return history
 
         monkeypatch.setattr(store, 'read_history', read_around_delete)
+        fork_id = f'{current.conversation_id}-fork'
         returned = (
             store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
             if operation == 'branch'
-            else store.fork(current.conversation_id, from_entry=tip)
+            else store.fork(current.conversation_id, from_entry=tip, new_conversation_id=fork_id)
         )
         # A fork needs only the history, which a backend that keeps a deleted conversation's entries still has.
         if delete is None or operation == 'fork' and not backend.collects_garbage:
@@ -341,8 +342,11 @@ class ConversationStoreContract:
                 if isinstance(part, UserPromptPart)
             ] == ['first', 'old branch']
         else:
-            with pytest.raises(ConversationConflict):
+            with pytest.raises(ConversationConflict) as raised:
                 await returned
+            # A fork that read its history before the delete conflicts on writing the new conversation.
+            wrote_fork = operation == 'fork' and delete == 'after the read'
+            assert raised.value.conversation_id == (fork_id if wrote_fork else current.conversation_id)
 
     @pytest.mark.parametrize('operation', ['branch', 'fork'])
     async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_is_a_storage_error(

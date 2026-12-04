@@ -715,7 +715,7 @@ class ConversationStore(ABC):
     async def _history_of(
         self, record: ConversationRecord, *, limit: int | None = None, up_to: str | None = None
     ) -> list[ConversationEntry] | None:
-        """`record`'s history, or the part of it up to the entry `up_to`, or `None` if another writer replaced or deleted the record while it was read.
+        """`record`'s history, or the history up to the entry `up_to` on any branch the record keeps, or `None` if another writer replaced or deleted the record while it was read.
 
         A backend that reads the record and its history separately can find entries gone that a
         concurrent save or delete released. That is only an error when the record is unchanged.

@@ -1558,10 +1558,11 @@ async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
         return history
 
     monkeypatch.setattr(store, 'read_history', read_around_delete)
+    fork_id = f'{current.conversation_id}-fork'
     returned = (
         store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
         if operation == 'branch'
-        else store.fork(current.conversation_id, from_entry=tip)
+        else store.fork(current.conversation_id, from_entry=tip, new_conversation_id=fork_id)
     )
     if delete is None:
         assert [
@@ -1574,8 +1575,11 @@ async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
             'old branch',
         ]
     else:
-        with pytest.raises(ConversationConflict):
+        with pytest.raises(ConversationConflict) as raised:
             await returned
+        # A fork that read its history before the delete conflicts on writing the new conversation.
+        wrote_fork = operation == 'fork' and delete == 'after the read'
+        assert raised.value.conversation_id == (fork_id if wrote_fork else current.conversation_id)
 
 
 @pytest.mark.parametrize('operation', ['branch', 'fork'])
