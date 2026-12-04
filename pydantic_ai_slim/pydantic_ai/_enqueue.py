@@ -1012,7 +1012,7 @@ def _copy_typed(part: ModelRequestPart) -> ModelRequestPart:
 
 def _is_typed_return(value: object) -> TypeGuard[ToolReturnPart[Any, Any]]:
     """Whether `value` is a typed tool return: a subclass of `ToolReturnPart` a tool kind registered, not the plain class."""
-    return isinstance(value, ToolReturnPart) and type(value) is not ToolReturnPart
+    return type(value) is not ToolReturnPart and isinstance(value, ToolReturnPart)
 
 
 def _declares_metadata(part: ToolReturnPart[Any, Any]) -> bool:

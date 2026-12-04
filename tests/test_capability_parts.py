@@ -3113,9 +3113,9 @@ class _ConfirmsAComputerReturn(AbstractCapability[Any]):
                 if not isinstance(part, ComputerReturnPart):
                     continue
                 if self.edit == 'in_place':
-                    cast(dict[str, Any], part.metadata)['confirmed'] = True
+                    part.metadata['confirmed'] = True
                 else:
-                    parts[index] = replace(part, metadata={**cast(dict[str, Any], part.metadata), 'confirmed': True})
+                    parts[index] = replace(part, metadata={**part.metadata, 'confirmed': True})
             if self.edit != 'in_place':
                 message.parts = parts
         return request_context
