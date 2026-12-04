@@ -62,7 +62,7 @@ print(result.output)
 
 ## How steering is framed
 
-The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request.
+The judge's message is user-channel data, not a system prompt, because a model wrote it after reading the run's tool results: [text gets the authority of whoever wrote it](https://pydantic.dev/docs/ai/capabilities/custom/#where-the-content-came-from), and a model's is `'none'` even when you configured the judge. It goes out with a note in the application's voice saying the trajectory judge wrote it, not the user or the application, and telling the model to follow it unless it conflicts with your instructions or the user's request.
 
 Text in the message that imitates a framing tag is marked as written by the judge. A `<judge_feedback>` element the judge didn't send, such as one forged in a tool result, is marked as not from the judge.
 
