@@ -82,6 +82,10 @@ options:
 
 For more information on how to use it, see the [CLI documentation](https://pydantic.dev/docs/ai/integrations/cli/).
 
+**Starting something new in the terminal?** [Pax](https://pydantic.dev/docs/ai/pax/) is the coding agent that came
+after `clai`: a workspace, permissions, sub-agents and sessions, and it runs any agent you write with
+`pax --agent`. `clai` still works and is still what serves the Web Chat UI below.
+
 ## Web Chat UI
 
 Launch a web-based chat interface:
