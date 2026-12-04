@@ -76,15 +76,15 @@ def test_response_token_limit() -> None:
 def test_output_tokens_limit_refuses_over_limit_carried_in_usage() -> None:
     test_agent = Agent(TestModel(custom_output_text='This response exceeds the response tokens limit by a few!'))
 
+    usage = RunUsage(output_tokens=11)
+
     with pytest.raises(
         UsageLimitExceeded,
         match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=11)'),
     ):
-        test_agent.run_sync(
-            'Hello',
-            usage_limits=UsageLimits(output_tokens_limit=5),
-            usage=RunUsage(output_tokens=11),
-        )
+        test_agent.run_sync('Hello', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    assert usage.requests == 0
 
 
 def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> None:
@@ -96,11 +96,15 @@ def test_output_tokens_limit_refuses_parent_request_after_delegated_child() -> N
         await delegate_agent.run('go', usage=ctx.usage)
         return 'delegated'
 
+    usage = RunUsage()
     with pytest.raises(
         UsageLimitExceeded,
         match=re.escape('The next request would exceed the output_tokens_limit of 5 (output_tokens=9)'),
     ):
-        parent_agent.run_sync('go', usage_limits=UsageLimits(output_tokens_limit=5))
+        parent_agent.run_sync('go', usage_limits=UsageLimits(output_tokens_limit=5), usage=usage)
+
+    # One request each for the parent and the delegate: the parent's second request is never sent.
+    assert usage.requests == 2
 
 
 def test_total_token_limit() -> None:
@@ -1272,11 +1276,12 @@ def test_usage_limits_explicit_zero():
     ('stream', 'usage_limits'),
     [
         (False, UsageLimits(input_tokens_limit=10)),
+        (False, UsageLimits(output_tokens_limit=1)),
         (False, UsageLimits(cost_limit=Decimal('0.00001'))),
         # Token limits are also checked while a response streams, so only the cost limit reaches the post-stream check.
         (True, UsageLimits(cost_limit=Decimal('0.00001'))),
     ],
-    ids=['input-tokens', 'cost', 'cost-streamed'],
+    ids=['input-tokens', 'output-tokens', 'cost', 'cost-streamed'],
 )
 @pytest.mark.parametrize('prompt', [None, 'Carry on.'], ids=['resume', 'new-prompt'])
 async def test_response_over_limit_is_kept_in_captured_messages(
