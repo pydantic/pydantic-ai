@@ -1278,6 +1278,7 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__workspace__call',
                     'capability__workspace__call',
                     'toolset__dynamic_output__call_tool',
+                    'capability__dynamic_output__deactivate',
                 ),
                 requests=('output_store.author', 'output_store.list_all', 'output_store.deactivate'),
             ),

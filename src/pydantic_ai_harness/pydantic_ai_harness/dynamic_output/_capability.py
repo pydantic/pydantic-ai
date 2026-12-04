@@ -24,7 +24,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._durable import RetryRequest
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
-from pydantic_ai_harness.dynamic_output._codegen import OutputModelError
+from pydantic_ai_harness.dynamic_output._codegen import OutputModelError, normalize_schema_name
 from pydantic_ai_harness.dynamic_output._store import (
     AuthoredOutputModel,
     OutputModelRecord,
@@ -36,21 +36,14 @@ from pydantic_ai_harness.dynamic_output._store import (
 )
 from pydantic_ai_harness.dynamic_output._toolset import (
     DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY,
-    DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY,
     DYNAMIC_OUTPUT_TOOL_METADATA_KEY,
-    RUN_ACTIVE_RECORD,
     DynamicOutputOperations,
     DynamicOutputToolset,
 )
 
 if TYPE_CHECKING:
     from pydantic_ai._instructions import AgentInstructions
-    from pydantic_ai.capabilities.abstract import (
-        RawOutput,
-        ValidatedToolArgs,
-        WrapOutputValidateHandler,
-        WrapToolExecuteHandler,
-    )
+    from pydantic_ai.capabilities.abstract import RawOutput, ValidatedToolArgs, WrapOutputValidateHandler
     from pydantic_ai.messages import ToolCallPart
 
 _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
@@ -301,29 +294,32 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         await self._check_workspace(ctx.workspace)
         await self._ensure_run_record()
 
-    async def wrap_tool_execute(
+    async def before_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        """Enforce dependencies and workspace boundary on dynamic output tools, and bind the run record for deactivation."""
-        kind = tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY) if tool_def.metadata else None
-        if not kind:
-            return await handler(args)
-        _ensure_dependencies()
-        await self._check_workspace(ctx.workspace)
-        if kind != 'deactivate':
-            return await handler(args)
-        record = await self._ensure_run_record()
-        token = RUN_ACTIVE_RECORD.set(record)
+    ) -> ValidatedToolArgs:
+        """Re-check dependencies and workspace boundary when loaded lazily via `defer_loading=True`."""
+        if tool_def.metadata and tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY):
+            _ensure_dependencies()
+            await self._check_workspace(ctx.workspace)
+        return args
+
+    async def _handle_deactivate(self, name: str) -> str:
         try:
-            return await handler(args)
-        finally:
-            RUN_ACTIVE_RECORD.reset(token)
+            slug, _ = normalize_schema_name(name)
+        except ValueError:
+            return f'No active output schema named {name!r}.'
+        pinned = await self._ensure_run_record()
+        if pinned is None or pinned.name != slug:
+            return f'No active output schema named {name!r}.'
+        await self._deactivate(slug, pinned.module_file)
+        self._run_record = None
+        self._run_initialized = True
+        return f'Output schema {name!r} deactivated; no authored output schema is currently active.'
 
     async def after_tool_execute(
         self,
@@ -334,19 +330,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         result: Any,
     ) -> Any:
-        """Update this run's pinned active model from authoring/deactivation tool metadata."""
-        if not tool_def.metadata or not tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY):
+        """Update this run's pinned active model from authoring tools and execute run-scoped deactivation."""
+        kind = tool_def.metadata.get(DYNAMIC_OUTPUT_TOOL_METADATA_KEY) if tool_def.metadata else None
+        if kind == 'deactivate':
+            return await self._handle_deactivate(str(result))
+        if kind != 'author':
             return result
         raw_result: object = result
-        if not isinstance(raw_result, ToolReturn) or not is_str_keyed_dict(raw_result.metadata):
-            return result
-        if (raw_record := raw_result.metadata.get(DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY)) is not None:
-            self._run_record = OutputModelRecord.model_validate(raw_record)
-            self._run_initialized = True
-        else:
-            assert raw_result.metadata.get(DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY) is not None
-            self._run_record = None
-            self._run_initialized = True
+        assert isinstance(raw_result, ToolReturn) and is_str_keyed_dict(raw_result.metadata)
+        raw_record = raw_result.metadata.get(DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY)
+        assert raw_record is not None
+        self._run_record = OutputModelRecord.model_validate(raw_record)
+        self._run_initialized = True
         return result
 
     async def _check_operator_path(self, workspace: Workspace, written: str, *, label: str) -> None:
@@ -390,7 +385,6 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
                 operations=DynamicOutputOperations(
                     author=self._author,
                     list_all=self._list_all,
-                    deactivate=self._deactivate,
                 ),
             )
         return self._toolset

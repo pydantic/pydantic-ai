@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from datetime import timedelta
 from pathlib import Path
 
+import anyio.to_thread
 import pytest
 from pydantic import BaseModel
 
@@ -37,10 +38,10 @@ if (
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.dynamic_output import DynamicOutput
+from pydantic_ai_harness.dynamic_output import DynamicOutput, OutputModelStore
 from tests.harness._temporal import ignore_source_reads_left_open
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -82,6 +83,17 @@ def _author_and_submit(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
     return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'student_name': 'Ada', 'grade': 9})])
 
 
+def _deactivate_active(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    step = sum(isinstance(m, ModelResponse) for m in messages)
+    if step == 0:
+        assert len(info.output_tools) == 1
+        return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
+    returns = [part.content for msg in messages for part in msg.parts if isinstance(part, ToolReturnPart)]
+    assert 'deactivated' in str(returns[-1])
+    assert info.output_tools == []
+    return ModelResponse(parts=[TextPart('deactivated-ok')])
+
+
 _STORE_DIR = Path('.dynamic_output_temporal_test')
 
 author_and_output_agent = Agent(
@@ -89,6 +101,18 @@ author_and_output_agent = Agent(
     name='dynamic_output_author_and_submit',
     deps_type=type(None),
     output_type=DynamicOutput.placeholder_output_type(),
+    capabilities=[
+        LocalWorkspace[None]('.'),
+        DynamicOutput[None](_STORE_DIR),
+        TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+deactivate_agent = Agent(
+    FunctionModel(_deactivate_active),
+    name='dynamic_output_deactivate',
+    deps_type=type(None),
+    output_type=[str, DynamicOutput.placeholder_output_type()],
     capabilities=[
         LocalWorkspace[None]('.'),
         DynamicOutput[None](_STORE_DIR),
@@ -118,6 +142,10 @@ class DynamicOutputWorkflow:
                 assert isinstance(result.output, BaseModel)
                 data = result.output.model_dump()
                 return f'{type(result.output).__name__}:{data["student_name"]}:{data["grade"]}'
+            if mode == 'deactivate':
+                result = await deactivate_agent.run('Deactivate Grading')
+                assert isinstance(result.output, str)
+                return result.output
             return (await lower_authority_agent.run('go')).output
         except UserError as exc:
             return str(exc)
@@ -146,7 +174,11 @@ async def test_author_placeholder_output_and_replay_in_sandboxed_temporal_worker
         client,
         task_queue=TASK_QUEUE,
         workflows=[DynamicOutputWorkflow],
-        plugins=[AgentPlugin(author_and_output_agent), AgentPlugin(lower_authority_agent)],
+        plugins=[
+            AgentPlugin(author_and_output_agent),
+            AgentPlugin(deactivate_agent),
+            AgentPlugin(lower_authority_agent),
+        ],
         workflow_runner=runner,
     ):
         handle = await client.start_workflow(
@@ -158,6 +190,18 @@ async def test_author_placeholder_output_and_replay_in_sandboxed_temporal_worker
         assert await handle.result() == 'Grading:Ada:9'
         history = await handle.fetch_history()
 
+        deactivate_handle = await client.start_workflow(
+            DynamicOutputWorkflow.run,
+            'deactivate',
+            id='test_dynamic_output_deactivate',
+            task_queue=TASK_QUEUE,
+        )
+        assert await deactivate_handle.result() == 'deactivated-ok'
+        deactivate_history = await deactivate_handle.fetch_history()
+        store = OutputModelStore(_STORE_DIR)
+        assert await anyio.to_thread.run_sync(store.active_record) is None
+        assert [(r.name, r.status) for r in await anyio.to_thread.run_sync(store.list_all)] == [('grading', 'inactive')]
+
         refusal = await client.execute_workflow(
             DynamicOutputWorkflow.run,
             'lower_authority',
@@ -166,12 +210,14 @@ async def test_author_placeholder_output_and_replay_in_sandboxed_temporal_worker
         )
         assert "has `'none'` authority" in refusal
 
-    # Replay must reconstruct the authored model purely from the recorded snapshot with disk files gone.
+    # Replay must reconstruct the authored model and deactivation purely from recorded history with disk files gone.
     shutil.rmtree(_STORE_DIR, ignore_errors=True)
     replayer = Replayer(
         workflows=[DynamicOutputWorkflow],
-        plugins=[PydanticAIPlugin(), AgentPlugin(author_and_output_agent)],
+        plugins=[PydanticAIPlugin(), AgentPlugin(author_and_output_agent), AgentPlugin(deactivate_agent)],
         workflow_runner=runner,
     )
     replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
     assert replay.replay_failure is None
+    deactivate_replay = await replayer.replay_workflow(deactivate_history, raise_on_replay_failure=False)
+    assert deactivate_replay.replay_failure is None

@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
 from dataclasses import dataclass
 
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness._durable import RetryRequest, raise_retry
-from pydantic_ai_harness.dynamic_output._codegen import normalize_schema_name
 from pydantic_ai_harness.dynamic_output._store import AuthoredOutputModel, OutputModelRecord
 
 DYNAMIC_OUTPUT_TOOL_METADATA_KEY = 'dynamic_output_tool'
@@ -19,12 +17,6 @@ DYNAMIC_OUTPUT_TOOL_METADATA_KEY = 'dynamic_output_tool'
 DYNAMIC_OUTPUT_AUTHORED_RECORD_KEY = 'dynamic_output_authored_record'
 """Metadata key carrying the authored `OutputModelRecord` back to `DynamicOutput.after_tool_execute`."""
 
-DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY = 'dynamic_output_deactivated_name'
-"""Metadata key carrying the normalized schema name deactivated by `deactivate_output_schema`."""
-
-RUN_ACTIVE_RECORD: ContextVar[OutputModelRecord | None] = ContextVar('_dynamic_output_run_record', default=None)
-"""Task-local pinned active record bound by `DynamicOutput.wrap_tool_execute` for `deactivate_output_schema`."""
-
 
 @dataclass(frozen=True)
 class DynamicOutputOperations:
@@ -32,7 +24,6 @@ class DynamicOutputOperations:
 
     author: Callable[[str, dict[str, object]], Awaitable[AuthoredOutputModel | RetryRequest]]
     list_all: Callable[[], Awaitable[list[OutputModelRecord]]]
-    deactivate: Callable[[str, str], Awaitable[bool]]
 
 
 class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
@@ -105,21 +96,13 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             )
         return '\n'.join(lines)
 
-    async def deactivate_output_schema(self, name: str) -> ToolReturn[str] | str:
+    async def deactivate_output_schema(self, name: str) -> str:
         """Deactivate this run's active output schema if its name matches `name`.
+
+        The actual run-scoped deactivation runs in `DynamicOutput.after_tool_execute` so it uses
+        the per-run clone's pinned record even when tools execute in a separate Temporal activity.
 
         Args:
             name: Name of this run's active output schema to deactivate.
         """
-        try:
-            slug, _ = normalize_schema_name(name)
-        except ValueError:
-            return f'No active output schema named {name!r}.'
-        pinned = RUN_ACTIVE_RECORD.get()
-        if pinned is None or pinned.name != slug:
-            return f'No active output schema named {name!r}.'
-        await self._operations.deactivate(slug, pinned.module_file)
-        return ToolReturn(
-            return_value=f'Output schema {name!r} deactivated; no authored output schema is currently active.',
-            metadata={DYNAMIC_OUTPUT_DEACTIVATED_NAME_KEY: slug},
-        )
+        return name
