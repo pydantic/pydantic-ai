@@ -20,21 +20,23 @@ happens. Use the model you like: sign in with your ChatGPT or GitHub Copilot
 subscription, or bring an API key for OpenAI, Anthropic, or another provider Pydantic AI
 supports.
 
-Pax is batteries included. The coding agent it ships with is the Harness's
-[`Coder`](coder.md), which bundles file and shell tools, sub-agents, repository
-context and context management. Pax adds the rest, so you do not assemble any of it yourself:
+Pax is batteries included, and most of what it ships is the Harness's
+[`Coder`](coder.md), already composed:
 
 - [`FileSystem`](filesystem.md) for reading, writing and editing files, with
   [`Shell`](shell.md) for running commands
-- [`Permissions`](permissions.md) to approve or refuse an action before it happens
 - [`SubAgents`](subagents.md) so the agent can delegate a task and keep its own context clear
 - [`RepoContext`](repo-context.md) and [`AnnounceWorkingDirectory`](announce-working-directory.md) so it knows
   the repository it is working in
 - [`ClearToolResults`](compaction.md) to keep a long session inside the context window
 - [`ToolOutputLimits`](tool-output-limits.md) and [`RepairToolArguments`](repair-tool-arguments.md) for the
   rough edges of real tool use
-- a [sandbox](#sandboxes) when you want the agent's commands off your machine, from a local
-  micro-VM with [smol](smol-sandbox.md) to [Modal](modal-sandbox.md)
+
+Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, model
+and account switching, and two things worth knowing you can turn on.
+[`Permissions`](permissions.md) asks you before an action rather than after, which Pax does
+**not** do by default, and a [sandbox](#sandboxes) puts the agent's commands off your machine, from a
+local micro-VM with [smol](smol-sandbox.md) to [Modal](modal-sandbox.md).
 
 The same pieces are available one at a time if you are building your own agent instead, which is what the
 [Harness](index.md) is for.
