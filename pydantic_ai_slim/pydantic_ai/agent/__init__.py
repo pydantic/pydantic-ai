@@ -84,6 +84,13 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
+from .._ephemeral import (
+    EphemeralTools,
+    claim_ephemeral_run,
+    filter_ephemeral_native_tools,
+    in_ephemeral_run,
+    restricts_ephemeral_tools,
+)
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -134,7 +141,7 @@ from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
 from ..native_tools._tool_search import ToolSearchTool
 from ..output import OutputDataT, OutputSpec, StructuredDict
-from ..run import AgentRun, AgentRunResult, CompactionRunResult
+from ..run import AgentRun, AgentRunResult, CompactionRunResult, EphemeralRunResult
 from ..settings import ModelSettings, merge_model_settings
 from ..template import TemplateStr
 from ..tool_manager import ParallelExecutionMode, ToolManager
@@ -163,6 +170,7 @@ from ..tools import (
     ToolParams,
     ToolPrepareFunc,
     ToolsPrepareFunc,
+    matches_tool_selector,
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
@@ -172,10 +180,12 @@ from ..toolsets._dynamic import (
 )
 from ..toolsets._instruction_collection import collect_toolset_instructions
 from ..toolsets._tool_search import parse_discovered_tools
-from ..toolsets.abstract import AGENT_TOOLSET_ID
+from ..toolsets.abstract import AGENT_TOOLSET_ID, ToolsetTool
 from ..toolsets.combined import CombinedToolset
+from ..toolsets.filtered import FilteredToolset
 from ..toolsets.function import FunctionToolset
 from ..toolsets.prepared import PreparedToolset
+from ..toolsets.wrapper import WrapperToolset
 from ..workspaces import UnavailableWorkspace, Workspace, WorkspaceBackend, WorkspaceRef
 from ..workspaces.unavailable import HOST_WORKSPACE, NO_WORKSPACE
 from ..workspaces.workspace import workspace_layers
@@ -224,6 +234,8 @@ __all__ = (
     'AgentRunEvents',
     'AgentRunResult',
     'CompactionRunResult',
+    'EphemeralRunResult',
+    'EphemeralTools',
     'NativeToolFunc',
     'CallToolsNode',
     'EndStrategy',
@@ -724,6 +736,8 @@ def _validate_static_tool_choice(
     agent_model_settings: AgentModelSettings[AgentDepsT] | None,
     run_model_settings: AgentModelSettings[AgentDepsT] | None,
     output_toolset: OutputToolset[AgentDepsT] | None,
+    *,
+    force_tool_choice_none: bool = False,
 ) -> None:
     """Reject a static `tool_choice` that leaves the run no output tool to produce its final response with.
 
@@ -731,6 +745,8 @@ def _validate_static_tool_choice(
     layers. Callable layers (agent-level callable, run-level callable, capability-supplied) may inject
     `'required'` or `list[str]` per-step and are trusted to adapt across steps.
     """
+    if force_tool_choice_none:
+        return
     baseline_settings = model_settings
     if not callable(agent_model_settings):
         baseline_settings = merge_model_settings(baseline_settings, agent_model_settings)
@@ -833,6 +849,46 @@ def _select_post_for_run_workspace(
 
 
 @dataclasses.dataclass
+class _DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
+    """Keeps function tool definitions declared for `tool_choice='none'` while refusing execution."""
+
+    normalize_for_dispatch: bool = True
+
+    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        tools = await super().get_tools(ctx)
+        if not self.normalize_for_dispatch:
+            return tools
+        # Rebind `toolset=self` so wrapper capabilities inspecting `tool.toolset` (such as
+        # `CodeModeToolset.from_run_context` for eager/speculative streaming) stay inactive, and
+        # normalize `'external'`/`'unapproved'` tools to `'function'` (with `max_retries >= 1`) so
+        # `_collect_deferred_calls` cannot dispatch them before `call_tool()` refuses execution.
+        return {
+            name: dataclasses.replace(
+                tool,
+                toolset=self,
+                tool_def=(
+                    dataclasses.replace(tool.tool_def, kind='function')
+                    if tool.tool_def.kind != 'function'
+                    else tool.tool_def
+                ),
+                max_retries=max(tool.max_retries, 1) if tool.tool_def.kind != 'function' else tool.max_retries,
+            )
+            for name, tool in tools.items()
+        }
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[AgentDepsT],
+        tool: ToolsetTool[AgentDepsT],
+    ) -> Any:
+        raise exceptions.ModelRetry(
+            'Tool calls are disabled for this ephemeral turn. Answer directly without calling tools.'
+        )
+
+
+@dataclasses.dataclass
 class _StepModelSettingsResolver(Generic[AgentDepsT]):
     """Resolves a graph run's model settings for each model-request step.
 
@@ -845,6 +901,7 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
     """Whether `agent_model_settings` comes from `override(model_settings=...)`."""
     cap_model_settings: AgentModelSettings[AgentDepsT] | None
     run_model_settings: AgentModelSettings[AgentDepsT] | None
+    force_tool_choice_none: bool = False
     _thinking_checked_model_ids: set[int] = dataclasses.field(default_factory=set[int], init=False)
     """The ids of the models this run has checked for a thinking override, so each warns once per run."""
 
@@ -883,9 +940,16 @@ class _StepModelSettingsResolver(Generic[AgentDepsT]):
                     ),
                 ]
             )
+        layers: tuple[AgentModelSettings[AgentDepsT] | None, ...] = (
+            self.agent_model_settings,
+            self.cap_model_settings,
+            self.run_model_settings,
+        )
+        if self.force_tool_choice_none:
+            layers = (*layers, ModelSettings(tool_choice='none'))
         return _resolve_layered_model_settings(
             run_context,
-            (self.agent_model_settings, self.cap_model_settings, self.run_model_settings),
+            layers,
             base=step_model.settings if isinstance(step_model, models.Model) else None,
         )
 
@@ -2012,8 +2076,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             self._infer_name_from_generator(inspect.currentframe())
 
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
-        # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.
-        with claim_compaction_only_run() as compaction_only:
+        # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history` and `run_ephemeral`.
+        with claim_compaction_only_run() as compaction_only, claim_ephemeral_run() as ephemeral_config:
             prepared = await self._prepare_run(
                 user_prompt,
                 output_type=output_type,
@@ -2040,6 +2104,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 workspace=workspace,
                 compact=compact,
                 compaction_only=compaction_only,
+                ephemeral=ephemeral_config is not None or in_ephemeral_run(),
+                ephemeral_tools=None if ephemeral_config is None else ephemeral_config.tools,
+                ephemeral_grounding_conversation_id=(
+                    None if ephemeral_config is None else ephemeral_config.grounding_conversation_id
+                ),
                 spec=spec,
             )
             async with prepared.open() as agent_run:
@@ -2073,6 +2142,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
         compact: bool | CompactionOptions = False,
         compaction_only: bool = False,
+        ephemeral: bool = False,
+        ephemeral_tools: EphemeralTools[Any] | None = None,
+        ephemeral_grounding_conversation_id: str | None = None,
         spec: dict[str, Any] | AgentSpec | None = None,
     ) -> _PreparedAgentRun[AgentDepsT, Any]:
         # Consume the pending `AgentRunEvents` binding before ANY user-supplied code (capability /
@@ -2213,7 +2285,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         agent_model_settings, run_model_settings, agent_model_settings_overridden = self._run_model_settings_layers(
             model_settings
         )
-        _validate_static_tool_choice(model_used.settings, agent_model_settings, run_model_settings, output_toolset)
+        _validate_static_tool_choice(
+            model_used.settings,
+            agent_model_settings,
+            run_model_settings,
+            output_toolset,
+            force_tool_choice_none=ephemeral_tools == 'none',
+        )
 
         # Resolve instrumentation: an explicit `InstrumentedModel` (passed by the user
         # to `Agent(model=...)`, e.g. by `logfire.instrument_pydantic_ai(model)`) wins,
@@ -2254,6 +2332,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             prompt=user_prompt,
             messages=state.message_history,
             run_step=0,
+            ephemeral=ephemeral,
+            ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
+            _ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
             pending_messages=state.pending_messages,
             run_id=state.run_id,
             conversation_id=state.conversation_id,
@@ -2307,7 +2388,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 base_capability=base_capability,
                 extra_capabilities=extra_capabilities,
                 instrumentation_cap=instrumentation_cap,
-                inject_deferred_loader=True,
+                inject_deferred_loader=ephemeral_tools in (None, 'none', 'all'),
                 base_is_override=base_is_override,
             )
         run_capability = resolved_caps.run_capability
@@ -2317,7 +2398,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _set_run_context_instrumentation(initial_ctx, instrumentation_settings)
         capabilities_dict = resolved_caps.capabilities
         cap_instructions = resolved_caps.instructions
-        cap_native_tools = resolved_caps.native_tools
+        cap_native_tools = filter_ephemeral_native_tools(resolved_caps.native_tools, ephemeral_tools)
         cap_model_settings = resolved_caps.model_settings
         cap_toolsets = resolved_caps.toolsets
 
@@ -2350,6 +2431,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             agent_model_settings_overridden=agent_model_settings_overridden,
             cap_model_settings=cap_model_settings,
             run_model_settings=run_model_settings,
+            force_tool_choice_none=ephemeral_tools == 'none',
         )
 
         # Build toolset with per-run capability contributions
@@ -2359,6 +2441,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cap_toolsets=cap_toolsets,
             run_capability=run_capability,
             max_output_retries=effective_output_toolset_max_retries,
+            ephemeral_tools=ephemeral_tools,
         )
         toolset = await toolset.for_run(initial_ctx)
         tool_manager = ToolManager[AgentDepsT](
@@ -2491,6 +2574,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             cancellation=cancellation,
             deadline=deadline,
             compaction_only=compaction_only,
+            ephemeral=ephemeral,
+            ephemeral_grounding_conversation_id=ephemeral_grounding_conversation_id,
+            ephemeral_restricts_tools=restricts_ephemeral_tools(ephemeral_tools),
         )
 
         user_prompt_node = _agent_graph.UserPromptNode[AgentDepsT](
@@ -4385,31 +4471,30 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return instructions
 
-    def _get_toolset(
+    def _get_function_toolset(
         self,
-        output_toolset: AbstractToolset[AgentDepsT] | None | _utils.Unset = _utils.UNSET,
-        additional_toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
-        cap_toolsets: Sequence[AgentToolset[AgentDepsT]] | None = None,
-        run_capability: AbstractCapability[AgentDepsT] | None = None,
-        max_output_retries: int | None = None,
+        *,
+        additional_toolsets: Sequence[AbstractToolset[AgentDepsT]] | None,
+        cap_toolsets: Sequence[AgentToolset[AgentDepsT]] | None,
+        run_capability: AbstractCapability[AgentDepsT] | None,
+        ephemeral_tools: EphemeralTools[Any] | None,
     ) -> AbstractToolset[AgentDepsT]:
-        """Get the complete toolset.
-
-        Args:
-            output_toolset: The output toolset to use instead of the one built at agent construction time.
-            additional_toolsets: Additional toolsets to add, unless toolsets have been overridden.
-            cap_toolsets: Per-run capability toolsets to use instead of the init-time capability toolsets.
-            run_capability: The per-run capability instance, used to apply wrapper toolsets.
-            max_output_retries: The effective output retry budget for this run (run kwarg / spec / agent default).
-                Used as `ctx.max_retries` for the `prepare_output_tools` capability hook so it sees the
-                same budget the run will actually enforce. Falls back to the agent-level default.
-        """
         toolsets = list(self._build_toolset_list(cap_toolsets=cap_toolsets))
         # Don't add additional toolsets if the toolsets have been overridden
         if additional_toolsets and self._override_toolsets.get() is None:
             toolsets = [*toolsets, *additional_toolsets]
 
         toolset: AbstractToolset[AgentDepsT] = CombinedToolset(toolsets)
+
+        if ephemeral_tools == 'none':
+            # Block execution inside wrapper capabilities too (without altering `tool_def.kind`, so
+            # wrapper placement like `CodeMode` stays identical to the parent conversation).
+            toolset = _DisabledFunctionToolset(toolset, normalize_for_dispatch=False)
+        elif ephemeral_tools not in (None, 'all'):
+            # Applied before `PreparedToolset` and `get_wrapper_toolset` so wrapper capabilities
+            # (such as `CodeMode` and `ToolSearch`) only ever see and expose the selected tools.
+            assert ephemeral_tools is not None
+            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, ephemeral_tools))
 
         if run_capability is not None:
             # Dispatch the `prepare_tools` capability hook through a `PreparedToolset` wrapped
@@ -4429,6 +4514,41 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # Capability wrapper toolsets (including ToolSearch and CodeMode) are
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
             toolset = run_capability.get_wrapper_toolset(toolset) or toolset
+
+        if ephemeral_tools == 'none':
+            # Keep declarations intact (for Bedrock Converse on tool-bearing histories and prompt-cache
+            # stability) while blocking execution if a model without native `tool_choice='none'` calls one.
+            toolset = _DisabledFunctionToolset(toolset)
+
+        return toolset
+
+    def _get_toolset(
+        self,
+        output_toolset: AbstractToolset[AgentDepsT] | None | _utils.Unset = _utils.UNSET,
+        additional_toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        cap_toolsets: Sequence[AgentToolset[AgentDepsT]] | None = None,
+        run_capability: AbstractCapability[AgentDepsT] | None = None,
+        max_output_retries: int | None = None,
+        ephemeral_tools: EphemeralTools[Any] | None = None,
+    ) -> AbstractToolset[AgentDepsT]:
+        """Get the complete toolset.
+
+        Args:
+            output_toolset: The output toolset to use instead of the one built at agent construction time.
+            additional_toolsets: Additional toolsets to add, unless toolsets have been overridden.
+            cap_toolsets: Per-run capability toolsets to use instead of the init-time capability toolsets.
+            run_capability: The per-run capability instance, used to apply wrapper toolsets.
+            max_output_retries: The effective output retry budget for this run (run kwarg / spec / agent default).
+                Used as `ctx.max_retries` for the `prepare_output_tools` capability hook so it sees the
+                same budget the run will actually enforce. Falls back to the agent-level default.
+            ephemeral_tools: Optional tool restriction for `run_ephemeral()`.
+        """
+        toolset = self._get_function_toolset(
+            additional_toolsets=additional_toolsets,
+            cap_toolsets=cap_toolsets,
+            run_capability=run_capability,
+            ephemeral_tools=ephemeral_tools,
+        )
 
         output_toolset = output_toolset if _utils.is_set(output_toolset) else self._output_toolset
         if output_toolset is not None:
@@ -5346,7 +5466,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
 
     def _run_cancelled(self, message: str, *, timed_out: bool = False) -> exceptions.RunCancelled:
         cancelled = _agent_graph.run_cancelled_snapshot(message, self.state, self.graph_deps, timed_out=timed_out)
-        cancelled._pydantic_ai_conversation = failed_run_conversation(self.state, self.graph_deps)  # pyright: ignore[reportPrivateUsage]
+        cancelled._pydantic_ai_conversation = (  # pyright: ignore[reportPrivateUsage]
+            None if self.graph_deps.ephemeral else failed_run_conversation(self.state, self.graph_deps)
+        )
         return cancelled
 
     @asynccontextmanager
@@ -5423,8 +5545,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         pending_message_queue = state.pending_messages
         assert isinstance(pending_message_queue, _enqueue.PendingMessageQueue)
 
-        _failed_conversation = functools.partial(failed_run_conversation, state, graph_deps)
-        capture_conversation_of(_failed_conversation)
+        _failed_conversation = _capture_failed_conversation(state, graph_deps)
 
         async with AsyncExitStack() as stack:
             # Keep errors replayable through recovery and teardown, then break their traceback cycles last.
@@ -5569,12 +5690,26 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                         self.resolve_metadata(agent_run.ctx)
 
 
+def _capture_failed_conversation(
+    state: _agent_graph.GraphAgentState, graph_deps: _agent_graph.GraphAgentDeps[Any, Any]
+) -> Callable[[], Conversation] | None:
+    if graph_deps.ephemeral:
+        return None
+    build = functools.partial(failed_run_conversation, state, graph_deps)
+    capture_conversation_of(build)
+    return build
+
+
 @contextmanager
-def _carrying_conversation(build: Callable[[], Conversation]) -> Generator[None]:
+def _carrying_conversation(build: Callable[[], Conversation] | None) -> Generator[None]:
     """Give an `AgentRunError` the run raises the run's conversation, so a store can record the failed turn.
 
     A nested run's error is stamped again with this run's conversation, so its caller gets the one it can store.
+    Skipped (`build is None`) for ephemeral runs so failure handlers do not persist discarded side turns.
     """
+    if build is None:
+        yield
+        return
     try:
         yield
     except exceptions.RunCancelled:

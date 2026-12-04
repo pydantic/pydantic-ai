@@ -42,6 +42,13 @@ from .. import (
 )
 from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
+from .._ephemeral import (
+    EphemeralTools,
+    build_ephemeral_note,
+    ephemeral_run,
+    prepare_ephemeral_inputs,
+    resolve_durable_conversation_id,
+)
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
 from .._run_context import check_realtime_durability, set_current_run_context
@@ -52,7 +59,7 @@ from ..conversation import Conversation
 from ..exceptions import RunCancelled
 from ..output import OutputDataT, OutputSpec, PendingModelResponse
 from ..result import AgentStream, FinalResult, StreamedRunResult
-from ..run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult
+from ..run import AgentRun, AgentRunResult, AgentRunResultEvent, CompactionRunResult, EphemeralRunResult
 from ..settings import ModelSettings
 from ..template import TemplateStr
 from ..tool_manager import ToolManager
@@ -298,7 +305,9 @@ class AgentRunEvents(
             agent_run.ctx.state,
             agent_run.ctx.deps,
         )
-        cancelled._pydantic_ai_conversation = failed_run_conversation(agent_run.ctx.state, agent_run.ctx.deps)  # pyright: ignore[reportPrivateUsage]
+        cancelled._pydantic_ai_conversation = (  # pyright: ignore[reportPrivateUsage]
+            None if agent_run.ctx.deps.ephemeral else failed_run_conversation(agent_run.ctx.state, agent_run.ctx.deps)
+        )
         cancelled._attach_to(exc)  # pyright: ignore[reportPrivateUsage]
 
     async def aclose(self) -> None:
@@ -1079,6 +1088,332 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 'compacts the history and ends, but it returned without starting one: nothing was compacted.'
             )
         return CompactionRunResult._of(run_result)  # pyright: ignore[reportPrivateUsage]
+
+    @overload
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[OutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[OutputDataT]: ...
+
+    @overload
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT],
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[RunOutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[RunOutputDataT]: ...
+
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT] | None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[Any], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[Any]:
+        """Run a disposable side turn without appending it to durable conversation or step-persistence history.
+
+        Uses this agent's model, instructions, capabilities, and (optionally) a restricted tool set, grounded in a
+        read-only copy of `conversation` or `message_history`. The side turn runs with `RunContext.ephemeral=True`,
+        an isolated `conversation_id`, and its own `usage` accounting so it never mutates or inflates the parent
+        conversation or writes to persistence capabilities such as `StepPersistence` or `WorkLog`.
+
+        Args:
+            user_prompt: Side question or prompt for the ephemeral turn.
+            output_type: Optional custom output type for this side turn.
+            conversation: Optional durable conversation to ground the side turn on (read-only; never mutated).
+                Conflicts with `message_history`, and refuses conversations with pending `deferred_tool_requests`.
+                Unlike `run()`, `usage=` may be passed alongside `conversation=` to accumulate side-turn usage into
+                a dedicated bucket.
+            message_history: Optional message history to ground the side turn on (read-only; never mutated).
+            tools: Tool policy for this side turn: `'none'` (default; forces `tool_choice='none'`, drops native tools,
+                and returns a retry prompt without running function, deferred, or `load_capability` calls while keeping
+                function tool declarations — including `load_capability` — intact for provider compatibility and
+                prompt-cache stability; structured `output_type` still works), `'all'` (keeps all tools and preserves
+                the prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
+                metadata `dict`, or predicate callable, which drops native tools and deferred capability loaders and
+                filters function tools before wrapper capabilities such as `CodeMode` and `ToolSearch`; applies only to
+                the side turn's own tools, not to nested agents invoked by a selected delegation tool).
+            record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
+                (`DataCapabilityPart`, data voice / `'none'` authority, `ModelSource`) host note to
+                `result.all_messages()`, `result.new_messages()`, and `result.conversation`: `True` records the
+                prompt and answer, or a callable formats `result.output`.
+            side_conversation_id: Optional explicit conversation ID for the side turn itself (exposed as
+                `result.side_conversation_id`); defaults to a fresh ID (`'new'`) so capabilities keyed by
+                `conversation_id` stay isolated from the parent conversation.
+            run_id: Optional run ID for the side turn.
+            model: Optional model override for the side turn.
+            instructions: Optional additional instructions for the side turn.
+            deps: Optional dependencies for the side turn.
+            model_settings: Optional model settings for the side turn.
+            usage_limits: Optional limits applied to this side turn's own usage (not the parent conversation's).
+            cancellation_token: Optional cancellation token for the side turn.
+            timeout: Optional timeout in seconds for the side turn.
+            usage: Optional dedicated [`RunUsage`][pydantic_ai.usage.RunUsage] bucket for side-turn accounting.
+            metadata: Optional metadata for the side turn.
+            retries: Optional retry budget override for the side turn.
+            infer_name: Whether to infer the agent name from the calling frame if unset.
+            toolsets: Optional additional toolsets for the side turn (rejected when `tools='none'`).
+            event_stream_handler: Optional stream event handler for the side turn.
+            capabilities: Optional additional capabilities for the side turn.
+            workspace: Optional workspace override for the side turn.
+            spec: Optional agent spec to apply for the side turn.
+
+        Returns:
+            An [`EphemeralRunResult`][pydantic_ai.agent.EphemeralRunResult] holding the side answer, isolated usage,
+            and unpolluted durable history.
+        """
+        prepared = prepare_ephemeral_inputs(
+            conversation=conversation,
+            message_history=message_history,
+            side_conversation_id=side_conversation_id,
+            tools=tools,
+            toolsets=toolsets,
+            model_settings=model_settings,
+        )
+
+        if infer_name and self.name is None:
+            self._infer_name(inspect.currentframe())
+
+        with ephemeral_run(tools=tools, grounding_conversation_id=prepared.grounding_conversation_id) as pending:
+            run_result = await self.run(
+                user_prompt,
+                output_type=output_type,
+                message_history=prepared.grounding_history,
+                conversation_id=prepared.side_conversation_id,
+                run_id=run_id,
+                model=model,
+                instructions=instructions,
+                deps=deps,
+                model_settings=model_settings,
+                usage_limits=usage_limits,
+                cancellation_token=cancellation_token,
+                timeout=timeout,
+                usage=usage,
+                metadata=metadata,
+                retries=retries,
+                infer_name=False,
+                toolsets=toolsets,
+                event_stream_handler=event_stream_handler,
+                capabilities=capabilities,
+                workspace=workspace,
+                spec=spec,
+            )
+
+        if not pending.claimed:
+            raise exceptions.UserError(
+                f'`run_ephemeral()` needs the `run()` of {type(self).__name__} to reach an `Agent` run, '
+                'but it returned without starting one.'
+            )
+
+        durable_conversation_id = resolve_durable_conversation_id(
+            prepared.grounding_conversation_id, run_id=run_result.run_id
+        )
+        note = build_ephemeral_note(
+            record_summary=record_summary,
+            user_prompt=user_prompt,
+            output=run_result.output,
+            run_id=run_result.run_id,
+            conversation_id=durable_conversation_id,
+            timestamp=run_result.timestamp,
+        )
+        return EphemeralRunResult(
+            run_result.output,
+            _inner=run_result,
+            _prior_messages=prepared.prior_messages,
+            _durable_conversation_id=durable_conversation_id,
+            _source_conversation=conversation,
+            _note=note,
+        )
+
+    @overload
+    def run_ephemeral_sync(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[OutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[OutputDataT]: ...
+
+    @overload
+    def run_ephemeral_sync(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT],
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[RunOutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[RunOutputDataT]: ...
+
+    def run_ephemeral_sync(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT] | None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[Any], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[Any]:
+        """Synchronously run an ephemeral side turn; wraps [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral]."""
+        _utils.check_no_nested_sync_run()
+
+        if infer_name and self.name is None:
+            self._infer_name(inspect.currentframe())
+
+        return _utils.run_until_complete(
+            self.run_ephemeral(
+                user_prompt,
+                output_type=output_type,
+                conversation=conversation,
+                message_history=message_history,
+                tools=tools,
+                record_summary=record_summary,
+                side_conversation_id=side_conversation_id,
+                run_id=run_id,
+                model=model,
+                instructions=instructions,
+                deps=deps,
+                model_settings=model_settings,
+                usage_limits=usage_limits,
+                cancellation_token=cancellation_token,
+                timeout=timeout,
+                usage=usage,
+                metadata=metadata,
+                retries=retries,
+                infer_name=False,
+                toolsets=toolsets,
+                event_stream_handler=event_stream_handler,
+                capabilities=capabilities,
+                workspace=workspace,
+                spec=spec,
+            )
+        )
 
     @overload
     def run_stream(

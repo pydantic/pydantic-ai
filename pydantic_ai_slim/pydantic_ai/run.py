@@ -3,7 +3,7 @@ from __future__ import annotations as _annotations
 import dataclasses
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Literal, NotRequired, Required, cast, overload
@@ -26,6 +26,7 @@ from . import (
     usage as _usage,
 )
 from ._compaction_requests import RequestedCompaction
+from ._conversation_marks import mark_stored, stored_boundary
 from ._enqueue import (
     EnqueueContent,
     PendingMessage,
@@ -1499,6 +1500,127 @@ class CompactionRunResult:
     def conversation_id(self) -> str:
         """The unique identifier for the conversation the compacted history belongs to."""
         return self._state.conversation_id
+
+
+@dataclasses.dataclass(eq=False)
+class EphemeralRunResult(Generic[OutputDataT]):
+    """The result of [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral]: a disposable side turn's output and usage.
+
+    [`all_messages()`][pydantic_ai.agent.EphemeralRunResult.all_messages] and
+    [`conversation`][pydantic_ai.agent.EphemeralRunResult.conversation] keep the prior durable history untouched
+    unless `record_summary` was enabled, in which case they end with the single recorded
+    [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart] host note. Use
+    [`ephemeral_messages()`][pydantic_ai.agent.EphemeralRunResult.ephemeral_messages] to inspect the side exchange.
+    """
+
+    output: OutputDataT
+    """The output data from the ephemeral side turn."""
+
+    _: dataclasses.KW_ONLY
+
+    _inner: AgentRunResult[OutputDataT] = dataclasses.field(repr=False)
+    _prior_messages: list[_messages.ModelMessage] = dataclasses.field(repr=False)
+    _durable_conversation_id: str = dataclasses.field(repr=False)
+    _source_conversation: Conversation | None = dataclasses.field(repr=False, default=None)
+    _note: _messages.ModelRequest | None = dataclasses.field(repr=False, default=None)
+
+    def __repr__(self) -> str:
+        return (
+            f'{type(self).__name__}(output={self.output!r}, run_id={self.run_id!r}, '
+            f'ephemeral_messages={len(self._inner.new_messages())})'
+        )
+
+    def all_messages(self) -> list[_messages.ModelMessage]:
+        """Return the durable message history without side-turn messages (plus the opt-in host note, if recorded)."""
+        if self._note is not None:
+            return [*self._prior_messages, self._note]
+        return list(self._prior_messages)
+
+    def all_messages_json(self) -> bytes:
+        """Return [`all_messages`][pydantic_ai.agent.EphemeralRunResult.all_messages] as JSON bytes."""
+        return _messages.ModelMessagesTypeAdapter.dump_json(self.all_messages())
+
+    def new_messages(self) -> list[_messages.ModelMessage]:
+        """Return durable messages added by this call: empty unless `record_summary` recorded a single host note.
+
+        When recorded, the note is stamped with the durable `conversation_id` and this side turn's `run_id`
+        (which is not a durable run).
+        """
+        return [self._note] if self._note is not None else []
+
+    def new_messages_json(self) -> bytes:
+        """Return [`new_messages`][pydantic_ai.agent.EphemeralRunResult.new_messages] as JSON bytes."""
+        return _messages.ModelMessagesTypeAdapter.dump_json(self.new_messages())
+
+    def ephemeral_messages(self) -> list[_messages.ModelMessage]:
+        """Return the messages produced during the discarded side turn itself."""
+        return list(self._inner.new_messages())
+
+    def ephemeral_messages_json(self) -> bytes:
+        """Return [`ephemeral_messages`][pydantic_ai.agent.EphemeralRunResult.ephemeral_messages] as JSON bytes."""
+        return _messages.ModelMessagesTypeAdapter.dump_json(self.ephemeral_messages())
+
+    @property
+    def conversation(self) -> Conversation:
+        """The durable [`Conversation`][pydantic_ai.conversation.Conversation] without side-turn messages or inflated usage.
+
+        Preserves the source conversation's `conversation_id`, `usage`, `revision`, and stored-prefix boundary
+        so saving to a [`ConversationStore`][pydantic_ai.conversation_store.ConversationStore] after
+        `record_summary=True` appends only the single host note.
+        """
+        messages = self.all_messages()
+        if (source := self._source_conversation) is not None:
+            conv = Conversation(
+                messages=messages,
+                usage=copy(source.usage),
+                conversation_id=source.conversation_id,
+                deferred_tool_requests=None,
+                revision=source.revision,
+            )
+            if (boundary := stored_boundary(source)) is not None:
+                mark_stored(conv, self._prior_messages[:boundary])
+            elif source.new_message_index is not None:
+                conv.new_message_index = source.new_message_index
+            return conv
+        return Conversation(
+            messages=messages,
+            usage=_usage.RunUsage(),
+            conversation_id=self._durable_conversation_id,
+        )
+
+    @property
+    def response(self) -> _messages.ModelResponse:
+        """Return the final model response of the ephemeral side turn."""
+        return self._inner.response
+
+    @property
+    def usage(self) -> _usage.RunUsage:
+        """Return the usage attributed solely to this ephemeral side turn."""
+        return self._inner.usage
+
+    @property
+    def timestamp(self) -> datetime:
+        """Return the timestamp of the side turn's final response."""
+        return self._inner.timestamp
+
+    @property
+    def metadata(self) -> dict[str, Any] | None:
+        """Metadata associated with this ephemeral side turn, if configured."""
+        return self._inner.metadata
+
+    @property
+    def run_id(self) -> str:
+        """The unique identifier for this ephemeral side turn."""
+        return self._inner.run_id
+
+    @property
+    def side_conversation_id(self) -> str:
+        """The isolated conversation identifier used while executing this ephemeral side turn.
+
+        Distinct from `conversation.conversation_id` (the durable conversation's identifier) so hosts do not
+        mistakenly look up or key durable state under the throwaway side-turn identifier.
+        """
+        return self._inner.conversation_id
 
 
 @dataclasses.dataclass(repr=False)

@@ -338,6 +338,24 @@ class RunContext(Generic[RunContextAgentDepsT]):
     """Metadata from `DeferredToolResults.metadata[tool_call_id]`, available when `tool_call_approved=True`."""
     partial_output: bool = False
     """Whether the output passed to an output validator is partial."""
+    ephemeral: bool = False
+    """Whether this run is an ephemeral side turn started via [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral].
+
+    Persistence capabilities (such as `StepPersistence` and `WorkLog`) check this flag and skip writing
+    durable records for ephemeral turns. Inherited by nested agent runs started inside an ephemeral turn.
+    See also [`ephemeral_grounding_conversation_id`][pydantic_ai.tools.RunContext.ephemeral_grounding_conversation_id].
+    """
+    ephemeral_grounding_conversation_id: str | None = None
+    """The durable conversation ID this ephemeral side turn is grounded on, if any.
+
+    Capabilities that read conversation-scoped state or enforce conversation-scoped budgets (such as
+    `WorkLog`, `ConversationSearch`, and `SpendLimits`) should key on
+    `ctx.ephemeral_grounding_conversation_id or ctx.conversation_id` so grounded side turns read and
+    account against the parent conversation while mutable per-run state stays isolated on
+    `ctx.conversation_id`. Not inherited by nested runs.
+    """
+    _ephemeral_restricts_tools: bool = dataclasses.field(default=False, repr=False)
+    """Whether this ephemeral side turn restricts tools (not `'all'`); read by models to drop passthrough native tools."""
     run_id: str | None = None
     """Unique identifier for the agent run.
 

@@ -35,9 +35,11 @@ from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
 
 
@@ -528,3 +530,62 @@ async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_pa
     with pytest.raises(UsageLimitExceeded):
         await agent.run('go', usage_limits=UsageLimits(request_limit=3))
     assert child_wrapped_up
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_coder_ephemeral_tool_selector_reads_files_and_blocks_writes_and_shell(tmp_path: Path) -> None:
+    """On a `Coder` agent, a read-only `ToolSelector` exposes selected file tools, blocks writes/shell/delegation, and keeps history/persistence clean."""
+    target = tmp_path / 'config.py'
+    target.write_text('class Settings:\n    extra = "forbid"\n')
+
+    step_store = InMemoryStepStore()
+    seen_tool_names: list[list[str]] = []
+    seen_tool_choices: list[object] = []
+
+    def coder_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tool_names = [t.name for t in info.function_tools]
+        seen_tool_names.append(tool_names)
+        seen_tool_choices.append((info.model_settings or {}).get('tool_choice'))
+        if 'read_file' in tool_names and len(messages) == 3:
+            return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'config.py'}, tool_call_id='rf1')])
+        return ModelResponse(parts=[TextPart('ConfigDict extra="forbid" rejects unknown keys.')])
+
+    agent = Agent(
+        FunctionModel(coder_model),
+        capabilities=[
+            LocalWorkspace(tmp_path),
+            Coder(repo_context=False),
+            StepPersistence(store=step_store, capture_frontier=True),
+        ],
+    )
+
+    turn1 = await agent.run(
+        'Start work',
+        conversation_id='conv-coder',
+        model=TestModel(call_tools=[], custom_output_text='started'),
+    )
+    runs_after_turn1 = await step_store.list_runs()
+    assert len(runs_after_turn1) == 1
+
+    side = await agent.run_ephemeral(
+        'What does extra="forbid" do in config.py?',
+        conversation=turn1.conversation,
+        tools=['read_file', 'list_files', 'grep'],
+    )
+    assert side.output == 'ConfigDict extra="forbid" rejects unknown keys.'
+    assert len(seen_tool_names) == 2
+    assert set(seen_tool_names[0]) == {'read_file', 'list_files', 'grep'}
+
+    ephemeral_msgs = side.ephemeral_messages()
+    assert len(ephemeral_msgs) == 4
+    assert 'extra = "forbid"' in str(ephemeral_msgs[2])
+    assert side.all_messages() == turn1.all_messages()
+    assert await step_store.list_runs() == runs_after_turn1
+
+    seen_tool_names.clear()
+    seen_tool_choices.clear()
+    side_none = await agent.run_ephemeral('Quick question', conversation=turn1.conversation)
+    assert seen_tool_choices[0] == 'none'
+    assert 'extra = "forbid"' not in str(side_none.ephemeral_messages())
+    assert side_none.all_messages() == turn1.all_messages()
+    assert await step_store.list_runs() == runs_after_turn1

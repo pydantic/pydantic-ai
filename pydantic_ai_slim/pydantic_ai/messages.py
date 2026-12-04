@@ -5713,6 +5713,21 @@ _CAPABILITY_PART_ENVELOPE_FIELDS = frozenset(f.name for f in dataclasses.fields(
 
 
 @dataclass(repr=False, kw_only=True)
+class EphemeralTurnSummaryPart(
+    DataCapabilityPart[str],
+    namespace='pydantic_ai',
+    name='ephemeral_turn_summary',
+    tag='ephemeral_turn_summary',
+):
+    """A compact host note recorded into durable history from an [`ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] side turn.
+
+    Added only when `record_summary` is enabled on `run_ephemeral()`. Reaches the model as framed data
+    (`<ephemeral_turn_summary>...</ephemeral_turn_summary>`) on the user channel so side-turn text is never
+    promoted to system voice or misattributed as a raw user turn during compaction.
+    """
+
+
+@dataclass(repr=False, kw_only=True)
 class _CapabilityContentPart(
     DataCapabilityPart, namespace='pydantic_ai', name='capability_content', tag='capability_content'
 ):

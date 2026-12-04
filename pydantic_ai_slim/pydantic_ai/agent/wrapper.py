@@ -13,11 +13,12 @@ from .. import (
     usage as _usage,
 )
 from .._cancel import CancellationToken
+from .._ephemeral import EphemeralTools
 from .._json_schema import JsonSchema
 from ..capabilities import AgentCapability
 from ..conversation import Conversation
 from ..output import OutputDataT, OutputSpec
-from ..run import AgentRun, CompactionRunResult
+from ..run import AgentRun, CompactionRunResult, EphemeralRunResult
 from ..settings import ModelSettings
 from ..template import TemplateStr
 from ..tools import (
@@ -413,6 +414,125 @@ class WrapperAgent(AbstractAgent[AgentDepsT, OutputDataT]):
             toolsets=toolsets,
             event_stream_handler=event_stream_handler,
             capabilities=capabilities,
+            spec=spec,
+        )
+
+    @overload
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[OutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[OutputDataT]: ...
+
+    @overload
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT],
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[RunOutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[RunOutputDataT]: ...
+
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT] | None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[Any], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[Any]:
+        """Run an ephemeral side turn via the wrapped agent's [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral]."""
+        if infer_name and self.name is None:
+            self._infer_name(inspect.currentframe())
+
+        return await self.wrapped.run_ephemeral(
+            user_prompt,
+            output_type=output_type,
+            conversation=conversation,
+            message_history=message_history,
+            tools=tools,
+            record_summary=record_summary,
+            side_conversation_id=side_conversation_id,
+            run_id=run_id,
+            model=model,
+            instructions=instructions,
+            deps=deps,
+            model_settings=model_settings,
+            usage_limits=usage_limits,
+            cancellation_token=cancellation_token,
+            timeout=timeout,
+            usage=usage,
+            metadata=metadata,
+            retries=retries,
+            infer_name=False,
+            toolsets=toolsets,
+            event_stream_handler=event_stream_handler,
+            capabilities=capabilities,
+            workspace=workspace,
             spec=spec,
         )
 

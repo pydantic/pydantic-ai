@@ -25,6 +25,8 @@ from pydantic_ai.agent import (
     AgentRun,
     AgentRunResult,
     CompactionRunResult,
+    EphemeralRunResult,
+    EphemeralTools,
     EventStreamHandler,
     WrapperAgent,
 )
@@ -57,6 +59,7 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
+    reject_ephemeral_run,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
@@ -500,6 +503,97 @@ class PrefectAgent(WrapperAgent[AgentDepsT, OutputDataT]):
             capabilities=capabilities,
             spec=spec,
         )
+
+    @overload
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[OutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[OutputDataT]: ...
+
+    @overload
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT],
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[RunOutputDataT], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[RunOutputDataT]: ...
+
+    async def run_ephemeral(
+        self,
+        user_prompt: str | Sequence[_messages.UserContent],
+        *,
+        output_type: OutputSpec[RunOutputDataT] | None = None,
+        conversation: Conversation | None = None,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        tools: EphemeralTools[AgentDepsT] = 'none',
+        record_summary: bool | Callable[[Any], str] = False,
+        side_conversation_id: str | None = None,
+        run_id: str | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        instructions: _instructions.AgentInstructions[AgentDepsT] = None,
+        deps: AgentDepsT = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        usage_limits: _usage.UsageLimits | None = None,
+        cancellation_token: CancellationToken | None = None,
+        timeout: float | None = None,
+        usage: _usage.RunUsage | None = None,
+        metadata: AgentMetadata[AgentDepsT] | None = None,
+        retries: int | AgentRetries | None = None,
+        infer_name: bool = True,
+        toolsets: Sequence[AbstractToolset[AgentDepsT]] | None = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+        capabilities: Sequence[AgentCapability[AgentDepsT]] | None = None,
+        workspace: WorkspaceBackend | WorkspaceRef | Literal['new'] | None = None,
+        spec: dict[str, Any] | AgentSpec | None = None,
+    ) -> EphemeralRunResult[Any]:
+        """Unsupported on the deprecated `PrefectAgent`; use `PrefectDurability` on `Agent` instead."""
+        reject_ephemeral_run(wrapper='PrefectAgent', capability='PrefectDurability')
 
     @overload
     def run_sync(

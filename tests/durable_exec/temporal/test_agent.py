@@ -1164,6 +1164,12 @@ async def test_temporal_agent_rejects_timeout() -> None:
         await _legacy_migration_agent.run('hello', timeout=1)
 
 
+async def test_temporal_agent_rejects_run_ephemeral() -> None:
+    """The deprecated wrapper agent rejects `run_ephemeral` up front and points to `TemporalDurability`."""
+    with pytest.raises(UserError, match=r'`run_ephemeral\(\)` is not supported by the deprecated `TemporalAgent`'):
+        await _legacy_migration_agent.run_ephemeral('hello')
+
+
 _batched_legacy_agent = TemporalAgent(  # pyright: ignore[reportDeprecated]
     Agent(TestModel(), name='temporal_batched_agent', capabilities=[BatchModelRequests()]),
     activity_config=BASE_ACTIVITY_CONFIG,
@@ -4258,6 +4264,7 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             '_compaction_requests',
             '_dispatched_tool_name',
             '_durable_operations',
+            '_ephemeral_restricts_tools',
             '_run_capabilities_by_id',
             '_run_held_toolsets',
             '_tool_name_path',
@@ -4265,6 +4272,8 @@ async def test_temporal_run_context_subclass_with_its_own_field_set():
             'deadline',
             'deps',
             'discovered_tool_names',
+            'ephemeral',
+            'ephemeral_grounding_conversation_id',
             'max_retries',
             'pending_messages',
             'realtime_session',

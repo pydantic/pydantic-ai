@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, ToolDefinition
 from pydantic_ai.workspaces import LocalWorkspaceBackend, Workspace, WorkspaceError
 from pydantic_ai_harness import CodeMode, ToolBridge, ToolOutputLimits, WorkLog
@@ -1516,3 +1517,136 @@ class TestWorkLogStores:
         (logs / _name('log')).symlink_to(tmp_path / 'moved')
         with pytest.raises(WorkspaceError, match='is a symlink'):
             await store.read(workspace, 'log')
+
+
+async def test_work_log_ignores_ephemeral_turns_and_keeps_tools(tmp_path: Path) -> None:
+    """`WorkLog` skips recording ephemeral turns while preserving `search_work_log`/`read_work_log` tools."""
+    mem_store = InMemoryWorkLogStore()
+    seen_tool_lists: list[list[str]] = []
+
+    def inspect_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tool_names = [t.name for t in info.function_tools]
+        seen_tool_lists.append(tool_names)
+        if 'ok_tool' in tool_names and len(messages) == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('ok_tool', {}, tool_call_id='ok1'),
+                    ToolCallPart('search_work_log', {}, tool_call_id='swl1'),
+                ]
+            )
+        if tool_names == ['fail_tool'] and len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('fail_tool', {}, tool_call_id='fail1')])
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FunctionModel(inspect_model),
+        capabilities=[LocalWorkspace(tmp_path), WorkLog(mem_store)],
+    )
+
+    @agent.tool_plain
+    def ok_tool() -> str:
+        return 'tool-output'
+
+    @agent.tool_plain
+    def fail_tool() -> str:
+        raise RuntimeError('side-tool-boom')
+
+    # Durable turn records into the work log and exposes `search_work_log`, `read_work_log`, and user tools.
+    turn1 = await agent.run('Durable turn', conversation_id='conv-wl')
+    entries_before = await mem_store.read('conv-wl')
+    assert len(entries_before) == 1
+    normal_tools = seen_tool_lists[-1]
+    assert {'search_work_log', 'read_work_log', 'ok_tool', 'fail_tool'}.issubset(normal_tools)
+
+    # `tools='all'` preserves the exact tool list (prefix-stable), lets `search_work_log` read the parent log,
+    # runs `ok_tool`, and writes zero entries.
+    seen_tool_lists.clear()
+    side_all = await agent.run_ephemeral('Side check', conversation=turn1.conversation, tools='all')
+    assert side_all.output == 'ok'
+    assert seen_tool_lists[0] == normal_tools
+    tool_returns = [
+        part
+        for msg in side_all.ephemeral_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'search_work_log'
+    ]
+    assert len(tool_returns) == 1
+    search_result = TypeAdapter(WorkLogSearchResult).validate_python(tool_returns[0].content)
+    assert search_result['total_entries'] == 1
+    assert await mem_store.read('conv-wl') == entries_before
+    assert await mem_store.read(side_all.side_conversation_id) == []
+
+    # `tools=['search_work_log']` can select WorkLog's read-only tool explicitly.
+    seen_tool_lists.clear()
+    await agent.run_ephemeral('Search check', tools=['search_work_log'])
+    assert seen_tool_lists == [['search_work_log']]
+
+    # Ephemeral tool failure (`wrap_tool_execute`) and structured output (`after_output_process`) write zero entries.
+    with pytest.raises(RuntimeError, match='side-tool-boom'):
+        await agent.run_ephemeral('Fail check', tools=['fail_tool'])
+
+    class SideAnswer(BaseModel):
+        answer: str
+
+    side_out = await agent.run_ephemeral(
+        'Structured check',
+        output_type=SideAnswer,
+        model=TestModel(call_tools=[], custom_output_args={'answer': 'yes'}),
+    )
+    assert side_out.output == SideAnswer(answer='yes')
+    assert await mem_store.read('conv-wl') == entries_before
+    assert await mem_store.read(side_out.side_conversation_id) == []
+
+    # WorkspaceWorkLogStore writes nothing into a read-only workspace during ephemeral runs.
+    ws_agent = Agent(
+        TestModel(call_tools=[], custom_output_text='ws-ok'),
+        capabilities=[LocalWorkspace(tmp_path, read_only=True), WorkLog(WorkspaceWorkLogStore())],
+    )
+    side_ro = await ws_agent.run_ephemeral('Read-only side check')
+    assert side_ro.output == 'ws-ok'
+    assert not (tmp_path / '.pydantic-ai-harness').exists()
+
+
+async def test_work_log_ephemeral_reads_grounded_conversation_across_multi_conversation_history() -> None:
+    """When grounding history spans conversations A and B, an isolated side turn reads B's log via grounding ID."""
+    mem_store = InMemoryWorkLogStore()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 5:
+            return ModelResponse(parts=[ToolCallPart('search_work_log', {}, tool_call_id='swl-b')])
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and isinstance(last.parts[0], UserPromptPart):
+            return ModelResponse(parts=[TextPart(f'reply:{last.parts[0].content}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[WorkLog(mem_store)])
+
+    turn_a = await agent.run('alpha', conversation_id='conv-a')
+    turn_b = await agent.run('beta', message_history=turn_a.all_messages(), conversation_id='conv-b')
+    entries_a = await mem_store.read('conv-a')
+    entries_b = await mem_store.read('conv-b')
+    assert [e['content'] for e in entries_a] == ['reply:alpha']
+    assert [e['content'] for e in entries_b] == ['reply:beta']
+
+    # Default isolated side conversation ID differs from `'conv-b'`, so reading B's log requires grounding-ID targeting.
+    side = await agent.run_ephemeral(
+        'Check beta',
+        message_history=turn_b.all_messages(),
+        tools='all',
+    )
+    assert side.side_conversation_id not in ('conv-a', 'conv-b')
+    tool_returns = [
+        part
+        for msg in side.ephemeral_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'search_work_log'
+    ]
+    assert len(tool_returns) == 1
+    search_result = TypeAdapter(WorkLogSearchResult).validate_python(tool_returns[0].content)
+    assert search_result['total_entries'] == 1
+    assert 'reply:beta' in search_result['matches'][0]['excerpt']
+    assert await mem_store.read('conv-a') == entries_a
+    assert await mem_store.read('conv-b') == entries_b
+    assert await mem_store.read(side.side_conversation_id) == []

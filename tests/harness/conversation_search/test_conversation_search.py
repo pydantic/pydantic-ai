@@ -1672,3 +1672,41 @@ def test_unset_toolset_scope_warning_points_at_the_constructing_code() -> None:
         with pytest.warns(HarnessDeprecationWarning) as record:
             build(source, tool_id='t', max_matches=10, context_lines=5, bm25_k1=1.5, bm25_b=0.75)
         assert record[0].filename == __file__
+
+
+async def test_ephemeral_grounded_side_turn_searches_grounded_conversation() -> None:
+    """`ConversationSearch(scope='conversation')` targets `ctx.ephemeral_grounding_conversation_id` on side turns."""
+    store = InMemoryStepStore()
+    search_cap = ConversationSearch(source=SnapshotHistorySource(store), scope='conversation')
+    persistence = StepPersistence(store=store)
+
+    def search_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'search_conversation_history'
+            for msg in messages
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+        ):
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(
+            parts=[ToolCallPart('search_conversation_history', {'query': 'PASSCODE'}, tool_call_id='cs1')]
+        )
+
+    durable_agent = Agent(TestModel(call_tools=[], custom_output_text='ok'), capabilities=[persistence, search_cap])
+    turn_a = await durable_agent.run('Conversation A PASSCODE is ALPHA', conversation_id='conv-a')
+    await durable_agent.run('Conversation B PASSCODE is BETA', conversation_id='conv-b')
+
+    side_agent = Agent(FunctionModel(search_model), capabilities=[persistence, search_cap])
+    side = await side_agent.run_ephemeral('What was the passcode?', conversation=turn_a.conversation, tools='all')
+    assert side.side_conversation_id not in ('conv-a', 'conv-b')
+    tool_returns = [
+        part
+        for msg in side.ephemeral_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'search_conversation_history'
+    ]
+    assert len(tool_returns) == 1
+    assert 'ALPHA' in str(tool_returns[0].content)
+    assert 'BETA' not in str(tool_returns[0].content)
+    assert len(await store.list_runs()) == 2

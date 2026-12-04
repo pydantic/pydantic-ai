@@ -13,7 +13,7 @@ import anyio
 from pydantic import ValidationError
 
 from pydantic_ai import CallToolsNode, ModelRequestNode
-from pydantic_ai.capabilities import AbstractCapability, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Capability, durable_operation
 from pydantic_ai.capabilities.abstract import AgentNode, NodeResult, WrapRunHandler, WrapToolExecuteHandler
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, ToolFailedError, ToolRetryError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
@@ -215,6 +215,8 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
         lets us snapshot the parent here, *before* the local `wrap_run`
         rebinds it.
         """
+        if ctx.ephemeral:
+            return Capability(id=self.id)
         inferred_parent = self.parent_run_id if self.parent_run_id is not None else current_run_id.get()
         resolved_run_id = self.run_id or self._derive_run_id(ctx)
         agent_name = self.agent_name

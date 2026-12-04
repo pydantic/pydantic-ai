@@ -59,6 +59,7 @@ Not logged:
 - the result of an external call, which your application runs and passes back in [`DeferredToolResults`](../deferred-tools.md): no tool runs in the agent, so no entry is written;
 - a call whose arguments failed validation, since nothing ran and the model already got the retry prompt;
 - calls to `search_work_log` and `read_work_log` themselves;
+- ephemeral side turns (`agent.run_ephemeral()`, where `RunContext.ephemeral` is `True`);
 - user prompts;
 - anything in the history a run is given that this log didn't record: history from another store or another process's in-memory store, history built by hand, and calls made before `WorkLog` was added to the conversation.
 

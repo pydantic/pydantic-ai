@@ -16,6 +16,7 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 from ... import _model_errors, _utils
+from ..._ephemeral import ephemeral_tools_restricted
 from ..._http import DEFAULT_HTTP_TIMEOUT
 from ..._run_context import RunContext
 from ..._thinking_part import render_replayed_thinking
@@ -508,7 +509,7 @@ class GoogleInteractionsModel(Model[Client]):
             request['system_instruction'] = '\n\n'.join(instructions)
         response_format: gi.CreateModelInteractionResponseFormatParam | None
         tools, response_format = self._map_tools(params)
-        if 'google_interactions_native_tools' in settings:
+        if 'google_interactions_native_tools' in settings and not ephemeral_tools_restricted():
             tools.extend(_NATIVE_TOOLS.validate_python(settings['google_interactions_native_tools']))
         if tools:
             request['tools'] = tools

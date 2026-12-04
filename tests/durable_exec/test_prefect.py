@@ -3435,6 +3435,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
     projected_only_when_set = {
         '_tool_name_path',  # so keys of toolsets listed outside a name-changing wrapper don't change
         'deadline',  # so keys of runs without a `timeout=` don't change
+        'ephemeral',  # so keys of normal runs don't change
+        'ephemeral_grounding_conversation_id',  # so keys of normal runs don't change
+        '_ephemeral_restricts_tools',  # so keys of normal runs don't change
     }
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     projected = set(_replace_run_context({'ctx': ctx})['ctx'])
@@ -3480,6 +3483,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
             discovered_tool_names=frozenset({'anchored-tool'}), loaded_capability_ids=frozenset({'anchored-cap'})
         ),
         _tool_name_path=('prefix_',),
+        ephemeral=True,
+        ephemeral_grounding_conversation_id='conv-parent',
+        _ephemeral_restricts_tools=True,
     )
     assert projected_cache_inputs({'ctx': populated}) == snapshot(
         {
@@ -3525,6 +3531,9 @@ def test_cache_key_run_context_projection_is_exhaustive():
                 'workspace': {'provider': 'fake', 'id': 'ws'},
                 '_tool_name_path': ('prefix_',),
                 'deadline': datetime(2030, 1, 1, tzinfo=UTC),
+                'ephemeral': True,
+                'ephemeral_grounding_conversation_id': 'conv-parent',
+                '_ephemeral_restricts_tools': True,
             }
         }
     )
@@ -7107,3 +7116,9 @@ async def test_prefect_agent_first_event_timeout_paused_after_first_event(monkey
         return await paused_first_event_prefect_agent.run('hello')
 
     assert (await run_agent()).output == 'partial answer'
+
+
+async def test_prefect_agent_rejects_run_ephemeral() -> None:
+    """The deprecated wrapper agent rejects `run_ephemeral` up front and points to `PrefectDurability`."""
+    with pytest.raises(UserError, match=r'`run_ephemeral\(\)` is not supported by the deprecated `PrefectAgent`'):
+        await stalled_first_event_prefect_agent.run_ephemeral('hello')
