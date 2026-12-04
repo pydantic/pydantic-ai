@@ -1,8 +1,40 @@
 """Open links in the user's browser without letting the opener print over the terminal UI."""
 
+import os
 import subprocess
 import sys
 import webbrowser
+from collections.abc import Mapping
+
+
+def _resolve_browser_program(
+    program: str,
+    *,
+    environ: Mapping[str, str] = os.environ,
+    windows: bool = sys.platform == 'win32',
+) -> str | None:
+    """Resolve a bare browser command name against absolute `PATH` entries on Windows.
+
+    On Windows, `CreateProcessW` searches the working directory before `PATH` for a bare program
+    name, and `shutil.which` also prepends `os.curdir`. Walking `PATH` explicitly and skipping
+    relative entries (including `''` and `'.'`) prevents a repository file like `firefox.exe` from
+    shadowing an installed browser.
+    """
+    if not windows or '/' in program or '\\' in program or os.path.splitdrive(program)[0]:
+        return program
+
+    raw_extensions = [ext for ext in environ.get('PATHEXT', '.EXE').split(os.pathsep) if ext]
+    has_pathext = os.path.splitext(program)[1].lower() in {ext.lower() for ext in raw_extensions}
+    suffixes = ('',) if has_pathext else ('', *raw_extensions)
+
+    for directory in environ.get('PATH', '').split(os.pathsep):
+        if not os.path.isabs(directory):
+            continue
+        for suffix in suffixes:
+            candidate = os.path.join(directory, f'{program}{suffix}')
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
 
 
 def open_browser(url: str) -> bool:
@@ -28,10 +60,13 @@ def open_browser(url: str) -> bool:
     # as an option.
     if url.lstrip().startswith('-'):
         return False
+    executable = _resolve_browser_program(browser.name)
+    if executable is None:
+        return False
     background = isinstance(browser, webbrowser.BackgroundBrowser)
     try:
         process = subprocess.Popen(
-            [browser.name, *(arg.replace('%s', url) for arg in browser.args)],
+            [executable, *(arg.replace('%s', url) for arg in browser.args)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -7,15 +7,18 @@ import logging
 import os
 from collections.abc import Callable
 
+import anyio
 import fastmcp
 import httpx2
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
+from fastmcp.client.auth.oauth import ClientNotFoundError
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from pydantic_ai_pax.ui.browser import open_browser
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
@@ -52,6 +55,17 @@ class SignIn(OAuth):
         """Tokens go to the `mcp-NAME` credential; see `TokenStore`."""
         self.tokens = TokenStore(name)
         super().__init__(client_name='Pax', callback_host=callback_host, token_storage=self.tokens)
+
+    async def redirect_handler(self, authorization_url: str) -> None:
+        """Open the authorization URL through Pax's `open_browser` instead of `webbrowser.open`."""
+        async with self.httpx_client_factory() as client:
+            response = await client.get(authorization_url, follow_redirects=False)
+            if response.status_code == 400:
+                raise ClientNotFoundError('OAuth client not found - cached credentials may be stale')
+            if response.status_code not in (200, 302, 303, 307, 308):
+                raise RuntimeError(f'Unexpected authorization response: {response.status_code}')
+
+        await anyio.to_thread.run_sync(open_browser, authorization_url, abandon_on_cancel=True)
 
 
 class StoredOnly(SignIn):

@@ -249,3 +249,50 @@ async def test_locked_keyring_does_not_break_status(tmp_path: Path, monkeypatch:
     store.put('docs', HTTPServer(type='http', url=HttpUrl(URL), auth='oauth'))
     assert TokenStore('docs').signed_in() is None
     assert 'oauth    unknown; the keyring could not be read' in await command(['status', 'docs'])
+
+
+async def test_mcp_oauth_redirect_uses_pax_open_browser_and_keeps_preflight(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import webbrowser
+
+    import httpx2
+    from fastmcp.client.auth.oauth import ClientNotFoundError
+
+    import pydantic_ai_pax.mcp.client as mcp_client
+    from pydantic_ai_pax.mcp.client import Shown, SignIn
+
+    status = 302
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, request=request)
+
+    def make_client() -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+    opened: list[str] = []
+    shown: list[str] = []
+    monkeypatch.setattr(mcp_client, 'open_browser', lambda url: opened.append(url) or True)
+    monkeypatch.setattr(
+        webbrowser,
+        'open',
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('webbrowser.open must not be called directly')),
+    )
+
+    auth = Shown('docs', callback_host='127.0.0.1', show=shown.append)
+    auth.httpx_client_factory = make_client
+    await auth.redirect_handler('https://auth.example.com/authorize?client_id=abc')
+    assert opened == ['https://auth.example.com/authorize?client_id=abc']
+    assert shown == ['If no browser opened, open this link:\nhttps://auth.example.com/authorize?client_id=abc']
+
+    sign_in = SignIn('docs', callback_host='127.0.0.1')
+    sign_in.httpx_client_factory = make_client
+    status = 400
+    with pytest.raises(ClientNotFoundError):
+        await sign_in.redirect_handler('https://auth.example.com/authorize?client_id=stale')
+    assert len(opened) == 1
+
+    status = 500
+    with pytest.raises(RuntimeError, match='Unexpected authorization response: 500'):
+        await sign_in.redirect_handler('https://auth.example.com/authorize?client_id=err')
+    assert len(opened) == 1
