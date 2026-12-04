@@ -2979,6 +2979,7 @@ def test_groq_moonshotai_kimi():
             'supports_json_object_output': True,
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -2999,6 +3000,7 @@ def test_groq_meta_llama4_maverick():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3017,6 +3019,7 @@ def test_groq_meta_llama3_no_overlay():
             'json_schema_transformer': InlineDefsJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3034,6 +3037,7 @@ def test_groq_deepseek():
             'ignore_streamed_leading_whitespace': True,
             'supports_inline_system_prompts': True,
             'may_tokenize_special_tokens_in_content': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'supports_json_object_output': True,
         }
     )
@@ -3057,6 +3061,7 @@ def test_groq_gpt_oss():
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3077,6 +3082,7 @@ def test_groq_qwen3_8():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3096,6 +3102,7 @@ def test_groq_qwen3_6():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3114,6 +3121,7 @@ def test_groq_muse_spark_open():
             'supports_json_object_output': True,
             'supports_json_schema_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -3131,6 +3139,7 @@ def test_groq_minimax_m2_7():
             'groq_supports_graded_reasoning_effort': False,
             'supports_json_object_output': True,
             'supports_inline_system_prompts': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
@@ -4290,6 +4299,7 @@ def test_groq_qwen3_next():
             'groq_supports_graded_reasoning_effort': False,
             'supports_inline_system_prompts': True,
             'supports_json_object_output': True,
+            'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'may_tokenize_special_tokens_in_content': True,
         }
     )
