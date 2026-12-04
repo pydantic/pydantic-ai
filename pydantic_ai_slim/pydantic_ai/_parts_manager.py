@@ -137,6 +137,10 @@ class ModelResponsePartsManager:
     """A list of parts (text or tool calls) that make up the current state of the model's response."""
     _vendor_id_to_part_index: dict[VendorId, int] = field(default_factory=dict[VendorId, int], init=False)
     """Maps a vendor's "part" ID (if provided) to the index in `_parts` where that part resides."""
+    _tool_call_id_to_part_index: dict[str, int] = field(
+        default_factory=dict[str, int], init=False, repr=False, compare=False
+    )
+    """Maps a tool call's ID to the index of the first part that carried it, for deltas on an unmapped vendor ID."""
     _string_buffers: dict[int, list[str]] = field(
         default_factory=dict[int, list[str]], init=False, repr=False, compare=False
     )
@@ -549,6 +553,7 @@ class ModelResponsePartsManager:
                     self._string_buffers[part_index] = buffer
                 raise
             self._parts[part_index] = updated_part
+            self._index_tool_call_id(part_index, updated_part)
             if isinstance(updated_part, ToolCallPart | NativeToolCallPart):
                 if isinstance(existing_part, ToolCallPartDelta):
                     # We just upgraded a delta to a full part, so emit a PartStartEvent
@@ -708,15 +713,25 @@ class ModelResponsePartsManager:
         """Find the part whose `tool_call_id` is *tool_call_id*, or None.
 
         Used when a delta arrives on a vendor index that is not mapped to a part: the tool call ID
-        is the only key that survives a re-indexed or duplicated stream.
+        is the only key that survives a re-indexed or duplicated stream. A dict lookup, so a stream
+        that puts every chunk on a new index stays linear.
         """
-        for index, part in enumerate(self._parts):
-            if (
-                isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart)
-                and part.tool_call_id == tool_call_id
-            ):
-                return index
-        return None
+        return self._tool_call_id_to_part_index.get(tool_call_id)
+
+    def _index_tool_call_id(self, part_index: int, part: ManagedPart) -> None:
+        """Record the part's `tool_call_id`, if it's a tool call that has one not seen before."""
+        if isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart) and part.tool_call_id:
+            self._tool_call_id_to_part_index.setdefault(part.tool_call_id, part_index)
+
+    def _unindex_tool_call_id(self, part_index: int) -> None:
+        """Forget the `tool_call_id` of the part at *part_index*, which is about to be replaced."""
+        part = self._parts[part_index]
+        if (
+            isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart)
+            and part.tool_call_id
+            and self._tool_call_id_to_part_index.get(part.tool_call_id) == part_index
+        ):
+            del self._tool_call_id_to_part_index[part.tool_call_id]
 
     def _stop_tracking_vendor_id(self, vendor_part_id: VendorId | None) -> None:
         """Stop tracking a vendor_part_id (no-op if None or not tracked)."""
@@ -727,6 +742,7 @@ class ModelResponsePartsManager:
         """Append a part, optionally track vendor_part_id, return new index."""
         new_index = len(self._parts)
         self._parts.append(part)
+        self._index_tool_call_id(new_index, part)
         if vendor_part_id is not None:
             self._vendor_id_to_part_index[vendor_part_id] = new_index
         return new_index
@@ -888,7 +904,9 @@ class ModelResponsePartsManager:
     def _replace_part(self, part_index: int, part: ManagedPart) -> None:
         """Fully replace a part and discard any buffered deltas."""
         self._string_buffers.pop(part_index, None)
+        self._unindex_tool_call_id(part_index)
         self._parts[part_index] = part
+        self._index_tool_call_id(part_index, part)
 
     def _latest_part_if_of_type(self, *part_types: type[PartT]) -> tuple[PartT, int] | None:
         """Get the latest part and its index if it's an instance of the given type(s)."""

@@ -1223,3 +1223,19 @@ def test_tool_call_args_delta_with_unmapped_vendor_id_attaches_by_tool_call_id()
         ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_1'),
         ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
     ]
+
+
+def test_tool_call_args_delta_does_not_attach_to_a_replaced_call():
+    """A fallback delta whose call was since replaced at the same vendor index starts its own part.
+
+    Like the test above, no recorded stream re-indexes a call mid-stream, so this pins the fallback directly.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_time', args=None, tool_call_id='call_2')
+
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is None
+    assert manager.get_parts() == [ToolCallPart(tool_name='get_time', tool_call_id='call_2')]
+    # The new (still nameless) part now owns `call_1`, so a later delta for it on yet another index lands there.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is None
+    assert manager.get_part_by_vendor_id(8) is manager.get_part_by_vendor_id(7)
