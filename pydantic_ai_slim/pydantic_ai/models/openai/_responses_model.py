@@ -758,7 +758,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Turn off defaults that haven't been checked live on this provider.
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
-        compaction. Azure clients and every provider
+        compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients and every provider
         class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
         provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
@@ -781,6 +781,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Responses WebSockets aren't verified on the Azure client, and the gateway's handshake fails with a 503
             # while HTTP succeeds (live, 2026-10-22).
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_supports_websocket=False))
+        if is_azure_client:
+            # Whether Azure rejects an unfinished reasoning item is unverified.
+            profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
             # Checked live only on OpenAI's API and Bedrock Mantle. Other providers get `ComputerUse`'s function
             # tool, even when the model's profile lists `ComputerTool` for its own provider's API (Claude's does).
@@ -2900,6 +2903,15 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         return conversation_id, messages
 
+    @staticmethod
+    def _stream_cut_off(response: ModelResponse) -> bool:
+        """Whether the stream of `response` dropped, was cancelled, or ended before its terminal event."""
+        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
+        # pending records its status as one.
+        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
+        # An interrupted response with a finish reason arrived complete: the run stopped before acting on it.
+        return (response.state == 'interrupted' or ended_early) and response.finish_reason is None
+
     async def _conversation_holds(
         self, conversation_id: str, response: ModelResponse, model_settings: OpenAIResponsesModelSettings
     ) -> bool:
@@ -2918,12 +2930,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         Either guess fails the next request when it's wrong: OpenAI rejects the duplicate items of a response sent
         again, and a tool result whose call the conversation lacks.
         """
-        # A stream records a raw finish reason only from its terminal event, while a non-streamed response that's still
-        # pending records its status as one.
-        ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
-        cut_off = response.state == 'interrupted' or ended_early
-        if not cut_off or response.finish_reason is not None:
+        if not self._stream_cut_off(response):
             return True
+        ended_early = response.state == 'incomplete'
         item_ids = {
             part.id
             for part in response.parts
@@ -3110,10 +3119,30 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     def _map_model_response(
         self, message_index: int, message: ModelResponse, context: _ResponsesMapMessagesContext
     ) -> None:
+        provider_details = message.provider_details or {}
+        unresolvable_reasoning_ids: set[str] = set()
+        if (
+            self._stream_cut_off(message)
+            and self.profile.get('openai_responses_rejects_cut_off_reasoning', False)
+            and not context.store_disabled
+            # What the response recorded about how it was created, not the transport this request uses.
+            and not provider_details.get('background')
+            and provider_details.get('transport') != 'websocket'
+        ):
+            # OpenAI looks a reasoning item sent without encrypted content up by its ID, and answers 404 if the
+            # response it's from was never stored, as when its stream was cut off before the item was done.
+            # A reasoning item's parts share its ID, and only one of them holds its encrypted or raw content.
+            thinking_parts = [part for part in message.parts if isinstance(part, ThinkingPart)]
+            unresolvable_reasoning_ids = {part.id for part in thinking_parts if part.id} - {
+                part.id
+                for part in thinking_parts
+                if part.id and (part.signature or (part.provider_details or {}).get('raw_content'))
+            }
         response_context = _ResponsesMapModelResponseContext(
             message=message,
             same_endpoint=self._same_endpoint(message),
             response_start=len(context.openai_messages),
+            unresolvable_reasoning_ids=unresolvable_reasoning_ids,
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -3616,6 +3645,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if (
             item.id
             and native_reasoning
+            and item.id not in response_context.unresolvable_reasoning_ids
             and (should_send_item_id or raw_content or (context.send_item_ids and signature))
         ):
             self._map_thinking_to_reasoning_item(item, item.id, signature, raw_content, response_context, context)
@@ -3879,6 +3909,8 @@ class _ResponsesMapModelResponseContext:
     message: ModelResponse
     same_endpoint: bool
     response_start: int
+    unresolvable_reasoning_ids: set[str]
+    """IDs of reasoning items OpenAI can't look up, which are sent as text instead."""
     message_item: responses.ResponseOutputMessageParam | None = None
     reasoning_item: responses.ResponseReasoningItemParam | None = None
     web_search_item: responses.ResponseFunctionWebSearchParam | None = None
