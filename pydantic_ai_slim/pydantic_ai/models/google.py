@@ -1786,9 +1786,6 @@ class _GoogleStreamedFunctionCall:
     decoded to incremental JSON text, and `close` yields the delimiters that complete it when the call ends.
     """
 
-    tool_name: str
-    tool_call_id: str | None
-    provider_details: dict[str, Any] | None
     vendor_part_id: UUID = field(default_factory=uuid4)
 
     # Containers currently open in the emitted JSON text, plus per level whether an entry was already
@@ -1904,9 +1901,18 @@ class _GoogleStreamedFunctionCall:
         if partial_arg.null_value is not None:
             return 'null'
         if partial_arg.number_value is not None:
-            return json.dumps(partial_arg.number_value)
+            return _json_number(partial_arg.number_value)
         # Defensive: the provider always sends exactly one typed value.
         return 'null'  # pragma: no cover
+
+
+def _json_number(number: float) -> str:
+    """The JSON text for a streamed `number_value`.
+
+    Vertex sends every number as a float (`3.0` for an `integer` field), while complete `args` carry `3`:
+    integral values become ints so the args match whether or not the flag is on.
+    """
+    return json.dumps(int(number) if number.is_integer() else number)
 
 
 _JSON_PATH_ESCAPES = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '/': '/', '\\': '\\', "'": "'", '"': '"'}
@@ -2199,11 +2205,7 @@ class GeminiStreamedResponse(StreamedResponse):
             # the tool name; argument chunks follow as `partial_args` fragments, and an empty
             # function-call part closes the call.
             assert function_call.name is not None  # an opening chunk always carries the tool name
-            state = self._streamed_call_state = _GoogleStreamedFunctionCall(
-                tool_name=function_call.name,
-                tool_call_id=function_call.id,
-                provider_details=provider_details,
-            )
+            state = self._streamed_call_state = _GoogleStreamedFunctionCall()
             yield from self._parts_manager.handle_tool_call_delta_events(
                 vendor_part_id=state.vendor_part_id,
                 tool_name=function_call.name,
