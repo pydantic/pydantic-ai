@@ -1039,6 +1039,13 @@ class TestPeers:
         assert tool_results(resumed.new_messages()) == []
         assert calls == []
         assert [item.text for item in await inbox.pending()] == ['approved']
+        granted = await agent.run(
+            message_history=resumed.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call': True}),
+        )
+
+        assert tool_results(granted.new_messages()) == ['deployed']
+        assert calls == ['deploy']
 
     @pytest.mark.skipif(os.name != 'posix', reason='POSIX file modes')
     async def test_local_peer_inbox_file_permissions(self, tmp_path: Path) -> None:
