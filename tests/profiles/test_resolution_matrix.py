@@ -4304,6 +4304,31 @@ def test_alibaba_qwen():
 
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+@pytest.mark.parametrize(
+    ('model_name', 'by_default'),
+    [
+        ('qwen3.5-plus', True),
+        ('qwen3.6-flash', True),
+        ('qwen3.7-max', True),
+        ('qwen3.8-plus-2026-01-01', True),
+        ('qwen-plus', False),
+        ('qwen-plus-latest', False),
+        ('qwen-plus-2025-04-28', False),
+        ('qwen-flash-2025-07-28', False),
+    ],
+)
+def test_alibaba_hybrid_qwen_thinking(model_name: str, by_default: bool):
+    """Hybrid DashScope models switch thinking with `enable_thinking`; the docs list which ones can think:
+    https://www.alibabacloud.com/help/en/model-studio/deep-thinking."""
+    profile = AlibabaProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_thinking') is True
+    assert profile.get('thinking_enabled_by_default') is by_default
+    assert 'thinking_always_enabled' not in profile
+    assert profile.get('openai_chat_thinking_on_body') == {'enable_thinking': True}
+    assert profile.get('openai_chat_thinking_false_body') == {'enable_thinking': False}
+
+
 def test_alibaba_qwen_audio():
     """Alibaba audio models get `openai_chat_audio_input_encoding='uri'`."""
 
