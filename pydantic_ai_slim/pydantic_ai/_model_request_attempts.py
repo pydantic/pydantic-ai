@@ -166,9 +166,9 @@ def failed_attempt(
     if timing is not None:
         timestamp, duration = timing.timestamp, timing.duration
     if isinstance(failure, Exception):
-        if (timing := attempt_timing(failure)) is not None:
+        if (marked := attempt_timing(failure)) is not None:
             # Timed inside the durable unit that raised it, so a replay of the unit keeps what it recorded.
-            timestamp, duration = timing.timestamp, timing.duration
+            timestamp, duration = marked.timestamp, marked.duration
         if (partial := carried_partial_response(failure)) is not None:
             fill_response_cost(partial)
         return ModelRequestAttempt(
