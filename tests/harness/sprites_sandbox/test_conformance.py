@@ -24,7 +24,7 @@ from pydantic_ai_harness.sprites_sandbox import SpritesSandboxBackend
 
 from .fake_sprites import SpriteTransport
 
-_DELETION_NOT_HONORED = 'Sprites keeps a command running after a disconnect or a deletion since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
+_DELETION_NOT_HONORED = 'Sprites keeps a command running after its Sprite is deleted since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
 
 
 def _attach(ref: WorkspaceRef) -> WorkspaceBackend:

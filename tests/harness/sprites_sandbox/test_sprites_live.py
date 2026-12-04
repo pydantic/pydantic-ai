@@ -2,9 +2,9 @@
 
 The fake-backed suites cover the harness-owned logic: deadline handling, cancellation, and
 exception mapping. This live tier admits only what a correctly written fake could not catch: real
-process execution in a Sprite, `env` layered on the Sprite's environment, output reaching the
-client before a command ends, creation refusing an existing name with a 409, and deletion as the
-Sprites control plane reports it. The test that a closed exec connection stops a timed-out command
+process execution in a Sprite, `env` layered on the Sprite's environment, creation refusing an
+existing name with a 409, and deletion as the Sprites control plane reports it. The test that output
+reaches the client before a command ends and that a closed exec connection stops a timed-out command
 is skipped: Sprites keeps a command running after a disconnect since 2026-12-03
 (https://github.com/pydantic/pydantic-ai/issues/15099).
 
@@ -52,7 +52,7 @@ from ..computer_use.display_fakes import full_display
 
 pytestmark = [pytest.mark.sprites_live]
 
-_KILLS_NOT_HONORED = 'Sprites keeps a command running after a disconnect or a deletion since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
+_KILLS_NOT_HONORED = 'Sprites keeps a command running after its exec connection closes since 2026-12-03: https://github.com/pydantic/pydantic-ai/issues/15099'
 
 
 def _unique(prefix: str) -> str:
