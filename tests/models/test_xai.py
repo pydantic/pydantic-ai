@@ -2347,6 +2347,12 @@ class DocumentUrlUploadCase:
             ),
             id='extensionless-url-uses-downloaded-type-without-parameters',
         ),
+        pytest.param(
+            DocumentUrlUploadCase(
+                'application/pdf', b'%PDF-1.4 test', 'https://93.184.215.14/report', 'report.PDF', 'file-report.PDF'
+            ),
+            id='identifier-already-has-the-extension',
+        ),
     ],
 )
 @pytest.mark.vcr(ignore_hosts=['93.184.215.14'])
