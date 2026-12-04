@@ -355,13 +355,8 @@ class Instrumentation(AbstractCapability[Any]):
                 return result
             finally:
                 _otel_detach(token)
-                if result is not None and span.is_recording():
-                    # Off the loop: serializing a long or large history takes long enough to stall every other task.
-                    mutated_history = await run_in_executor_to_completion(
-                        partial(self._finish_run_span, span, ctx, result)
-                    )
-                else:
-                    mutated_history = self._finish_run_span(span, ctx, result)
+                # Off the loop: serializing a long or large history takes long enough to stall every other task.
+                mutated_history = await run_in_executor_to_completion(partial(self._finish_run_span, span, ctx, result))
                 if mutated_history:
                     warnings.warn(
                         'In-place mutation of messages already in the history was detected during this run: '
@@ -532,6 +527,19 @@ class Instrumentation(AbstractCapability[Any]):
                 model_response_span_capture(request_context, capture_response),
                 observe_continuation_segments(request_context, segments.append),
             ):
+
+                def record_response(served: ModelResponse) -> None:
+                    prepared_request_context = finish(
+                        served,
+                        time_to_first_chunk=captured_time_to_first_chunk,
+                        usage_response=_usage_response(request_context),
+                    )
+                    # Use the prepared parameters so prompted-output instructions match the model payload.
+                    track_request(prepared_request_context)
+                    # The provider served this request even if a later hook rejected the response
+                    # (e.g. `after_model_request` raising `ModelRetry`), so its cache usage counts.
+                    self._record_cache_health(request_context, served, segments)
+
                 try:
                     response = await handler(request_context)
                 except BaseException:
@@ -540,29 +548,11 @@ class Instrumentation(AbstractCapability[Any]):
                         # request content only after the request reaches the model-call boundary.
                         track_request(request_context)
                     else:
-                        prepared_request_context = finish(
-                            captured_response,
-                            time_to_first_chunk=captured_time_to_first_chunk,
-                            usage_response=_usage_response(request_context),
-                        )
-                        track_request(prepared_request_context)
-                        # The provider served this request even if a later hook rejected the response
-                        # (e.g. `after_model_request` raising `ModelRetry`), so its cache usage counts.
-                        self._record_cache_health(request_context, captured_response, segments)
+                        await run_in_executor_to_completion(partial(record_response, captured_response))
                     raise
 
-                def record_response() -> None:
-                    prepared_request_context = finish(
-                        response,
-                        time_to_first_chunk=captured_time_to_first_chunk,
-                        usage_response=_usage_response(request_context),
-                    )
-                    # Use the prepared parameters so prompted-output instructions match the model payload.
-                    track_request(prepared_request_context)
-                    self._record_cache_health(request_context, response, segments)
-
                 # Off the loop: serializing a long or large history takes long enough to stall every other task.
-                await run_in_executor_to_completion(record_response)
+                await run_in_executor_to_completion(partial(record_response, response))
                 return response
 
     def _record_cache_health(

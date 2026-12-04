@@ -234,24 +234,27 @@ async def run_in_executor(func: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
 async def run_in_executor_to_completion(func: Callable[[], _R]) -> _R:
     """[`run_in_executor`][pydantic_ai._utils.run_in_executor] that waits for `func` even when cancelled.
 
-    For writing to a span that ends as soon as the caller moves on: an `anyio` shield alone doesn't stop a
-    native `Task.cancel()`, which would end the span while the thread is still writing to it. A native
+    For writing to a span that ends as soon as the caller moves on: on asyncio an `anyio` shield alone doesn't
+    stop a native `Task.cancel()`, which would end the span while the thread is still writing to it. A native
     cancellation is raised once `func` returns.
     """
     if _disable_threads.get():
         return await run_in_executor(func)
-    cancellation: asyncio.CancelledError | None = None
     task = asyncio.create_task(run_in_executor(func))
+    cancellation: asyncio.CancelledError | None = None
     with anyio.CancelScope(shield=True):
         while not task.done():
             try:
                 await asyncio.wait((task,))
             except asyncio.CancelledError as exc:
                 cancellation = exc
-    result = task.result()
-    if cancellation is not None:
+    if cancellation is None:
+        return task.result()
+    task.exception()  # Retrieve a failure of `func`, which the cancellation takes precedence over.
+    try:
         raise cancellation
-    return result
+    finally:
+        del cancellation  # It holds this frame in its traceback.
 
 
 def is_model_like(type_: Any) -> bool:

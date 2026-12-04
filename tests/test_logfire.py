@@ -4,7 +4,6 @@ import asyncio
 import copy
 import json
 import threading
-import time
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -59,6 +58,7 @@ from pydantic_ai.usage import RequestUsage
 from tests.function_model_prefix import HOOK_REWRITES_REQUEST, INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import IsDatetime, IsInt, IsStr, strip_logfire_metrics, try_import
 from .continuation_utils import ScriptedContinuationModel, StreamSegment
 
@@ -6121,27 +6121,48 @@ async def test_message_history_is_serialized_for_spans_off_the_event_loop(capfir
     # end-of-run check for in-place mutation converts the cached input message again.
     assert sum(count for _, count in conversions) == 2 + len(result.all_messages()) + 1
 
+    @agent.tool_plain
+    def fail() -> None:
+        raise RuntimeError('boom')
+
+    conversions.clear()
+    with pytest.raises(RuntimeError, match='boom'):
+        await agent.run('go')
+
+    assert conversions and all(off_loop for off_loop, _ in conversions)
+
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 async def test_cancelling_a_run_waits_for_its_tool_span_to_be_written(capfire: CaptureLogfire) -> None:
     """An `anyio` shield doesn't stop a native `Task.cancel()`, which must not end a span a thread is still writing."""
     loop = asyncio.get_running_loop()
-    cancelled = threading.Event()
+    cancel_delivered = threading.Event()
+    tool_tasks: list[asyncio.Task[Any]] = []
+
+    def cancel_run() -> None:
+        run.cancel()
+        wait_for_tool_task()
+
+    def wait_for_tool_task() -> None:
+        # The run forwards its cancellation to the tool's task. The step that delivers it there is queued before
+        # anything scheduled once the task shows it.
+        loop.call_soon(cancel_delivered.set if tool_tasks[0].cancelling() else wait_for_tool_task)
 
     class CancellingResult(BaseModel):
         @model_serializer
         def serialize(self) -> str:
-            if not cancelled.is_set():
-                cancelled.set()
-                loop.call_soon_threadsafe(run.cancel)
-                # Time for the cancellation to reach the task awaiting this thread, which the run forwards it to.
-                time.sleep(0.2)
+            if not cancel_delivered.is_set():
+                loop.call_soon_threadsafe(cancel_run)
+                assert cancel_delivered.wait(timeout=READINESS_WAIT_TIMEOUT)
             return 'row'
 
     agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
 
     @agent.tool_plain
-    def fetch_row() -> Any:
+    async def fetch_row() -> Any:
+        task = asyncio.current_task()
+        assert task is not None
+        tool_tasks.append(task)
         return CancellingResult()
 
     run = asyncio.create_task(agent.run('go'))
