@@ -299,16 +299,16 @@ async def test_reducer_with_deps_access():
     assert result == 60
 
 
-async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | None = None) -> int:
-    """Join the values 1 and 2 from two parallel steps with `reducer`, starting from 0."""
-    g = GraphBuilder(output_type=int)
+async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | None = None, deps: str = '') -> int:
+    """Join the values 1 and 2 from two parallel steps with `reducer`, starting from 0, in a run with `deps`."""
+    g = GraphBuilder(output_type=int, deps_type=str)
 
     @g.step
-    async def first(ctx: StepContext[None, None, None]) -> int:
+    async def first(ctx: StepContext[None, str, None]) -> int:
         return 1
 
     @g.step
-    async def second(ctx: StepContext[None, None, None]) -> int:
+    async def second(ctx: StepContext[None, str, None]) -> int:
         return 2
 
     join = g.join(reducer, initial=0, takes_ctx=takes_ctx)
@@ -319,7 +319,7 @@ async def _run_two_parallel_values_through(reducer: Any, *, takes_ctx: bool | No
         g.edge_from(join).to(g.end_node),
     )
 
-    return await g.build().run()
+    return await g.build().run(deps=deps)
 
 
 def _sum_weighted(current: int, value: int, *, weight: int = 1) -> int:
@@ -354,25 +354,7 @@ async def test_join_infers_a_context_injecting_decorator_by_default():
 
         return wrapper
 
-    g = GraphBuilder(output_type=int, deps_type=str)
-
-    @g.step
-    async def first(ctx: StepContext[None, str, None]) -> int:
-        return 1
-
-    @g.step
-    async def second(ctx: StepContext[None, str, None]) -> int:
-        return 2
-
-    join = g.join(with_deps(sum_with_deps), initial=0)
-
-    g.add(
-        g.edge_from(g.start_node).to(first, second),
-        g.edge_from(first, second).to(join),
-        g.edge_from(join).to(g.end_node),
-    )
-
-    assert await g.build().run(deps='deps') == 3
+    assert await _run_two_parallel_values_through(with_deps(sum_with_deps), deps='deps') == 3
 
 
 async def test_reduce_list_extend():
