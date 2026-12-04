@@ -3982,10 +3982,11 @@ def infer_model_profile(model: str) -> ModelProfile:
 
     try:
         # `OpenAIProvider` profiles a name such as `gpt-6-luna` for the Responses API, `GoogleProvider` a Gemini
-        # model for `generateContent` and `CloudflareProvider` a Workers AI chat model, so each decisions endpoint's
-        # model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
-        # `GoogleDecisionsModel._provider_model_profile` and `CloudflareDecisionsModel._provider_model_profile` do.
-        if provider in ('openai-decisions', 'google-decisions'):
+        # model for `generateContent`, and `CloudflareProvider` and `OpenRouterProvider` a chat model, so each
+        # decisions endpoint's model class brings its own profile, as `OpenAIDecisionsModel._provider_model_profile`,
+        # `GoogleDecisionsModel._provider_model_profile`, `CloudflareDecisionsModel._provider_model_profile` and
+        # `OpenRouterDecisionsModel._provider_model_profile` do.
+        if provider in ('openai-decisions', 'google-decisions', 'openrouter-decisions'):
             provider_profile = decision_model_profile(model_name)
         elif provider == 'cloudflare-decisions':
             from ..profiles.cloudflare import cloudflare_decisions_model_profile
@@ -4022,14 +4023,20 @@ def _decisions_model(
 ) -> Model:
     """The model for a decisions endpoint, on its own provider class or the one the provider's other models take."""
     match model_kind:
-        # OpenRouter's decisions endpoint is the `/v1/systemone` API, on `OpenRouterSystemOneProvider`
-        case 'system-one' | 'openrouter-decisions':
+        case 'system-one':
             from ..providers.system_one import SystemOneProvider
             from .system_one import SystemOneModel
 
             if not isinstance(provider, SystemOneProvider):
                 raise UserError('System One models require a `SystemOneProvider`.')
             return SystemOneModel(model_name, provider=provider)
+        case 'openrouter-decisions':
+            from ..providers.openrouter import OpenRouterProvider
+            from .openrouter_decisions import OpenRouterDecisionsModel
+
+            if not isinstance(provider, OpenRouterProvider):
+                raise UserError('OpenRouter Decisions models require an `OpenRouterProvider`.')
+            return OpenRouterDecisionsModel(model_name, provider=provider)
         case 'openai-decisions':
             from ..providers.openai import OpenAIProvider
             from .openai_decisions import OpenAIDecisionsModel

@@ -384,8 +384,8 @@ OpenRouter's own cost fields stay available under [`ModelResponse.provider_detai
 ## Decision models
 
 OpenRouter also serves [decision models](decision.md), such as Liquid's d1, Microsoft Decision and Perplexity's Decider, which answer typed questions with probabilities instead of writing text.
-Its decisions endpoint, `/api/v1/systemone`, is the [System One API](system-one.md), so [`SystemOneModel`][pydantic_ai.models.system_one.SystemOneModel] calls it, with an [`OpenRouterSystemOneProvider`][pydantic_ai.providers.system_one.OpenRouterSystemOneProvider].
-Select both with the `openrouter-decisions:` prefix and an OpenRouter model ID:
+[`OpenRouterDecisionsModel`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModel] sends an agent's questions to OpenRouter's `/api/v1/systemone` endpoint.
+Select it with the `openrouter-decisions:` prefix and an OpenRouter model ID:
 
 ```python {test="skip" gateway_toggle="skip"}
 from pydantic import BaseModel, Field
@@ -403,16 +403,16 @@ print(result.output)
 #> irreversible=True
 ```
 
-The provider reads the same `OPENROUTER_API_KEY`, and takes the same `app_url` and `app_title` for [app attribution](#app-attribution):
+It reads the same `OPENROUTER_API_KEY`, and takes the same [`OpenRouterProvider`][pydantic_ai.providers.openrouter.OpenRouterProvider] as `OpenRouterModel`, with its [app attribution](#app-attribution):
 
 ```python {gateway_toggle="skip"}
 from pydantic_ai import Agent
-from pydantic_ai.models.system_one import SystemOneModel
-from pydantic_ai.providers.system_one import OpenRouterSystemOneProvider
+from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
+from pydantic_ai.providers.openrouter import OpenRouterProvider
 
-model = SystemOneModel(
+model = OpenRouterDecisionsModel(
     'microsoft/microsoft-decision-1.1',
-    provider=OpenRouterSystemOneProvider(api_key='your-openrouter-api-key', app_title='Your App'),
+    provider=OpenRouterProvider(api_key='your-openrouter-api-key', app_title='Your App'),
 )
 agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
 ...
@@ -420,7 +420,7 @@ agent = Agent(model, output_type=bool, instructions='Is this request harmful?')
 
 The cost OpenRouter reports for each request is used as [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost], including a BYOK key's upstream cost, as described under [Request cost](#request-cost).
 OpenRouter's generation ID is recorded as `gen_ai.response.id` on the request's `decide` span.
-[Model settings](system-one.md#model-settings) and [limits](system-one.md#limits) are those of `SystemOneModel`. The endpoint takes no images.
+`temperature`, `timeout`, `max_retries`, `extra_headers` and `extra_body` are forwarded, and the other generic settings are ignored. [`OpenRouterDecisionsModelSettings`][pydantic_ai.models.openrouter_decisions.OpenRouterDecisionsModelSettings] adds the two [thresholds](decision.md#confidence-and-thresholds) every decision model has, `decision_boolean_threshold` and `decision_route_threshold`. The endpoint takes no images.
 
 The [Pydantic AI Gateway](../gateway.md)'s OpenRouter route doesn't serve this endpoint, so there is no `gateway/openrouter-decisions:` prefix.
 The [Decision models guide](decision.md) explains supported output types, tool routing, confidence, and fallback to a language model.
