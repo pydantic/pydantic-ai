@@ -56,7 +56,7 @@ Structured-output agents normally fix `output_type` before the run starts. When 
 
 ## Usage
 
-To end the same run with the newly authored model, attach `DynamicOutput.placeholder_output_type()` (a [`ToolOutput`][pydantic_ai.output.ToolOutput]`[BaseModel]` slot) to the agent's `output_type`:
+To end the same run with the newly authored model, attach `dynamic_output.placeholder_output_type()` (a [`ToolOutput`][pydantic_ai.output.ToolOutput]`[BaseModel]` slot bound to that instance) to the agent's `output_type`:
 
 ```python
 from pathlib import Path
@@ -70,7 +70,7 @@ dynamic_output = DynamicOutput(directory=Path('.output_models'))
 agent = Agent(
     '{{ anthropic:medium }}',
     capabilities=[LocalWorkspace('.'), dynamic_output],
-    output_type=[str, DynamicOutput.placeholder_output_type()],
+    output_type=[str, dynamic_output.placeholder_output_type()],
 )
 ```
 
@@ -80,7 +80,7 @@ agent = Agent(
 
 ## Activation and validation
 
-- `DynamicOutput.placeholder_output_type()` returns `ToolOutput[BaseModel]`, so its static type matches the authored `BaseModel` instance returned at runtime and tool output mode is guaranteed even on providers that default to native structured output. Pass `name=...` to customize the tool name when pairing with other structured output types, and `capability_id=...` matching a `DynamicOutput(id=...)` instance when attaching multiple `DynamicOutput` capabilities to one agent.
+- `dynamic_output.placeholder_output_type()` returns a `ToolOutput[BaseModel]` slot bound to that `DynamicOutput` instance, so its static type matches the authored `BaseModel` instance returned at runtime and tool output mode is guaranteed even on providers that default to native structured output. Pass `name=...` to customize the tool name when pairing with other structured output types.
 - `DynamicOutput` only touches placeholder output tools created by `placeholder_output_type()`; any other output types on the agent (fixed models, text, deferred tools) are left unchanged.
 - While no authored model is active, the placeholder tool is hidden so it cannot be submitted prematurely.
 - Once a model is active, the model sees the authored model's `snake_case` JSON Schema. Validation errors turn into normal core output retries, and other capabilities' output hooks continue to run.

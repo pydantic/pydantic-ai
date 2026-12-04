@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import ToolCallPart
 
 _PLACEHOLDER_SCHEMA_MARKER = 'x-pydantic-ai-dynamic-output-placeholder'
-"""Schema marker identifying `DynamicOutput.placeholder_output_type()` without relying on tool position."""
+"""Schema marker binding `DynamicOutput.placeholder_output_type()` to its owning capability's `id`."""
 
 _REWRITTEN_OUTPUT_METADATA_KEY = 'dynamic_output_target'
 """Metadata key placed on rewritten placeholder tool definitions, pinning `(capability_id, module_file, class_name, mtime_ns, size)`."""
@@ -72,10 +72,7 @@ _DEFAULT_GUIDANCE = (
 class DynamicOutputPlaceholder(BaseModel):
     """Placeholder `BaseModel` slot rewritten by `DynamicOutput` once an output schema is active."""
 
-    model_config = ConfigDict(
-        extra='allow',
-        json_schema_extra={_PLACEHOLDER_SCHEMA_MARKER: True},
-    )
+    model_config = ConfigDict(extra='allow')
 
     @classmethod
     def __get_pydantic_core_schema__(
@@ -139,8 +136,8 @@ def _ensure_dependencies() -> None:
 
 
 def _is_placeholder_tool(tool_def: ToolDefinition, capability_id: str | None) -> bool:
-    marker = tool_def.parameters_json_schema.get(_PLACEHOLDER_SCHEMA_MARKER)
-    return marker is True or (isinstance(marker, str) and marker == capability_id)
+    schema = tool_def.parameters_json_schema
+    return _PLACEHOLDER_SCHEMA_MARKER in schema and schema[_PLACEHOLDER_SCHEMA_MARKER] == capability_id
 
 
 def _target_from_output_context(
@@ -172,14 +169,14 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     """Let an agent author, persist, and immediately activate its own Pydantic output model.
 
     Exposes `author_output_schema(name, json_schema)`, `list_output_schemas`, and
-    `deactivate_output_schema`. Authoring lints the JSON Schema, compiles it with
-    `datamodel-code-generator` (`untrusted_input=True`) into a plain Pydantic v2 module
-    (`<name>.v<version>.py`) indexed by `manifest.json`, verifies the generated AST before
-    execution, returns the generated Python source, and activates the model immediately
-    for this run (isolated per run via `for_run`, while persisting as active for future runs).
+    `deactivate_output_schema`. Authoring lints the JSON Schema, compiles it into a plain
+    Pydantic v2 module (`<name>.v<version>.py`) indexed by `manifest.json`, verifies the
+    generated AST before execution, returns the generated Python source, and activates the
+    model immediately for this run (each run stays isolated from concurrent runs, while
+    changes persist for future runs).
 
-    To end the same run with the newly authored model, attach `DynamicOutput.placeholder_output_type()`
-    (a `ToolOutput[BaseModel]` slot) to the agent's `output_type`:
+    To end the same run with the newly authored model, attach `dynamic_output.placeholder_output_type()`
+    (a `ToolOutput[BaseModel]` slot bound to this instance) to the agent's `output_type`:
 
     ```python
     from pathlib import Path
@@ -193,21 +190,18 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     agent = Agent(
         'anthropic:claude-sonnet-5-5',
         capabilities=[LocalWorkspace('.'), dynamic_output],
-        output_type=[str, DynamicOutput.placeholder_output_type()],
+        output_type=[str, dynamic_output.placeholder_output_type()],
     )
     ```
 
-    Only the placeholder slot is touched by `DynamicOutput`; any other output types on the agent
-    are left unchanged. While no authored model is active for the run, `prepare_output_tools` hides
-    the placeholder slot so it cannot be submitted prematurely. Once active, the placeholder tool is
-    rewritten to the active model's schema (`by_alias=False`) and `wrap_output_validate` binds
-    the active authored `BaseModel` for core's placeholder validator before calling `handler`, so
-    validation runs inside the recoverable validation stage and every other capability's
-    `before_output_validate`, `on_output_validate_error`, `after_output_validate`, and
-    output-process hooks stay intact.
+    Only this instance's placeholder slot is touched; any other output types on the agent
+    are left unchanged. While no authored model is active for the run, the placeholder slot
+    is hidden so it cannot be submitted prematurely. Once active, the placeholder slot exposes
+    the authored model's schema, validation errors surface as normal output retries, and other
+    capabilities' output hooks remain intact.
 
     Because generated and hand-edited `.py` modules in `directory` are imported into the agent's
-    own process, runs, authoring tools, `prepare_output_tools`, output validation, and
+    own process, runs, authoring tools, output validation, and
     `await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace`
     granting `'operator'` authority to `directory` and to each selected module file (and its
     resolved symlink target).
@@ -242,33 +236,25 @@ class DynamicOutput(AbstractCapability[AgentDepsT]):
     )
     """Per-run cache of `(module_file, class_name, mtime_ns, size)` already checked and loaded for output validation."""
 
-    @staticmethod
-    def placeholder_output_type(
-        *,
-        name: str | None = None,
-        capability_id: str | None = None,
-    ) -> ToolOutput[BaseModel]:
-        """Return a `ToolOutput[BaseModel]` slot rewritten by `DynamicOutput` once an output schema is active.
+    def placeholder_output_type(self, *, name: str | None = None) -> ToolOutput[BaseModel]:
+        """Return a `ToolOutput[BaseModel]` slot bound to this `DynamicOutput` instance.
 
-        Include it in `Agent(..., output_type=[str, DynamicOutput.placeholder_output_type()])` (or as the
+        Include it in `Agent(..., output_type=[str, dynamic_output.placeholder_output_type()])` (or as the
         sole `output_type`). Its static type is `BaseModel`, matching the authored `BaseModel` instance
         returned at runtime, and `ToolOutput` guarantees tool output mode even on providers that default
-        to native structured output. Pass `capability_id` matching a `DynamicOutput(id=...)` instance
-        when attaching multiple `DynamicOutput` capabilities to one agent so each only manages its own slot.
+        to native structured output.
         """
-        placeholder_cls: type[DynamicOutputPlaceholder] = DynamicOutputPlaceholder
-        if capability_id is not None:
+        capability_id = self.id
 
-            class _BoundDynamicOutputPlaceholder(DynamicOutputPlaceholder):
-                model_config = ConfigDict(
-                    extra='allow',
-                    json_schema_extra={_PLACEHOLDER_SCHEMA_MARKER: capability_id},
-                )
+        class _BoundDynamicOutputPlaceholder(DynamicOutputPlaceholder):
+            model_config = ConfigDict(
+                extra='allow',
+                json_schema_extra={_PLACEHOLDER_SCHEMA_MARKER: capability_id},
+            )
 
-            _BoundDynamicOutputPlaceholder.__name__ = DynamicOutputPlaceholder.__name__
-            placeholder_cls = _BoundDynamicOutputPlaceholder
+        _BoundDynamicOutputPlaceholder.__name__ = DynamicOutputPlaceholder.__name__
         return ToolOutput(
-            placeholder_cls,
+            _BoundDynamicOutputPlaceholder,
             name=name,
             description='Placeholder output slot rewritten once an output schema is active.',
         )

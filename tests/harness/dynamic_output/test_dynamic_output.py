@@ -16,7 +16,6 @@ import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import anyio
 import anyio.to_thread
@@ -820,7 +819,7 @@ class TestDynamicOutput:
         agent = Agent(
             FunctionModel(respond),
             capabilities=[LocalWorkspace(tmp_path), shared_cap],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            output_type=[str, shared_cap.placeholder_output_type()],
         )
 
         results: dict[str, str | BaseModel] = {}
@@ -890,7 +889,7 @@ class TestDynamicOutput:
         agent = Agent(
             FunctionModel(respond),
             capabilities=[LocalWorkspace(tmp_path), shared_cap],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            output_type=[str, shared_cap.placeholder_output_type()],
         )
 
         results: dict[str, str | BaseModel] = {}
@@ -932,10 +931,11 @@ class TestDynamicOutput:
                 return ModelResponse(parts=[ToolCallPart('deactivate_output_schema', {'name': 'Grading'})])
             return ModelResponse(parts=[TextPart('deactivated cleanly')])
 
+        cap = DynamicOutput(directory=store_dir)
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            capabilities=[LocalWorkspace(tmp_path), cap],
+            output_type=[str, cap.placeholder_output_type()],
         )
         result = await agent.run('exercise warnings and same-run deactivation')
         assert result.output == 'deactivated cleanly'
@@ -982,7 +982,7 @@ class TestDynamicOutput:
         agent = Agent(
             FunctionModel(respond),
             capabilities=[LocalWorkspace(tmp_path), dynamic_output],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            output_type=[str, dynamic_output.placeholder_output_type()],
         )
 
         result = await agent.run('Grade Alice')
@@ -1028,10 +1028,11 @@ class TestDynamicOutput:
                 parts=[ToolCallPart(tool_def.name, {'student_name': 'Bob', 'grade': 8, 'feedback': 'Solid work.'})]
             )
 
+        first_cap = DynamicOutput(directory=store_dir)
         agent = Agent(
             FunctionModel(author_and_evolve),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
-            output_type=DynamicOutput.placeholder_output_type(),
+            capabilities=[LocalWorkspace(tmp_path), first_cap],
+            output_type=first_cap.placeholder_output_type(),
         )
         first = await agent.run('Grade Bob')
         assert isinstance(first.output, BaseModel)
@@ -1056,7 +1057,7 @@ class TestDynamicOutput:
         second_agent = Agent(
             FunctionModel(use_persisted),
             capabilities=[LocalWorkspace(tmp_path), second_cap],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            output_type=[str, second_cap.placeholder_output_type()],
         )
         second = await second_agent.run('Grade Cara')
         assert isinstance(second.output, BaseModel)
@@ -1092,10 +1093,11 @@ class TestDynamicOutput:
                 ]
             )
 
+        cap = DynamicOutput(directory=store_dir)
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
-            output_type=DynamicOutput.placeholder_output_type(),
+            capabilities=[LocalWorkspace(tmp_path), cap],
+            output_type=cap.placeholder_output_type(),
         )
         result = await agent.run('Grade Dan')
         assert isinstance(result.output, BaseModel)
@@ -1106,10 +1108,11 @@ class TestDynamicOutput:
             assert info.output_tools == []
             return ModelResponse(parts=[TextPart('No structured schema needed.')])
 
+        cap = DynamicOutput(directory=tmp_path / 'models')
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=tmp_path / 'models')],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            capabilities=[LocalWorkspace(tmp_path), cap],
+            output_type=[str, cap.placeholder_output_type()],
         )
         result = await agent.run('Just chat')
         assert result.output == 'No structured schema needed.'
@@ -1141,10 +1144,11 @@ class TestDynamicOutput:
             assert [t.name for t in info.output_tools] == ['final_result__FixedModel']
             return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'old_field': 'fixed'})])
 
+        cap = DynamicOutput(directory=store_dir)
         agent = Agent(
             FunctionModel(use_fixed_before_author),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir)],
-            output_type=[_FixedModel, DynamicOutput.placeholder_output_type(name='dynamic_result')],
+            capabilities=[LocalWorkspace(tmp_path), cap],
+            output_type=[_FixedModel, cap.placeholder_output_type(name='dynamic_result')],
         )
         fixed_res = await agent.run('Use fixed')
         assert fixed_res.output == _FixedModel(old_field='fixed')
@@ -1168,7 +1172,7 @@ class TestDynamicOutput:
         dynamic_agent = Agent(
             FunctionModel(use_dynamic_after_author),
             capabilities=[LocalWorkspace(tmp_path), dynamic_cap],
-            output_type=[_FixedModel, DynamicOutput.placeholder_output_type(name='dynamic_result')],
+            output_type=[_FixedModel, dynamic_cap.placeholder_output_type(name='dynamic_result')],
         )
         dynamic_res = await dynamic_agent.run('Use dynamic')
         answer_cls = await dynamic_cap.active_output_type(LocalWorkspaceBackend(tmp_path))
@@ -1217,7 +1221,7 @@ class TestDynamicOutput:
         agent = Agent(
             FunctionModel(respond),
             capabilities=[LocalWorkspace(tmp_path), cap, _Observer()],
-            output_type=DynamicOutput.placeholder_output_type(),
+            output_type=cap.placeholder_output_type(),
         )
         result = await agent.run('Grade Fay')
         assert isinstance(result.output, authored_cls)
@@ -1258,7 +1262,7 @@ class TestDynamicOutput:
         agent = Agent(
             FunctionModel(respond),
             capabilities=[LocalWorkspace(tmp_path), cap, _RepairInvalidGrade()],
-            output_type=DynamicOutput.placeholder_output_type(),
+            output_type=cap.placeholder_output_type(),
         )
         result = await agent.run('Grade Fay')
         assert isinstance(result.output, authored_cls)
@@ -1312,7 +1316,7 @@ class TestDynamicOutput:
         agent = Agent(
             TestModel(call_tools=[], custom_output_args={'student_name': 'Gina', 'grade': 10}),
             capabilities=[_CountValidations(), cap],
-            output_type=DynamicOutput.placeholder_output_type(),
+            output_type=cap.placeholder_output_type(),
         )
         partials: list[BaseModel] = []
         async with agent.run_stream('Stream grade', workspace=_CountingBackend(tmp_path)) as streamed:
@@ -1362,10 +1366,11 @@ class TestDynamicOutput:
             assert 'bonus' in props
             return ModelResponse(parts=[ToolCallPart(out_tool.name, {'student_name': 'Ada', 'grade': 8, 'bonus': 5})])
 
+        cap = DynamicOutput[object](directory=store_dir)
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path), _EditOnValidationError(), DynamicOutput(directory=store_dir)],
-            output_type=DynamicOutput.placeholder_output_type(),
+            capabilities=[LocalWorkspace(tmp_path), _EditOnValidationError(), cap],
+            output_type=cap.placeholder_output_type(),
         )
         result = await agent.run('submit after mid-run hand-edit')
         assert isinstance(result.output, BaseModel)
@@ -1517,7 +1522,7 @@ class TestDynamicOutput:
             authority='operator',
             path_authority={'models/grading.v1.py': 'none'},
         )
-        cap = DynamicOutput[None](directory=store_dir)
+        cap = DynamicOutput[object](directory=store_dir)
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(file_denied)
         assert not pwned.exists()
@@ -1526,9 +1531,9 @@ class TestDynamicOutput:
             TestModel(),
             capabilities=[
                 LocalWorkspace(tmp_path, authority='operator', path_authority={'models/grading.v1.py': 'none'}),
-                DynamicOutput(directory=store_dir),
+                cap,
             ],
-            output_type=DynamicOutput.placeholder_output_type(),
+            output_type=cap.placeholder_output_type(),
         )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent_denied.run('go')
@@ -1591,7 +1596,7 @@ class TestDynamicOutput:
         agent = Agent(
             FunctionModel(load_only),
             capabilities=[LocalWorkspace(tmp_path, authority='none'), deferred],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            output_type=[str, deferred.placeholder_output_type()],
         )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go')
@@ -1688,7 +1693,7 @@ class TestDynamicOutput:
         agent_corrupt = Agent(
             TestModel(call_tools=[], custom_output_args={'student_name': 'Ada', 'grade': 9}),
             capabilities=[LocalWorkspace(tmp_path), cap, _CorruptDynamicTarget()],
-            output_type=DynamicOutput.placeholder_output_type(),
+            output_type=cap.placeholder_output_type(),
             retries=0,
         )
         with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
@@ -1700,7 +1705,7 @@ class TestDynamicOutput:
         agent_unbound = Agent(
             TestModel(call_tools=[], custom_output_args={'arbitrary': 'bypass'}),
             capabilities=[LocalWorkspace(tmp_path), deferred_unbound],
-            output_type=DynamicOutput.placeholder_output_type(),
+            output_type=deferred_unbound.placeholder_output_type(),
             retries=0,
         )
         with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
@@ -1713,10 +1718,11 @@ class TestDynamicOutput:
             ) -> list[ToolDefinition]:
                 return []
 
+        dropped_cap = DynamicOutput[object](directory=store_dir)
         agent_dropped = Agent(
             FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart('plain fallback')])),
-            capabilities=[LocalWorkspace(tmp_path), _DropOutputTools(), DynamicOutput(directory=store_dir)],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            capabilities=[LocalWorkspace(tmp_path), _DropOutputTools(), dropped_cap],
+            output_type=[str, dropped_cap.placeholder_output_type()],
         )
         result_dropped = await agent_dropped.run('fallback to text')
         assert result_dropped.output == 'plain fallback'
@@ -1763,8 +1769,8 @@ class TestDynamicOutput:
             ],
             output_type=[
                 str,
-                DynamicOutput.placeholder_output_type(name='slot_a', capability_id='out_a'),
-                DynamicOutput.placeholder_output_type(name='slot_b', capability_id='out_b'),
+                cap_a.placeholder_output_type(name='slot_a'),
+                cap_b.placeholder_output_type(name='slot_b'),
             ],
         )
         result1 = await agent1.run('author both schemas and submit slot_a')
@@ -1791,8 +1797,8 @@ class TestDynamicOutput:
             ],
             output_type=[
                 str,
-                DynamicOutput.placeholder_output_type(name='slot_a', capability_id='out_a'),
-                DynamicOutput.placeholder_output_type(name='slot_b', capability_id='out_b'),
+                cap_a.placeholder_output_type(name='slot_a'),
+                cap_b.placeholder_output_type(name='slot_b'),
             ],
         )
         result2 = await agent2.run('deactivate slot_a and submit slot_b')
@@ -1824,8 +1830,8 @@ class TestDynamicOutput:
                 call: ToolCallPart,
                 tool_def: ToolDefinition,
                 args: ValidatedToolArgs,
-                result: Any,
-            ) -> Any:
+                result: object,
+            ) -> object:
                 return 'rewritten-by-outer-hook'
 
         store_dir = tmp_path / 'models'
@@ -1845,10 +1851,11 @@ class TestDynamicOutput:
             return ModelResponse(parts=[TextPart('done')])
 
         # _RewriteToolReturn is listed after DynamicOutput so its after_tool_execute runs before DynamicOutput's.
+        cap = DynamicOutput[object](directory=store_dir)
         agent = Agent(
             FunctionModel(respond),
-            capabilities=[LocalWorkspace(tmp_path), DynamicOutput(directory=store_dir), _RewriteToolReturn()],
-            output_type=[str, DynamicOutput.placeholder_output_type()],
+            capabilities=[LocalWorkspace(tmp_path), cap, _RewriteToolReturn()],
+            output_type=[str, cap.placeholder_output_type()],
         )
         result = await agent.run('deactivate grading')
         assert result.output == 'done'

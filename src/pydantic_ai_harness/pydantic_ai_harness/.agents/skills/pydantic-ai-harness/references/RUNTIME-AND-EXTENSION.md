@@ -608,11 +608,10 @@ built-in system-prompt guidance. `CapabilityCreation` is not spec-serializable.
 
 Requires the `dynamic-output` extra (`uv add "pydantic-ai-harness[dynamic-output]"`). Gives the model
 `author_output_schema(name, json_schema)`, `list_output_schemas()`, and `deactivate_output_schema(name)`.
-Drafts are lint-checked (`jsonschema` meta-schema, root `type: 'object'`, no external `$ref`/`$dynamicRef`
-or extension keywords), compiled by `datamodel-code-generator` (`untrusted_input=True`), verified against
-a declarative AST allowlist, saved to `<directory>/<name>.v<version>.py`, indexed in `manifest.json`,
-and activated immediately in the same run when the agent carries `DynamicOutput.placeholder_output_type()`
-(`ToolOutput[BaseModel]`):
+Drafts are lint-checked (valid JSON Schema, root `type: 'object'`, no external `$ref`/`$dynamicRef`
+or extension keywords), compiled into a Pydantic v2 `BaseModel`, verified against an AST allowlist,
+saved to `<directory>/<name>.v<version>.py`, indexed in `manifest.json`, and activated immediately in
+the same run when the agent carries `dynamic_output.placeholder_output_type()` (`ToolOutput[BaseModel]`):
 
 ```python {test="skip"}
 from pathlib import Path
@@ -626,24 +625,21 @@ dynamic_output = DynamicOutput(directory=Path('.output_models'))
 agent = Agent(
     'anthropic:claude-sonnet-5-5',
     capabilities=[LocalWorkspace('.'), dynamic_output],
-    output_type=[str, DynamicOutput.placeholder_output_type()],
+    output_type=[str, dynamic_output.placeholder_output_type()],
 )
 ```
 
-Gotchas: layers on tool output mode only via `placeholder_output_type()` (`NativeOutput` and `PromptedOutput`
-have no output tools to rewrite). Only the placeholder slot is hidden (while inactive) or rewritten (once
-active, with `by_alias=False`, clearing `outer_typed_dict_key` and `strict`); any other output types on the
-agent stay untouched, active-schema state is isolated per run via `for_run` so concurrent runs over one
-directory do not overwrite each other's in-flight output slot, and `wrap_output_validate` binds the authored
-model around core's placeholder validator before calling `handler` so other capabilities'
-`before_output_validate`, `on_output_validate_error`, `after_output_validate`, and output-process hooks
-remain intact. Re-authoring under the same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up via a
-`(resolved_path, mtime_ns, size)` cache. Trust boundary matches `CapabilityCreation`: runs, authoring tools,
-`prepare_output_tools`, `wrap_output_validate`, and `await dynamic_output.active_output_type(workspace)`
-require a writable `LocalWorkspace` giving `directory` and each selected `.py` module (and its symlink target)
-`'operator'` authority (loading via `active_output_type(workspace)` needs no extra deps;
-`path_authority` does not restrict `FileSystem`/`Shell` tools). `guidance=''` omits the built-in guidance.
-Not spec-serializable.
+Gotchas: layers on tool output mode only via `dynamic_output.placeholder_output_type()` (`NativeOutput` and
+`PromptedOutput` have no output tools). Only that instance's placeholder slot is hidden while inactive or
+rewritten to the active model's `snake_case` schema; other output types stay untouched, runs are isolated from
+each other so concurrent runs over one directory do not overwrite each other's in-flight output slot, validation
+errors surface as normal output retries, and other capabilities' output hooks still run. Re-authoring under the
+same name creates `v2`, `v3`, ... without overwriting prior files; hand-edits on disk are picked up on the next
+load. Trust boundary matches `CapabilityCreation`: runs, authoring tools, output validation, and
+`await dynamic_output.active_output_type(workspace)` require a writable `LocalWorkspace` giving `directory` and
+each selected `.py` module (and its symlink target) `'operator'` authority (loading via
+`active_output_type(workspace)` needs no extra deps; `path_authority` does not restrict `FileSystem`/`Shell`
+tools). `guidance=''` omits the built-in guidance. Not spec-serializable.
 
 ## Harness capabilities in agent specs
 

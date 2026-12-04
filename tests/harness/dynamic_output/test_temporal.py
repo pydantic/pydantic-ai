@@ -95,15 +95,16 @@ def _deactivate_active(messages: list[ModelMessage], info: AgentInfo) -> ModelRe
 
 
 _STORE_DIR = Path('.dynamic_output_temporal_test')
+_DYNAMIC_OUTPUT = DynamicOutput[None](_STORE_DIR)
 
 author_and_output_agent = Agent(
     FunctionModel(_author_and_submit),
     name='dynamic_output_author_and_submit',
     deps_type=type(None),
-    output_type=DynamicOutput.placeholder_output_type(),
+    output_type=_DYNAMIC_OUTPUT.placeholder_output_type(),
     capabilities=[
         LocalWorkspace[None]('.'),
-        DynamicOutput[None](_STORE_DIR),
+        _DYNAMIC_OUTPUT,
         TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
     ],
 )
@@ -112,10 +113,10 @@ deactivate_agent = Agent(
     FunctionModel(_deactivate_active),
     name='dynamic_output_deactivate',
     deps_type=type(None),
-    output_type=[str, DynamicOutput.placeholder_output_type()],
+    output_type=[str, _DYNAMIC_OUTPUT.placeholder_output_type()],
     capabilities=[
         LocalWorkspace[None]('.'),
-        DynamicOutput[None](_STORE_DIR),
+        _DYNAMIC_OUTPUT,
         TemporalDurability[None](activity_config=BASE_ACTIVITY_CONFIG),
     ],
 )
