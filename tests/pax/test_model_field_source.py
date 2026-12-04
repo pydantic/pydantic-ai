@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeVar
 
 import pytest
 from pydantic import (
@@ -16,6 +16,8 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    SecretBytes,
+    SecretStr,
     SerializerFunctionWrapHandler,
     model_serializer,
 )
@@ -94,6 +96,31 @@ class _StringBackedSettings(BaseModel):
     label: _TextEnum = _TextEnum.ONE
     when: datetime | None = None
     point: _Point | None = None
+
+
+_ModelT = TypeVar('_ModelT', bound=BaseModel)
+
+
+class _SecretAndExcludedSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
+
+    name: str = 'default'
+    token: SecretStr = SecretStr('default-token')
+    raw_secret: SecretBytes = SecretBytes(b'default-bytes')
+    internal: str = Field(default='default-internal', exclude=True)
+
+
+class _MemoryHost:
+    def __init__(self, initial: _SecretAndExcludedSettings) -> None:
+        self.value = initial
+
+    def settings(self, model: type[_ModelT], /) -> _ModelT:
+        assert isinstance(self.value, model)
+        return self.value
+
+    def save_settings(self, settings: BaseModel, /) -> None:
+        assert isinstance(settings, _SecretAndExcludedSettings)
+        self.value = settings
 
 
 class _AliasedStrict(BaseModel):
@@ -330,3 +357,29 @@ def test_string_backed_types_stay_text_and_round_trip() -> None:
     assert source.apply(point_row, '{"x": 3}') == 'Saved Point.'
     assert source.settings.point == _Point(x=3)
     assert source.current(point_row) == '{"x": 3}'
+
+
+def test_secret_and_excluded_fields_survive_unrelated_edits_and_resets() -> None:
+    initial = _SecretAndExcludedSettings(
+        name='initial',
+        token=SecretStr('top-secret'),
+        raw_secret=SecretBytes(b'raw-top-secret'),
+        internal='keep-me',
+    )
+    host = _MemoryHost(initial)
+    source = ModelFieldSource(host, _SecretAndExcludedSettings, title='SecretsAndExcluded')
+    name_row = FieldRow(key='name', label='Name', description='Name.', default='default')
+    token_row = FieldRow(key='token', label='Token', description='Token.', default='(not set)', secret=True)
+
+    assert source.current(token_row) == '(hidden)'
+    assert source.apply(name_row, 'updated') == 'Saved Name.'
+    assert host.value.name == 'updated'
+    assert host.value.token.get_secret_value() == 'top-secret'
+    assert host.value.raw_secret.get_secret_value() == b'raw-top-secret'
+    assert host.value.internal == 'keep-me'
+
+    assert source.reset(name_row) == 'Reset Name.'
+    assert host.value.name == 'default'
+    assert host.value.token.get_secret_value() == 'top-secret'
+    assert host.value.raw_secret.get_secret_value() == b'raw-top-secret'
+    assert host.value.internal == 'keep-me'

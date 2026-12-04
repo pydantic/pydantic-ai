@@ -184,7 +184,8 @@ class ModelFieldSource(Generic[_SettingsT]):
 
     def updated(self, row: FieldRow, raw: str) -> _SettingsT:
         """Validate the settings with `row` changed to `raw`, without saving."""
-        data = self.settings.model_dump(mode='json')
+        current = self.settings
+        data: dict[str, object] = {name: getattr(current, name) for name in current.model_fields_set}
         data[row.key] = self.parse(row, raw)
         return self._model.model_validate(data, by_name=True)
 
@@ -203,7 +204,8 @@ class ModelFieldSource(Generic[_SettingsT]):
 
     def reset(self, row: FieldRow) -> str:
         """Restore one option's default."""
-        data = self.settings.model_dump(mode='json')
+        current = self.settings
+        data: dict[str, object] = {name: getattr(current, name) for name in current.model_fields_set}
         data.pop(row.key, None)
         self.save(self._model.model_validate(data, by_name=True))
         return f'Reset {row.label or row.key}.'
