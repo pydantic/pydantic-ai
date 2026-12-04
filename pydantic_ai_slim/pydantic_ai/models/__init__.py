@@ -2152,17 +2152,24 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """The files of tool result `part` that this adapter's message mapping names by identifier."""
         return part.files if self._names_every_tool_file else ()
 
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The files of user prompt `part` that this adapter's message mapping names by identifier."""
+        return ()
+
     def _named_tool_files(
         self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
     ) -> NamedToolFiles:
         """`_tool_files_named_by_identifier` for one request, for an adapter whose answer depends on the request."""
         return self._tool_files_named_by_identifier
 
-    def _tool_file_texts(self, part: ToolReturnPart, *, named_tool_files: NamedToolFiles) -> list[str]:
-        """The texts about the files of tool result `part` to check for lookalikes.
+    def _file_texts(self, part: ToolReturnPart | UserPromptPart, *, named_tool_files: NamedToolFiles) -> list[str]:
+        """The texts about the files of tool result or user prompt `part` to check for lookalikes.
 
-        That's the identifier of each file the adapter names, and the note sent in place of a file the model can't read.
+        That's the identifier of each file the adapter names, and, in a tool result, the note sent in place of a file
+        the model can't read.
         """
+        if isinstance(part, UserPromptPart):
+            return [file.identifier for file in self._user_files_named_by_identifier(part)]
         if not part.files:
             return []
         named = named_tool_files(part)
@@ -2327,11 +2334,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             # wire carries. The pass below fits the parts rendered after this.
             messages = _fit_tool_call_ids(messages, tool_call_id_length)
         framing_announcement = self._framing_announcement(model_request_parameters)
-        tool_file_texts = partial(
-            self._tool_file_texts, named_tool_files=self._named_tool_files(authored, model_request_parameters)
+        file_texts = partial(
+            self._file_texts, named_tool_files=self._named_tool_files(authored, model_request_parameters)
         )
         messages, has_frame = self._note_lookalike_frames(
-            authored, messages, announce=framing_announcement != 'never', tool_file_texts=tool_file_texts
+            authored, messages, announce=framing_announcement != 'never', file_texts=file_texts
         )
         # Looked for before answered request-scoped prompts are dropped, so the announcement stays once it's in.
         had_system_prompt = _has_mid_conversation_system_prompt(messages, standing_prompt_count)
@@ -2528,7 +2535,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         messages: list[ModelMessage],
         *,
         announce: bool,
-        tool_file_texts: _ToolFileTexts,
+        file_texts: _FileTexts,
     ) -> tuple[list[ModelMessage], bool]:
         """Note each item whose text resembles a framework frame, and announce the notes where needed.
 
@@ -2579,7 +2586,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 continue
             assert isinstance(original, ModelRequest)
             parts, frame_at = self._request_with_lookalike_notes(
-                original, message, first_request=index == first_request_index, tool_file_texts=tool_file_texts
+                original, message, first_request=index == first_request_index, file_texts=file_texts
             )
             following = messages[index + 1 : index + 2]
             earlier = _replies_noted_later(messages, index)
@@ -2609,7 +2616,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         request: ModelRequest,
         *,
         first_request: bool,
-        tool_file_texts: _ToolFileTexts,
+        file_texts: _FileTexts,
     ) -> tuple[list[ModelRequestPart], int | None]:
         """`request`'s parts with lookalike notes added, and where the announcement goes if this request carries it.
 
@@ -2631,7 +2638,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # them: a genuine change in the same turn was followed more reliably with the note after them.
         precede_tool_results = self._lookalike_notes_precede_tool_results and not inline_system
         expanded = _with_capability_parts_rendered(
-            authored, request, inlines_text_file=self._inlines_text_file, tool_file_texts=tool_file_texts
+            authored, request, inlines_text_file=self._inlines_text_file, file_texts=file_texts
         )
         # A tool or file note names the application's own mid-conversation system message in the same request, unless
         # the user's text there has a lookalike too, which "the other <system> block" would no longer pick out.
@@ -2653,7 +2660,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                         preceding=not precede_tool_results,
                         genuine_change=genuine_change,
                         relocated=self._moves_tool_files(part),
-                        tool_file_texts=tool_file_texts,
+                        file_texts=file_texts,
                     )
                 )
                 if self._moves_tool_files(part):
@@ -2689,7 +2696,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         *,
         preceding: bool,
         genuine_change: bool,
-        tool_file_texts: _ToolFileTexts,
+        file_texts: _FileTexts,
         relocated: bool = False,
     ) -> list[_FrameworkNote]:
         """The notes for tool result `part`'s lookalikes in `request`, naming its tool and call id.
@@ -2700,7 +2707,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         if relocated and isinstance(part, ToolReturnPart):
             in_text, in_files = _tool_result_lookalike_tags(
-                part, inlines_text_file=self._inlines_text_file, tool_file_texts=tool_file_texts
+                part, inlines_text_file=self._inlines_text_file, file_texts=file_texts
             )
             located = [(tags, preceding) for tags in (in_text,) if tags] + [
                 (tags, False) for tags in (in_files,) if tags
@@ -5434,8 +5441,8 @@ class _RenderedCapabilityBody(UserPromptPart):
 _LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
 
 
-_ToolFileTexts: TypeAlias = Callable[[ToolReturnPart], list[str]]
-"""The texts about a tool result's files to check for lookalikes: `Model._tool_file_texts`."""
+_FileTexts: TypeAlias = Callable[[ToolReturnPart | UserPromptPart], list[str]]
+"""The texts about a tool result's or user prompt's files to check for lookalikes: `Model._file_texts`."""
 
 
 def _with_capability_parts_rendered(
@@ -5443,7 +5450,7 @@ def _with_capability_parts_rendered(
     request: ModelRequest,
     *,
     inlines_text_file: InlinesTextFile,
-    tool_file_texts: _ToolFileTexts,
+    file_texts: _FileTexts,
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """Each of `request`'s parts with its authored form and its lookalikes, and every capability part rendered in place.
 
@@ -5455,7 +5462,7 @@ def _with_capability_parts_rendered(
         if isinstance(part, CapabilityPart):
             expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file))
         else:
-            sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, tool_file_texts=tool_file_texts)
+            sources = _lookalike_sources(original, inlines_text_file=inlines_text_file, file_texts=file_texts)
             expanded.append((original, sources, part))
     return expanded
 
@@ -5485,21 +5492,22 @@ def _rendered_capability_part(
 
 
 def _lookalike_sources(
-    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, tool_file_texts: _ToolFileTexts
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
     A user prompt's text and its text files are checked separately, so each gets a note naming its author. A tool
-    result is checked whole, its text files and the texts about its files (`tool_file_texts`) included. Retry feedback
-    is checked for the text it quotes, and a compaction summary for the summarizer's text, not for the frame core puts
-    around either. Text files are read as UTF-8; other files have no text to check. A text file the adapter inlines
-    (`inlines_text_file`) is checked as the frame it inlines it in (`text_file_content`).
+    result is checked whole, its text files included. The texts about a part's files (`file_texts`) are checked with
+    the part's own text. Retry feedback is checked for the text it quotes, and a compaction summary for the
+    summarizer's text, not for the frame core puts around either. Text files are read as UTF-8; other files have no
+    text to check. A text file the adapter inlines (`inlines_text_file`) is checked as the frame it inlines it in
+    (`text_file_content`).
     """
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
     found: dict[LookalikeSource, list[str]] = {}
-    for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file, tool_file_texts=tool_file_texts):
+    for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts):
         if text is not None and (tags := lookalike_tags(text)):
             known = found.setdefault(source, [])
             known.extend(tag for tag in tags if tag not in known)
@@ -5507,7 +5515,7 @@ def _lookalike_sources(
 
 
 def _tool_result_lookalike_tags(
-    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile, tool_file_texts: _ToolFileTexts
+    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> tuple[list[str], list[str]]:
     """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
     in_text: list[str] = []
@@ -5517,31 +5525,40 @@ def _tool_result_lookalike_tags(
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
             found.extend(tag for tag in lookalike_tags(text) if tag not in found)
-    for text in tool_file_texts(part):
+    for text in file_texts(part):
         in_text.extend(tag for tag in lookalike_tags(text) if tag not in in_text)
     return in_text, in_files
 
 
 def _lookalike_texts(
-    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, tool_file_texts: _ToolFileTexts
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, UserPromptPart):
-        items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
-        for item in items:
-            yield 'user', _text_of(item)
-        for item in items:
-            yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
+        yield from _user_prompt_lookalike_texts(part, inlines_text_file=inlines_text_file, file_texts=file_texts)
     elif isinstance(part, ToolReturnPart):
         for item in part.content_items(mode='str', wrap_if_error=False):
             text = text_file_content(item, inlines_text_file=inlines_text_file)
             yield 'tool', _text_of(item) if text is None else text
-        for text in tool_file_texts(part):
+        for text in file_texts(part):
             yield 'tool', text
     elif isinstance(part, RetryFeedbackPart):
         yield 'retry', _retry_feedback_text(part)
     elif isinstance(part, CompactionPart):
         yield 'summary', part.content
+
+
+def _user_prompt_lookalike_texts(
+    part: UserPromptPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
+) -> Iterator[tuple[LookalikeSource, str | None]]:
+    """The `_lookalike_texts` of user prompt `part`: the user's own, then its text files'."""
+    items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
+    for item in items:
+        yield 'user', _text_of(item)
+    for text in file_texts(part):
+        yield 'user', text
+    for item in items:
+        yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
 
 
 def _text_of(item: object) -> str | None:

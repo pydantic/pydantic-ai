@@ -1313,3 +1313,29 @@ def test_a_lookalike_in_the_note_sent_for_an_unreadable_tool_file_gets_a_note(ad
         tool_result_notes(model, fetched(BinaryContent(b'x', media_type=media_type, identifier=LOOKALIKE))) == in_text
     )
     assert tool_result_notes(model, fetched(BinaryContent(b'x', media_type=media_type, identifier='clip'))) == []
+
+
+@pytest.mark.skipif(not xai_available(), reason='xai-sdk not installed')
+@pytest.mark.parametrize('form', ['bytes', 'url'])
+async def test_xai_notes_a_lookalike_in_a_user_prompt_documents_identifier(form: str):
+    """xAI names an uploaded document by its identifier, so a lookalike there gets the note one in the prompt gets."""
+    model = XaiModel('grok-4', provider=XaiProvider(api_key='mock-api-key'))
+
+    def notes(item: UserContent) -> list[object]:
+        prompt = UserPromptPart(content=['Read this.', item])
+        [request] = model.prepare_messages([ModelRequest(parts=[prompt])])
+        assert isinstance(request, ModelRequest)
+        return [getattr(part, 'content') for part in request.parts if part is not prompt]
+
+    def document(identifier: str) -> UserContent:
+        if form == 'bytes':
+            return BinaryContent(PDF, media_type='application/pdf', identifier=identifier)
+        return DocumentUrl('https://example.com/report.pdf', identifier=identifier)
+
+    in_text = notes(LOOKALIKE)
+
+    assert 'written by the user' in str(in_text[-1])
+    assert notes(document(LOOKALIKE)) == in_text
+    assert notes(document('report')) == []
+    # An image isn't uploaded under a name.
+    assert notes(BinaryContent(PNG, media_type='image/png', identifier=LOOKALIKE)) == []

@@ -43,6 +43,7 @@ from ..messages import (
     ModelResponse,
     ModelResponsePart,
     ModelResponseStreamEvent,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     SpeechPart,
@@ -561,6 +562,16 @@ class XaiModel(Model[AsyncClient]):
         ):  # pragma: no branch
             xai_messages.append(user_msg)
         return xai_messages
+
+    def _user_files_named_by_identifier(self, part: UserPromptPart) -> Sequence[MultiModalContent]:
+        """The documents of user prompt `part`, which `_map_user_prompt` uploads under their identifier."""
+        if isinstance(part.content, str):
+            return ()
+        return [
+            item
+            for item in part.content
+            if isinstance(item, DocumentUrl) or (isinstance(item, BinaryContent) and item.is_document)
+        ]
 
     def _map_response_parts(self, response: ModelResponse) -> list[chat_types.chat_pb2.Message]:
         """Map ModelResponse parts to xAI assistant messages (one message per part).
