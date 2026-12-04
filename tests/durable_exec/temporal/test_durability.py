@@ -5697,6 +5697,10 @@ async def test_tool_results_completed_together_replay_in_recorded_order(
         ('function_tool_result', 'call_a'),
         ('function_tool_result', 'call_b'),
     ]
+    # Only call events share an activity; each result keeps one of its own. How the calls group depends on when the
+    # dispatcher wakes, so only their being calls is pinned.
+    assert recorded[-2:] == [(('function_tool_result', 'call_a'),), (('function_tool_result', 'call_b'),)]
+    assert all(kind == 'function_tool_call' for burst in recorded[:-2] for kind, _ in burst)
 
     completion_order_wait.reverse = True
     completion_order_wait.tools_done_together = False
