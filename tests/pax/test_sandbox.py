@@ -71,7 +71,6 @@ from pydantic_ai_pax.builtin_plugins import sandbox
 from pydantic_ai_pax.builtin_plugins.sandbox import (
     SANDBOX_AUTHORITY,
     SandboxPlugin,
-    _recorded_authority,  # pyright: ignore[reportPrivateUsage]
     history_sandbox,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.providers import (
@@ -3130,10 +3129,31 @@ async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
     assert seen == [('operator' if started else 'none'), authority]
 
 
-def test_a_recorded_trust_that_is_not_a_level_is_skipped() -> None:
+@pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
+@pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
+async def test_a_recorded_trust_that_is_not_a_level_is_skipped(
+    checkout: Path, provider: FakeProvider, recorded: object
+) -> None:
     """A hand-edited saved session can't crash the run or raise the trust with an unhashable or unknown value."""
-    messages: list[ModelMessage] = [
-        ModelResponse(parts=[], metadata={SANDBOX_AUTHORITY: value}) for value in ([], {}, 1, 'root', 'user')
-    ]
+    seen: list[Authority] = []
 
-    assert _recorded_authority(messages) == ['user']
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    await session.prompt('go')
+    ref = history_sandbox(session.messages)
+    edited = ModelResponse(parts=[TextPart('ok')], workspace_ref=ref, metadata={SANDBOX_AUTHORITY: recorded})
+    session.replace_messages([*session.messages, edited])
+    await session.prompt('again')
+
+    assert seen == ['operator', 'operator']
