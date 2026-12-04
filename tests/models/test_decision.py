@@ -28,6 +28,7 @@ from pydantic_ai import (
     ToolOutput,
     UseAsRubric,
     UseEnumMemberDocstrings,
+    _utils,
 )
 from pydantic_ai.capabilities import Capability, FileUnderstanding, Instrumentation
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
@@ -1376,7 +1377,6 @@ def _rubric_schema(*levels: tuple[int, str | None], minimum: int | None = None, 
     ('annotation', 'message'),
     [
         pytest.param(_rubric_schema((0, 'Low.'), (2, 'High.')), 'its levels [0, 2] have a gap', id='gap'),
-        pytest.param(_rubric_schema((1, 'Low.'), (2, None)), 'level [2] has no description', id='undescribed'),
         pytest.param(_rubric_schema((1, 'Only.')), 'it has one level: a rubric needs at least two', id='one-level'),
     ],
 )
@@ -1392,17 +1392,56 @@ async def test_a_marked_rubric_the_model_cannot_score_is_refused(
     assert not model.requests
 
 
-async def test_a_marked_enum_missing_a_docstring_is_refused(allow_model_requests: None):
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param({'type': 'integer', 'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}, id='bare-enum'),
+        pytest.param(
+            {
+                'type': 'integer',
+                'anyOf': [{'const': 1, 'description': 'Low.'}, {'const': 2}],
+                'minimum': 1,
+                'maximum': 2,
+            },
+            id='partly-described',
+        ),
+    ],
+)
+async def test_bounds_on_levels_not_all_described_are_a_pick_one(schema: dict[str, Any], allow_model_requests: None):
+    """A bounded whole-number set is often how a plain choice is written by hand, as in an MCP or AG-UI tool's
+    parameters, so bounds alone do not make a rubric: every level has to be described too."""
+
+    class Review(BaseModel):
+        level: Annotated[int, WithJsonSchema(schema)]
+
+    model = InMemoryDecisionModel()
+    result = await Agent(model, output_type=Review).run('Triage this.')
+
+    assert result.output == Review(level=1)
+    assert isinstance(model.requests[0].questions['level'], ChoiceQuestion)
+
+
+def test_a_use_as_rubric_enum_missing_a_docstring_is_refused():
     class Unfinished(UseAsRubric, IntEnum):
         low = 0
         """It can wait a few days."""
         high = 1
 
-    class Review(BaseModel):
-        level: Unfinished
+    with pytest.raises(
+        UserError,
+        match=re.escape(
+            "`test_a_use_as_rubric_enum_missing_a_docstring_is_refused.<locals>.Unfinished` mixes in `UseAsRubric`, but ['high'] have no docstring"
+        ),
+    ):
+        TypeAdapter(Unfinished).json_schema(schema_generator=GenerateToolJsonSchema)
 
-    with pytest.raises(UserError, match=r"Output field 'level' is a rubric, but level \[1\] has no description"):
-        await Agent(InMemoryDecisionModel(), output_type=Review).run('Triage this.')
+
+def test_a_use_as_rubric_enum_whose_source_cannot_be_read_is_refused(monkeypatch: pytest.MonkeyPatch):
+    """Without its docstrings a rubric's levels would say nothing, so it is refused rather than sent as a plain list."""
+    monkeypatch.setattr(_utils, 'enum_member_docstrings', lambda enum_cls: None)
+
+    with pytest.raises(UserError, match='the source its level docstrings are read from is not available'):
+        TypeAdapter(Level).json_schema(schema_generator=GenerateToolJsonSchema)
 
 
 async def test_an_optional_marked_rubric_is_refused(allow_model_requests: None):
