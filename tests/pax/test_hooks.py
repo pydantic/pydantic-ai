@@ -421,7 +421,7 @@ async def test_your_own_table_is_the_hooks_builtin_settings(tmp_path: Path) -> N
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=builtin,
         workspace=lambda: tmp_path,
     )
@@ -460,7 +460,7 @@ def project_loader(store: SettingsStore, workspace: Path, output: io.StringIO) -
         store=store,
         console=Console(file=output, width=200),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         project=load_project_settings(workspace).plugins,
         workspace=lambda: workspace,
     )
@@ -503,7 +503,7 @@ BAD_PROJECT_FILES: list[dict[str, JsonValue]] = [
 
 @pytest.mark.parametrize('content', BAD_PROJECT_FILES)
 def test_bad_project_tables_fail_startup(tmp_path: Path, content: dict[str, JsonValue]) -> None:
-    (tmp_path / '.clai').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps(content))
     with pytest.raises(ValueError, match=r'settings\.json'):
         load_project_settings(tmp_path)
@@ -775,7 +775,7 @@ async def test_a_redeclared_builtin_never_replaces_your_table(tmp_path: Path, fa
 
     The package's former name, `pydantic_clai2`, still imports the same module, so it is refused too.
     """
-    (tmp_path / '.clai').mkdir()
+    (tmp_path / PROJECT_FILE).parent.mkdir()
     (tmp_path / PROJECT_FILE).write_text(json.dumps({'plugins': [{'id': 'hooks', 'factory': factory}]}))
     with pytest.raises(ValueError, match='declare hooks with the `hooks` key'):
         load_project_settings(tmp_path)

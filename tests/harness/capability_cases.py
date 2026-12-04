@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, BinaryContent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs, Toolset
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, RawToolArgs, Toolset
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -59,6 +59,7 @@ from pydantic_ai_harness import (
     ComputerUse,
     DayAI,
     DeduplicateFileReads,
+    DynamicOutput,
     FallbackCompaction,
     FileSystem,
     Goal,
@@ -74,6 +75,7 @@ from pydantic_ai_harness import (
     ModelRouter,
     Ordinal,
     OutputGuardrail,
+    PlanMode,
     Planning,
     PostHog,
     PruneToolResults,
@@ -97,6 +99,7 @@ from pydantic_ai_harness import (
     SummarizingCompaction,
     SystemReminders,
     TieredCompaction,
+    Timers,
     ToolBridge,
     ToolBudgets,
     ToolCallJudge,
@@ -115,6 +118,12 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.plan_mode import (
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    PlanModeGuard,
+    ask_plan_approval,
+)
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -274,6 +283,20 @@ def _macroscope(tmp_path: Path) -> list[AbstractCapability[None]]:
 
 def _capability_creation(tmp_path: Path) -> list[AbstractCapability[None]]:
     return [CapabilityCreation(tmp_path / 'capabilities'), LocalWorkspace(tmp_path)]
+
+
+def _dynamic_output(tmp_path: Path) -> list[AbstractCapability[None]]:
+    return [DynamicOutput(tmp_path / 'output_models'), LocalWorkspace(tmp_path)]
+
+
+_DYNAMIC_OUTPUT_SCHEMA: dict[str, object] = {
+    'title': 'Marker',
+    'description': 'A simple marker result.',
+    'type': 'object',
+    'properties': {'label': {'type': 'string', 'description': 'Marker label.'}},
+    'required': ['label'],
+}
+"""A valid JSON Schema for `DynamicOutput` to author in conformance tests."""
 
 
 _AUTHORED = """
@@ -456,6 +479,29 @@ def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> No
     assert (merged.id, merged.notice) == ('label_cross_model_history', 'second')
 
 
+def _check_plan_mode_guard(merged: PlanModeGuard[None]) -> None:
+    assert (merged.id, merged.instructions) == ('plan_mode', 'second')
+
+
+async def _approve_plan(_request: PlanApprovalRequest) -> PlanApprovalDecision:
+    return PlanApprovalDecision(approved=True)
+
+
+def _plan_mode_calls(_: Path) -> list[AbstractCapability[None]]:
+    # Two-parameter handler works on durable engines without external events (DBOS/Temporal).
+    return [
+        PlanMode[None](planning=False),
+        HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
+    ]
+
+
+def _plan_mode_guard_calls(_: Path) -> list[AbstractCapability[None]]:
+    return [
+        PlanModeGuard[None](),
+        HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
+    ]
+
+
 def _check_sub_agents(merged: SubAgents[None]) -> None:
     # Rosters union: an agent either side could reach stays reachable through one delegate tool.
     assert [entry.agent.name for entry in merged.agents] == ['alpha', 'beta']
@@ -575,8 +621,14 @@ CASES: dict[str, CapabilityCase] = {
                     'capability__planning.read_plan',
                     'capability__planning.read_plan',
                 ),
+                temporal=(
+                    'capability__planning__read_plan',
+                    'toolset__planning__call_tool',
+                    'capability__planning__read_plan',
+                    'toolset__planning__call_tool',
+                    'capability__planning__read_plan',
+                ),
                 requests=('plan.set_items', 'plan.add_item'),
-                # Its run fails under Temporal (`DURABLE_TEMPORAL` exempts it, #7971), so nothing is recorded there.
             ),
         ),
     ),
@@ -985,6 +1037,32 @@ CASES: dict[str, CapabilityCase] = {
     'Permissions': CapabilityCase(
         Anonymous('each mode holds the calls it asks about, so stacked ones ask when any of them would')
     ),
+    'PlanModeGuard': CapabilityCase(
+        Combines(
+            'one plan-mode guard and `exit_plan_mode` tool per agent; the later configuration wins',
+            lambda: (PlanModeGuard[None](instructions='first'), PlanModeGuard[None](instructions='second')),
+            _check_plan_mode_guard,
+        ),
+        calls=Calls(
+            (('exit_plan_mode', {'summary': 'Step 1'}),),
+            _plan_mode_guard_calls,
+            durable_steps=DurableSteps(
+                dbos=(),
+                temporal=('toolset__plan_mode__call_tool',),
+            ),
+        ),
+    ),
+    'PlanMode': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        calls=Calls(
+            (('exit_plan_mode', {'summary': 'Step 1'}),),
+            _plan_mode_calls,
+            durable_steps=DurableSteps(
+                dbos=(),
+                temporal=('toolset__plan_mode__call_tool',),
+            ),
+        ),
+    ),
     'ManagedPrompt': CapabilityCase(
         Anonymous(
             'one per prompt name; the name derives its `id`, so two of one prompt are rejected when the agent is built'
@@ -1136,6 +1214,14 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=lambda _: Peers(network=InMemoryPeerNetwork().join(handle='a')),
     ),
+    'Timers': CapabilityCase(
+        Narrows(
+            'one timer registry and limit policy per id; two that disagree need their own ids and PrefixTools',
+            lambda cls: (cls(max_timers=5), cls(max_timers=10)),
+        ),
+        build=lambda _: Timers(),
+        calls=Calls((('list_timers', {}),), lambda _: Timers()),
+    ),
     'Shell': CapabilityCase(
         Collides(
             'its toolset registers `run_command` and friends under fixed names',
@@ -1205,6 +1291,64 @@ CASES: dict[str, CapabilityCase] = {
             ),
         ),
     ),
+    'DynamicOutput': CapabilityCase(
+        Narrows(
+            'one store directory and output slot per id; two that differ need their own ids and PrefixTools',
+            lambda cls: (cls(COMBINE_ROOT_A), cls(COMBINE_ROOT_B)),
+        ),
+        requires='datamodel_code_generator',
+        build=_dynamic_output,
+        calls=Calls(
+            (
+                ('author_output_schema', {'name': 'marker', 'json_schema': _DYNAMIC_OUTPUT_SCHEMA}),
+                ('list_output_schemas', {}),
+                ('deactivate_output_schema', {'name': 'marker'}),
+            ),
+            _dynamic_output,
+            durable_steps=DurableSteps(
+                dbos=(
+                    'capability__workspace.call',
+                    'capability__dynamic_output.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__dynamic_output.active_record',
+                    'capability__dynamic_output.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__dynamic_output.author',
+                    'capability__dynamic_output.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__dynamic_output.list_all',
+                    'capability__dynamic_output.absolute_directory',
+                    'capability__workspace.call',
+                    'capability__workspace.call',
+                    'capability__dynamic_output.deactivate',
+                ),
+                temporal=(
+                    'capability__workspace__call',
+                    'capability__dynamic_output__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'capability__dynamic_output__active_record',
+                    'capability__dynamic_output__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'toolset__dynamic_output__call_tool',
+                    'capability__dynamic_output__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'toolset__dynamic_output__call_tool',
+                    'capability__dynamic_output__absolute_directory',
+                    'capability__workspace__call',
+                    'capability__workspace__call',
+                    'toolset__dynamic_output__call_tool',
+                    'capability__dynamic_output__deactivate',
+                ),
+                requests=('output_store.author', 'output_store.list_all', 'output_store.deactivate'),
+            ),
+        ),
+    ),
     'PydanticAIDocs': CapabilityCase(
         Narrows(
             'one `read_pyai_docs` tool per id; two that differ need their own ids and PrefixTools',
@@ -1213,7 +1357,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_pyai_docs', {'topic': 'hooks'}),),
             _pydantic_ai_docs,
-            # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it), so it records nothing there.
+            # Temporal refuses the toolset its `for_run` copy builds (`DURABLE_TEMPORAL` exempts it), so it records
+            # nothing there.
             durable_steps=DurableSteps(dbos=_workspace_steps(2)),
         ),
     ),
@@ -1324,8 +1469,8 @@ CASES: dict[str, CapabilityCase] = {
     'BrowserUse': CapabilityCase(
         Collides('its toolset registers its browser tools under fixed names'),
         requires='browser_use',
-        # Temporal refuses its id-less toolset (`DURABLE_TEMPORAL` exempts it). Only the browser-use CI job installs
-        # `browser_use`, and it doesn't run the durable suites, so neither checks this case in CI.
+        # Only the browser-use CI job installs `browser_use`, and it doesn't run the durable suites, so neither checks
+        # this case in CI (`DURABLE_TEMPORAL` exempts it).
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,

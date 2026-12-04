@@ -621,6 +621,7 @@ async def test_instrumented_model_stream(capfire: CaptureLogfire):
                     'gen_ai.usage.output_tokens': 400,
                     'operation.cost': 0.00475,
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                 },
             },
         ]
@@ -718,6 +719,7 @@ async def test_instrumented_model_stream_break(capfire: CaptureLogfire):
                     'gen_ai.usage.output_tokens': 400,
                     'operation.cost': 0.00475,
                     'gen_ai.client.operation.time_to_first_chunk': IsFloat(),
+                    'gen_ai.response.time_to_first_chunk': IsFloat(),
                     'logfire.exception.fingerprint': '0000000000000000000000000000000000000000000000000000000000000000',
                     'logfire.level_num': 17,
                 },

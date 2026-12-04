@@ -13,6 +13,7 @@ import anyio
 from anyio import to_thread
 
 from pydantic_ai_pax.builtin_plugins.web.protocol import CompletionInfo
+from pydantic_ai_pax.runtime.git_command import git_command
 from pydantic_ai_pax.runtime.processes import git_executable
 
 FILE_LIMIT = 20_000
@@ -68,7 +69,7 @@ async def _git_files(folder: Path) -> list[str] | None:
     try:
         git = await to_thread.run_sync(git_executable)
         process = await anyio.open_process(
-            [git, '-C', str(folder), 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+            git_command(git, '-C', str(folder), 'ls-files', '--cached', '--others', '--exclude-standard', '-z'),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

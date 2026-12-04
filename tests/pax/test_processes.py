@@ -1,4 +1,4 @@
-"""Platform-specific process-tree cleanup; real Git descendants are tested in test_plugin_git."""
+"""Finding Git on Windows, and platform-specific process-tree cleanup; real Git descendants are tested in test_plugin_git."""
 
 import asyncio
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai_pax.runtime.processes import kill_process_tree, program_executable
+from pydantic_ai_pax.runtime.processes import git_executable, kill_process_tree, program_executable
 
 
 class StubProcess(asyncio.subprocess.Process):
@@ -101,3 +101,54 @@ def test_windows_lookup_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.delenv('PATHEXT')
     assert program_executable('tool', pathext=True, windows=True) == str(first.resolve() / 'tool.cmd')
     assert program_executable('tool', pathext=True, windows=False) == 'tool'
+
+
+def test_windows_git_ignores_working_directory_and_relative_path_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'git.exe').write_text('untrusted')
+    (workspace / 'bin').mkdir()
+    (workspace / 'bin' / 'git.exe').write_text('untrusted relative PATH entry')
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    not_directory = tmp_path / 'file'
+    not_directory.touch()
+    trusted = tmp_path / 'trusted'
+    trusted.mkdir()
+    (trusted / 'git.exe').write_text('trusted')
+    later = tmp_path / 'later'
+    later.mkdir()
+    (later / 'git.exe').write_text('later PATH entry')
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv(
+        'PATH',
+        os.pathsep.join(
+            (
+                '',
+                '.',
+                str(workspace),
+                'bin',
+                str(tmp_path / 'missing'),
+                str(not_directory),
+                str(empty),
+                str(trusted),
+                str(later),
+            )
+        ),
+    )
+    assert git_executable(windows=True) == str(trusted.resolve() / 'git.exe')
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='requires creating a directory symlink without special privileges')
+def test_windows_git_ignores_aliases_of_the_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'git.exe').touch()
+    alias = tmp_path / 'alias'
+    alias.symlink_to(workspace, target_is_directory=True)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('PATH', str(alias))
+    with pytest.raises(FileNotFoundError):
+        git_executable(windows=True)

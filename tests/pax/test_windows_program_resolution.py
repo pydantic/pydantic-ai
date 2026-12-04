@@ -1,4 +1,4 @@
-"""Every Pax call that starts `git` or `gh` runs the copy on `PATH`, never one in the working directory, on Windows.
+"""Every Pax call that starts `git` runs the copy on `PATH`, never one in the working directory, on Windows.
 
 Windows looks for a bare program name in the working directory before `PATH`, so a repository could ship its own
 `git.exe`. Each call site resolves the program as Windows does, here on POSIX: each case patches its module's
@@ -22,7 +22,6 @@ from anyio import to_thread
 from pydantic_ai_pax.builtin_plugins import logfire_session
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import snapshot
 from pydantic_ai_pax.builtin_plugins.web import changes, files
-from pydantic_ai_pax.gh_cli import gh_command
 from pydantic_ai_pax.runtime import git_actions, project_identity, worktrees
 from pydantic_ai_pax.runtime.processes import git_executable
 
@@ -61,14 +60,6 @@ async def _worktree_roots(repo: Path) -> object:
     return await to_thread.run_sync(project_identity.worktree_roots, identity)
 
 
-async def _current_worktree(repo: Path) -> object:
-    return await to_thread.run_sync(worktrees.current_worktree)
-
-
-async def _repository_root(repo: Path) -> object:
-    return await to_thread.run_sync(worktrees.repository_root, repo)
-
-
 async def _git_status(repo: Path) -> object:
     status = await git_actions.git_status(repo)
     return None if status is None else status.branch
@@ -84,10 +75,6 @@ async def _paths(repo: Path) -> object:
 
 async def _snapshot(repo: Path) -> object:
     return (await to_thread.run_sync(snapshot, repo)).branch
-
-
-async def _email(repo: Path) -> object:
-    return await logfire_session.git_email(cwd=repo)
 
 
 CASES = [
@@ -108,14 +95,14 @@ CASES = [
     Case(
         id='current_worktree',
         module=worktrees,
-        call=_current_worktree,
+        call=lambda repo: to_thread.run_sync(worktrees.current_worktree),
         found=lambda repo: None,
         missing=lambda repo: None,
     ),
     Case(
         id='repository_root',
         module=worktrees,
-        call=_repository_root,
+        call=lambda repo: to_thread.run_sync(worktrees.repository_root, repo),
         found=lambda repo: repo,
         missing=Raises(ValueError, 'is not in a Git repository'),
     ),
@@ -150,7 +137,7 @@ CASES = [
     Case(
         id='git_email',
         module=logfire_session,
-        call=_email,
+        call=lambda repo: logfire_session.git_email(cwd=repo),
         found=lambda repo: EMAIL,
         missing=lambda repo: None,
     ),
@@ -221,16 +208,3 @@ async def test_git_call_sites_without_git_on_path(
     else:
         assert await case.call(planted.repo) == case.missing(planted.repo)
     assert not planted.hijacked.exists()
-
-
-def test_gh_command_ignores_the_working_directory_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = tmp_path / 'workspace'
-    trusted = tmp_path / 'trusted'
-    for directory in (workspace, trusted):
-        directory.mkdir()
-        _script(directory / 'gh.exe', 'exit 0')
-    monkeypatch.chdir(workspace)
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace), str(trusted))))
-    assert gh_command(windows=True) == [str(trusted.resolve() / 'gh.exe')]
-    monkeypatch.setenv('PATH', os.pathsep.join(('', '.', str(workspace))))
-    assert gh_command(windows=True) is None

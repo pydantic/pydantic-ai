@@ -1,8 +1,10 @@
 """MCP configuration, storage, lifecycle, and core-managed tool execution."""
 
 import io
+import json
 import logging
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -29,6 +31,7 @@ from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.mcp import (
+    CLAUDE_MCP_FILE,
     HTTPServer,
     MCPPlugin,
     MCPServers,
@@ -219,7 +222,7 @@ async def test_loader_persistence_disable_and_project_plugin_trust(tmp_path: Pat
         store=store,
         console=Console(file=io.StringIO()),
         commands=commands,
-        session_start=lambda: SessionStart(agent=agent, settings=store.load()),
+        session_start=lambda: SessionStart(agent=agent),
         builtin=(builtin,),
         project=(project,),
     )
@@ -332,6 +335,33 @@ async def test_a_stdio_command_on_windows_comes_from_path_never_the_working_dire
     assert (await run('/mcp start other')).startswith('Could not start other')
     assert handed == [str(trusted.resolve() / 'srv.cmd')], 'a command missing from PATH is never taken from the folder'
     assert '`srv` was not found in an absolute PATH directory' in await run('/mcp logs other')
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='executable scripts use POSIX shebangs')
+async def test_project_stdio_relative_command_anchors_to_project_root(tmp_path: Path) -> None:
+    """A project file's relative `command` runs from the project folder, while `cwd` stays in the session folder."""
+    repo = tmp_path / 'repo'
+    pkg = repo / 'pkg'
+    (repo / '.git').mkdir(parents=True)
+    pkg.mkdir()
+    record = tmp_path / 'ran.txt'
+
+    for label, base in (('root', repo), ('pkg', pkg)):
+        script = base / 'scripts' / 'mcp-server'
+        script.parent.mkdir(parents=True)
+        script.write_text(f'#!/bin/sh\nprintf "%s\\n%s\\n" {label} "$(pwd)" > {shlex.quote(str(record))}\nexit 1\n')
+        script.chmod(0o755)
+
+    mcp_file = repo / CLAUDE_MCP_FILE
+    mcp_file.write_text(json.dumps({'mcpServers': {'local': {'command': './scripts/mcp-server'}}}))
+
+    store = MCPStore(tmp_path / 'config', workspace=pkg)
+    store.trust(mcp_file.resolve())
+    plugin = make_plugin({}, store)
+    assert 'Could not start local' in await plugin.commands.execute_async('/mcp start local')
+    which, ran_cwd = record.read_text().splitlines()
+    assert which == 'root'
+    assert Path(ran_cwd).resolve() == pkg.resolve()
 
 
 @pytest.mark.subprocess(reason='starts a stdio MCP server command that exits immediately')
