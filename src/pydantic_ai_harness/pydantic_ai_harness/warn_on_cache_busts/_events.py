@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from pydantic_ai import CapabilityEvent
 
 WARN_ON_CACHE_BUSTS_EVENTS = 'warn_on_cache_busts'
+
+AlertingCollapseReason: TypeAlias = Literal['unexpected', 'unknown']
+"""Collapse classifications that alert (`CacheBustWarning` and `CacheBustDetectedEvent`)."""
 
 
 @dataclass(kw_only=True)
@@ -17,7 +20,7 @@ class CacheBustDetectedEvent(CapabilityEvent, namespace=WARN_ON_CACHE_BUSTS_EVEN
     step: int
     """1-based model request number within the run."""
 
-    reason: Literal['unexpected', 'unknown']
+    reason: AlertingCollapseReason
     """How the collapse was classified against the provider's cache retention window."""
 
     established_tokens: int

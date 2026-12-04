@@ -1,15 +1,17 @@
 """Tests for the observational `WarnOnCacheBusts` capability.
 
-The public behavior is driven through `Agent(..., capabilities=[...])` with a
-`FunctionModel` that returns preset `RequestUsage` per step, so each response
-carries the `cache_read_tokens` / `cache_write_tokens` the monitor reads. The
-repo runs pytest with `filterwarnings=['error']`, so an unexpected
-`CacheBustWarning` fails a test on its own; runs that should stay silent assert
-that explicitly.
+The public behavior is driven through `Agent(..., capabilities=[...])` with either
+a `FunctionModel` or `ReplayModel` that returns preset `RequestUsage` per step, so
+each response carries the `cache_read_tokens` / `cache_write_tokens` the monitor
+reads (`ReplayModel` is used where a test needs exact preset `ModelResponse` usage
+and provider/model identity across both `request` and `request_stream`). The repo
+runs pytest with `filterwarnings=['error']`, so an unexpected `CacheBustWarning`
+fails a test on its own; runs that should stay silent assert that explicitly.
 
-A `FunctionModel` publishes no cache retention window unless a test gives it a
-profile with `default_cache_retention`, so collapses under the plain helpers are
-classified `unknown`; tests about retention pass `retention=`.
+Neither `FunctionModel` nor `ReplayModel` publishes a cache retention window unless
+a test gives it a profile with `default_cache_retention`, so collapses under the
+plain helpers are classified `unknown`; tests about retention pass `retention=` or
+`profile=_profile(...)`.
 """
 
 from __future__ import annotations
@@ -1151,6 +1153,11 @@ async def test_warn_false_emits_event_without_python_warnings(monkeypatch: pytes
 
 
 def test_cache_bust_event_serializes_and_roundtrips() -> None:
+    """Pin the `kind` names and `AgentStreamEvent` JSON round-trip directly.
+
+    Wire-level VCR recordings cannot produce these local capability events, so
+    their serialization contract is verified as a direct unit test here.
+    """
     bust = CacheBustDetectedEvent(
         step=2,
         reason='unknown',
