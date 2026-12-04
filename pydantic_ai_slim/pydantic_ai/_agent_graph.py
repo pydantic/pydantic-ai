@@ -7512,11 +7512,11 @@ def _last_request_holding(
     messages: Sequence[_messages.ModelMessage], parts: Sequence[_messages.ModelRequestPart]
 ) -> int | None:
     """The position of the last `ModelRequest` in `messages` holding one of `parts` itself, not an equal part."""
+    # `parts` keeps its parts alive, so their ids can't be reused by other objects during the scan.
+    part_ids = {id(part) for part in parts}
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if isinstance(message, _messages.ModelRequest) and any(
-            part is held_part for part in message.parts for held_part in parts
-        ):
+        if isinstance(message, _messages.ModelRequest) and any(id(part) in part_ids for part in message.parts):
             return index
     return None
 
@@ -7618,11 +7618,11 @@ def _first_new_message_index(
     Falling back to the first message carrying the current `run_id` is the last resort. The resuming
     step then tracks the request it located, so a rebuild on that step leaves identity matching
     working on later steps, and pins the position at the rebuilt request even when a hook added messages
-    after it. Two kinds of change on a later step still put the boundary off the request: a rebuild by a history
-    processor or `before_model_request` hook that replaces all of the request's parts, like a processor rewriting
-    its prompt while the system prompt renders differently, alongside adding or removing messages after it, which
-    defeats every layer; and a copy
-    of the rebuilt request that shares its parts placed after it, which is taken for the request.
+    after it. Two kinds of change on a later step still put the boundary off the request. One is a rebuild by a
+    history processor or `before_model_request` hook that replaces all of the request's parts, like a processor
+    rewriting its prompt while the system prompt renders differently, while messages are added or removed after it,
+    which defeats every layer. The other is a copy of the rebuilt request that shares its parts, placed after it,
+    which is taken for the request.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):

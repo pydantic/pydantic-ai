@@ -34,6 +34,7 @@ from pydantic_ai.usage import RequestUsage
 from ._inline_snapshot import snapshot
 from .append_only import inject_clock
 from .conftest import IsDatetime, IsInstance, IsStr
+from .function_model_prefix import HOOK_REWRITES_REQUEST
 
 
 @pytest.fixture
@@ -2583,6 +2584,7 @@ async def test_resumed_tool_loop_follows_a_resumed_request_reinjection_rebuilds_
     )
 
 
+@pytest.mark.moves_cache_prefix(reason=HOOK_REWRITES_REQUEST)
 async def test_resumed_tool_loop_follows_a_resumed_request_a_processor_rewrites_by_its_system_prompt():
     """
     With `ReinjectSystemPrompt(replace_existing=True)` and a system prompt that renders the same on every step, the
