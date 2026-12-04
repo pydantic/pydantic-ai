@@ -713,7 +713,7 @@ navigation:
       - page: "Researcher"
         path: "harness/researcher.md"
         slug: "harness/researcher"
-      - page: "Harness Examples"
+      - page: "Examples"
         path: "harness/examples.md"
         slug: "harness/examples"
   - section: "Pax TUI"
