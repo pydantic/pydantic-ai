@@ -267,6 +267,29 @@ Use a model instance instead of a string when the user needs provider-specific c
 
 A request to a model its provider has deprecated or retired emits a `DeprecatedModelWarning` naming the retirement date, the model the provider routes its requests to from then, if any, and the provider's recommended replacement. Move to that replacement rather than silencing the warning.
 
+## Use Bedrock Inference Profiles
+
+On Bedrock, pass a system-defined (cross-region) inference profile ID or ARN, or a foundation model ARN, directly as the model name (`bedrock:us.anthropic.claude-sonnet-4-6`); Pydantic AI detects the capabilities of the model it names. Don't hard-code an ARN to get cross-region routing that the profile ID already gives you.
+
+An application inference profile ARN (for cost tracking) doesn't name its model, so keep the base model name as the model and route through the ARN with `bedrock_inference_profile`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.bedrock import BedrockConverseModel, BedrockModelSettings
+
+model = BedrockConverseModel(
+    'us.anthropic.claude-opus-4-5-20251101-v1:0',
+    settings=BedrockModelSettings(
+        bedrock_inference_profile='arn:aws:bedrock:us-east-2:123456789012:application-inference-profile/my-profile',
+    ),
+)
+agent = Agent(model)
+```
+
+An application inference profile ARN passed as the model name isn't recognized as any model, so it loses capability detection (the Claude thinking variant then has to be set through `profile=`) and gets Bedrock's default `max_tokens`. Use `bedrock_inference_profile` instead.
+
+See [Application inference profiles](https://pydantic.dev/docs/ai/models/bedrock/#using-aws-application-inference-profiles).
+
 ## Keep Anthropic Inference in the US
 
 For a data residency requirement on Anthropic, pass `AnthropicModelSettings(anthropic_inference_geo='us')`; don't use `extra_body`. It's sent on the Claude API, Claude Platform on AWS, Claude on Google Cloud (Anthropic managed) and Message Batches, and reported back in `ModelResponse.provider_details['inference_geo']`.
