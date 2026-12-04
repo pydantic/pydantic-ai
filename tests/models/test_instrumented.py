@@ -142,6 +142,7 @@ class MyModel(Model):
                 input_audio_tokens=10,
                 cache_audio_read_tokens=5,
                 output_audio_tokens=30,
+                output_reasoning_tokens=30,
                 details={'reasoning_tokens': 30},
             ),
             model_name='gpt-4o-2024-11-20',
@@ -331,6 +332,7 @@ Fix the errors and try again.\
                     'gen_ai.usage.details.output_audio_tokens': 30,
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'operation.cost': 0.002225,
                 },
             },
@@ -364,6 +366,31 @@ class MalformedPortModel(MyModel):
     @property
     def base_url(self) -> str:
         return 'https://example.com:notaport/foo'
+
+
+def test_agent_run_span_aggregates_reasoning_output_tokens(capfire: CaptureLogfire):
+    """The run span sums `gen_ai.usage.reasoning.output_tokens` under the aggregated namespace, like the other counts."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[TextPart('done')],
+            usage=RequestUsage(input_tokens=10, output_tokens=200, output_reasoning_tokens=30),
+        )
+
+    agent = Agent(FunctionModel(respond), capabilities=[Instrumentation()])
+    agent.run_sync('Hello')
+
+    spans = capfire.exporter.exported_spans_as_dict()
+    [run_span] = [span for span in spans if 'gen_ai.aggregated_usage.output_tokens' in span['attributes']]
+    assert {k: v for k, v in run_span['attributes'].items() if k.startswith('gen_ai.aggregated_usage.')} == snapshot(
+        {
+            'gen_ai.aggregated_usage.input_tokens': 10,
+            'gen_ai.aggregated_usage.output_tokens': 200,
+            'gen_ai.aggregated_usage.reasoning.output_tokens': 30,
+        }
+    )
+    [chat_span] = [span for span in spans if 'gen_ai.usage.output_tokens' in span['attributes']]
+    assert chat_span['attributes']['gen_ai.usage.reasoning.output_tokens'] == 30
 
 
 async def test_instrumented_model_malformed_base_url_port(capfire: CaptureLogfire):
@@ -871,6 +898,7 @@ Fix the errors and try again.\
                     'gen_ai.system_instructions': [{'type': 'text', 'content': 'instructions'}],
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'gen_ai.usage.cache_creation.input_tokens': 10,
                     'gen_ai.usage.cache_read.input_tokens': 20,
                     'gen_ai.usage.details.reasoning_tokens': 30,
@@ -1934,6 +1962,7 @@ async def test_response_cost_error(capfire: CaptureLogfire, monkeypatch: pytest.
                     },
                     'gen_ai.usage.input_tokens': 100,
                     'gen_ai.usage.output_tokens': 200,
+                    'gen_ai.usage.reasoning.output_tokens': 30,
                     'gen_ai.usage.cache_creation.input_tokens': 10,
                     'gen_ai.usage.cache_read.input_tokens': 20,
                     'gen_ai.usage.details.reasoning_tokens': 30,
