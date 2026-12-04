@@ -1449,7 +1449,11 @@ def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: Sco
     # rubric a rubric. A half goes up, unlike `round`. The position counts from the lowest level, which is
     # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
     lowest = min(_options(prop) or {0: None})
-    _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
+    if prop.get('type') == 'number':
+        # A rubric typed `float` is the position itself, so there is no nearest level to round to.
+        _set(read.args, name, lowest + answer.score)
+    else:
+        _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence
     read.probabilities[name] = {str(lowest + level): p for level, p in answer.probabilities.items()}
     read.scores[name] = lowest + answer.score
@@ -2202,7 +2206,9 @@ def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) 
     on a described whole-number field does too. Whole numbers without those bounds are a pick-one, and so are bounded
     ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
     bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
-    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed.
+    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed. A
+    `type: number` field carrying them is a rubric whose value is the position between the levels,
+    `Annotated[float, MyRubric]`.
     """
     return (
         bool(options)
