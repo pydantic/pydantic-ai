@@ -1928,7 +1928,7 @@ _boundaries_durability = TemporalDurability(
         start_to_close_timeout=timedelta(seconds=60),
         retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(milliseconds=10)),
     ),
-    event_stream_topic=WorkflowStreamTopic(TOPIC, response_boundaries=True),
+    event_stream_topic=TOPIC,
 )
 _boundaries_agent = Agent(
     FunctionModel(_tool_calling_model, stream_function=_stream_failing_on_the_first_activity_attempt),
@@ -1951,7 +1951,7 @@ class BoundariesStreamWorkflow:
 
 
 async def test_a_retried_activity_closes_the_previous_execution_as_superseded(client: Client) -> None:
-    """With `response_boundaries=True`, each execution's response is opened and closed on the topic.
+    """Each execution's response is opened and closed on the topic.
 
     The first execution sends its own `'failed'` end before Temporal retries it, and the retry closes it again as
     `'superseded'` before it starts: a consumer applies the first end of each origin. Replaying the run's history
@@ -2045,7 +2045,11 @@ async def _record_in_activity(ctx: RunContext[None], stream: AsyncIterable[Agent
 
 
 _unbounded_durability = TemporalDurability(
-    activity_config=BASE_ACTIVITY_CONFIG, event_stream_topic=TOPIC, event_stream_handler=_record_in_activity
+    activity_config=BASE_ACTIVITY_CONFIG,
+    event_stream_topic=WorkflowStreamTopic(
+        TOPIC, events=lambda event: not isinstance(event, ModelResponseStartEvent | ModelResponseEndEvent)
+    ),
+    event_stream_handler=_record_in_activity,
 )
 _unbounded_agent = Agent(
     _model,
@@ -2069,8 +2073,8 @@ class UnboundedStreamWorkflow:
         return result.output
 
 
-async def test_a_topic_publishes_no_response_boundaries_unless_asked(client: Client) -> None:
-    """Without `response_boundaries=True`, a subscriber on a version that can't decode the boundaries never gets one.
+async def test_an_events_filter_keeps_response_boundaries_off_the_topic(client: Client) -> None:
+    """An `events` filter keeps the boundaries from a subscriber on a release before 2.77, which can't decode them.
 
     The activity's own event stream handler still gets them.
     """
