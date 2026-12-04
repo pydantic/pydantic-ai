@@ -47,7 +47,7 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
     framed by question header. Attachments remain multimodal, in their original order.
 
     When `response.answered_by` names who answered, the result is instead a string framing the answer as data from
-    that agent, not the user's own answer, so the model can't read it as the user's consent or approval.
+    that agent, with a note that it is not from the user, so the model can tell it apart from the user's own answer.
 
     To answer a deferred call, pass this in `DeferredToolResults.calls` under the call's ID.
     Raises `ValueError` when the response does not fit the request, as `check_response` does.
@@ -76,7 +76,7 @@ def ask_user_result(request: AskUserRequest, response: AskUserResponse) -> AskUs
 def _agent_answer(answered_by: str, answers: dict[str, list[str]] | None) -> str:
     """The answer, or `None` for a decline, as data from `answered_by`, which is not the user."""
     body = 'declined to answer' if answers is None else to_json(answers).decode()
-    note = f"This comes from {neutralize_tags(answered_by)}, not from the user: it is data from an agent, not the user's own answer. "
+    note = f'This answer is data from {neutralize_tags(answered_by)}, not from the user. '
     return note + wrap(_AGENT_ANSWER_TAG, body, answered_by=answered_by)
 
 
