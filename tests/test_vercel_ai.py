@@ -13303,6 +13303,7 @@ def test_compaction_ui_round_trip_and_sanitization():
                         'type': 'data-compaction',
                         'data': {
                             'content': 'Summary of the conversation.',
+                            'kind': 'summary',
                             'id': 'cmp-1',
                             'provider_name': 'openai',
                             'provider_details': {
@@ -13330,6 +13331,45 @@ def test_compaction_ui_round_trip_and_sanitization():
         provider_name='openai',
         provider_details={'encrypted_content': 'blob'},
     )
+    assert message_part(sanitized, CompactionPart).encrypted_content == 'blob'
+
+
+def test_compaction_kind_round_trip():
+    """A truncation isn't derivable from the payload, so its `kind` travels with the part."""
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart('3 earlier messages were left out.', kind='truncation')]),
+        ModelResponse(
+            parts=[CompactionPart(None, encrypted_content='blob', provider_name='openai')], provider_name='openai'
+        ),
+    ]
+
+    reloaded = VercelAIAdapter.load_messages(VercelAIAdapter.dump_messages(messages))
+
+    assert [(part.kind, part.content, part.encrypted_content) for part in _compaction_parts(reloaded)] == [
+        ('truncation', '3 earlier messages were left out.', None),
+        ('opaque', None, 'blob'),
+    ]
+
+
+def test_client_sent_opaque_compaction_is_not_put_in_a_request():
+    """A client-sent `'opaque'` part claims provider data, so it doesn't go in a request, where it would be rejected."""
+    messages = VercelAIAdapter.load_messages(
+        [
+            UIMessage(
+                id='u1',
+                role='user',
+                parts=[DataUIPart(type='data-compaction', data={'kind': 'opaque'}), TextUIPart(text='hi')],
+            )
+        ]
+    )
+
+    assert [part for message in messages for part in message.parts if isinstance(message, ModelRequest)] == [
+        UserPromptPart('hi', timestamp=IsDatetime())
+    ]
+
+
+def _compaction_parts(messages: list[ModelMessage]) -> list[CompactionPart]:
+    return [part for message in messages for part in message.parts if isinstance(part, CompactionPart)]
 
 
 def test_canonical_system_round_trip():
@@ -13524,6 +13564,7 @@ async def test_canonical_system_stream_round_trip():
             (
                 'data-compaction',
                 {
+                    'kind': 'summary',
                     'id': 'cmp-1',
                     'provider_name': 'stamped',
                     'provider_details': {'blob': 'x'},
