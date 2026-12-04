@@ -6069,21 +6069,22 @@ def test_run_span_new_message_index(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_run_span_converts_each_message_once(capfire: CaptureLogfire) -> None:
+def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch) -> None:
     """The run span converts its history once, not again for the new messages it counts for the index.
 
     Each conversion walks every tool result, which for a large one blocks the event loop.
     """
     converted: list[int] = []
+    convert = InstrumentationSettings.messages_to_otel_messages
 
-    class CountingSettings(InstrumentationSettings):
-        def messages_to_otel_messages(
-            self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
-        ) -> list[Any]:
-            converted.extend(id(message) for message in messages)
-            return super().messages_to_otel_messages(messages, mcp_url_ids=mcp_url_ids)
+    def counting_convert(
+        self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+    ) -> list[Any]:
+        converted.extend(id(message) for message in messages)
+        return convert(self, messages, mcp_url_ids=mcp_url_ids)
 
-    agent = Agent(FunctionModel(_answer), tools=[a_tool], capabilities=[Instrumentation(settings=CountingSettings())])
+    monkeypatch.setattr(InstrumentationSettings, 'messages_to_otel_messages', counting_convert)
+    agent = Agent(FunctionModel(_answer), tools=[a_tool], capabilities=[Instrumentation()])
     result = agent.run_sync('call a tool')
     converted.clear()
 
@@ -6093,6 +6094,31 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire) -> None:
     # and to check the `chat` span's cached copy is not stale. The run's new messages used to be converted
     # once more, to count them for `pydantic_ai.new_message_index`.
     assert [converted.count(id(message)) for message in result.all_messages()] == snapshot([3, 3, 3, 3, 3, 4, 3, 2])
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_passes_an_override_the_whole_history(
+    capfire: CaptureLogfire, get_logfire_summary: Callable[[], LogfireSummary]
+) -> None:
+    """An override of `messages_to_otel_messages` still converts the run's whole history in one call."""
+
+    class LastMessageSettings(InstrumentationSettings):
+        def messages_to_otel_messages(
+            self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+        ) -> list[Any]:
+            return super().messages_to_otel_messages(messages[-1:], mcp_url_ids=mcp_url_ids)
+
+    agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=LastMessageSettings())])
+    history = agent.run_sync('question 1').all_messages()
+    capfire.exporter.clear()
+
+    agent.run_sync('question 2', message_history=history)
+
+    run_span = get_logfire_summary().attributes[0]
+    assert json.loads(run_span['pydantic_ai.all_messages']) == snapshot(
+        [{'role': 'assistant', 'parts': [{'type': 'text', 'content': 'an answer'}]}]
+    )
+    assert 'pydantic_ai.new_message_index' not in run_span
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
