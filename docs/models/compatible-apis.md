@@ -134,6 +134,29 @@ agent = Agent(model)
 ...
 ```
 
+## Kado
+
+[Kado](https://kado.so) is an ad-subsidized, OpenAI-compatible LLM gateway for end-user applications (such as consumer chat, Q&A, and product assistants). Create an API key in the [Kado dashboard](https://kado.so) and point [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] at `https://api.kado.so/v1` using model `'kado'` (see the [Kado LLM docs](https://kado.so/docs/products/llm) for `safety_identifier` and per-user limits):
+
+```python
+import os
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+model = OpenAIChatModel(
+    'kado',
+    provider=OpenAICompatibleProvider(
+        'kado',
+        base_url='https://api.kado.so/v1',
+        api_key=os.environ['KADO_API_KEY'],
+    ),
+)
+agent = Agent(model)
+result = agent.run_sync('Plan a 3-night trip to Lisbon.')
+print(result.output)
+```
+
 ## LiteLLM
 
 !!! note "No `litellm` package dependency"
