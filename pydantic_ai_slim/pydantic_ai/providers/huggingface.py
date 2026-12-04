@@ -56,12 +56,10 @@ class HuggingFaceProvider(Provider[AsyncInferenceClient]):
     def base_url(self) -> str:
         if self._client.model is not None:
             return self._client.model
-        if self._client.provider is not None:
+        if self._client.provider is not None and self._client.provider != 'auto':
             return INFERENCE_PROXY_TEMPLATE.format(provider=self._client.provider)
-        raise UserError(
-            'Unable to determine base URL for HuggingFace provider. '
-            'Please provide `base_url`, `provider_name`, or a pre-configured `hf_client`.'
-        )
+        # With no provider, or `'auto'`, the request goes to the router's own endpoint, which picks the provider.
+        return INFERENCE_PROXY_TEMPLATE.format(provider='').rstrip('/')
 
     @property
     def client(self) -> AsyncInferenceClient:

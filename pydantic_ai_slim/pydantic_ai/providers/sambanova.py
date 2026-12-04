@@ -81,10 +81,17 @@ class SambaNovaProvider(_OpenAISDKProvider):
                 profile = profile_func(model_name_lower)
                 break
 
-        # Wrap into OpenAIModelProfile since SambaNova is OpenAI-compatible
+        # Wrap into OpenAIModelProfile since SambaNova is OpenAI-compatible. `json_schema_transformer` is a fallback
+        # (upstream wins if it set one). SambaNova accepts `response_format` with `json_object` and `json_schema`, but
+        # `strict` "currently has no behavioral effect", so we don't send it and JSON Schema adherence is best-effort.
         return merge_profile(
             OpenAIModelProfile(json_schema_transformer=OpenAIJsonSchemaTransformer),
             profile,
+            OpenAIModelProfile(
+                openai_supports_strict_tool_definition=False,
+                supports_json_schema_output=True,
+                supports_json_object_output=True,
+            ),
             special_token_route_profile('sambanova', model_name),
         )
 

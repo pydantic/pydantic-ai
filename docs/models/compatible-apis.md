@@ -305,6 +305,8 @@ print(result.output)
 #> The capital of France is Paris.
 ```
 
+[`NativeOutput`][pydantic_ai.output.NativeOutput] is supported on a best-effort basis: Pydantic AI sends the output schema as a `json_schema` response format without `strict`, as SambaNova's `strict` option currently has no behavioral effect, so the model is guided by the schema but not guaranteed to follow it. The output is still validated, and the model is asked to retry if it doesn't match. [`PromptedOutput`][pydantic_ai.output.PromptedOutput] uses SambaNova's `json_object` response format.
+
 For a complete list of available models, see the [SambaNova supported models documentation](https://docs.sambanova.ai/docs/en/models/sambacloud-models).
 
 ## Stav
@@ -490,6 +492,8 @@ model:
       base_url: https://<openai-compatible-api-endpoint>
       api_key: {env: MY_SERVICE_API_KEY}
 ```
+
+If the service returns responses that don't match the OpenAI API, such as tool call arguments as a JSON object instead of a string, subclass the model to [repair them](openai.md#repairing-responses) before Pydantic AI reads them.
 
 [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] also takes a `base_url`, but it's for OpenAI itself, or a transparent proxy to it: it assumes OpenAI's models and features, and sends OpenAI's encrypted reasoning and compaction items to the endpoint.
 

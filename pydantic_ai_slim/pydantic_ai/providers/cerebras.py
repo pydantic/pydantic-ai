@@ -81,7 +81,8 @@ class CerebrasProvider(_OpenAISDKProvider):
         # message content, not in a separate `reasoning` field; gpt-oss follows Harmony rules and keeps `'auto'`.
         # https://inference-docs.cerebras.ai/capabilities/reasoning
         send_back_thinking_parts = 'tags' if model_name_lower.startswith('zai') else 'auto'
-        # Only gpt-oss accepts `reasoning_format`; the other models reject it.
+        # Only gpt-oss gets `reasoning_format='hidden'` here. GLM 5.3 Flash also supports it but is served only on
+        # dedicated endpoints addressed by endpoint ID, and Qwen, Kimi and Gemma don't support `hidden`.
         # https://inference-docs.cerebras.ai/capabilities/reasoning
         omit_thinking_profile = (
             OpenAIModelProfile(openai_chat_thinking_summary_false_body={'reasoning_format': 'hidden'})
