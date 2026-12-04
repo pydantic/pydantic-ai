@@ -48,7 +48,7 @@ INLINE = ModelProfile(supports_inline_system_prompts=True)
 
 
 @dataclass
-class SpecNotes(AbstractCapability[Any]):
+class SpecNotes(AbstractCapability[None]):
     """A capability a spec names, with instructions of its own."""
 
     text: str = 'Capability note.'
@@ -234,7 +234,7 @@ async def test_a_spec_that_names_a_capability_has_it_capped_on_the_override_and_
 
 
 @dataclass
-class RootGuard(AbstractCapability[Any]):
+class RootGuard(AbstractCapability[None]):
     """A capability the agent is configured with, that counts the model requests it sees."""
 
     requests: int = 0
