@@ -54,6 +54,7 @@ from pydantic_ai._instrumentation import (
     open_request_policy,
     record_exception,
     set_error_status,
+    set_provider_request_id,
 )
 from pydantic_ai._model_request_attempts import AttemptStart, carried_attempts, failed_attempt
 from pydantic_ai._parts_manager import (
@@ -113,6 +114,7 @@ from ._compaction_view import CompactionView
 from ._context_size import (
     context_input_tokens,
     context_tokens,
+    mark_compaction_kept_responses,
     mark_context_input_tokens,
 )
 from ._conversation_marks import stored_boundary
@@ -198,6 +200,7 @@ from .toolsets.combined import CombinedToolset
 
 if TYPE_CHECKING:
     from .agent import Agent
+    from .in_flight import InFlightRegistry
     from .models.instrumented import InstrumentationSettings
     from .workspaces import Workspace, WorkspaceRef
 
@@ -1200,6 +1203,21 @@ def _part_position(messages: Sequence[_messages.ModelMessage], part: _messages.C
     raise AssertionError('The compacted history was checked to contain its `CompactionPart`.')  # pragma: no cover
 
 
+def _mark_kept_responses(committed: Sequence[_messages.ModelMessage], holder: int) -> None:
+    """Record on the message holding a compaction's part how many responses with usage it kept after it, if any.
+
+    Those responses measured the history before the compaction, so a size estimate doesn't read them as the size of the
+    compacted history, and a size trigger doesn't fire again straight away.
+    """
+    kept = sum(
+        1
+        for message in committed[holder + 1 :]
+        if isinstance(message, _messages.ModelResponse) and message.usage.input_tokens
+    )
+    if kept:
+        mark_compaction_kept_responses(committed[holder], kept)
+
+
 def _drop_added_request(
     record: _messages.CompactionRecord, added: _messages.ModelRequest, removed_at: int | None
 ) -> None:
@@ -1542,6 +1560,9 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     cancellation: RunCancellation = dataclasses.field(default_factory=RunCancellation, repr=False)
     """The run's first-party cancellation controller. Runtime-only: holds a live task reference."""
+
+    in_flight: InFlightRegistry = dataclasses.field(repr=False)
+    """The run's in-flight work registry, exposed as `RunContext.in_flight`. Runtime-only: holds live tasks."""
 
     deadline: datetime | None = None
     """The run's deadline, from `timeout=` or inherited from an enclosing run; exposed as `RunContext.deadline`."""
@@ -3782,6 +3803,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         ):
             record_exception(policy.span, failure, include_content=policy.include_content, escaped=False)
             set_error_status(policy.span, failure, include_content=policy.include_content)
+            set_provider_request_id(policy.span, failure)
 
     def _commit_interrupted_response(
         self,
@@ -4983,6 +5005,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             model_name=model.model_name,
             provider_api_url=model.base_url,
             provider_name=model.system,
+            pricing_provider=model._pricing_provider_stamp,  # pyright: ignore[reportPrivateUsage]
         )
         counted_usage.cost = counted_price.total_price if counted_price is not None else None
         usage.incr(counted_usage)  # usage-attribution: a deepcopy, to check a limit before the request
@@ -5082,6 +5105,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         # Where the part is in what's committed: the end event reports it before the commit, which writes this history
         # at the start of the run's, so the position holds after it too.
         position = _part_position(committed, result.part)
+        _mark_kept_responses(committed, position.message_index)
         compaction.record = record = _messages.CompactionRecord(
             part=result.part,
             handler=result.handler,
@@ -5103,6 +5127,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             model_name=model.model_name,
             provider_name=model.system,
             provider_url=model.base_url,
+            pricing_provider=model._pricing_provider_stamp,  # pyright: ignore[reportPrivateUsage]
             timestamp=_compaction_timestamp(holder, self.request),
         )
         self._record_response_usage(ctx, compaction.billed, request_context=request_context)
@@ -6517,6 +6542,7 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
         pending_messages=ctx.state.pending_messages,
         _compaction_requests=ctx.state.compaction_requests,
         _cancellation=ctx.deps.cancellation,
+        _in_flight=ctx.deps.in_flight,
         _durable_operations=ctx.deps.durable_operations,
         _run_capabilities_by_id=ctx.deps.run_capabilities_by_id,
         _event_stream_buffer=ctx.state.event_stream_buffer,
@@ -6530,12 +6556,13 @@ def build_run_context(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT
     validation_context = build_validation_context(ctx.deps.validation_context, run_context)
     # Only `validation_context` may be passed to `replace`: it shallow-copies, preserving the shared
     # identity of the mutable members passed by reference above — `loaded_capability_ids`,
-    # `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`, `_event_stream_buffer`,
+    # `discovered_tool_names`, `pending_messages`, `_compaction_requests`, `_cancellation`, `_in_flight`,
+    # `_event_stream_buffer`,
     # `_mcp_tool_defs_cache`, `_appended_messages`, `_durable_operations`, `_run_capabilities_by_id` (see the
     # invariant on `GraphAgentDeps.loaded_capability_ids`). Never add any of them as a `replace` kwarg — forking
     # the object would silently break in-step capability loads / tool reveals / message enqueues /
-    # cancellation / event delivery / tool-defs caching / the record of appended messages / durable operation
-    # dispatch.
+    # cancellation / in-flight work tracking / event delivery / tool-defs caching / the record of appended
+    # messages / durable operation dispatch.
     run_context = replace(run_context, validation_context=validation_context)
     return run_context
 

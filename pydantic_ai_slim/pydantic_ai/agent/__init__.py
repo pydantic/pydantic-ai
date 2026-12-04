@@ -129,6 +129,7 @@ from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
+from ..in_flight import InFlightRegistry
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
@@ -193,7 +194,7 @@ from .abstract import (
     _RealtimeSessionLifecycle,  # pyright: ignore[reportPrivateUsage]
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from .spec import AgentSpec, CapabilityNamespace, get_capability_registry
+from .spec import AgentSpec, CapabilityNamespace, ModelSpec, get_capability_registry, model_from_spec
 from .wrapper import WrapperAgent
 
 if TYPE_CHECKING:
@@ -202,6 +203,7 @@ if TYPE_CHECKING:
     from pydantic_graph import Graph, GraphRunContext
 
     from .. import result as _result
+    from ..providers import Provider
     from ..realtime import (
         AudioRetention,
         KnownRealtimeModelName,
@@ -231,6 +233,7 @@ __all__ = (
     'EventStreamProcessor',
     'InstrumentationSettings',
     'ModelRequestNode',
+    'ModelSpec',
     'ParallelExecutionMode',
     'UserPromptNode',
     'WrapperAgent',
@@ -611,7 +614,7 @@ class _ResolvedSpec:
 
     capability: CombinedCapability[Any] | None
     instructions: list[_instructions.AgentInstruction[Any]]
-    model: str | None
+    model: str | ModelSpec | None
     model_settings: ModelSettings | None
     metadata: dict[str, Any] | None
     name: str | None
@@ -648,9 +651,7 @@ def _merge_spec_run_arguments(
     """Merge a run's `spec=` contributions under its own `model`, instructions, model settings and metadata."""
     if resolved is None:
         return model, instructions, model_settings, metadata
-    # Model: spec as fallback (run param > spec > agent)
-    if model is None and resolved.model is not None:
-        model = resolved.model
+    # Model: the caller resolves a spec's model itself, since a model spec is built (see `Agent._run_spec_model`).
     # Instructions: spec instructions are additional
     if resolved.instructions:
         extra = resolved.instructions
@@ -1323,6 +1324,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1350,6 +1352,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1376,6 +1379,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1404,6 +1408,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1431,6 +1436,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1466,7 +1472,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             capability_namespace: Where the spec's capability names resolve to classes, beyond the
                 built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
                 See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
-            model: Override the model from the spec.
+            custom_provider_types: Additional provider classes to make available for a
+                [model spec](../agent-spec.md#models-with-a-configured-provider)'s `provider`
+                beyond the built-in providers.
+            model: Override the model from the spec. When given, the spec's model is not built.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
             system_prompt: Static system prompts.
@@ -1510,7 +1519,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if capabilities:
             all_capabilities.extend(capabilities)
 
-        effective_model = model or validated_spec.model
+        effective_model = model or (
+            model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
+        )
 
         agent = Agent(
             model=effective_model,
@@ -1546,6 +1557,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1574,6 +1586,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1601,6 +1614,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1630,6 +1644,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1658,6 +1673,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1692,6 +1708,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
             capability_namespace=capability_namespace,
+            custom_provider_types=custom_provider_types,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -2096,6 +2113,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Resolve spec contributions (additive at run time)
         resolved = self._resolve_spec(spec)
+        # Models this run built from a name or a run-time spec's model spec, which it enters so their HTTP clients
+        # close when it ends.
+        run_built_models: list[models.Model] = []
+        # Model: spec as fallback (override > run param > spec > agent). A model spec is only built when it's used.
+        model = self._run_spec_model(model, resolved, run_built_models)
         model, instructions, model_settings, metadata = _merge_spec_run_arguments(
             resolved, model=model, instructions=instructions, model_settings=model_settings, metadata=metadata
         )
@@ -2115,9 +2137,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
         )
         resolved_models_by_selection: dict[tuple[int, str], models.Model] = {}
-        # Models this run built from a name, which it enters so their HTTP clients close when it ends.
-        run_built_models: list[models.Model] = []
-
         model_is_explicit, model_contribution, default_model_id, default_model = await self._bootstrap_model(
             model,
             capability=bootstrap_capability,
@@ -2489,6 +2508,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             get_instructions=get_instructions,
             instrumentation_settings=instrumentation_settings,
             cancellation=cancellation,
+            in_flight=InFlightRegistry(state.event_stream_buffer),
             deadline=deadline,
             compaction_only=compaction_only,
         )
@@ -2972,10 +2992,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
             name = self._spec_default(name, resolved.name)
-            # Pyright takes `T` from this annotation. Taken from `model`'s type instead, `T` would hold every
-            # `KnownModelName` literal, which adds seconds to each type check of this module.
-            spec_model: models.Model | str | _utils.Unset = self._spec_default(model, resolved.model)
-            model = spec_model
+            model = self._spec_default_model(model, resolved.model)
             instructions = self._spec_default(instructions, resolved.instructions or None)
             model_settings = self._spec_default(model_settings, resolved.model_settings)
             metadata = self._spec_default(metadata, resolved.metadata)
@@ -3024,6 +3041,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     def _spec_default(value: T | _utils.Unset, spec_value: T | None) -> T | _utils.Unset:
         """`value` when it is set, else the spec's value when the spec has one, else unset."""
         return spec_value if not _utils.is_set(value) and spec_value is not None else value
+
+    @staticmethod
+    def _spec_default_model(
+        model: models.Model | str | _utils.Unset, spec_model: str | ModelSpec | None
+    ) -> models.Model | str | _utils.Unset:
+        """`model` when it is set, else the spec's model when the spec has one, else unset.
+
+        A model spec is only built when no model was passed, since building it reads environment variables.
+        """
+        return model_from_spec(spec_model) if not _utils.is_set(model) and spec_model is not None else model
 
     @staticmethod
     def _set_override(var: ContextVar[_utils.Option[T]], value: T | _utils.Unset) -> Callable[[], None]:
@@ -4049,6 +4076,23 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if (spec := durable_container_spec([root, *extra_capabilities])) is not None:
             reject_durable_unsupported(extra_capabilities, spec, where='run')
         return [capability._keep_authority(capability.for_agent(self)) for capability in extra_capabilities]  # pyright: ignore[reportPrivateUsage]
+
+    def _run_spec_model(
+        self,
+        model: models.Model | str | None,
+        resolved: _ResolvedSpec | None,
+        run_built_models: list[models.Model],
+    ) -> models.Model | str | None:
+        """The run's `model`, or when it has none, a run-time spec's `model` unless a model override, which wins, is active.
+
+        A model spec is only built when it's used, and is added to `run_built_models` so the run closes its HTTP client.
+        """
+        if model is not None or resolved is None or resolved.model is None or self._override_model.get() is not None:
+            return model
+        spec_model = model_from_spec(resolved.model)
+        if isinstance(spec_model, models.Model):
+            run_built_models.append(spec_model)
+        return spec_model
 
     async def _resolve_model_selection(
         self,
@@ -5449,6 +5493,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
+            # However the run ends, cancel the in-flight work that doesn't outlive it. A normal run already did, below,
+            # before its toolset exited; this covers a run that fails before entering its toolset.
+            stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
             if self.cancellation_token is not None:
                 graph_deps.cancellation.attach_token(self.cancellation_token)
             if (deadline := graph_deps.deadline) is not None:
@@ -5562,6 +5609,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 # Enter toolset AFTER context vars are propagated so that toolset
                 # __aenter__/__aexit__ run inside the run span context.
                 await stack.enter_async_context(self.toolset)
+                # Exits before the toolset, which in-flight work may still be calling.
+                stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 try:
                     yield agent_run
                 finally:

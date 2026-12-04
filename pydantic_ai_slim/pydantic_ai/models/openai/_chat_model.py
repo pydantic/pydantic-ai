@@ -95,6 +95,7 @@ from .. import (
     ModelRequestParameters,
     OpenAIChatCompatibleProvider,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -102,7 +103,6 @@ from .. import (
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
 )
 from .._decode_errors import map_decode_errors
 from .._sdk_retries import with_max_retries
@@ -793,6 +793,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 provider_name=self._provider.name,
                 provider_url=self._provider.base_url,
                 canonical_system=self._canonical_system_stamp,
+                pricing_provider=self._pricing_provider_stamp,
                 finish_reason='content_filter',
             )
 
@@ -828,6 +829,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
             finish_reason=finish_reason,
         )
 
@@ -946,6 +948,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             _model_settings=model_settings,
         )
         streamed_response.canonical_system = self._canonical_system_stamp
+        streamed_response.pricing_provider = self._pricing_provider_stamp
         return streamed_response
 
     @property
@@ -1506,7 +1509,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         if metadata := item.vendor_metadata:
             image_url['detail'] = metadata.get('detail', 'auto')
         if item.force_download:
-            image_content = await download_item(item, data_format='base64_uri', type_format='extension')
+            image_content = await _download_item(item, data_format='base64_uri', type_format='extension')
             image_url['url'] = image_content['data']
         return ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
 
@@ -1569,7 +1572,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             raise UserError(_chat_audio_format_error(item.media_type))
         profile = self.profile
         data_format = 'base64_uri' if profile.get('openai_chat_audio_input_encoding', 'base64') == 'uri' else 'base64'
-        downloaded_item = await download_item(item, data_format=data_format, type_format='extension')
+        downloaded_item = await _download_item(item, data_format=data_format, type_format='extension')
         audio = InputAudio(data=downloaded_item['data'], format=audio_format)
         return ChatCompletionContentPartInputAudioParam(input_audio=audio, type='input_audio')
 
@@ -1598,7 +1601,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 type='file',
             )
         if _is_text_like_media_type(item.media_type):
-            downloaded_text = await download_item(item, data_format='text')
+            downloaded_text = await _download_item(item, data_format='text')
             return self._inline_text_file_part(
                 downloaded_text['data'],
                 media_type=item.media_type,
@@ -1607,7 +1610,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         else:
             if not profile.get('openai_chat_supports_document_input', True):
                 self._raise_document_input_not_supported_error()
-            downloaded_item = await download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded_item = await _download_item(item, data_format='base64_uri', type_format='extension')
             return File(
                 file=FileFile(
                     file_data=downloaded_item['data'],
