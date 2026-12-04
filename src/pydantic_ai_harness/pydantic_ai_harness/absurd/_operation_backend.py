@@ -28,8 +28,9 @@ from ._context import current_async_task_context
 _ENVELOPE_KEY = '__pydantic_ai_harness_absurd_tool_result__'
 _RAW_RESULT_KINDS = frozenset({'tool_return', 'tool_content_result'})
 # Control flow (`ModelRetry`, `CallDeferred`, ...) is checkpointed whole, under a key of its own, so a replay serves
-# the recorded outcome instead of running the call, and its I/O, again. No checkpoint written before control flow was
-# checkpointed can hold this key, so an earlier raw value never reads back as control flow.
+# the recorded outcome instead of running the call, and its I/O, again. A tool's own return value shaped like this is
+# enveloped, so it reads back as itself. One case reads back as control flow: a task in flight across this change whose
+# tool returned exactly a dict under this key, stored raw before the key existed.
 _CONTROL_FLOW_KEY = '__pydantic_ai_harness_absurd_control_flow__'
 _CONTROL_FLOW_KINDS = frozenset(
     {'approval_required', 'call_deferred', 'model_retry', 'validation_error', 'tool_failed', 'run_cancelled'}
