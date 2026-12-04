@@ -39,5 +39,5 @@ def steering(messages: list[ModelMessage]) -> list[str]:
         for message in messages
         if isinstance(message, ModelRequest)
         for part in message.parts
-        if isinstance(part, JudgeSteeringPart)
+        if isinstance(part, JudgeSteeringPart) and 'whose `ref` attribute is' in part.content
     ]

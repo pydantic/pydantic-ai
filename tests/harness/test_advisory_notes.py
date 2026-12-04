@@ -36,9 +36,9 @@ _SCOPED = re.compile(r"the user's task|unless the user asked", re.IGNORECASE)
 
 _UNSCOPED: dict[str, str] = {
     'pydantic_ai_harness.trajectory_judge._capability._steering_note': (
-        'it introduces the judge feedback that follows it, whose own note carries the scope '
-        "(`trajectory_judge._capability._JUDGE_FEEDBACK_SCOPE`); scoping this note too didn't change how models "
-        'follow genuine feedback or what they refuse'
+        "the application's separate line after the judge feedback carries the scope "
+        "(`trajectory_judge._capability._JUDGE_FEEDBACK_SCOPE`); a sentence in the feedback's own note lowers how "
+        'often some models follow genuine feedback'
     ),
 }
 """Texts that may tell the model to follow content without limiting it themselves, each with the reason."""
