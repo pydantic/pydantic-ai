@@ -25,7 +25,7 @@ from uuid import UUID
 import anyio
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, create_model, field_serializer
 from pydantic_core import SchemaValidator, core_schema
 from pydantic_monty import (
     NOT_HANDLED,
@@ -5914,3 +5914,40 @@ def test_from_spec_forwards_the_spec_fields() -> None:
         'code',
         True,
     )
+
+
+async def test_nested_and_returned_results_convert_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A large result takes seconds to walk, so neither conversion may hold the event loop."""
+    loop_thread = threading.get_ident()
+    dumped_off_loop: list[bool] = []
+    validated_off_loop: list[bool] = []
+
+    class Row(BaseModel):
+        value: int
+
+        @field_serializer('value')
+        def record_thread(self, value: int) -> int:
+            dumped_off_loop.append(threading.get_ident() != loop_thread)
+            return value
+
+    def record_model_safe_result(value: object) -> object:
+        validated_off_loop.append(threading.get_ident() != loop_thread)
+        return value
+
+    monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.model_safe_result', record_model_safe_result)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('run_code', {'code': 'await fetch_row()'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[CodeMode()])
+
+    @agent.tool_plain
+    def fetch_row() -> Any:
+        return Row(value=1)
+
+    await agent.run('go')
+
+    assert any(dumped_off_loop)
+    assert validated_off_loop == [True]

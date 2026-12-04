@@ -18,6 +18,7 @@ from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypedDict, TypeIs
 
 from pydantic_ai import AbstractToolset, RunContext, ToolDefinition, WrapperToolset
+from pydantic_ai._utils import run_in_executor
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.durable_exec._capability_operation import durable_operation_dispatch
@@ -808,6 +809,16 @@ class _RunCodeTool(ToolsetTool[AgentDepsT]):
     """Maps the sandbox names of output functions (`allow_final_output`) to the output tools they submit to."""
 
 
+def _to_sandbox_value(content: object) -> Any:
+    """Serialize a nested call's return to JSON-compatible form so Monty receives only plain data."""
+    return _jsonable_for_sandbox(_TOOL_RETURN_CONTENT_TA.dump_python(content, warnings=False))
+
+
+def _from_sandbox_result(result: object) -> Any:
+    """Reconstruct multimodal types in a snippet's result and make the rest safe to send to the model."""
+    return model_safe_result(_TOOL_RETURN_CONTENT_TA.validate_python(result))
+
+
 @dataclass
 class RunCodeExecution:
     """Mutable state for one model-visible `run_code` call.
@@ -854,7 +865,7 @@ class RunCodeExecution:
         self.user_content[tool_call_id] = []
         return tool_call_id
 
-    def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
+    async def finish(self, call_part: ToolCallPart, outcome: NestedCallOutcome) -> Any:
         """Record a nested call's outcome in history, then hand the sandbox its value or its error."""
         record_nested_call(
             call_part, outcome, calls=self.nested_calls, returns=self.nested_returns, user_content=self.user_content
@@ -864,8 +875,8 @@ class RunCodeExecution:
             if outcome.usage_limit_exceeded is not None:
                 self.run_ending_error = outcome.usage_limit_exceeded
             raise outcome.error
-        # Serialize to JSON-compatible form so Monty receives only plain data.
-        return _jsonable_for_sandbox(_TOOL_RETURN_CONTENT_TA.dump_python(outcome.content, warnings=False))
+        # Off the loop: converting a large result takes long enough to stall every other task.
+        return await run_in_executor(_to_sandbox_value, outcome.content)
 
     def make_tool_return(self, result: Any) -> ToolReturn[Any]:
         """Build the single public result for the logical `run_code` call."""
@@ -1703,7 +1714,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         # Validate result to reconstruct multimodal types (e.g. BinaryContent from
         # serialized dicts) so they flow through to the model natively.
         if result is not None:
-            result = model_safe_result(_TOOL_RETURN_CONTENT_TA.validate_python(result))
+            result = await run_in_executor(_from_sandbox_result, result)
 
         return result
 
@@ -1852,7 +1863,7 @@ class CodeModeToolset(WrapperToolset[AgentDepsT]):
         elif speculation is not None:
             guard = speculation.unsafe_call()
         with guard:
-            return execution.finish(call_part, await run_nested_call(tool_manager, call_part))
+            return await execution.finish(call_part, await run_nested_call(tool_manager, call_part))
 
     @staticmethod
     async def _submit_output(ctx: RunContext[AgentDepsT], execution: RunCodeExecution, call_part: ToolCallPart) -> None:

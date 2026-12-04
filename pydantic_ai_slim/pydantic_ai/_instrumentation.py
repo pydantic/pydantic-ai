@@ -407,11 +407,13 @@ def _replace_binary_content(
 
     if media_part is not None and is_multi_modal_content(value):
         return media_part(value)
-    identity = id(value)
     if not isinstance(
         value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests, Mapping, list, tuple)
     ):
         return value
+    # Taken only for the values that can recurse: `id()` raises an audit event, so any installed
+    # audit hook would otherwise run once for every scalar in the result.
+    identity = id(value)  # pyright: ignore[reportUnknownArgumentType]
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER
 

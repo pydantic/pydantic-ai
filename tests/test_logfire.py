@@ -3,6 +3,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import copy
 import json
+import threading
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from dirty_equals import IsJson, IsList
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
 from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import BaseModel, TypeAdapter, ValidationError, field_serializer, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -6066,3 +6067,32 @@ def test_run_span_new_message_index(
     index = run_span.get('pydantic_ai.new_message_index')
     assert index == case.expected_index
     assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_tool_result_is_serialized_for_its_span_off_the_event_loop(capfire: CaptureLogfire) -> None:
+    """A large result takes seconds to serialize, so recording it on the tool span must not hold the event loop."""
+    loop_thread = threading.get_ident()
+    serialized_off_loop: list[bool] = []
+
+    class Row(BaseModel):
+        value: int
+
+        @field_serializer('value')
+        def record_thread(self, value: int) -> int:
+            serialized_off_loop.append(threading.get_ident() != loop_thread)
+            return value
+
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def fetch_row() -> Any:
+        return Row(value=1)
+
+    await agent.run('go')
+
+    assert any(serialized_off_loop)
+    [tool_span] = [
+        span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'execute_tool fetch_row'
+    ]
+    assert tool_span['attributes']['gen_ai.tool.call.result'] == '{"value":1}'

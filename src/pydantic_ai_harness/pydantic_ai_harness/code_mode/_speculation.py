@@ -876,7 +876,7 @@ class SpeculationCoordinator(Generic[AgentDepsT]):
                 elapsed_ms=claimed.elapsed_ms(),
             )
         )
-        return execution.finish(call_part, outcome)
+        return await execution.finish(call_part, outcome)
 
     async def report_miss(
         self,

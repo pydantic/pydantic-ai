@@ -40,7 +40,7 @@ from pydantic_ai._instrumentation import (
     track_top_level_conversation,
 )
 from pydantic_ai._output import build_retried_tool_return
-from pydantic_ai._utils import UNSET, Unset
+from pydantic_ai._utils import UNSET, Unset, run_in_executor
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -740,7 +740,7 @@ class Instrumentation(AbstractCapability[Any]):
                 self._record_deferral(span, exc, handle_tool_control_flow=handle_tool_control_flow)
                 raise
             except SkipToolExecution as e:
-                self._record_tool_result(span, e.result, serialize_result)
+                await self._record_tool_result(span, e.result, serialize_result)
                 raise
             except ToolRetryError as e:
                 _record_retry(span, names, e, run_context)
@@ -769,7 +769,7 @@ class Instrumentation(AbstractCapability[Any]):
                 span.set_status(StatusCode.ERROR)
                 raise
 
-            self._record_tool_result(span, result, serialize_result)
+            await self._record_tool_result(span, result, serialize_result)
 
         return result
 
@@ -799,13 +799,12 @@ class Instrumentation(AbstractCapability[Any]):
             _record_exception(span, exc, include_content=include_content)
             span.set_status(StatusCode.ERROR)
 
-    def _record_tool_result(self, span: Span, result: Any, serialize_result: Callable[[Any], str]) -> None:
+    async def _record_tool_result(self, span: Span, result: Any, serialize_result: Callable[[Any], str]) -> None:
         """Record a tool or output function's result, or a `SkipToolExecution` replacement, on its span."""
         if self.settings.include_content and span.is_recording():
-            span.set_attribute(
-                self._instrumentation_names.tool_result_attr,
-                result if isinstance(result, str) else serialize_result(result),
-            )
+            # A large result takes seconds to walk and serialize, which would stall every other task on the loop.
+            serialized = result if isinstance(result, str) else await run_in_executor(serialize_result, result)
+            span.set_attribute(self._instrumentation_names.tool_result_attr, serialized)
 
     async def wrap_tool_execute(
         self,
