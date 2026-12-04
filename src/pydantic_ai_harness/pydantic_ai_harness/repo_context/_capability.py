@@ -768,7 +768,9 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         if self._nested_excluded(real, real_working_dir):
             return 'stop'
         state = await _git_state(workspace, real, real_working_dir, git_states)
-        return {'plain': 'surface', 'clone': 'data', 'submodule': 'stop'}[state]
+        if state == 'plain':
+            return 'surface'
+        return 'data' if state == 'clone' else 'stop'
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:
         try:

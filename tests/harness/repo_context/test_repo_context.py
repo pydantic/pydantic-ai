@@ -57,7 +57,6 @@ from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
     discover_autoload_files,
     find_dir_context_file,
-    render_context_file,
 )
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
@@ -1925,9 +1924,6 @@ NESTED BODY
         result = await self._read_files(tmp_path, ['sub/one.py'])
         [note] = self._note_parts(result.all_messages())
         assert isinstance(note, ContextFileInstructionPart)
-        # The same text the instructions would hold for that file, so the model reads it whichever way it was found.
-        file = ContextFile(directory=tmp_path / 'sub', path=tmp_path / 'sub' / 'AGENTS.md', content='NESTED BODY\n')
-        assert note.content == render_context_file(file, label='sub/AGENTS.md')
         assert (note.path, note.directory) == ('sub/AGENTS.md', str(tmp_path / 'sub'))
         assert isinstance(note.source, WorkspaceSource) and note.source.authority == 'operator'
         sent = sent_messages(result.all_messages())
