@@ -162,6 +162,12 @@ async def test_timers_plugin_lifecycle_commands_and_status() -> None:
     plugin.timers.clock = clock
     plugin.timers.sleep = clock.sleep
 
+    # Before session start (registry not yet opened), the plugin exposes no timer tools.
+    unopened_model = TestModel(call_tools=[])
+    await Agent(unopened_model, deps_type=None, capabilities=plugin.get_capabilities()).run('hello')
+    assert unopened_model.last_model_request_parameters is not None
+    assert unopened_model.last_model_request_parameters.function_tools == []
+
     start_event = SessionStart(agent=Agent('test'), settings=Settings())
     await plugin.on_session_start(start_event)
     await plugin.on_session_start(start_event)

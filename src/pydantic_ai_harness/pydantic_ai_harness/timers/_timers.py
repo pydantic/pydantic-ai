@@ -9,7 +9,6 @@ from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
 from uuid import uuid4
-from weakref import WeakKeyDictionary
 
 import anyio
 import anyio.abc
@@ -275,9 +274,6 @@ class _RunState:
             event.set()
 
 
-_RUN_STATES: WeakKeyDictionary[TimerRegistry, _RunState] = WeakKeyDictionary()
-
-
 class TimerRegistry:
     """In-process owner for scheduled timers and their pending wake-up messages.
 
@@ -298,7 +294,6 @@ class TimerRegistry:
         self._task_group: anyio.abc.TaskGroup | None = None
         self._active: dict[str, _ActiveTimer] = {}
         self._state = _RunState()
-        _RUN_STATES[self] = self._state
 
     @property
     def is_open(self) -> bool:
@@ -466,7 +461,7 @@ def bind_timer_run(
     dequeue: Callable[[str], bool],
 ) -> Generator[TimerRunBinding]:
     """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`."""
-    state = _RUN_STATES[registry]
+    state = registry._state  # pyright: ignore[reportPrivateUsage]
     with state.receiving(
         conversation_id=conversation_id,
         enqueue=enqueue,

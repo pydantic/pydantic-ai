@@ -7,7 +7,6 @@ because unattended one-shot runs have no idle prompt to wake.
 
 import asyncio
 from collections.abc import Sequence
-from contextlib import suppress
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -90,8 +89,16 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
         if stop is not None:
             stop.set()
         if runner is not None:
-            with suppress(asyncio.CancelledError):
-                await runner
+            try:
+                # `asyncio.wait` never forwards our own cancellation into `runner`, so a
+                # `CancelledError` here is external and must propagate after draining `runner`.
+                await asyncio.wait((runner,))
+            except asyncio.CancelledError:
+                runner.cancel()
+                await asyncio.wait((runner,))
+                raise
+            if not runner.cancelled():
+                runner.result()
 
     async def on_conversation_changed(self, event: ConversationChanged) -> None:
         if event.conversation_id == self._conversation_id:
@@ -131,11 +138,11 @@ class TimersPlugin(Plugin[TimersSettings, DepsT]):
         raise ValueError('Usage: /timers [cancel <id|all>]')
 
     def _for_run(self, _ctx: RunContext[DepsT]) -> Timers[DepsT] | None:
-        if not self.host.can_wake:
+        if not self.host.can_wake or not self.timers.is_open:
             return None
         conversation_id = self.host.conversation.conversation_id
         return Timers[DepsT](
-            registry=self.timers if self.timers.is_open else None,
+            registry=self.timers,
             conversation_id=conversation_id,
             keep_run_alive=False,
             max_timers=self.settings.max_timers,

@@ -723,18 +723,15 @@ async def test_pending_model_response_does_not_block_on_pending_timer() -> None:
     assert clock.now == 1000.0
 
 
-async def test_timers_opens_unopened_external_registry_and_isolates_cancel() -> None:
+async def test_unopened_external_registry_raises_user_error_and_isolates_cancel() -> None:
     clock = FakeClock()
     registry = TimerRegistry(clock=clock, sleep=clock.sleep)
     with pytest.raises(RuntimeError, match='not opened'):
         registry.schedule(prompt='x', delay_seconds=1)
 
-    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        return ModelResponse(parts=[TextPart('ok')])
-
-    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry)])
-    res = await agent.run('hi')
-    assert res.output == 'ok'
+    agent = Agent('test', capabilities=[Timers(registry=registry)])
+    with pytest.raises(UserError, match='needs an opened `TimerRegistry`'):
+        await agent.run('hi')
     assert not registry.is_open
 
     async with registry.opened():

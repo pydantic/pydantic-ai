@@ -2,8 +2,8 @@
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
 construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
-doesn't replay the way it ran. Any case that Temporal refuses at construction (`UserError`) is recorded per case
-and checked against `DURABLE_TEMPORAL.exempt` via `assert_holds`. Each case in
+doesn't replay the way it ran. A capability that declares `durable_unsupported_reason` for Temporal is verified
+to raise `UserError` at construction and checked against `DURABLE_TEMPORAL.exempt` via `assert_holds`. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
@@ -55,7 +55,7 @@ _RUNNER = UnsandboxedWorkflowRunner()
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, which the workflow runs by case name; `temporal` builds them."""
 _BUILD_ERRORS: dict[str, str] = {}
-"""Agent construction refusals (`UserError`) recorded per case so `assert_holds` verifies exemptions."""
+"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_TEMPORAL.exempt`."""
 
 
 @workflow.defn(failure_exception_types=[Exception])
@@ -87,18 +87,24 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
         if not (DURABLE_TEMPORAL.applies(name, case) and installed(name)):
             continue
         assert case.calls is not None
-        try:
-            _AGENTS[name] = Agent(
-                one_call_per_response(case.calls.made, case.calls.model_profile),
-                name=f'{name}_agent',
-                deps_type=type(None),
-                capabilities=[
-                    *build_case(name, tmp_path_factory.mktemp(name)),
-                    TemporalDurability[None](activity_config=_activity_config()),
-                ],
-            )
-        except UserError as error:
-            _BUILD_ERRORS[name] = str(error)
+        capabilities = build_case(name, tmp_path_factory.mktemp(name))
+        durability = TemporalDurability[None](activity_config=_activity_config())
+        if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
+            with pytest.raises(UserError, match='does not support durable execution') as exc_info:
+                Agent(
+                    one_call_per_response(case.calls.made, case.calls.model_profile),
+                    name=f'{name}_agent',
+                    deps_type=type(None),
+                    capabilities=[*capabilities, durability],
+                )
+            _BUILD_ERRORS[name] = str(exc_info.value)
+            continue
+        _AGENTS[name] = Agent(
+            one_call_per_response(case.calls.made, case.calls.model_profile),
+            name=f'{name}_agent',
+            deps_type=type(None),
+            capabilities=[*capabilities, durability],
+        )
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
         async with Worker(

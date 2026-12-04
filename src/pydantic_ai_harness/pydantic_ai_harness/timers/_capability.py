@@ -135,7 +135,10 @@ class Timers(AbstractCapability[AgentDepsT]):
             if self.registry is not None:
                 registry = self.registry
                 if not registry.is_open:
-                    await stack.enter_async_context(registry.opened())
+                    raise UserError(
+                        '`Timers(registry=...)` needs an opened `TimerRegistry`; '
+                        'wrap the session in `async with registry.opened():`.'
+                    )
             else:
                 registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
                 await stack.enter_async_context(registry.opened())

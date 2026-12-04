@@ -85,29 +85,41 @@ def _call_tools(*calls: tuple[str, dict[str, Any]]) -> FunctionModel:
     return FunctionModel(respond)
 
 
-def _case_agent(name: str) -> Agent[None, str]:
+def _case_agent(name: str) -> Agent[None, str] | str:
     calls = CASES[name].calls
     assert calls is not None
     directory = Path(tempfile.mkdtemp(prefix=f'harness_durable_tool_io_{name}_'))
+    capabilities = build_case(name, directory)
+    durability = DBOSDurability[None]()
+    if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
+        with pytest.raises(UserError, match='does not support durable execution') as exc_info:
+            Agent(
+                one_call_per_response(calls.made, calls.model_profile),
+                name=f'{name}_agent',
+                deps_type=type(None),
+                capabilities=[*capabilities, durability],
+            )
+        return str(exc_info.value)
     return Agent(
         one_call_per_response(calls.made, calls.model_profile),
         name=f'{name}_agent',
         deps_type=type(None),
-        capabilities=[*build_case(name, directory), DBOSDurability[None]()],
+        capabilities=[*capabilities, durability],
     )
 
 
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agent that makes each case's calls, for every case `DURABLE_DBOS` applies to whose dependency is installed."""
 _BUILD_ERRORS: dict[str, str] = {}
-"""Agent construction refusals (`UserError`) recorded per case so `assert_holds` verifies exemptions."""
+"""Verified durable-unsupported refusals recorded per case so `assert_holds` checks `DURABLE_DBOS.exempt`."""
 for _name, _case in CASES.items():
     if not (DURABLE_DBOS.applies(_name, _case) and installed(_name)):
         continue
-    try:
-        _AGENTS[_name] = _case_agent(_name)
-    except UserError as _error:
-        _BUILD_ERRORS[_name] = str(_error)
+    _built = _case_agent(_name)
+    if isinstance(_built, str):
+        _BUILD_ERRORS[_name] = _built
+    else:
+        _AGENTS[_name] = _built
 
 
 def _workflow(agent: Agent[None, str]) -> Callable[[], Awaitable[str]]:
