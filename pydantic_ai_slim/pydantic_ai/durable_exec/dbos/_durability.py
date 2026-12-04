@@ -20,7 +20,7 @@ from dbos._error import (
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
-from pydantic_ai._utils import now_utc
+from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
@@ -384,7 +384,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 # DBOS runs the child in this process with the objects passed to it, so a run that adds the
                 # child's recorded usage hands it a copy, or it would count that usage twice.
                 DurableRunContext.serialize_run_context(
-                    replace(ctx, usage=copy.copy(ctx.usage)) if rolls_up_child_workflow_usage() else ctx
+                    replace_no_init(ctx, usage=copy.copy(ctx.usage)) if rolls_up_child_workflow_usage() else ctx
                 ),
                 ctx.deps,
             )
