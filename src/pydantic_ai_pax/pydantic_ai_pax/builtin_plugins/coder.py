@@ -595,6 +595,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
             unrestricted_filesystem=settings.unrestricted_filesystem,
             workspace=settings.workspace,
             repo_context=settings.repo_context,
+            # Pax supplies its own `Skills` below, with `skill_folders` and `disabled_skills`.
+            skills=False,
             sub_agents=sub_agents,
             agent_folders=None if isinstance(sub_agents, SubAgents) else settings.folders(home=Path.home()) or None,
             task_control=TaskControl() if sub_agents is True and settings.task_control else None,

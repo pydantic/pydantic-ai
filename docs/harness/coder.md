@@ -10,7 +10,7 @@ goal: >-
 # Coder
 
 `Coder` gives a Pydantic AI agent tools and guidance for investigating, editing, and testing a codebase.
-It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](filesystem.md), [`Shell`](shell.md), [`RepoContext`](repo-context.md), [`SubAgents`](subagents.md), and the [context management](compaction.md) capabilities, so you can use it whole or take it apart.
+It works in the run's workspace, on this machine or in a sandbox. It is a regular combined capability made from [`FileSystem`](filesystem.md), [`Shell`](shell.md), [`RepoContext`](repo-context.md), [`Skills`](skills.md), [`SubAgents`](subagents.md), and the [context management](compaction.md) capabilities, so you can use it whole or take it apart.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
@@ -165,35 +165,41 @@ The reviewer works in the workspace you pass. [`ReadOnlyWorkspace`](https://pyda
    Pass your own `RepoContext` as `repo_context=` to use it in this one's place, or `repo_context=False` to leave
    it out when the agent already binds its own `RepoContext`, so the
    instruction files are not loaded twice.
-5. [`SubAgents`](subagents.md)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
+5. [`Skills`](skills.md)`('.agents/skills', '.claude/skills')`, offering the Agent Skills the project ships. Only the
+   workspace's project folders in its working directory are read, so personal folders such as `~/.agents/skills` are
+   not; a missing folder is skipped, and when both define a name, `.agents` wins. Each skill's authority comes from
+   its `SKILL.md` in the workspace, so a skill below `'operator'` is offered as data through `list_skills` and
+   `load_skill` instead of the catalog the model reads as your instructions. Pass your own `Skills` as `skills=` to use it
+   in this one's place, such as to add personal folders, or `skills=False` to leave it out when the agent binds its own `Skills`.
+6. [`SubAgents`](subagents.md)`(include_self=True, agent_folders=None)`, so the agent can hand a self-contained
    sub-task to a fresh run of itself (see below). Pass your own `SubAgents` as `sub_agents=` to use it in this
    one's place while keeping `Coder`'s delegation guidance and tool settings, or `sub_agents=False` to leave it out.
    Pass `agent_folders=` (same values as `SubAgents`) to also load disk-defined agents; it defaults to `None`.
 
 Then capabilities that shape the run without adding tools:
 
-6. [`ClearToolResults`](compaction.md)`(max_fraction=0.7)`.
-7. A private [`ToolOutputLimits`](tool-output-limits.md) specialization that truncates any tool result over 64,000 characters
+7. [`ClearToolResults`](compaction.md)`(max_fraction=0.7)`.
+8. A private [`ToolOutputLimits`](tool-output-limits.md) specialization that truncates any tool result over 64,000 characters
    without adding a spill-retrieval tool. Its stable ID, `coder_tool_output_limits`, lets durability
    capabilities bind its inherited operations without colliding with a separately configured `ToolOutputLimits`.
-8. [`RepairToolArguments`](repair-tool-arguments.md) repairs malformed JSON tool arguments before normal validation (see below).
-9. Once a tool's retries run out while it executes, its last error goes back to the model as a failed tool result
+9. [`RepairToolArguments`](repair-tool-arguments.md) repairs malformed JSON tool arguments before normal validation (see below).
+10. Once a tool's retries run out while it executes, its last error goes back to the model as a failed tool result
    with a prompt to try a different approach, rather than ending the run. This covers every tool, `delegate_task`
    included, so consecutive delegate failures do not abort the parent. Running out on argument validation
-   (see item 8) still ends the run, and usage limits still bound a model that never changes course.
-10. [`DetectLoops`](detect-loops.md)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
+   (see item 9) still ends the run, and usage limits still bound a model that never changes course.
+11. [`DetectLoops`](detect-loops.md)`(repeated_call_threshold=None)`, which asks the model to change its approach when it
    repeats the same calls with unchanged results or repeats text without progress (see
    [Loops and usage limits](#loops-and-usage-limits)). It runs outermost, so it comes first in `Coder().capabilities`.
    Pass `detect_loops=False` to leave it out, or your own `DetectLoops` to use it in its place.
-11. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
+12. [`WrapUpAtLimits`](wrap-up-at-limits.md)`()`, which makes the last request a usage limit allows give a final answer
    instead of the run raising `UsageLimitExceeded` (see [Loops and usage limits](#loops-and-usage-limits)). A
    `delegate_task` child shares the parent's budget and can still spend that last request on its own answer, causing
    the parent to raise. Pass `wrap_up_at_limits=False` to leave it out (including when you bind a capability that
    spends from the run's usage before a request, such as `SummarizingCompaction`, and list `WrapUpAtLimits()` after it),
    or your own `WrapUpAtLimits` to use it in its place.
-12. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
+13. Prompt caching, the same as [`Caching()`](../capabilities/caching.md) unless the model, the agent, or a capability listed before
    `Coder` already sets `cache` (see below). Pass `caching=False` to leave it out.
-13. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
+14. Strict mode off for `Coder`'s own tools (see below). Pass `strict=None` to leave it out.
 
 Every tool comes from `FileSystem`, `Shell`, or `SubAgents`; those pages document each one in full. Build the same
 agent from the pieces to change any setting, for example to keep content hashes, add `list_directory`,
@@ -432,6 +438,7 @@ Recent releases changed these `Coder` defaults and harness-wide conventions. Rem
 - **Repository instructions.** The bundled `RepoContext` is `RepoContext(walk_up='repo_root')`: it loads instruction files from the repository root down to the working directory, and a subdirectory's file the first time the agent works under it. To get close to the old behavior, pass `Coder(repo_context=RepoContext(filenames=('CLAUDE.md', 'AGENTS.md'), nested_traversal=False))`.
 - **Working directory.** The instructions name the working directory through [`AnnounceWorkingDirectory`](announce-working-directory.md), which creates the sandbox before the model's first request.
 - **Benchmark guidance.** Instructions about self-contained deliverables and using every field of the provided data moved to `BenchmarkInstructions()` (see [Benchmarking](#benchmarking)).
+- **Workspace skills.** `Coder` loads the Agent Skills in the workspace's `.agents/skills` and `.claude/skills` by default, where it loaded none before, so a project's skills reach the agent without any setup. Each skill's authority follows its `SKILL.md` in the workspace, so one below `'operator'` is offered as data, not in the operator's catalog. To keep the old behavior, pass `Coder(skills=False)`, or `Coder(skills=Skills(...))` to choose the folders.
 - **Prompt caching** is on; pass `caching=False` or set `cache` yourself to turn it off (see [Prompt caching](#prompt-caching)).
 - **Loops and usage limits.** `Coder` bundles `DetectLoops(repeated_call_threshold=None)` and `WrapUpAtLimits()`: a run that repeats itself gets a reminder to change its approach, and a run that reaches a usage limit ends with a final answer instead of raising `UsageLimitExceeded` (unless a `delegate_task` child spends the last request from the shared budget). Pass `detect_loops=False` and `wrap_up_at_limits=False` to keep the old behavior (see [Loops and usage limits](#loops-and-usage-limits)). If you already bind `DetectLoops` next to `Coder`, move your instance into `Coder(detect_loops=...)` or pass `detect_loops=False` so both copies don't run and enqueue duplicate reminders. Two `WrapUpAtLimits` on one agent [combine into one](wrap-up-at-limits.md#usage) at the later position (keeping the later custom `prompt` and the larger `timeout_margin`); pass `Coder(wrap_up_at_limits=...)` or `wrap_up_at_limits=False` if you set `timeout_margin=None`, since combining with `Coder`'s default `0.0` keeps timeout wrap-up on.
 - **Strict mode** is off for `Coder`'s tools; pass `strict=None` to keep the provider's default (see [Strict tool schemas](#strict-tool-schemas)).

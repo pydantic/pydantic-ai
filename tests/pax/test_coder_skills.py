@@ -496,6 +496,22 @@ class TestSkillCatalog:
         assert 'deferred' not in seen.instructions
         assert output.getvalue() == ''
 
+    async def test_coder_does_not_load_the_workspace_skills_a_second_time(self, project: Path) -> None:
+        # `Coder` loads the workspace's skills by default; Pax turns that off and supplies its own `Skills`, so
+        # `skill_folders=[]` leaves a skill in `.agents/skills` out and `disabled_skills` still hides one.
+        write_skill(project / '.agents' / 'skills', 'review', description='Project review.')
+        write_skill(project / '.claude' / 'skills', 'release', description='Project release.')
+        off, _ = await load_coder({'skill_folders': []})
+        hidden, _ = await load_coder({'disabled_skills': ['release']})
+
+        seen_off = await run_once(off, project)
+        seen_hidden = await run_once(hidden, project)
+
+        assert 'load_capability' not in seen_off.tools
+        assert 'review' not in seen_off.instructions
+        assert '- review: Project review.' in seen_hidden.instructions
+        assert 'release' not in seen_hidden.instructions
+
     async def test_clashes_and_malformed_skills_are_reported_once_at_load(self, project: Path, home: Path) -> None:
         write_skill(project / '.agents' / 'skills', 'review', description='Project review.')
         write_skill(home / '.agents' / 'skills', 'review', description='Personal review.')
