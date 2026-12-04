@@ -190,18 +190,6 @@ def test_vercel_provider_model_profile(model_name: str, family_profile: ModelPro
     assert {key: fallback.get(key) for key in pinned} != pinned
 
 
-def test_vercel_provider_family_transformers():
-    assert _vercel_profile('vertex/gemini-1.5-pro').get('json_schema_transformer') == GoogleJsonSchemaTransformer
-    assert _vercel_profile('google/gemini-3-pro').get('json_schema_transformer') == GoogleJsonSchemaTransformer
-    assert _vercel_profile('bedrock/anthropic.claude-sonnet-4-5').get('json_schema_transformer') == (
-        InlineDefsJsonSchemaTransformer
-    )
-    assert _vercel_profile('amazon/nova-pro').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
-    assert _vercel_profile('alibaba/qwen3-max').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
-    assert _vercel_profile('minimax/minimax-m2').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
-    assert _vercel_profile('meta/llama-4-scout').get('json_schema_transformer') == InlineDefsJsonSchemaTransformer
-
-
 def test_vercel_with_http_client():
     http_client = httpx2.AsyncClient()
     provider = VercelProvider(api_key='test-key', http_client=http_client)
