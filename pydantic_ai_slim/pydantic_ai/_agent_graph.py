@@ -2471,8 +2471,13 @@ def _can_force_tool_choice(model: models.Model) -> bool:
     Read from the profile alone, so a model that only refuses forcing while it thinks, or whose thinking forcing
     would turn off, counts as unable to force even on a request that doesn't think. The output retries error then
     leaves out its forced tool choice advice rather than give it for a request that wasn't forced.
+
+    A `FallbackModel` has no single profile, so it counts as able to force, as every model did before this check.
     """
-    profile = model.profile
+    try:
+        profile = model.profile
+    except NotImplementedError:
+        return True
     return (
         profile.get('supports_forced_tool_choice', True)
         and profile.get('supports_forced_tool_choice_with_thinking', True)
