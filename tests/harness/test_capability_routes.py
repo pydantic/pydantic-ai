@@ -167,9 +167,9 @@ _BACKGROUND_NAME = (
     f'{_ISSUE}12391: `BackgroundTools` folds `ToolReturn.content` into its result frame, which keeps the frame but drops the '
     'capability that wrote it (`background_tools/_capability.py`, `_format_background_result`)'
 )
-_PLAN_IN_CARRIER = (
-    f"{_ISSUE}14441: `Planning` finds the plan a plan tool returned only in that tool's own `ToolReturnPart`, so after a plan tool "
-    'runs inside another carrier it records the plan again in a `<plan_reminder>`'
+_PLAN_IN_BACKGROUND = (
+    f'{_ISSUE}14441: `BackgroundTools` discards `ToolReturn.metadata` and updates the plan store before its '
+    '`BackgroundToolResultPart` arrives, so `Planning` records the plan again in a `<plan_reminder>`'
 )
 
 _CODE_MODE_TWICE = (
@@ -201,9 +201,7 @@ KNOWN: dict[tuple[str, Route], tuple[str, type[Exception]]] = {
     ('probe:tool_return_content', 'ipython_code_mode'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'tool_bridge'): (_CONTENT, AssertionError),
     ('probe:tool_return_content', 'background_tools'): (_BACKGROUND_NAME, AssertionError),
-    ('Planning', 'code_mode'): (_PLAN_IN_CARRIER, AssertionError),
-    ('Planning', 'ipython_code_mode'): (_PLAN_IN_CARRIER, AssertionError),
-    ('Planning', 'background_tools'): (_PLAN_IN_CARRIER, AssertionError),
+    ('Planning', 'background_tools'): (_PLAN_IN_BACKGROUND, AssertionError),
 }
 """A route on which a case's calls reach the model differently than natively, with what fixes it and the error the
 check fails with, or that refuses the case, with why."""
