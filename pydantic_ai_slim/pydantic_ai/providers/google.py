@@ -15,6 +15,7 @@ from pydantic_ai._http import (
     warn_if_legacy_httpx_client,
 )
 from pydantic_ai.models import get_user_agent
+from pydantic_ai.profiles import merge_profile
 from pydantic_ai.profiles.google import google_model_profile, google_realtime_model_profile
 from pydantic_ai.providers import Provider, missing_api_key_error
 
@@ -77,7 +78,16 @@ class BaseGoogleProvider(Provider[Client], ABC):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        return google_model_profile(model_name)
+        profile = google_model_profile(model_name)
+        if (
+            profile is None
+            or 'gemini-2.5' in model_name
+            or (images := profile.get('supported_image_media_types')) is None
+        ):
+            return profile
+        # The Gemini API reads TIFF for Gemini 3 (`tests/models/test_file_format_support.py`), where Gemini 2.5 rejected
+        # it. Added here rather than in `google_model_profile`, which gateways reuse without that recording.
+        return merge_profile(profile, ModelProfile(supported_image_media_types=images | {'image/tiff'}))
 
     @staticmethod
     def realtime_model_profile(model_name: str) -> RealtimeModelProfile:

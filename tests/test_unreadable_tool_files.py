@@ -825,6 +825,15 @@ def test_tiff_support_differs_by_gemini_family_and_transport():
     assert 'image/tiff' in gemini_3_vertex.profile.get('supported_image_media_types', ())
 
 
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+def test_gateway_gemini_3_keeps_tiff_out():
+    """TIFF was recorded only on Google's own APIs, so a gateway serving Gemini 3 still judges it unreadable."""
+    model = OpenRouterModel('google/gemini-3-flash-preview', provider=OpenRouterProvider(api_key='test'))
+
+    assert 'image/tiff' not in model.profile.get('supported_image_media_types', ())
+    assert 'image/png' in model.profile.get('supported_image_media_types', ())
+
+
 @pytest.mark.skipif(not google_available(), reason='google not installed')
 def test_vertex_leaves_a_model_without_an_image_set_judged_by_kind():
     gemma = GoogleModel('gemma-3-27b-it', provider=GoogleCloudProvider(project='test', location='us-central1'))
