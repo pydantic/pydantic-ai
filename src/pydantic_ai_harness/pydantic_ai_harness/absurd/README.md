@@ -136,7 +136,6 @@ subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `Pydantic
 
 These are not checkpointed and run again on replay:
 
-- a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;
 - a tool call whose `ToolReturn.content` holds items that aren't `UserContent`;
 - tools from a `DynamicToolset`.
 
