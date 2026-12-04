@@ -102,7 +102,7 @@ class CountingWorkspace(LocalWorkspaceBackend):
 
 
 class SlottedWorkspace:
-    """A structural backend that cannot be weakly referenced, delegating every protocol member to `inner`.
+    """A structural backend that cannot be weakly referenced, delegating to `inner` the members a read uses.
 
     It doesn't subclass the protocols, since a class without `__slots__` among its bases would give it `__weakref__`.
     """
@@ -114,7 +114,7 @@ class SlottedWorkspace:
 
     @property
     def ref(self) -> WorkspaceRef | None:
-        return self._inner.ref
+        raise NotImplementedError  # pragma: no cover
 
     async def working_dir(self) -> str:
         return await self._inner.working_dir()
@@ -123,22 +123,22 @@ class SlottedWorkspace:
         return await self._inner.read_bytes(path)
 
     async def write_bytes(self, path: str, data: bytes) -> None:
-        await self._inner.write_bytes(path, data)
+        raise NotImplementedError  # pragma: no cover
 
     async def stat(self, path: str) -> FileEntry:
         return await self._inner.stat(path)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
-        return await self._inner.list_dir(path)
+        raise NotImplementedError  # pragma: no cover
 
     async def make_dir(self, path: str) -> None:
-        await self._inner.make_dir(path)
+        raise NotImplementedError  # pragma: no cover
 
     async def remove(self, path: str) -> None:
-        await self._inner.remove(path)
+        raise NotImplementedError  # pragma: no cover
 
     async def exists(self, path: str) -> bool:
-        return await self._inner.exists(path)
+        raise NotImplementedError  # pragma: no cover
 
     async def realpath(self, path: str) -> str:
         return await self._inner.realpath(path)
@@ -616,13 +616,19 @@ class TestRootDir:
         assert toolset._bounds == {}  # pyright: ignore[reportPrivateUsage]
 
     async def test_direct_calls_on_a_backend_without_weak_references_resolve_each_time(self, tmp_path: Path) -> None:
-        (tmp_path / 'a.txt').write_text('a\n')
+        (tmp_path / 'a.txt').write_text('slotted\n')
         toolset = FileSystem[None]().get_toolset()
         assert isinstance(toolset, FileSystemToolset)
         inner = CountingWorkspace(tmp_path)
         workspace = SlottedWorkspace(inner)
-        assert (await toolset.read_file('a.txt', workspace=workspace)).endswith('1\ta\n')
-        assert (await toolset.read_file('a.txt', workspace=workspace)).endswith('1\ta\n')
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
+        assert (
+            await toolset.read_file('a.txt', workspace=workspace)
+            == '[a.txt | 1 lines | hash:8139b29ab235]\n     1\tslotted\n'
+        )
         # Without a weak reference to key a cache, each call resolves the bounds again.
         assert (inner.working_dir_calls, inner.realpath_calls) == (2, 4)
 
