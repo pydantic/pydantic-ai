@@ -101,19 +101,17 @@ delete_race_cases = pytest.mark.parametrize(
 """Each way a delete can race a return to a left branch. The conflict names the conversation id plus `named_suffix`."""
 
 
-async def save_left_branch(store: ConversationStore) -> tuple[Conversation, str]:
+async def _save_left_branch(store: ConversationStore) -> tuple[Conversation, str]:
     """A saved conversation that has left a branch, and that branch's tip."""
-    original = Conversation(
-        messages=[ModelRequest(parts=[UserPromptPart('first')]), ModelRequest(parts=[UserPromptPart('old branch')])]
-    )
+    original = Conversation(messages=[_prompt('first'), _prompt('old branch')])
     tip = (await store.save(original))[-1].id
     current = await store.branch(original.conversation_id, at=1, expected_revision=original.revision)
-    current.messages.append(ModelRequest(parts=[UserPromptPart('current branch')]))
+    current.messages.append(_prompt('current branch'))
     await store.save(current)
     return current, tip
 
 
-async def return_to_left_branch(
+async def _return_to_left_branch(
     store: ConversationStore, operation: Operation, current: Conversation, tip: str, *, fork_id: str | None = None
 ) -> Conversation:
     if operation == 'branch':
@@ -121,7 +119,7 @@ async def return_to_left_branch(
     return await store.fork(current.conversation_id, from_entry=tip, new_conversation_id=fork_id)
 
 
-def delete_around_tip_read(
+def _delete_around_tip_read(
     monkeypatch: pytest.MonkeyPatch, store: ConversationStore, conversation_id: str, tip: str, delete: DeleteTiming
 ) -> None:
     """Delete the conversation just before or just after the history ending in `tip` is read."""
@@ -138,7 +136,7 @@ def delete_around_tip_read(
     monkeypatch.setattr(store, 'read_history', read_around_delete)
 
 
-def read_a_missing_entry_for_tip(monkeypatch: pytest.MonkeyPatch, store: ConversationStore, tip: str) -> None:
+def _read_a_missing_entry_for_tip(monkeypatch: pytest.MonkeyPatch, store: ConversationStore, tip: str) -> None:
     """Make reading the history ending in `tip` miss an entry, while the conversation stays unchanged."""
     read_history = store.read_history
 
@@ -148,7 +146,7 @@ def read_a_missing_entry_for_tip(monkeypatch: pytest.MonkeyPatch, store: Convers
     monkeypatch.setattr(store, 'read_history', read_a_missing_entry)
 
 
-def user_prompts(conversation: Conversation) -> list[object]:
+def _user_prompts(conversation: Conversation) -> list[object]:
     return [
         part.content for message in conversation.messages for part in message.parts if isinstance(part, UserPromptPart)
     ]
@@ -372,11 +370,11 @@ class ConversationStoreContract:
     @pytest.mark.parametrize('operation', ['branch', 'fork'])
     async def test_returning_to_a_left_branch_restores_it(self, backend: Backend, operation: Operation) -> None:
         store = backend.store
-        current, tip = await save_left_branch(store)
+        current, tip = await _save_left_branch(store)
 
-        returned = await return_to_left_branch(store, operation, current, tip)
+        returned = await _return_to_left_branch(store, operation, current, tip)
 
-        assert user_prompts(returned) == ['first', 'old branch']
+        assert _user_prompts(returned) == ['first', 'old branch']
 
     @delete_race_cases
     async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
@@ -388,14 +386,14 @@ class ConversationStoreContract:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         store = backend.store
-        current, tip = await save_left_branch(store)
-        delete_around_tip_read(monkeypatch, store, current.conversation_id, tip, delete)
+        current, tip = await _save_left_branch(store)
+        _delete_around_tip_read(monkeypatch, store, current.conversation_id, tip, delete)
 
-        returned = return_to_left_branch(store, operation, current, tip, fork_id=f'{current.conversation_id}-fork')
+        returned = _return_to_left_branch(store, operation, current, tip, fork_id=f'{current.conversation_id}-fork')
 
         # A fork needs only the history, which a backend that keeps a deleted conversation's entries still has.
         if operation == 'fork' and not backend.collects_garbage:
-            assert user_prompts(await returned) == ['first', 'old branch']
+            assert _user_prompts(await returned) == ['first', 'old branch']
             return
         with pytest.raises(ConversationConflict) as raised:
             await returned
@@ -406,11 +404,11 @@ class ConversationStoreContract:
         self, backend: Backend, operation: Operation, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         store = backend.store
-        current, tip = await save_left_branch(store)
-        read_a_missing_entry_for_tip(monkeypatch, store, tip)
+        current, tip = await _save_left_branch(store)
+        _read_a_missing_entry_for_tip(monkeypatch, store, tip)
 
         with pytest.raises(LookupError, match='missing-entry'):
-            await return_to_left_branch(store, operation, current, tip)
+            await _return_to_left_branch(store, operation, current, tip)
 
     async def test_deleting_a_conversation_keeps_a_branch_a_fork_left(self, backend: Backend) -> None:
         store = backend.store
