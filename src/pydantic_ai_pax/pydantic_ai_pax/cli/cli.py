@@ -45,7 +45,7 @@ _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 
 _WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'")
 """Characters cmd or PowerShell reads as syntax outside double quotes."""
-_EXPANDED_IN_QUOTES = frozenset('"%$`')
+_EXPANDED_IN_QUOTES = frozenset('"%$`!')
 """Characters cmd or PowerShell still interprets inside double quotes."""
 
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'

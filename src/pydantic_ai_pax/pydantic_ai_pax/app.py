@@ -31,7 +31,7 @@ from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
 from pydantic_ai_pax.runtime.reloading import reload_clai
 from pydantic_ai_pax.runtime.session import StockAgent
-from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail
 from pydantic_ai_pax.runtime.worktrees import Worktree
@@ -299,9 +299,8 @@ async def chat(
 
 def _report_resumable(shell: SessionRuntime[DepsT, OutputT], report: Callable[[str, str], None] | None) -> None:
     """Hand `report` the ID and directory of the conversation of `shell`, once saved: only then can it be resumed."""
-    summary = shell.session.summary
-    if report is not None and summary.revision:
-        report(summary.id, shell.session.workspace)
+    if report is not None and (session_id := saved_id(shell.session)) is not None:
+        report(session_id, shell.session.workspace)
 
 
 def _terminal_background(console: Console) -> TerminalBackground:
@@ -444,12 +443,16 @@ async def _close_home_shell(
     """Close `shell`, the session Pax started with, unless it closed already; return the session shown last."""
     # The session shown last restarts Pax: `/reload` and `/update` work in it.
     last = terminal.ended_in or shell
-    if not terminal.home_closed:
-        with transcript.capture(console):
-            # It ends for good when another session's reload or exit restarts or ends Pax.
-            await shell.close(reason if last is shell else 'exit')
-    if reason == 'error':  # An exception is ending Pax, so `chat` gets no further.
-        _report_resumable(last, on_resumable_exit)
+    closed = terminal.home_closed
+    try:
+        if not closed:
+            with transcript.capture(console):
+                # It ends for good when another session's reload or exit restarts or ends Pax.
+                await shell.close(reason if last is shell else 'exit')
+            closed = True
+    finally:
+        if reason == 'error' or not closed:  # An exception is ending Pax, so `chat` gets no further.
+            _report_resumable(last, on_resumable_exit)
     return last
 
 

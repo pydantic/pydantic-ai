@@ -1,4 +1,7 @@
-"""When a terminal session ends, Pax prints the command that resumes it."""
+"""When a terminal session ends, Pax prints the command that resumes it.
+
+The runs use `TestModel` rather than a cassette: nothing printed depends on a provider's response.
+"""
 
 import asyncio
 import os
@@ -71,6 +74,33 @@ def test_an_exception_prints_the_resume_command_and_still_raises(
     assert f'Resume this session with:\npax --resume {session_id} ' in capsys.readouterr().out
 
 
+def test_a_cleanup_failure_still_prints_the_resume_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def fail(*args: object) -> None:
+        raise RuntimeError('cleanup broke')
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('pydantic_ai_pax.plugins.loader.SessionPlugins.close', fail)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', AGENT])
+    inputs(monkeypatch, ['hello', '/exit'])
+    with pytest.raises(RuntimeError, match='cleanup broke'):
+        cli.run()
+    [session_id] = saved_ids(tmp_path)
+    assert f'Resume this session with:\npax --resume {session_id} ' in capsys.readouterr().out
+
+
+def test_a_headless_run_prints_no_resume_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', AGENT, '-p', 'hello'])
+    with pytest.raises(SystemExit) as exited:
+        cli.run()
+    assert exited.value.code == 0
+    assert saved_ids(tmp_path)
+    assert 'pax --resume' not in capsys.readouterr().out
+
+
 def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
     """Replace `chat` with one that ends a saved session `abc` working in `folder`, then runs on `platform`."""
 
@@ -100,6 +130,7 @@ def test_the_command_is_quoted_for_the_platform(
         ('win32', 'plain', '{}'),
         ('win32', '100%', None),
         ('win32', 'a$b', None),
+        ('win32', 'wow!', None),
         ('linux', 'new\nline', None),
         ('win32', 'esc\x1b', None),
     ],
