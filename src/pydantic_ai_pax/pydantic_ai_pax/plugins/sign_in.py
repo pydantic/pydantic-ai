@@ -10,7 +10,7 @@ A `SignInMethod` is one service's sign-in. `pydantic_ai_pax.mcp.OAuthSignIn` is 
 OAuth; `pydantic_ai_pax.pkce.PKCESignIn` and Logfire's device sign-in are others.
 """
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from anyio import to_thread
@@ -154,30 +154,37 @@ SUBCOMMANDS = ('login', 'logout', 'status')
 """What `run_subcommand` handles, for a command's completion."""
 
 
+def _sign_in_handlers(
+    method: SignInMethod | Callable[[], SignInMethod],
+    *,
+    dialogs: Dialogs | None = None,
+) -> dict[str, Callable[[], Awaitable[str]]]:
+    resolve = method if callable(method) else lambda: method
+    return {
+        'login': lambda: sign_in_now(resolve(), dialogs),
+        'logout': lambda: sign_out_now(resolve()),
+        'status': lambda: to_thread.run_sync(status, resolve(), abandon_on_cancel=True),
+    }
+
+
 async def run_subcommand(method: SignInMethod, args: list[str], dialogs: Dialogs | None = None) -> str | None:
     """`login`, `logout`, or `status` (also no arguments); `None` for anything else, so a command can add its own."""
-    match args:
-        case ['login']:
-            return await sign_in_now(method, dialogs)
-        case ['logout']:
-            return await sign_out_now(method)
-        case [] | ['status']:
-            return await to_thread.run_sync(status, method, abandon_on_cancel=True)
-        case _:
-            return None
+    if len(args) > 1:
+        return None
+    handler = _sign_in_handlers(method, dialogs=dialogs).get(args[0] if args else 'status')
+    return None if handler is None else await handler()
 
 
-def sign_in_subcommands(method: SignInMethod | Callable[[], SignInMethod]) -> dict[str, SubcommandHandler]:
+def sign_in_subcommands(
+    method: SignInMethod | Callable[[], SignInMethod],
+    *,
+    dialogs: Dialogs | None = None,
+) -> dict[str, SubcommandHandler]:
     """Standard `login`, `logout`, and `status` handlers for `Command.subcommands`.
 
     Pass a zero-argument callable when the `SignInMethod` depends on current plugin settings.
     """
-    resolve = method if callable(method) else lambda: method
-    return {
-        'login': lambda: sign_in_now(resolve()),
-        'logout': lambda: sign_out_now(resolve()),
-        'status': lambda: to_thread.run_sync(status, resolve(), abandon_on_cancel=True),
-    }
+    return dict(_sign_in_handlers(method, dialogs=dialogs))
 
 
 def sign_in_command(name: str, method: SignInMethod) -> Command:

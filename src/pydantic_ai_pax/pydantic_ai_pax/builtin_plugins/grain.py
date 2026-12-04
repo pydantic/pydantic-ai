@@ -54,6 +54,12 @@ _KEY_SLOT = builtin_key_slot(
 )
 
 
+class KeyChoice(BaseModel):
+    """Kept for backwards compatibility; Grain now stores key references through `KeySlot`."""
+
+    token: KeyReference
+
+
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen with `/grain key`, or `None` when there is none."""
     return _KEY_SLOT.load()

@@ -195,7 +195,12 @@ async def test_the_shared_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await commands.execute_async('/example logout') == (
         'Signed out of Example. Run /example login to sign in again.'
     )
+    assert await run_subcommand(service, []) == 'Not signed in to Example. Run /example login to sign in.'
+    assert await run_subcommand(service, ['login'], dialogs=ScriptedDialogs([Finish()])) == 'Signed in to Example.'
+    assert await run_subcommand(service, ['status']) == 'Signed in to Example.'
+    assert await run_subcommand(service, ['logout']) == 'Signed out of Example. Run /example login to sign in again.'
     assert await run_subcommand(service, ['key']) is None
+    assert await run_subcommand(service, ['login', 'extra']) is None
     with pytest.raises(ValueError, match=r'Usage: /example \[login \| logout \| status\]'):
         await commands.execute_async('/example key')
 

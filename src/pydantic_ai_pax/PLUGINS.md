@@ -3797,21 +3797,25 @@ the menu's worker thread.
 
 When a plugin keeps its chosen key name in Pax's credential store rather than in
 plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(account, *, default_name, service, setup)`
-stores it under `plugin-key-<account>` (isolated from provider logins and built-in
-slots; `account` accepts letters, digits, hyphens, and underscores). Because that
-namespace is keyed by `account` alone, pick a name unique to your plugin (such as
-its own plugin name) so two plugins do not share or clear one reference. `/keys`
-discovers the slot, refuses to rename a key in use, and surfaces `setup` in save
-and rename errors (users can clear an orphaned slot from a removed plugin with
-`/keys forget <account>`): `.load()` reads the saved `KeyReference | None`,
-`.resolve()` resolves its current value (failing closed with `UserError` if deleted
-from `/keys`), `.save(ref)` saves a reference under the `/keys` lock, `.clear()`
-forgets the reference without touching `/keys`,
-`await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
-optional `label` and `check` validator) and saves the picked reference, and
-`.note(unset=...)` returns a short status string for a settings menu `FieldRow`
-(`unset`, defaulting to `''`, when none is chosen, empty when present in `/keys`,
-or noting a missing, invalid, or unreadable key).
+stores only the reference under `plugin-key-<account>`, separate from provider
+logins and built-in slots. Pick a lowercase `account` unique to your plugin
+(letters, digits, hyphens, and underscores, such as the plugin's own name) so two
+plugins do not share or clear one slot. `/keys` discovers every slot, refuses to
+rename a key it uses, and shows `setup` in save and rename errors:
+
+- `.load()` returns the saved `KeyReference | None`.
+- `.resolve()` returns the key's current value, failing closed with `UserError`
+  if the key was deleted from `/keys`.
+- `.save(ref)` saves a reference under the `/keys` lock.
+- `.clear()` forgets the slot reference without touching `/keys`.
+- `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
+  optional `label` and `check`) and saves the picked reference.
+- `.note(unset=...)` returns a short status line for a settings menu `FieldRow`:
+  `unset` (default `''`) when no key is chosen, `''` when the key is present in
+  `/keys`, or a short note when the key is missing, invalid, or unreadable.
+
+Users can clear an orphaned slot left behind by a removed plugin with
+`/keys forget <account>`.
 
 ### Sign in only when the user asks: `plugins.sign_in`
 
@@ -3842,9 +3846,13 @@ menu or a command, and runs use only what is already stored.
   user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
   that value and the web UI and live registry show it as waiting.
 - `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
-  `sign_in_subcommands(method)` returns that handler dict (accepting a `SignInMethod`
-  or a zero-argument callable returning one) for merging into `Command.subcommands`
-  when a command adds or overrides subcommands of its own.
+  `sign_in_subcommands(method, *, dialogs=None)` returns that handler dict
+  (accepting a `SignInMethod` or a zero-argument callable returning one) for
+  merging into `Command.subcommands` when a command adds or overrides
+  subcommands of its own.
+- `await run_subcommand(method, args, dialogs=None)` is the arg-list form of the
+  same words (with `[]` mapping to `status`, and `None` for any other words) for
+  commands that parse `args` themselves alongside `SUBCOMMANDS`.
 - In `on_session_start`, `await warn_if_signed_out(method, host.console)` prints
   how to sign in. Return `method.for_run(build)` (or a per-run capability factory
   that returns `None` while `await is_signed_in(method)` is false) from

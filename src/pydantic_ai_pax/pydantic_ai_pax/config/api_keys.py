@@ -184,14 +184,16 @@ def _setup(account: str) -> str:
     return _KEY_CONSUMERS.get(account, f'/login {account}')
 
 
-PLUGIN_SLOT_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]*$')
-"""Filename-safe third-party `KeySlot` account names, distinct from `PROVIDER@PROFILE` accounts."""
+PLUGIN_SLOT_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]*$')
+"""Filename-safe lowercase third-party `KeySlot` account names, distinct from `PROVIDER@PROFILE` accounts."""
 
 
 def validate_plugin_slot_name(account: str) -> str:
-    """Validate a `KeySlot` account name, rejecting path separators and profile syntax."""
+    """Validate a `KeySlot` account name, rejecting path separators, uppercase, and profile syntax."""
     if PLUGIN_SLOT_NAME.fullmatch(account) is None:
-        raise ValueError(f'Invalid KeySlot account {account!r}: use letters, digits, hyphens, and underscores.')
+        raise ValueError(
+            f'Invalid KeySlot account {account!r}: use lowercase letters, digits, hyphens, and underscores.'
+        )
     return account
 
 

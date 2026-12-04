@@ -279,7 +279,7 @@ async def test_orphaned_third_party_key_slot_can_be_forgotten_through_keys_comma
 
 
 async def test_key_slot_isolates_namespace_and_validates_account() -> None:
-    for bad in ('', '../escape', 'a/b', 'openai@work', 'foo.bar', '-leading'):
+    for bad in ('', '../escape', 'a/b', 'openai@work', 'foo.bar', '-leading', 'Demo'):
         with pytest.raises(ValueError, match='Invalid KeySlot account'):
             KeySlot(bad, default_name='DEMO_TOKEN', service='Demo', setup='Run /demo setup.')
 

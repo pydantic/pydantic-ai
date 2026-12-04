@@ -83,6 +83,12 @@ class OrdinalSettings(BaseModel):
 _KEY_SLOT = builtin_key_slot(KEY_ACCOUNT, default_name=KEY_NAME, service='Ordinal', setup=SETUP)
 
 
+class KeyChoice(BaseModel):
+    """Kept for backwards compatibility; Ordinal now stores key references through `KeySlot`."""
+
+    token: KeyReference
+
+
 def saved_key() -> KeyReference | None:
     """The `/keys` entry chosen for Ordinal, or `None` when there is none."""
     return _KEY_SLOT.load()
