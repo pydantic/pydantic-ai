@@ -94,6 +94,20 @@ def _units(history: WorkflowHistory, prefix: str) -> tuple[list[str], list[str]]
     return completed, failed
 
 
+@workflow.defn(name='RunAgentWorkflow')
+class ReplayedRunAgentWorkflow:
+    """`RunAgentWorkflow` for a `Replayer`, without its `failure_exception_types`, as `ReplayedCaseWorkflow` is.
+
+    A `Replayer` (temporalio 1.31) hangs on a workflow that lists `Exception` as a failure type when the code raises
+    where the replayed history goes on, and reports the nondeterminism error on one that doesn't. A failed run's
+    history still replays on `RunAgentWorkflow`, whose failure types fail it the way it was recorded.
+    """
+
+    @workflow.run
+    async def run(self, agent_name: str, prompt: str) -> str:
+        return (await _AGENTS[agent_name].run(prompt)).output
+
+
 @dataclass
 class _Record:
     agent: Agent[None, str]
@@ -142,8 +156,9 @@ class TemporalEngine:
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         assert after is None, 'Temporal replays the whole history'
         record = self.records[run.id]
+        raised = isinstance(run.output, BaseException)
         replayer = Replayer(
-            workflows=[RunAgentWorkflow],
+            workflows=[RunAgentWorkflow if raised else ReplayedRunAgentWorkflow],
             plugins=[PydanticAIPlugin(), AgentPlugin(record.agent)],
             workflow_runner=RUNNER,
         )
