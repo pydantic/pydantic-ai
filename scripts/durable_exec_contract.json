@@ -4421,6 +4421,7 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_agent.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_event_stream.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_operation_backend.py::<module>",
@@ -4510,6 +4511,7 @@
     "ExternalEventError": {
       "engines": [
         "aws_lambda",
+        "dbos",
         "durable_exec",
         "pgtask",
         "temporal"
@@ -4520,6 +4522,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_external_events.py::<module>"
@@ -4528,6 +4531,7 @@
     "ExternalEventWaiter": {
       "engines": [
         "aws_lambda",
+        "dbos",
         "durable_exec",
         "pgtask",
         "temporal"
@@ -4538,6 +4542,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_external_events.py::<module>"
@@ -4546,6 +4551,7 @@
     "ExternalEventWaiter.wait": {
       "engines": [
         "aws_lambda",
+        "dbos",
         "pgtask",
         "temporal"
       ],
@@ -4553,6 +4559,7 @@
         "override"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::DBOSExternalEventWaiter.wait",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::TemporalExternalEventWaiter.wait",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::_CallbackWaiter.wait",
         "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_external_events.py::PGTaskExternalEventWaiter.wait"
@@ -4593,6 +4600,7 @@
     },
     "_to_json": {
       "engines": [
+        "dbos",
         "pgtask",
         "temporal"
       ],
@@ -4600,6 +4608,7 @@
         "import"
       ],
       "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_external_events.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_external_events.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_external_events.py::<module>"
       ]
@@ -4607,6 +4616,7 @@
     "external_event_scope": {
       "engines": [
         "aws_lambda",
+        "dbos",
         "durable_exec",
         "pgtask",
         "temporal"
@@ -4617,6 +4627,7 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/__init__.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/_capability.py::<module>",
         "src/pydantic_ai_harness/pydantic_ai_harness/pgtask/_capability.py::<module>"
