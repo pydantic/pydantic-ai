@@ -5240,13 +5240,13 @@ def test_args_validator_var_positional_tool_signature_matches():
             return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [1, 2, 3]})])
         return ModelResponse(parts=[TextPart('done')])
 
-    def validate(ctx: RunContext[None], *nums: int) -> None:
+    def validate(ctx: RunContext[object], *nums: int) -> None:
         received_args.append(nums)
 
     agent = Agent(FunctionModel(call_model))
 
     @agent.tool(args_validator=validate)
-    def sum_numbers(ctx: RunContext[None], *nums: int) -> int:
+    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
         return sum(nums)
 
     agent.run_sync('sum the numbers')
@@ -5261,13 +5261,13 @@ def test_args_validator_positional_only_tool_signature_matches():
             return ModelResponse(parts=[ToolCallPart('divide', {'a': 6, 'b': 3})])
         return ModelResponse(parts=[TextPart('done')])
 
-    def validate(ctx: RunContext[None], a: int, b: int, /) -> None:
+    def validate(ctx: RunContext[object], a: int, b: int, /) -> None:
         received_args.append((a, b))
 
     agent = Agent(FunctionModel(call_model))
 
     @agent.tool(args_validator=validate)
-    def divide(ctx: RunContext[None], a: int, b: int, /) -> float:
+    def divide(ctx: RunContext[object], a: int, b: int, /) -> float:
         return a / b
 
     agent.run_sync('divide six by three')
@@ -5285,7 +5285,7 @@ def test_args_validator_var_positional_failure_still_model_retry():
             return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [1, 2]})])
         return ModelResponse(parts=[TextPart('done')])
 
-    def validate(ctx: RunContext[None], *nums: int) -> None:
+    def validate(ctx: RunContext[object], *nums: int) -> None:
         validator_args.append(nums)
         if sum(nums) > 5:
             raise ModelRetry('sum is too large')
@@ -5293,7 +5293,7 @@ def test_args_validator_var_positional_failure_still_model_retry():
     agent = Agent(FunctionModel(call_model))
 
     @agent.tool(args_validator=validate, retries=1)
-    def sum_numbers(ctx: RunContext[None], *nums: int) -> int:
+    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
         tool_args.append(nums)
         return sum(nums)
 
