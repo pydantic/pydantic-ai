@@ -21,6 +21,8 @@ from typing_extensions import TypedDict, Unpack
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import NativeTool
+from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.providers import Provider
@@ -154,6 +156,20 @@ async def test_derived_key_differs_between_agents(allow_model_requests: None, cl
     assert None not in keys
     assert len({*keys[:4]}) == 4
     assert keys[4] == keys[0]
+
+
+async def test_direct_request_derives_the_key_from_its_instructions(allow_model_requests: None, clients: Clients):
+    """Without `instruction_parts`, as in a direct `model.request()`, the key comes from `ModelRequest.instructions`."""
+    xai_model = model()
+
+    for instructions in ('You are a travel agent.', 'You are a chef.', 'You are a travel agent.'):
+        request = ModelRequest(parts=[UserPromptPart('Paris?')], instructions=instructions)
+        await xai_model.request([request], None, ModelRequestParameters())
+
+    keys = clients.keys()
+    assert None not in keys
+    assert keys[0] != keys[1]
+    assert keys[0] == keys[2]
 
 
 async def test_system_prompt_alone_derives_a_key(allow_model_requests: None, clients: Clients):

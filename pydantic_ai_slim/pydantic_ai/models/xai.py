@@ -64,6 +64,7 @@ from ..models import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _instruction_parts_of,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
     _unprepared_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -1068,7 +1069,7 @@ class XaiModel(Model[AsyncClient]):
             if explicit:
                 warnings.warn(
                     '`xai_prompt_cache_key` was not sent: the xAI SDK only sets metadata per client, and Pydantic AI'
-                    " can't make a client for the key from a pre-configured `xai_client`. Set `x-grok-conv-id` in that"
+                    " can't make a client for the key from this provider's pre-configured client. Set `x-grok-conv-id` in that"
                     " client's `metadata` instead.",
                     UserWarning,
                     stacklevel=2,
@@ -1579,7 +1580,9 @@ def _prefix_cache_key(
         for part in (first_request.parts if first_request is not None else ())
         if isinstance(part, SystemPromptPart) and part.dynamic_ref is None
     ]
-    instructions = [part.content for part in model_request_parameters.instruction_parts or () if not part.dynamic]
+    instructions = [
+        part.content for part in _instruction_parts_of(messages, model_request_parameters) or () if not part.dynamic
+    ]
     tools = [
         [tool_def.name, tool_def.description, tool_def.parameters_json_schema]
         for tool_def in model_request_parameters.tool_defs.values()
