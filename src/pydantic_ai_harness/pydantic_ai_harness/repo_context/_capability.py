@@ -754,9 +754,14 @@ class RepoContext(AbstractCapability[AgentDepsT]):
         # A symlink such as `libs/dep -> node_modules/dep` reaches an excluded directory under another name.
         if self._nested_excluded(real, real_working_dir):
             return 'stop'
-        # A submodule has a `.git` file pointing at its repository's git directory, which Git keeps elsewhere.
-        if real != real_working_dir and await _holds_git_file(workspace, real):
-            return 'stop'
+        # A submodule has a `.git` file pointing at its repository's git directory, which Git keeps elsewhere. A
+        # symlink can land below one, so the directories between `real` and the working directory count too: when
+        # `real` is `directory` itself, the chain checked those ones already.
+        for candidate in (real, *(real.parents if real != directory else ())):
+            if candidate == real_working_dir:
+                break
+            if await _holds_git_file(workspace, candidate):
+                return 'stop'
         return 'surface'
 
     def _nested_excluded(self, directory: Path, working_dir: Path) -> bool:

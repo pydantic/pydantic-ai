@@ -2039,6 +2039,16 @@ NESTED BODY
         # The root's file is still surfaced above the submodule, and the rest of the project is unaffected.
         assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == [tmp_path.name, 'app']
 
+    async def test_a_symlink_into_a_submodule_s_descendant_is_not_surfaced(self, tmp_path: Path) -> None:
+        _write(tmp_path / 'AGENTS.md', 'ROOT BODY')
+        _write(tmp_path / 'lib' / '.git', 'gitdir: ../.git/modules/lib')
+        _write(tmp_path / 'lib' / 'deep' / 'AGENTS.md', 'DEEP BODY')
+        _write(tmp_path / 'lib' / 'deep' / 'x.py', 'x')
+        (tmp_path / 'alias').symlink_to(tmp_path / 'lib' / 'deep', target_is_directory=True)
+        result = await self._read_files(tmp_path, ['alias/x.py'])
+        # The link's target has no `.git` of its own, but the submodule above it does.
+        assert [Path(note.directory).name for note in self._note_parts(result.all_messages())] == [tmp_path.name]
+
     async def test_a_working_directory_that_holds_a_git_file_is_still_surfaced(self, tmp_path: Path) -> None:
         # A linked worktree's root has a `.git` file too, and it is the project.
         project = tmp_path / 'project'
