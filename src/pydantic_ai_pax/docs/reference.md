@@ -4326,7 +4326,9 @@ A path ending in `.yaml`, `.yml`, or `.json` is an
 [agent spec](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) instead, loaded with
 `AgentSpec.from_file` and `Agent.from_spec`, as `clai --agent` loads one. A spec whose
 `deps_schema` declares `required` properties is refused at launch, like an agent whose
-`deps_type` needs deps. For example, `agent.yml`:
+`deps_type` needs deps. So is a spec whose `model` has a
+[configured provider](https://pydantic.dev/docs/ai/core-concepts/agent-spec/#models-with-a-configured-provider):
+give the model by name instead. For example, `agent.yml`:
 
 ```yaml
 model: anthropic:claude-sonnet-4-6

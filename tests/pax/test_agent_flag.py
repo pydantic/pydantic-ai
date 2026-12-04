@@ -422,6 +422,13 @@ def test_import_agent_defers_model_check_for_spec_file(tmp_path: Path, monkeypat
             r'^--agent needs_deps\.yml: the agent needs deps \(user_name\); '
             r'pass deps from Python with chat\(agent, deps=\.\.\.\) instead$',
         ),
+        (
+            'model_spec.yml',
+            'model:\n  name: openai-chat:qwen/qwen3\n  provider:\n    OpenAICompatible:\n'
+            '      name: my-service\n      base_url: https://example.com/v1\n      api_key: {env: MY_UNSET_API_KEY}\n',
+            TypeError,
+            r'^--agent model_spec\.yml: a model with a configured provider is not supported yet; ',
+        ),
     ],
 )
 def test_import_agent_reports_a_bad_spec_file(
