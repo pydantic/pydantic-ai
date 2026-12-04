@@ -331,7 +331,7 @@ class ModelResponsePartsManager:
             self._holding_thinking[vendor_part_id] = state
         else:
             self._holding_thinking.pop(vendor_part_id, None)
-        if not content:
+        if not content and (state.scanner.streaming_spec is not None or not state.scanner.holding):
             # A delta without text still carries metadata, which goes to the part the text would have been part of.
             segments = [TagBody(spec, '') if (spec := state.scanner.streaming_spec) else Text('')]
         # The citations are for the text of this delta, wherever it ends up: released now or held back.

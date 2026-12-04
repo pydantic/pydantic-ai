@@ -564,6 +564,21 @@ RESUMED_CONTENT_CASES = [
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
     ),
     ResumedContentCase(
+        id='held-tag-prefix-is-released-into-the-text-before-a-tool-call',
+        stream=lambda: [
+            text_chunk('Checking <'),
+            struc_chunk('lookup', '{}'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                TextPart(content='Checking <'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+            ]
+        ),
+        profile=OpenAIModelProfile(),
+    ),
+    ResumedContentCase(
         id='leading-whitespace-before-tool-is-dropped',
         stream=lambda: [
             _reasoning_chunk('Think.'),

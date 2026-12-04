@@ -731,6 +731,18 @@ def test_flushed_text_keeps_the_metadata_of_the_delta():
     assert manager.get_parts() == [TextPart('<thi', id='msg_1', provider_details={'k': 'v'}, citations=[citation])]
 
 
+def test_empty_delta_after_a_partial_opening_tag_does_not_start_a_text_part():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    events = list(manager.handle_text_delta(vendor_part_id='content', content='<thi', thinking_tags=THINK_TAGS))
+    events += manager.handle_text_delta(
+        vendor_part_id='content', content='', provider_details={'k': 'v'}, thinking_tags=THINK_TAGS
+    )
+    assert not events
+    assert not manager.get_parts()
+    list(manager.handle_text_delta(vendor_part_id='content', content='nk>b</think>', thinking_tags=THINK_TAGS))
+    assert manager.get_parts() == [ThinkingPart('b')]
+
+
 def test_held_back_text_of_one_vendor_id_comes_before_the_text_of_another():
     manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
     list(manager.handle_text_delta(vendor_part_id='a', content='<thi', thinking_tags=THINK_TAGS))
