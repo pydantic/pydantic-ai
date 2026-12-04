@@ -101,10 +101,13 @@ _GUARDED_FIELDS = frozenset(RunContext.__dataclass_fields__) - {'deps', *_NONE_U
 # just doesn't inherit one, rather than the tool failing on the read.
 # `_tool_name_path` is serialized only when a name-changing wrapper set it, and empty is what a
 # listing outside one carries: a payload without it lists like a run without wrappers did.
+# `trace_include_content` is defaulted to `False` so a payload without it records no content and a
+# capability that reads it doesn't raise.
 _DEFAULTED_UNLESS_CARRIED: tuple[tuple[str, Any], ...] = (
     ('_anchored_evidence', AnchoredEvidence()),
     ('deadline', None),
     ('_tool_name_path', ()),
+    ('trace_include_content', False),
 )
 
 # Payloads written by a worker running an older version, or by a custom `serialize_run_context` that
@@ -439,8 +442,8 @@ def restore_tracer(ctx: RunContext[Any], agent: AbstractAgent[Any, Any] | None) 
     if 'tracer' in ctx.__dict__:
         return
     settings = agent_instrumentation_settings(agent) if agent is not None else None
-    if 'trace_include_content' in ctx.__dict__:
-        ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
+    # Always present: a payload that doesn't carry it gets `False` (see `_DEFAULTED_UNLESS_CARRIED`).
+    ctx.trace_include_content = ctx.trace_include_content and settings is not None and settings.include_content
     ctx.__dict__['tracer'] = settings.tracer if settings is not None else NoOpTracer()
     assert isinstance(ctx, DurableRunContext)
     ctx._expose_field('tracer')  # pyright: ignore[reportPrivateUsage]

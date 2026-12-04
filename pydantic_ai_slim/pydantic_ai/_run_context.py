@@ -40,6 +40,7 @@ from ._enqueue import (
     set_pending_priority,
     stamp_capability_parts,
 )
+from ._telemetry import RunInstrumentation
 from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import UserError
 
@@ -600,6 +601,15 @@ class RunContext(Generic[RunContextAgentDepsT]):
     under the wrapper's names. Excluded from equality because it is listing bookkeeping, not run
     state.
     """
+
+    @property
+    def instrumentation(self) -> RunInstrumentation:
+        """What a capability adds to the run's trace: spans, decisions and attributes on the tool call's span.
+
+        For capabilities only, so every span carries the capability's `pydantic_ai.capability.id`; application code
+        should use `logfire.span` or its own tracer. See [`RunInstrumentation`][pydantic_ai.tools.RunInstrumentation].
+        """
+        return RunInstrumentation(self)
 
     @property
     def model_id(self) -> str | None:

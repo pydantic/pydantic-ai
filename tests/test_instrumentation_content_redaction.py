@@ -150,6 +150,8 @@ SECRETS = {
     'model_settings': 'SENTINEL-model-settings',
     'deps': 'SENTINEL-deps',
     'validation_context': 'SENTINEL-validation-context',
+    'helper_content': 'SENTINEL-helper-content',
+    'decision_content': 'SENTINEL-decision-content',
     'compact': 'SENTINEL-compact-focus',
 }
 
@@ -1381,6 +1383,57 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'model_text'})
     exported = '\n'.join(_span_text(span) for span in exporter.get_finished_spans())
     assert ('capability:sentinel_lowered_block' in exported) is include_content
+
+
+def _record_with_a_context(ctx: RunContext[None]) -> str:
+    """What a tool records with the `ctx` helpers, including on its tool call's span."""
+    with ctx.instrumentation.open_span('example span', content={'example.first': SECRETS['helper_content']}):
+        pass
+    ctx.instrumentation.annotate_tool_call({}, content={'example.later': SECRETS['helper_content']})
+    ctx.instrumentation.record_decision('example decision', content={'example.reason': SECRETS['decision_content']})
+    return 'done'
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('mode', ['run', 'realtime'])
+async def test_no_content_reaches_telemetry_from_the_ctx_helpers(
+    include_content: bool, mode: Literal['run', 'realtime']
+) -> None:
+    """The run's content setting reaches the `ctx` helpers, in a run and in a realtime session."""
+    settings, exporter = redacted_setup(include_content)
+
+    @dataclass
+    class Lookup(AbstractCapability[None]):
+        """A capability's tool: the helpers are for capabilities."""
+
+        capability_namespace = 'example'
+
+        def get_toolset(self) -> FunctionToolset[None]:
+            return FunctionToolset([lookup])
+
+    def lookup(ctx: RunContext[None]) -> str:
+        return _record_with_a_context(ctx)
+
+    capabilities: list[AbstractCapability[None]] = [Lookup(), Instrumentation(settings=settings)]
+    if mode == 'run':
+        agent = Agent(TestModel(call_tools=['lookup']), deps_type=type(None), capabilities=capabilities)
+        await agent.run('go')
+    else:
+        connection = FakeRealtimeConnection(
+            [ToolCall(tool_call_id='call-1', tool_name='lookup', args='{}'), ResponseDone()]
+        )
+        realtime = Agent(deps_type=type(None), capabilities=capabilities).realtime(FakeRealtimeModel(connection))
+        async with realtime.session() as session:
+            _ = [event async for event in session]
+
+    check(exporter, include_content, {'helper_content', 'decision_content'})
+    # Each channel on its own span, so one that stops recording can't hide behind another that still does.
+    attributes = {span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()}
+    helper_content = SECRETS['helper_content'] if include_content else None
+    assert attributes['example span'].get('example.first') == helper_content
+    assert attributes['execute_tool lookup'].get('example.later') == helper_content
+    decision_content = SECRETS['decision_content'] if include_content else None
+    assert attributes['example decision'].get('example.reason') == decision_content
 
 
 @dataclass(frozen=True)

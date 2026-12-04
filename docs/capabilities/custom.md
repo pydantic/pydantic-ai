@@ -1348,6 +1348,70 @@ Multiple capabilities can each handle a subset: dispatch accumulates results acr
 
 For application code that just needs to plug in a handler, use the dedicated [`HandleDeferredToolCalls`][pydantic_ai.capabilities.HandleDeferredToolCalls] capability — see [Resolving deferred calls with a handler](../deferred-tools.md#resolving-deferred-calls-with-a-handler).
 
+## Tracing what your capability does {#tracing}
+
+When a run is [instrumented](../logfire.md), its trace shows each model request and tool call. To add what your capability does, such as a check that blocked a call or slow work it ran, use [`ctx.instrumentation.record_decision`][pydantic_ai.tools.RunInstrumentation.record_decision] for a choice that changed the run, and [`ctx.instrumentation.open_span`][pydantic_ai.tools.RunInstrumentation.open_span] around work that takes time. They use the run's tracer and do nothing when the run isn't instrumented. They are for capabilities: every span carries `pydantic_ai.capability.id`, the id of the capability whose hook or tool called it, so the trace says who did what. Call them from hooks and tools, not from [`for_run`][pydantic_ai.capabilities.AbstractCapability.for_run]: it runs before the run's tracing settings are final, so a span recorded there can use a content setting the run then drops. Application code, such as a tool you registered on the agent, uses `logfire.span` or its own tracer instead, and gets a `UserError` from `ctx.instrumentation`. Pass anything that can quote the run's data, such as tool arguments, prompts, paths or error messages, as `content`: it is recorded only when the run's [`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings.include_content] setting allows it.
+
+```python {title="tracing_capability.py"}
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic_ai import Agent, RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, WrapToolExecuteHandler
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models.test import TestModel
+
+
+@dataclass
+class NoDeletes(AbstractCapability[Any]):
+    """Refuses `delete_*` tools, and times every other tool call."""
+
+    capability_namespace = 'acme.no_deletes'
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if call.tool_name.startswith('delete_'):
+            ctx.instrumentation.record_decision(
+                'no_deletes refused call',
+                attributes={'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id},
+                # Built only when content is allowed, as serializing arguments costs something.
+                content={'acme.no_deletes.arguments': call.args_as_json_str()} if ctx.trace_include_content else None,
+            )
+            return 'Deleting is not allowed.'
+        with ctx.instrumentation.open_span('no_deletes checked call', attributes={'gen_ai.tool.name': call.tool_name}):
+            return await handler(args)
+
+
+agent = Agent(TestModel(), capabilities=[NoDeletes()])
+
+
+@agent.tool_plain
+def delete_file(path: str) -> str:
+    return f'deleted {path}'
+
+
+result = agent.run_sync('Delete notes.txt')
+print(result.output)
+#> {"delete_file":"Deleting is not allowed."}
+```
+
+With the [`Instrumentation`][pydantic_ai.capabilities.Instrumentation] capability or [Logfire](../logfire.md) set up, the trace shows `no_deletes refused call` for the `delete_file` call, with its arguments only when content is allowed.
+
+[`open_span`][pydantic_ai.tools.RunInstrumentation.open_span] marks the span as failed if the work raises, sets `error.type`, and records the error's message only when content is allowed. A cancellation, a deferral, an approval request, a skip or a retried model request (`CallDeferred`, `ApprovalRequired`, `SkipToolValidation`, `SkipToolExecution`, `SkipModelRequest`, `RetryModelRequest`) is not a failure: it leaves the span unmarked and sets `pydantic_ai.control_flow` to the exception's class name. A tool's [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] is a failure, as it is on the tool call's `execute_tool` span.
+
+Name a tool with the OpenTelemetry attributes `gen_ai.tool.name` and `gen_ai.tool.call.id`, and put your own attributes in your capability's `capability_namespace`, such as `acme.no_deletes.*`: every span carries it as `pydantic_ai.capability.namespace`, and a key outside it and the standard OpenTelemetry namespaces (`gen_ai.`, `error.`, `exception.`, `http.`, `url.`, `server.`, `file.`, `process.`) raises a `UserError`, as does any non-standard key when no `capability_namespace` is set. Capabilities that ship in `pydantic_ai` or `pydantic_ai_harness` use `pydantic_ai.<namespace>.*`.
+
+For work that outlives the call that started it, such as a background task, pass `links=` with a link to that call's span instead of leaving it as the span's parent.
+
+In `before_tool_execute`, `after_tool_execute`, a `wrap_tool_execute` ordered inside `Instrumentation` (the default, as `Instrumentation` is outermost), a tool or a toolset's `call_tool`, [`ctx.instrumentation.annotate_tool_call(attributes)`][pydantic_ai.tools.RunInstrumentation.annotate_tool_call] adds attributes to the tool call's `execute_tool` span instead of opening a new one, and does nothing anywhere else. Pass an attribute that can quote content as `content=`, as with the other methods.
+
 ## Durable capability operations {#durable-capability-operations}
 
 A capability can move I/O or other non-deterministic work from workflow code into a durable activity, step, or task with [`durable_operation`][pydantic_ai.capabilities.durable_operation]. Give the capability a stable [`id`][pydantic_ai.capabilities.AbstractCapability.id], because engines use the capability ID and operation name to recover and replay persisted work.
