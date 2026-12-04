@@ -840,12 +840,12 @@ def update_lowered_instruction_history(
         if _loaded_block_capability_id(instruction_id) not in loaded
     }
     changes = [
-        _instruction_change(instruction_id, None, content, authority=authority)
+        InstructionDeltaPart(id=instruction_id, content=content, authority=authority)
         for instruction_id, (content, authority) in current.items()
         if _state.differs(recorded.get(instruction_id), content, authority)
     ]
     changes.extend(
-        _instruction_change(instruction_id, None, None, authority=statement.authority)
+        InstructionDeltaPart(id=instruction_id, content=None, authority=statement.authority)
         for instruction_id, statement in recorded.items()
         if instruction_id not in current
     )
