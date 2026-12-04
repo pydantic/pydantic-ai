@@ -71,7 +71,6 @@ This rule sizes a review the maintainer requests on a PR. A review the push loop
 
 ## Comments to weigh
 
-Weigh comments from CodeRabbit, Macroscope, `github-actions[bot]` and Devin, from accounts whose
-`author_association` is `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, and from the PR author.
+Triage every comment as step 4 of `pushing-commits-to-the-repo` → "After you push — the loop" says.
 Devin runs on demand only: name a PR that would benefit to the maintainer, and do not trigger Devin
 yourself.
