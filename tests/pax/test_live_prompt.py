@@ -23,6 +23,7 @@ from termflow.ansi import make_clipboard_copy
 from termflow.tui.completion import Completion
 
 from pydantic_ai import (
+    Agent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     PartDeltaEvent,
@@ -32,9 +33,13 @@ from pydantic_ai import (
     ThinkingPart,
 )
 from pydantic_ai.messages import BinaryContent, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.shell import CommandFinishedEvent
 from pydantic_ai_pax import StreamRenderer
 from pydantic_ai_pax.commands import Command, Commands
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.ui.prompt.image_input import ImageInput
 from pydantic_ai_pax.ui.prompt.interrupts import Interrupts
 from pydantic_ai_pax.ui.prompt.live_prompt import IDLE_REPAINT, LivePrompt, PromptWakeup
@@ -1357,3 +1362,131 @@ async def test_ctrl_o_shows_output_already_printed_to_scrollback_on_the_alternat
         live.feed('ctrl-o')
         assert live.output.full_screen
         assert '    src/util.py' in terminal.lines()
+
+
+def bare_shell(tmp_path: Path, *, headless: bool) -> SessionRuntime[None, str]:
+    return create_shell(
+        Agent(TestModel(), deps_type=type(None)),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO(), width=100),
+        settings=None,
+        store=SettingsStore(tmp_path / 'bare.db'),
+        builtin_plugins=[],
+        project=ProjectSettings(),
+        headless=headless,
+    )
+
+
+async def test_the_prompt_queues_an_agents_message_in_the_editor_and_refuses_it_in_line_mode(tmp_path: Path) -> None:
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: True,
+    )
+    shell.send_agent_message('  ', source='orchestrating agent')
+    shell.send_agent_message('!ls', source='orchestrating agent')
+    [entry] = shell.editor.queued_prompts()
+    assert (entry.text, entry.source) == ('!ls', 'orchestrating agent')
+    shell.editor.steer_queued()
+    assert shell.editor.queued_prompts() == [entry], 'an agent message is never steered'
+    assert (await shell.editor.read_prompt()) is entry
+    line_mode = bare_shell(tmp_path, headless=False)
+    with pytest.raises(RuntimeError, match='reads its prompts line by line'):
+        line_mode.send_agent_message('hello', source='orchestrating agent')
+
+
+async def test_an_agents_message_recalled_for_editing_never_steers_as_the_users(tmp_path: Path) -> None:
+    """Editing a queued agent message keeps it the agent's, so steering the draft can't hand it over as the user's."""
+    steered: list[str] = []
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: steered.append(text) is None,
+    )
+    shell.send_agent_message('please run the tests', source='orchestrating agent')
+    [entry] = shell.editor.queued_prompts()
+    shell.editor.edit_queue_entry(entry)
+    shell.editor.steer_draft()
+    assert steered == []
+    assert [(queued.text, queued.source) for queued in shell.editor.queued_prompts()] == [
+        ('please run the tests', 'orchestrating agent')
+    ]
+    # The delivery choice's steer is the draft's too.
+    [entry] = shell.editor.queued_prompts()
+    shell.editor.edit_queue_entry(entry)
+    shell.editor.choose_delivery()
+    shell.editor.arm_queue()
+    shell.editor.delivery_key('s', 's')
+    assert steered == []
+
+
+async def test_an_agents_message_kept_as_a_draft_is_submitted_as_the_agents(tmp_path: Path) -> None:
+    """Once the queue empties, a recalled agent message is only a draft, yet Enter still sends it as the agent's."""
+    steered: list[str] = []
+    ran: list[str] = []
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: steered.append(text) is None,
+        run_now=lambda text: ran.append(text) is None,
+    )
+    shell.send_agent_message('please run the tests', source='orchestrating agent')
+    [entry] = shell.editor.queued_prompts()
+    shell.editor.edit_queue_entry(entry)
+    # The queue is empty, so the edit is now just the draft.
+    shell.editor.discard(entry)
+    assert shell.editor.buffer.text == 'please run the tests'
+    assert shell.editor.queued_prompts() == []
+    shell.editor.buffer.replace('please run the tests twice')
+    shell.editor.accept()
+    [sent] = shell.editor.queued_prompts()
+    assert (sent.text, sent.source) == ('please run the tests twice', 'orchestrating agent')
+    assert steered == ran == []
+
+
+async def test_an_agents_draft_set_aside_for_a_queue_edit_stays_the_agents(tmp_path: Path) -> None:
+    """Editing another queued prompt shelves the agent's draft, and restoring it brings back who wrote it."""
+    shell = bare_shell(tmp_path, headless=True)
+    shell.editor = LivePrompt(
+        history=InMemoryHistory(),
+        console=shell.console,
+        commands=shell.commands,
+        images=shell.images,
+        interrupts=shell.interrupts,
+        toolbar=lambda: [],
+        steer=lambda text: False,
+        run_now=lambda text: False,
+    )
+    shell.send_agent_message('please run the tests', source='orchestrating agent')
+    shell.editor.buffer.replace('another prompt')
+    shell.editor.accept()
+    agent_entry, other = shell.editor.queued_prompts()
+    shell.editor.recall(backwards=True)
+    shell.editor.recall(backwards=True)
+    assert shell.editor.buffer.text == 'please run the tests'
+    shell.editor.discard(agent_entry)
+    assert shell.editor.buffer.text == 'please run the tests'
+    shell.editor.edit_queue_entry(other)
+    shell.editor.buffer.replace('another prompt, edited')
+    shell.editor.accept()
+    assert shell.editor.buffer.text == 'please run the tests'
+    shell.editor.accept()
+    sent = [(queued.text, queued.source) for queued in shell.editor.queued_prompts()]
+    assert ('please run the tests', 'orchestrating agent') in sent

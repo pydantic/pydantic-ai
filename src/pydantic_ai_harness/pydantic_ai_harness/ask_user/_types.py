@@ -200,6 +200,13 @@ class AskUserResponse:
 
     answers: tuple[AskUserAnswer, ...] = ()
     cancelled: bool = False
+    answered_by: str | None = None
+    """Who answered, when it was not the user, such as `'the orchestrating agent'`.
+
+    `None`, the default, means the user answered. When set, the tool result hands the model the answer as data
+    from that agent, in an `<agent_answer>` tag, instead of as its user's own answer, so the model can't read it
+    as its user's consent or approval. An agent's answer carries no notes, which are the user's words.
+    """
 
 
 AskUserResult: TypeAlias = ToolReturn[dict[str, list[str]]] | dict[str, list[str]] | str
@@ -299,7 +306,7 @@ def check_response(request: AskUserRequest, response: AskUserResponse) -> None:
 
     A cancelled response carries no answers. A completed one answers every question with distinct
     labels that question offered, one of them unless `multi_select`, or a nonblank custom answer.
-    Notes must be `UserContent` tuples; a nonempty note needs nonblank text or an attachment.
+    A response with `answered_by` carries no notes. Notes must be `UserContent` tuples; a nonempty note needs nonblank text or an attachment.
     Note text follows the custom-answer character rules. File references cannot claim provider
     uploads, non-HTTP(S) URLs or privileged download modes.
     """
@@ -307,6 +314,8 @@ def check_response(request: AskUserRequest, response: AskUserResponse) -> None:
         if response.answers:
             raise ValueError('a cancelled response carries no answers')
         return
+    if response.answered_by is not None and any(answer.note for answer in response.answers):
+        raise ValueError("an answer from another agent carries no notes, which are the user's words")
     questions = {question.header: question for question in request.questions}
     for answer in response.answers:
         question = questions.pop(answer.header, None)

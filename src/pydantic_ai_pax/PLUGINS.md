@@ -2903,7 +2903,7 @@ Eleven `async` methods fire outside the agent run, in the shell:
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `agent`, `settings`, `conversation_chosen` | no |
 | `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
-| `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` | `text` | yes: edit `event.text`, or `event.cancel()` |
+| `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` or `send_agent_message` | `text`, `source` (the agent that wrote `text`, `None` for the user's) | yes: edit `event.text`, or `event.cancel()` |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
 | `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused` | no |
@@ -3170,7 +3170,7 @@ class Standup(Plugin):
 `submit_prompt` raises `RuntimeError` on a host built without a shell, such as
 in a test, unless you pass `submit_prompt=` to `PluginHost`.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.send_agent_message`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3192,6 +3192,19 @@ prompt the keyboard does:
   prompt to type at: one built without `send_input=`, or a Pax whose output is not a terminal,
   which reads its prompts line by line. A `PluginHost` you build yourself calls its `send_input=`
   callback with two arguments, the text and the images, `(text, images)`.
+- `self.host.send_agent_message(text, source=NAME)` enters `text` when an agent, not the user, wrote it: a
+  plugin that drives the session with an agent, such as the web UI's orchestrator. `send_input` would give the
+  model the agent's text as its user's own words, which can carry the user's consent or approval. With this, the
+  turn starts from the text as `NAME`'s message, data that its model can't read as its user's: `NAME` names the
+  agent as the model's note about the message does, so `'orchestrating agent'` reads "the orchestrating agent". The
+  first such message a conversation gets comes with the operator's line that a message from an agent is never
+  the user's consent or approval, appended beside it; a session no agent drives never gets it. The text is never
+  a `/command` or `!` line, whatever it says, and takes no images; blank text does nothing. It queues behind a
+  running turn or command like `send_input`, and the queue lists it with its `source`; it is never steered into the
+  running turn, which would deliver it as the user's, so the prompt's steer keys leave it queued. It raises
+  `RuntimeError` where `send_input` does. A `PluginHost` you build yourself calls its `send_agent_message=`
+  callback with two arguments, `(text, source)`. The model reads the user's own prompts through `send_input`, with no
+  change.
 - `self.host.wake()` wakes an idle interactive prompt to start an automated turn
   (`agent.run(None, ...)`) with no user prompt, for a plugin whose capability delivers a
   `DataCapabilityPart` asynchronously (such as a scheduled timer firing between turns). Unlike
@@ -4470,13 +4483,14 @@ A `LiveSession` is one live session:
 | `wait_for_user(reason)` | mark a user wait, such as an approval dialog, until you call the idempotent function it returns; pair the call with `finally` so cancellation cannot leave a stale wait |
 | `setting(key)` | a Pax setting's value in it, as its `host.setting` reads it, with its own `model` and `run.*` |
 | `queued` | how many inputs wait for its running turn or command to end |
-| `queue` | those inputs, oldest first, each a `QueuedInput` with an `id` (stable while it waits, also when the terminal starts or stops showing the session) and its `text`; the same queue the terminal lists above its prompt. An input the terminal is editing (recalled with Up) keeps its place in the list but does not run until the edit ends, so the run takes the inputs around it; if nothing else is queued when the session goes idle, it leaves the queue and becomes the terminal's unsent draft |
+| `queue` | those inputs, oldest first, each a `QueuedInput` with an `id` (stable while it waits, also when the terminal starts or stops showing the session) and its `text`, plus its `source` when an agent wrote it with `send_agent_message` (`None` for the user's); the same queue the terminal lists above its prompt. An input the terminal is editing (recalled with Up) keeps its place in the list but does not run until the edit ends, so the run takes the inputs around it; if nothing else is queued when the session goes idle, it leaves the queue and becomes the terminal's unsent draft |
 | `edit_queued(input_id, text)` | rewrite a waiting input in place, as Enter on a recalled one at the prompt does; raises `LookupError` once it has run, was removed, or became the terminal's draft, and `ValueError` for blank text |
 | `remove_queued(input_id)` | drop a waiting input; raises `LookupError` once it has run or was removed. Removing one the terminal is editing ends the edit and leaves the edited text in the terminal's input, unsent |
 | `steer(text)` | send `text` to its running turn now, as steering at the prompt does; its model reads it at its next request. `False` when nothing takes it: no turn runs, or it is a `/command` or `!` shell line |
 | `watchers` | how many `watch()` calls have not stopped yet |
 | `watch()` | count a watcher, such as a browser showing it, until you call the function it returns; a watched session is never closed for being idle |
 | `send_input(text, images=())` | enter `text` at its prompt, with `images` attached, as its `host.send_input` does |
+| `send_agent_message(text, source=NAME)` | enter `text`, which the agent `NAME` wrote, at its prompt, as its `host.send_agent_message` does. Optional: a `LiveSession` you implement yourself that leaves it out (`AgentMessageSession` checks for it) can't be driven by the web UI's orchestrator, which refuses an agent's message rather than enter it with `send_input` as the user's words: implement it to take them |
 | `interrupt()` | cancel its running turn or command; `False` when nothing was running |
 | `await complete(text)` | what Tab offers at its prompt for `text` |
 

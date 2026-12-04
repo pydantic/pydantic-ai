@@ -331,6 +331,10 @@ class LiveRuntime:
         """Enter `text` at the session's prompt, with `images` attached."""
         self._host.send_input(text, images=images)
 
+    def send_agent_message(self, text: str, /, *, source: str) -> None:
+        """Enter `text`, which the agent `source` wrote, at the session's prompt."""
+        self._host.send_agent_message(text, source=source)
+
     def interrupt(self) -> bool:
         """Cancel the session's running turn or command."""
         return self._host.interrupt()

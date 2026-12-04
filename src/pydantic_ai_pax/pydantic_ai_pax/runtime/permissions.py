@@ -253,7 +253,12 @@ def _question_text(request: PermissionRequest) -> str:
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:
-    """What the user decided: a declined question denies, and a typed answer denies with it as the reason."""
+    """What the user decided: a declined question denies, and a typed answer denies with it as the reason.
+
+    An answer another agent wrote is never the user's consent, so it denies.
+    """
+    if response.answered_by is not None:
+        return PermissionDecision(approved=False)
     answer = response.answers[0] if response.answers and not response.cancelled else None
     if answer is None:
         return PermissionDecision(approved=False)

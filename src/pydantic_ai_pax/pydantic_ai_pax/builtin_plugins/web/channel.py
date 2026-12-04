@@ -45,7 +45,7 @@ from pydantic_ai_pax.builtin_plugins.web.protocol import (
 from pydantic_ai_pax.builtin_plugins.web.workers import Workers, task_entry
 from pydantic_ai_pax.commands import expand_bare_command, is_command_input
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as PERMISSIONS, PermissionMode
-from pydantic_ai_pax.plugins import CommandEnd, ForkEnd, LiveSession, TurnOutcome
+from pydantic_ai_pax.plugins import AgentMessageSession, CommandEnd, ForkEnd, LiveSession, TurnOutcome
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.ui.prompt.prompt_queue import NOT_QUEUED
 from pydantic_ai_pax.ui.rendering.usage_report import session_usage
@@ -316,6 +316,24 @@ class SessionChannel:
         self.session.send_input(text, images=images)
         return None
 
+    def send_agent_message(self, text: str, *, source: str) -> None:
+        """Enter a message another agent wrote as a prompt, which the session's model reads as that agent's.
+
+        Blank text is refused, and a `/command` or `!` line is not one here: it is the agent's text. A session that
+        can't take an agent's message is refused too: `send_input` would give the model the text as the user's.
+        """
+        if not (text := text.strip()):
+            raise ValueError('Type a prompt.')
+        if isinstance(self.session, AgentMessageSession):
+            self.session.send_agent_message(text, source=source)
+            return
+        # An agent's text never gains the user's authority, which `send_input` would give it, and its prompt would
+        # run a `/command`, `clear` or `!` line: a `LiveSession` without `send_agent_message` takes none of it.
+        raise ValueError(
+            "This session's plugin predates agent messages and can't take one from another agent: "
+            'its `LiveSession` must implement `send_agent_message`.'
+        )
+
     def _menu(self, text: str) -> str | None:
         """The command whose menu bare `text` opens in the page, if it is one."""
         if is_command_input(text) and len(text.split()) == 1 and self.service.host.command_menu(text[1:]) is not None:
@@ -344,7 +362,8 @@ class SessionChannel:
         entry = next((entry for entry in self.session.queue if entry.id == input_id), None)
         if entry is None:
             raise LookupError(NOT_QUEUED)
-        if not self.session.steer(entry.text):
+        # Another agent's message steers only as that agent's, which steering can't carry yet, so it waits its turn.
+        if entry.source is not None or not self.session.steer(entry.text):
             return False
         self.session.remove_queued(input_id)
         return True
@@ -401,9 +420,14 @@ class SessionChannel:
         """The files and folders in the session's folder that best match `query`, the text after an `@`."""
         return await self.service.files.find(self.session.workspace, query)
 
-    def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
-        """Answer one of the session's open questions, or decline it with `None`."""
-        self.service.answerer.reply(request_id, answers, session=self.id)
+    def answer(
+        self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, answered_by: str | None = None
+    ) -> None:
+        """Answer one of the session's open questions, or decline it with `None`.
+
+        With `answered_by`, the session's model reads the answer as that agent's data, not its user's.
+        """
+        self.service.answerer.reply(request_id, answers, session=self.id, answered_by=answered_by)
 
 
 def _entered(text: str, *, images: Sequence[BinaryContent] = ()) -> str:

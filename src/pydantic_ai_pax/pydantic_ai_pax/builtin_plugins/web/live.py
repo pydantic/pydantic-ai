@@ -164,13 +164,25 @@ class BrowserAnswerer:
             raise LookupError('That question is no longer open.')
         entry.answered.set_result(response)
 
-    def reply(self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, session: str | None = None) -> None:
+    def reply(
+        self,
+        request_id: str,
+        answers: Sequence[AskUserAnswer] | None,
+        *,
+        session: str | None = None,
+        answered_by: str | None = None,
+    ) -> None:
         """Answer an open question, or decline it with `None`; `ValueError` when the answers do not fit it.
 
         With `session`, only a question of that session's: another is `LookupError`, as if it were closed.
+        With `answered_by`, the model is told that agent answered, not its user: see `AskUserResponse.answered_by`.
         """
         request = self.request(request_id, session=session)
-        response = AskUserResponse(cancelled=True) if answers is None else AskUserResponse(answers=tuple(answers))
+        response = (
+            AskUserResponse(cancelled=True, answered_by=answered_by)
+            if answers is None
+            else AskUserResponse(answers=tuple(answers), answered_by=answered_by)
+        )
         check_response(request, response)
         self.answer(request_id, response)
 

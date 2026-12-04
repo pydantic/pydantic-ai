@@ -61,11 +61,17 @@ class LocalClient:
         if (menu := self._channel().send(text)) is not None:
             raise ValueError(f'/{menu} opens a menu in the page; send it with arguments instead.')
 
+    async def send_agent_message(self, text: str, *, source: str) -> None:
+        """Enter a message another agent wrote, which the session's model reads as that agent's, not its user's."""
+        self._channel().send_agent_message(text, source=source)
+
     async def interrupt(self) -> bool:
         return self._channel().session.interrupt()
 
-    async def answer(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
-        self._channel().answer(request_id, answers)
+    async def answer(
+        self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, answered_by: str | None = None
+    ) -> None:
+        self._channel().answer(request_id, answers, answered_by=answered_by)
 
     async def answer_dialog(self, dialog_id: str, value: str | None) -> None:
         raise LookupError(f'No dialog {dialog_id!r}: dialogs belong to the page, not to a session.')

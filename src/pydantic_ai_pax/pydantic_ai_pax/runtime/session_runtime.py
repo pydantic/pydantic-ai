@@ -631,6 +631,7 @@ def create_shell(
         enabled=load_plugins,
         submit_prompt=lambda text: shell.submit_prompt(text),
         send_input=lambda text, images: shell.send_input(text, images=images),
+        send_agent_message=lambda text, source: shell.send_agent_message(text, source=source),
         wake=None if headless else (lambda: shell.wake()),
         can_wake=None if headless else (lambda: shell.can_wake),
         interrupt=lambda: shell.interrupts.cancel(exit_on_repeat=False),
@@ -958,7 +959,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     @property
     def queue(self) -> list[QueuedInput]:
         """The inputs waiting for the running turn or command to end, oldest first, as `host.live` lists them."""
-        return [QueuedInput(id=entry.id, text=entry.text) for entry in self._queued_prompts()]
+        return [QueuedInput(id=entry.id, text=entry.text, source=entry.source) for entry in self._queued_prompts()]
 
     def edit_queued(self, input_id: str, text: str) -> None:
         """Rewrite a waiting input in place, as Enter on a recalled queued prompt does; blank text is refused."""
@@ -1308,6 +1309,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self._inbox.put(QueuedPrompt(text))
         self.live_session.changed()
 
+    def send_agent_message(self, text: str, *, source: str) -> None:
+        """Queue `text`, which the agent `source` wrote, to run as a turn that starts from it as that agent's message.
+
+        It waits behind a running turn or command as input does. It is never a `/command` or `!` line, whatever it
+        says, and carries no images; blank text is ignored. A line-mode prompt reads only its own input, so it takes none.
+        """
+        if self.prompt is not None and self.editor is None:
+            raise RuntimeError('This Pax reads its prompts line by line, as its output is not a terminal.')
+        if not (text := text.strip()):
+            return
+        entry = QueuedPrompt(text, source=source)
+        if self.editor is not None:
+            self.editor.submit(entry)
+        else:
+            self._inbox.put(entry)
+        self.live_session.changed()
+
     @property
     def can_wake(self) -> bool:
         """Whether this runtime can wake an idle prompt loop (`False` when reading a line-mode prompt)."""
@@ -1489,16 +1507,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         await self.terminal.show(cast('SessionRuntime[DepsT, OutputT]', other))
         return ''
 
-    async def _next_input(self) -> str:
+    async def _next_input(self) -> QueuedPrompt:
         """The next input from where it comes now, which moves when the terminal starts or stops showing this session."""
         while True:
             with CancelScope() as self._reading:
                 try:
                     if self.editor is not None:
-                        return await self.editor.read()
+                        return await self.editor.read_prompt()
                     if self.prompt is not None:
-                        return expand_bare_command((await self.prompt.prompt_async('> ')).strip())
-                    return (await self._inbox.get()).strip()
+                        return QueuedPrompt(expand_bare_command((await self.prompt.prompt_async('> ')).strip()))
+                    return await self._inbox.get()
                 finally:
                     self._reading = None
 
@@ -1638,7 +1656,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                 self.show_model()
                 self.status.workspace = self.session.workspace
                 self._show_status_segments()
-                text = await self._next_input()
+                entry = await self._next_input()
             except PromptRewind:
                 await self._rewind()
                 continue
@@ -1649,7 +1667,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             except EOFError:
                 return 'eof'
             else:
-                reason = await self._handle_submission(text)
+                reason = await self._handle_submission(entry.text, entry.source)
             if reason is not None:
                 return reason
 
@@ -1674,8 +1692,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         )
         return None
 
-    async def _handle_submission(self, text: str) -> SessionEndReason | None:
-        """Echo and run a line submitted at the prompt, skipping an empty one; `'exit'` ends the session."""
+    async def _handle_submission(self, text: str, source: str | None = None) -> SessionEndReason | None:
+        """Echo and run a line submitted at the prompt, skipping an empty one; `'exit'` ends the session.
+
+        A message from the agent `source` is always a prompt, whatever it starts with.
+        """
         self.images.notice = ''
         if not text:
             return None
@@ -1685,7 +1706,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         else:
             self.console.print()
         with self._handling_input():
-            if await self._dispatch_input(text):
+            if await (self._dispatch_input(text) if source is None else self._prompt(text, source=source)):
                 return 'exit'
         return None
 
@@ -1717,20 +1738,23 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             command, console=self.console, interrupts=self.interrupts, cwd=Path(self.session.workspace)
         )
 
-    async def _prompt(self, text: str) -> bool:
+    async def _prompt(self, text: str, *, source: str | None = None) -> bool:
         if self.session.model is None and self.agent.model is None:
             self.images.retry_text = text
             self.console.print('Choose a model first: /set model <Tab>', style=theme.color(theme.WARNING))
             return False
+        images: list[BinaryContent] = []
         try:
             # Before waiting for the terminal: once the prompt left the queue, only this holds its images.
-            text, images = self.images.resolve(text)
+            # An agent's text is literal and carries no images, so a marker in it neither resolves nor attaches the user's.
+            if source is None:
+                text, images = self.images.resolve(text)
         except ValueError as exc:
             self.console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
             return False
         try:
             async with self.forks.busy():
-                return await self._turn(text, images)
+                return await self._turn(text, images, source=source)
         finally:
             if self.editor is not None:
                 await self.editor.output.drain()
@@ -1806,13 +1830,16 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             self.console.print()
         return completed
 
-    async def _turn(self, text: str | None, images: Sequence[BinaryContent] = ()) -> bool:
-        """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`."""
+    async def _turn(self, text: str | None, images: Sequence[BinaryContent] = (), *, source: str | None = None) -> bool:
+        """Run a turn on `text` and its resolved `images`, or an automated one, as a task's report, on `None`.
+
+        With a `source`, `text` is a message from that agent.
+        """
         # Any pending plugin wake-up is drained by this turn's capabilities; clear the flag so a queued
         # user prompt cannot leave a stale wake behind to trigger a second unsolicited automated turn.
         self._wake_requested = False
         automated = text is None
-        start = TurnStart(text=text or '')
+        start = TurnStart(text=text or '', source=source)
         ended: TurnEnd | None = None
 
         async def run_turn() -> None:
@@ -1893,7 +1920,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             return TurnEnd(text=start.text, outcome='failed', error=exc)
         if headless:
             try:
-                result = await self.session.prompt(None if automated else start.text)
+                result = await self.session.prompt(None if automated else start.text, source=start.source)
             except Exception as exc:  # noqa: BLE001 -- report a failed headless turn to the CLI.
                 return TurnEnd(text=start.text, outcome='failed', error=exc)
             return TurnEnd(text=start.text, outcome='completed', result=result)
@@ -1914,6 +1941,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
                         self.session,
                         None if automated else start.text,
                         images=images,
+                        source=start.source,
                         console=self.console,
                         settings=self.context.settings,
                         status=self.status,
@@ -2007,10 +2035,11 @@ async def _prompt_with_steering(
     images: Sequence[BinaryContent],
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None,
     echo: Callable[[str], Awaitable[None]],
+    source: str | None = None,
 ) -> AgentRunResult[OutputT]:
     """Own feedback alongside the prompt, draining accepted messages at normal EOF."""
     if steering is None:
-        return await session.prompt(text, images=images)
+        return await session.prompt(text, images=images, source=source)
     send, receive = steering
 
     async def consume() -> None:
@@ -2023,7 +2052,7 @@ async def _prompt_with_steering(
     async with create_task_group() as feedback:
         feedback.start_soon(consume)
         try:
-            result = await session.prompt(text, images=images)
+            result = await session.prompt(text, images=images, source=source)
         except Exception as exc:  # noqa: BLE001 -- preserve the prompt error outside the task group.
             error = exc
         finally:
@@ -2062,6 +2091,7 @@ async def _run_prompt(
     screen: Screen,
     spinner: Callable[[], Spinner],
     images: Sequence[BinaryContent] = (),
+    source: str | None = None,
     tasks: Tasks | None = None,
     steering: tuple[MemoryObjectSendStream[str], MemoryObjectReceiveStream[str]] | None = None,
 ) -> TurnEnd:
@@ -2123,7 +2153,7 @@ async def _run_prompt(
     try:
         with screen.bound(take_screen):
             async with status_line:
-                result = await _prompt_with_steering(session, text, images, steering, echo_steering)
+                result = await _prompt_with_steering(session, text, images, steering, echo_steering, source)
                 await renderer.finish()
         status.output_tokens = result.usage.output_tokens
         for message in reversed(result.all_messages()):  # pragma: no branch -- successful runs contain a response.

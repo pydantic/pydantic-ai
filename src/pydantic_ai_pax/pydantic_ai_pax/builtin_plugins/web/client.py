@@ -10,7 +10,7 @@ The token goes in a header for API calls and in the WebSocket's query, with the 
 the `Host` and `Origin`, as `app.Guard` requires. Nothing here prints or logs it.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import TracebackType
@@ -186,6 +186,20 @@ class SessionClient(Protocol):
         ...
 
 
+class AgentSessionClient(SessionClient, Protocol):
+    """A `SessionClient` that an agent drives: its messages and answers reach the session's model as the agent's."""
+
+    async def send_agent_message(self, text: str, *, source: str) -> None:
+        """Enter a message the agent `source` wrote, which the session's model reads as that agent's, not its user's."""
+        ...
+
+    async def answer(
+        self, request_id: str, answers: Sequence[AskUserAnswer] | None, *, answered_by: str | None = None
+    ) -> None:
+        """Answer an open question request, or decline it with `None`; with `answered_by`, as that agent."""
+        ...
+
+
 WaitOutcome = Literal['idle', 'asking', 'timeout', 'closed']
 """What `SessionView.wait` stopped for: no turn runs or is queued, a question or dialog waits for an answer,
 the time ran out, or the connection ended."""
@@ -289,10 +303,14 @@ class SessionView:
 
     async def send(self, text: str) -> None:
         """Enter a prompt or `/command`, counted as queued until it starts."""
-        sent = _Sent(command=text.strip().startswith('/'))
+        await self._sent(self.client.send(text), command=text.strip().startswith('/'))
+
+    async def _sent(self, entering: Awaitable[None], *, command: bool) -> None:
+        """Await `entering`, an input's entry, counting it as queued until it starts, and not at all if it fails."""
+        sent = _Sent(command=command)
         self._queued.append(sent)
         try:
-            await self.client.send(text)
+            await entering
         except BaseException:
             # Only this input's own marker: concurrent sends each queued theirs, and one may have started.
             if sent in self._queued:
@@ -321,3 +339,28 @@ class SessionView:
                     return 'idle'
                 await self._changed.wait()
         return 'timeout'
+
+
+class AgentSessionView(SessionView):
+    """A session an agent drives, as `SessionView` follows it: what it sends and answers reaches the model as the agent's.
+
+    A session answers to its user. An agent that drives one, such as the web UI's orchestrator, is not its user, so
+    what it sends is a message from that agent, data its model can't read as its user's words, and what it answers
+    to a question is said to be its answer.
+    """
+
+    client: AgentSessionClient
+
+    def __init__(self, client: AgentSessionClient, *, agent: str) -> None:
+        """`agent` names who drives the session, as the model's note about its messages does."""
+        super().__init__(client)
+        self.agent = agent
+
+    async def send_agent_message(self, text: str) -> None:
+        """Enter a message the agent wrote, counted as queued until its turn starts; never a `/command`."""
+        await self._sent(self.client.send_agent_message(text, source=self.agent), command=False)
+
+    async def answer_as_agent(self, request_id: str, answers: Sequence[AskUserAnswer] | None) -> None:
+        """Answer an open question request as the agent, which then counts as closed."""
+        await self.client.answer(request_id, answers, answered_by=f'the {self.agent}')
+        self.questions.pop(request_id, None)

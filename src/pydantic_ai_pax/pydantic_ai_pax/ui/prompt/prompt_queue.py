@@ -39,6 +39,9 @@ class QueuedPrompt:
     recorded: str = ''
     """The raw draft `accept` saved to history for this prompt, before command expansion."""
     id: str = field(default_factory=lambda: uuid4().hex)
+    source: str | None = None
+    """Who wrote it when another agent did, such as `'orchestrating agent'`: it runs as that agent's message, never a
+    `/command`, `!` line or the user's prompt. `None` for what the user typed or a plugin entered as the user."""
 
 
 def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
@@ -90,8 +93,8 @@ class PromptInbox:
         self._entries.clear()
         return taken
 
-    async def get(self) -> str:
-        """The oldest entry's text, once there is one; raises `PromptWakeup` when woken with no queued input."""
+    async def get(self) -> QueuedPrompt:
+        """The oldest entry, once there is one; raises `PromptWakeup` when woken with no queued input."""
         while not self._entries:
             if self._wake_pending:
                 self._wake_pending = False
@@ -99,4 +102,4 @@ class PromptInbox:
                 raise PromptWakeup
             self._ready.clear()
             await self._ready.wait()
-        return self._entries.popleft().text
+        return self._entries.popleft()

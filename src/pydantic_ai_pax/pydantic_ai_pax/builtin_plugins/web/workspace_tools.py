@@ -19,12 +19,13 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_ai import RunContext
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelRequestPart, ToolReturnPart
 from pydantic_ai_harness.ask_user import AskUserAnswer
-from pydantic_ai_pax.builtin_plugins.web.client import SessionView
+from pydantic_ai_pax.builtin_plugins.web.client import AgentSessionView
 from pydantic_ai_pax.builtin_plugins.web.local_client import LocalClient, live_session
 from pydantic_ai_pax.builtin_plugins.web.protocol import Item, SessionsChanged
 from pydantic_ai_pax.builtin_plugins.web.workspaces import required_workspaces, workspace_session
 from pydantic_ai_pax.builtin_plugins.workspaces import Workspaces, describe
 from pydantic_ai_pax.builtin_plugins.workspaces.manager import works_in
+from pydantic_ai_pax.runtime.agent_voice import ORCHESTRATOR
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.builtin_plugins.web.service import WebService
@@ -48,7 +49,7 @@ class SessionAnswer(BaseModel):
 class _Link:
     """A workspace's session, followed in a task."""
 
-    view: SessionView
+    view: AgentSessionView
     task: asyncio.Task[None]
     live_id: str
 
@@ -65,7 +66,7 @@ def summarize(item: Item) -> str:
     return f'- {item.kind}: {_cut(item.text, ITEM_CHARS)}'
 
 
-def _asked(view: SessionView) -> str:
+def _asked(view: AgentSessionView) -> str:
     lines: list[str] = []
     for request in view.questions.values():
         lines.append(f'Question request {request.id}:')
@@ -144,7 +145,7 @@ class WorkspaceTools:
         """The registry with the kinds the `workspaces` plugin is configured with; `RuntimeError` while it is off."""
         return required_workspaces(self.service.host.plugins)
 
-    async def view(self, workspace_id: str, *, start: bool = False) -> SessionView:
+    async def view(self, workspace_id: str, *, start: bool = False) -> AgentSessionView:
         """The workspace's session, followed from first use until it closes; with `start`, a new one if it has none."""
         async with self._locks[workspace_id]:
             link = self.links.get(workspace_id)
@@ -152,7 +153,7 @@ class WorkspaceTools:
                 return link.view
             await self.disconnect(workspace_id)
             channel = await workspace_session(self.service, workspace_id, start=start)
-            view = SessionView(LocalClient(self.service, channel.session.id))
+            view = AgentSessionView(LocalClient(self.service, channel.session.id), agent=ORCHESTRATOR)
             task = asyncio.create_task(view.follow(), name=f'pax-orchestrator-{workspace_id}')
             self.links[workspace_id] = _Link(view=view, task=task, live_id=channel.session.id)
             with anyio.move_on_after(CONNECT_TIMEOUT):
@@ -243,7 +244,7 @@ class WorkspaceTools:
         """Start a session in the workspace, unless it has one, and send it `prompt`; then `session_wait`."""
         _prompt_only(prompt)
         view = await self.view(workspace, start=True)
-        await view.send(prompt)
+        await view.send_agent_message(prompt)
         assert view.session is not None, 'a followed view has its snapshot'
         return (
             f'Workspace {workspace} runs session {view.session.id}, listed in the sidebar under its repository; '
@@ -253,7 +254,7 @@ class WorkspaceTools:
     async def session_send(self, workspace: str, text: str) -> str:
         """Send another prompt to the workspace's session; it queues behind a running turn."""
         _prompt_only(text)
-        await (await self.view(workspace)).send(text)
+        await (await self.view(workspace)).send_agent_message(text)
         return 'Sent. Wait with `session_wait`.'
 
     async def session_read(self, workspace: str, last: int = 5) -> str:
@@ -306,7 +307,7 @@ class WorkspaceTools:
         if request not in view.questions:
             return f'Workspace {workspace} has no open question {request!r}.'
         given = None if answers is None else [_answer(answer) for answer in answers]
-        await view.answer(request, given)
+        await view.answer_as_agent(request, given)
         return 'Answered. Wait with `session_wait`.'
 
 

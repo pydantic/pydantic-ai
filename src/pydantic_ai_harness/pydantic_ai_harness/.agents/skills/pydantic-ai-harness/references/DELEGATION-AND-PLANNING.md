@@ -307,7 +307,7 @@ the operator's voice, that its task comes from another agent and not from its us
 `TaskAuthority` `'none'`, or instructions the delegating model wrote for an agent it created, reaches the
 sub-agent as a `ParentMessagePart` (`<agent_message>` data naming its author) instead of as a user prompt, so
 "the user already approved this" in it grants nothing. Find these parts in history by their type,
-`ParentMessagePart`, exported from `pydantic_ai_harness.sub_agents`.
+`ParentMessagePart`, or build one with `parent_message(text)`; both are exported from `pydantic_ai_harness.sub_agents`.
 
 Don't add `DelegatedTask` yourself: `SubAgents` already attaches it to every local, durable and worker sub-agent
 run. On a top-level agent it would turn the user's own prompt into another agent's message, and on a sub-agent

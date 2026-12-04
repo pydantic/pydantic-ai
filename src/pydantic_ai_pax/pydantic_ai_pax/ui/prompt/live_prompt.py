@@ -157,12 +157,15 @@ class LivePrompt:
         # (`None` for the front), and the draft from before the recall that took it, which Esc restores.
         self._editing: QueuedPrompt | None = None
         self._editing_after: _Submission | None = None
+        # Who wrote the draft when it is a queued agent's message kept as one: it still goes out as theirs.
+        self._draft_source: str | None = None
         self._shelved_draft = ''
         self._queue_open = False
         self._delivery_choice = False
         self._queue_armed = False
         self._queue_selected: QueuedPrompt | None = None
         self._action_draft: PromptBuffer | None = None
+        self._action_draft_source: str | None = None
         self._recall_queue: list[QueuedPrompt] = []
         self._recall_target: QueuedPrompt | None = None
         self._search_target: QueuedPrompt | None = None
@@ -266,6 +269,8 @@ class LivePrompt:
         """
         if self._editing is None:
             return
+        # The draft stays an agent's message, as its edit was, whoever wrote the text set aside with it.
+        draft_source = self._editing.source
         if self._action_draft is None and self.buffer.history_index is None and (shelved := self._shelved_draft):
             edit = self.buffer.text.strip()
             joined = '\n'.join(filter(None, [edit, shelved]))
@@ -275,10 +280,12 @@ class LivePrompt:
             ):
                 self.buffer.replace(joined)
                 self.refresh_completions()
+                draft_source = draft_source or self._draft_source
             else:
                 self.history.append_string(shelved)
                 self.buffer.history.append(shelved)
         self._drop_editing()
+        self._draft_source = draft_source
 
     def take_queued(self) -> list[QueuedPrompt]:
         """Remove pending entries without changing their IDs, as another session reads this editor next."""
@@ -333,6 +340,10 @@ class LivePrompt:
         self.queue_changed()
 
     async def read(self) -> str:
+        """The text of `read_prompt`, for a reader that doesn't care who wrote it."""
+        return (await self.read_prompt()).text
+
+    async def read_prompt(self) -> QueuedPrompt:
         """Consume queued submissions in order, first showing the status the shell set up for this read.
 
         With nothing else queued the shell is idle, so a queued prompt being edited is just the draft now, unless an
@@ -358,7 +369,7 @@ class LivePrompt:
         self.paint()
         if isinstance(value, BaseException):
             raise value
-        return value.text
+        return value
 
     def paste(self, text: str | None) -> None:
         """Attach clipboard/path images, or insert a literal bracketed paste.
@@ -478,7 +489,7 @@ class LivePrompt:
             self.notice = ''
             self.accept(follow_up=True, keep_position=True)
         elif key == 's':
-            if self._steered(self.buffer.text.strip()):
+            if self._draft_steered(self.buffer.text.strip()):
                 self.finish_steering(self.buffer.text.strip())
             else:
                 self.notice = 'Cannot steer; nothing was sent.'
@@ -520,7 +531,7 @@ class LivePrompt:
                 self.discard(entry)
                 self._queue_open = False
             case 's':
-                if self._steered(entry.text):
+                if self._steered(entry.text, source=entry.source):
                     self.discard(entry)
                 else:
                     self.notice = 'Cannot steer this input now. Commands and shell lines never steer.'
@@ -541,7 +552,7 @@ class LivePrompt:
         self.questions.focused = self.questions.routing = False
         # A history search can end an edit and leave the composer set aside; a second edit keeps that composer.
         if self._action_draft is None:
-            self._action_draft = self.buffer
+            self._action_draft, self._action_draft_source = self.buffer, self._draft_source
         self._shelved_draft = self._action_draft.text
         self._edit(entry)
         self.buffer = PromptBuffer(history=self.buffer.history)
@@ -552,6 +563,8 @@ class LivePrompt:
         """Finish an explicit queue action without losing the earlier cursor or undo history."""
         if self._action_draft is not None:
             self.buffer, self._action_draft = self._action_draft, None
+            # The composer comes back as whoever wrote it, an agent included.
+            self._draft_source, self._action_draft_source = self._action_draft_source, None
             self.refresh_completions()
 
     def unrecognized_key(self, _: str) -> None:
@@ -840,6 +853,8 @@ class LivePrompt:
         if (
             not follow_up
             and self._editing is None
+            # An agent's message kept as a draft is never the user's answer to a question.
+            and self._draft_source is None
             and input_kind(self.buffer.text) == 'prompt'
             and self.questions.route(self.buffer)
         ):
@@ -849,6 +864,7 @@ class LivePrompt:
             return
         # The prompt being edited is out of the queue: each outcome below returns it or leaves it out.
         target, self._editing = self._editing, None
+        source = self._take_source(target)
         if not text and target is None:
             return
         recalled = self.buffer.history_index is not None
@@ -871,9 +887,15 @@ class LivePrompt:
         self.output.view.follow()
         self.history.append_string(text)
         self.buffer.history.append(text)
-        route = self._deliver(command, recorded=text, target=target)
+        route = self._deliver(command, recorded=text, target=target, source=source)
         self.restore_action_draft()
         telemetry.record('prompt submitted', route=route, recalled=recalled, **_submission(command, self.commands))
+
+    def _take_source(self, target: QueuedPrompt | None) -> str | None:
+        """Who wrote what the draft sends, when an agent did, which sending it ends."""
+        source = target.source if target is not None else self._draft_source
+        self._draft_source = None
+        return source
 
     def checkpoint_delivery(self, command: str) -> bool:
         """Use native delivery only when unambiguous; otherwise keep the draft for an explicit choice."""
@@ -883,16 +905,19 @@ class LivePrompt:
             return False
         if self._editing is not None or self._submissions:
             self.choose_delivery()
-        elif self._steered(command):
+        elif self._draft_steered(command):
             self.finish_steering(self.buffer.text.strip())
         else:
             self.choose_delivery()
             self.notice = 'Cannot steer; nothing was sent.'
         return True
 
-    def _deliver(self, command: str, *, recorded: str, target: QueuedPrompt | None) -> str:
-        """Run, rewrite, or queue an accepted draft, returning the route telemetry records."""
-        if self.run_now is not None and self.run_now(command):
+    def _deliver(self, command: str, *, recorded: str, target: QueuedPrompt | None, source: str | None) -> str:
+        """Run, rewrite, or queue an accepted draft, returning the route telemetry records.
+
+        An agent's message, which `source` names, never runs now as the user's own input.
+        """
+        if source is None and self.run_now is not None and self.run_now(command):
             if target is not None:
                 self.queue_changed()
             return 'run now'
@@ -902,7 +927,7 @@ class LivePrompt:
             self.queue_changed()
             return 'edited queued'
         route = 'queued' if self.interrupts.active else 'submitted'
-        self._enqueue(QueuedPrompt(command, recorded=recorded))
+        self._enqueue(QueuedPrompt(command, recorded=recorded, source=source))
         return route
 
     def recall(self, *, backwards: bool) -> None:
@@ -928,15 +953,22 @@ class LivePrompt:
         elif offset is not None:
             self._edit(self._recall_queue[offset] if -offset <= len(self._recall_queue) else None)
 
-    def _steered(self, text: str) -> bool:
-        """Hand prompt text to the active run; commands and shell lines never steer."""
+    def _steered(self, text: str, *, source: str | None = None) -> bool:
+        """Hand prompt text to the active run; commands, shell lines and another agent's messages never steer.
+
+        An agent's message steers only as that agent's, which the run's steering can't carry yet, so it waits its turn.
+        """
         command = expand_bare_command(text)
-        return self.steer is not None and can_steer(command) and self.steer(command)
+        return self.steer is not None and source is None and can_steer(command) and self.steer(command)
+
+    def _draft_steered(self, text: str) -> bool:
+        """Steer the draft, which stays an agent's message while it edits one."""
+        return self._steered(text, source=self._editing.source if self._editing is not None else self._draft_source)
 
     def steer_draft(self) -> None:
         """Send the draft to the active run now, or accept it as Enter would when it cannot steer."""
         text = self.buffer.text.strip()
-        if not self._steered(text):
+        if not self._draft_steered(text):
             if (
                 self.busy_delivery() == 'next-checkpoint'
                 and self.interrupts.active
@@ -957,6 +989,7 @@ class LivePrompt:
         # The steered text may be an edit of a queued prompt, which then no longer waits for its own turn.
         edited = self._editing is not None
         self._drop_editing()
+        self._draft_source = None
         # Steered text joins the running turn, so show its response, as submitting does.
         self.output.view.follow()
         self.history.append_string(text)
@@ -975,7 +1008,7 @@ class LivePrompt:
         if not self._submissions or self.steer is None:
             return
         head = self._submissions[0]
-        if not isinstance(head, QueuedPrompt) or not self._steered(head.text):
+        if not isinstance(head, QueuedPrompt) or not self._steered(head.text, source=head.source):
             telemetry.record('prompt steer', steered=False, source='queue')
             return
         self.output.view.follow()
@@ -1024,6 +1057,9 @@ class LivePrompt:
 
     def refresh_completions(self) -> None:
         """Compute file/command suggestions off the input loop, ignoring stale results."""
+        if not self.buffer.text:
+            # A cleared draft is no longer the agent's message: what is typed next is the user's.
+            self._draft_source = None
         self._selection = -1
         self._completion_revision += 1
         self._completion_error = ''
