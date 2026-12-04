@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING
 
 import pydantic_ai_harness
 from pydantic_ai import Agent, BinaryContent, RunContext
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, RawToolArgs, Toolset
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, RawToolArgs, Toolset
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
@@ -75,6 +75,7 @@ from pydantic_ai_harness import (
     ModelRouter,
     Ordinal,
     OutputGuardrail,
+    PlanMode,
     Planning,
     PostHog,
     PruneToolResults,
@@ -117,6 +118,12 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork, Peers
+from pydantic_ai_harness.plan_mode import (
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    PlanModeGuard,
+    ask_plan_approval,
+)
 from pydantic_ai_harness.planning import SqlitePlanStore
 from pydantic_ai_harness.pydantic_ai_docs import PydanticAIDocs
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -470,6 +477,29 @@ def _old_current_times() -> tuple[AbstractCapability[None], AbstractCapability[N
 
 def _check_label_cross_model_history(merged: LabelCrossModelHistory[None]) -> None:
     assert (merged.id, merged.notice) == ('label_cross_model_history', 'second')
+
+
+def _check_plan_mode_guard(merged: PlanModeGuard[None]) -> None:
+    assert (merged.id, merged.instructions) == ('plan_mode', 'second')
+
+
+async def _approve_plan(_request: PlanApprovalRequest) -> PlanApprovalDecision:
+    return PlanApprovalDecision(approved=True)
+
+
+def _plan_mode_calls(_: Path) -> list[AbstractCapability[None]]:
+    # Two-parameter handler works on durable engines without external events (DBOS/Temporal).
+    return [
+        PlanMode[None](planning=False),
+        HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
+    ]
+
+
+def _plan_mode_guard_calls(_: Path) -> list[AbstractCapability[None]]:
+    return [
+        PlanModeGuard[None](),
+        HandleDeferredToolCalls[None](lambda ctx, requests: ask_plan_approval(requests, _approve_plan)),
+    ]
 
 
 def _check_sub_agents(merged: SubAgents[None]) -> None:
@@ -1013,6 +1043,32 @@ CASES: dict[str, CapabilityCase] = {
     ),
     'Permissions': CapabilityCase(
         Anonymous('each mode holds the calls it asks about, so stacked ones ask when any of them would')
+    ),
+    'PlanModeGuard': CapabilityCase(
+        Combines(
+            'one plan-mode guard and `exit_plan_mode` tool per agent; the later configuration wins',
+            lambda: (PlanModeGuard[None](instructions='first'), PlanModeGuard[None](instructions='second')),
+            _check_plan_mode_guard,
+        ),
+        calls=Calls(
+            (('exit_plan_mode', {'summary': 'Step 1'}),),
+            _plan_mode_guard_calls,
+            durable_steps=DurableSteps(
+                dbos=(),
+                temporal=('toolset__plan_mode__call_tool',),
+            ),
+        ),
+    ),
+    'PlanMode': CapabilityCase(
+        Anonymous('a packaged harness; composing two is composing their members'),
+        calls=Calls(
+            (('exit_plan_mode', {'summary': 'Step 1'}),),
+            _plan_mode_calls,
+            durable_steps=DurableSteps(
+                dbos=(),
+                temporal=('toolset__plan_mode__call_tool',),
+            ),
+        ),
     ),
     'ManagedPrompt': CapabilityCase(
         Anonymous(

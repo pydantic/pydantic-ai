@@ -80,7 +80,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, force_terminal=terminal, color_system=None, width=200),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 

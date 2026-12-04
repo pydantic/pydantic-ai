@@ -590,14 +590,18 @@ class StreamRenderer:
             arguments = tool_arguments_text(event.part.args_as_dict(), max_chars=self.tool_arg_chars)
             self._tool_output.header(event.part.tool_call_id, name=name, argument=arguments)
 
+    async def print_renderable(self, renderable: RenderableType) -> None:
+        """Finish open output and print a standalone renderable followed by a blank line."""
+        await self.finish()
+        self.stop_loading()
+        self.console.print(renderable)
+        self.console.print()
+
     async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
-                await self.finish()
-                self.stop_loading()
-                self.console.print(renderable)
-                self.console.print()
+                await self.print_renderable(renderable)
                 return True
         return False
 

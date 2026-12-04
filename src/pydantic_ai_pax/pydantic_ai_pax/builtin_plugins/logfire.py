@@ -17,6 +17,7 @@ loads the plugin again afterwards, so the next run uses it. Its first row runs t
 import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -49,7 +50,6 @@ from pydantic_ai_pax.plugins import (
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
-from pydantic_ai_pax.ui.rendering import theme
 
 if TYPE_CHECKING:
     from opentelemetry.instrumentation.httpx import HTTPX2ClientInstrumentor, HTTPXClientInstrumentor
@@ -232,9 +232,11 @@ class LogfirePlugin(Plugin[LogfireSettings]):
             ui_events=self.settings.ui_events,
         )
         if self.settings.ui_events:
-            model = event.settings.model or 'agent default'
+            model: JsonValue = None
+            with suppress(KeyError):
+                model = self.host.setting('model')
             with telemetry.parent_span(self._session_tracing.root()):
-                self._pax.log('info', 'session started', attributes={'model': model})
+                self._pax.log('info', 'session started', attributes={'model': model or 'agent default'})
 
     def _instrument_httpx(self) -> None:
         # Imported here: HTTPX instrumentation is off by default, and the instrumentors are slow to import.
@@ -287,10 +289,7 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         with CancelScope(shield=True):
             finished = await to_thread.run_sync(_shutdown, self.instance)
             if not finished:
-                self.host.console.print(
-                    'Logfire shutdown timed out; some telemetry may not have been sent.',
-                    style=theme.color(theme.WARNING),
-                )
+                self.host.warn('Logfire shutdown timed out; some telemetry may not have been sent.')
 
 
 async def _user_email(settings: LogfireSettings, *, workspace: Path) -> str | None:
@@ -508,11 +507,9 @@ def _destination(
         return None, config.send_to_logfire
     keys = load_keys()
     if config.token.name not in keys:
-        host.console.print(
+        host.warn(
             f'Logfire is not sending telemetry: {config.token.name} is not in /keys. Save it there, then run '
-            '/plugins reload observability.',
-            style=theme.color(theme.WARNING),
-            markup=False,
+            '/plugins reload observability.'
         )
         return None, False
     return keys[config.token.name].get_secret_value(), config.send_to_logfire
@@ -525,11 +522,9 @@ def _variables_key(config: LogfireSettings, host: PluginHost[None]) -> str | Non
     keys = load_keys()
     name = config.variables_key.name
     if name not in keys:
-        host.console.print(
+        host.warn(
             f'Logfire cannot read managed variables with {name}: it is not in /keys. Save it there, then run '
-            '/plugins reload observability.',
-            style=theme.color(theme.WARNING),
-            markup=False,
+            '/plugins reload observability.'
         )
         return None
     return keys[name].get_secret_value()

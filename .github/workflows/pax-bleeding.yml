@@ -8,7 +8,7 @@ name: Pax bleeding
 # does not meet the unauthenticated API rate limit that a shared IP exhausts.
 #
 # In pydantic/pydantic-ai only `main` publishes. A fork can run this from "Run workflow" on any
-# branch and point Pax at its own release with `CLAI_BLEEDING_URL` (see "Updating" in
+# branch and point Pax at its own release with `PAX_BLEEDING_URL` (or `CLAI_BLEEDING_URL`; see "Updating" in
 # `src/pydantic_ai_pax/docs/reference.md`).
 
 on:
@@ -21,9 +21,9 @@ on:
       - src/pydantic_ai_harness/**
       - pydantic_ai_slim/**
       - pydantic_graph/**
-      - .github/workflows/clai2-bleeding.yml
-      - .github/workflows/clai2-web.yml
-      - .github/actions/build-clai2-web-ui/**
+      - .github/workflows/pax-bleeding.yml
+      - .github/workflows/pax-web.yml
+      - .github/actions/build-pax-web-ui/**
   workflow_dispatch: {}
 
 permissions:
@@ -38,13 +38,13 @@ jobs:
   validate:
     name: validate the published commit
     if: github.ref == 'refs/heads/main' || github.repository != 'pydantic/pydantic-ai'
-    uses: ./.github/workflows/clai2-web.yml
+    uses: ./.github/workflows/pax-web.yml
     with:
       # `publish` ships this build.
       use-caches: "false"
 
   publish:
-    name: publish clai2-bleeding
+    name: publish Pax bleeding
     needs: validate
     if: github.ref == 'refs/heads/main' || github.repository != 'pydantic/pydantic-ai'
     runs-on: ubuntu-latest
@@ -65,7 +65,7 @@ jobs:
         with:
           enable-cache: false
 
-      # The committed bundle lags a web UI change until `clai2-web-bundle.yml` lands its rebuild, so
+      # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
       # publish the bundle `validate` built from this commit. Building it here would run npm code in
       # a job with write access. Replaced rather than overlaid, so a file the build no longer writes
       # goes too.
