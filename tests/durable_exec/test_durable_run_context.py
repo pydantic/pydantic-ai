@@ -38,7 +38,7 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolParams,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args
+from pydantic_ai.durable_exec._engine_support import dump_json_function_args
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import CustomEvent
 from pydantic_ai.models.test import TestModel
