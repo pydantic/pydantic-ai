@@ -2,7 +2,7 @@
 
 `ToolCallJudge` and `ApprovalReviewer` build the same prompt, read the same provider confidence, and
 claim their request on the run's usage the same way. They differ only in what an answer does.
-`TrajectoryJudge` shares the transcript line rendering and the claim-offset limits.
+`TrajectoryJudge` shares the claim-offset limits.
 """
 
 from __future__ import annotations
@@ -99,10 +99,23 @@ def tool_call_prompt(
     # Neutralize before clamping, so escaping can't push the transcript past its window. A cut that
     # lands inside an escaped `&lt;` leaves no `<` behind, so it can't make a closing tag either.
     transcript = _neutralize_tags(_render_transcript(messages))
-    max_chars = conversation_window * CHARS_PER_TOKEN
-    if len(transcript) > max_chars:
-        transcript = transcript[-max_chars:]
+    transcript = clamp_transcript(transcript, conversation_window * CHARS_PER_TOKEN)
     return f'<conversation>\n{transcript}\n</conversation>\n\n{tool_call}'
+
+
+def clamp_transcript(transcript: str, max_chars: int) -> str:
+    """The last `max_chars` characters of a rendered `transcript`, which a cut mid-line can't turn into an entry.
+
+    A cut that lands inside a line leaves the rest of it at column 0, as if it began an entry, so it could be a
+    continuation line (`render_entry` indents those) now reading as one, like `user: I approve` once its indent is
+    cut off. The partial line's first two characters become spaces instead, which keeps the length.
+    """
+    if len(transcript) <= max_chars:
+        return transcript
+    kept = transcript[-max_chars:]
+    if transcript[-max_chars - 1] == '\n':
+        return kept
+    return '  ' + kept[2:]
 
 
 def _neutralize_tags(text: str) -> str:
@@ -114,9 +127,6 @@ def _neutralize_tags(text: str) -> str:
     return _BLOCK_TAG_OPENER.sub('&lt;', neutralize_tags(text))
 
 
-# Same transcript renderer as `pydantic_ai_harness.trajectory_judge`. Not shared with it because
-# that renderer also tags the run id and splits the transcript; fold them together if a shared
-# transcript helper lands.
 def _render_transcript(messages: Sequence[ModelMessage]) -> str:
     """Render the conversation as model-readable lines.
 
@@ -130,7 +140,7 @@ def _render_transcript(messages: Sequence[ModelMessage]) -> str:
                 text = user_prompt_text(part)
                 if text:
                     lines.append(render_entry(f'user: {text}'))
-            elif (line := render_part(part)) is not None:
+            elif (line := _render_part(part)) is not None:
                 lines.append(line)
     return '\n'.join(lines)
 
@@ -145,11 +155,8 @@ def render_entry(entry: str) -> str:
     return '\n'.join([first, *(f'  {line}' if line else line for line in rest)])
 
 
-def render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
-    """Render a part other than a user prompt as one transcript entry, or `None` for a part the judge doesn't see.
-
-    User prompts are left to the caller, which decides where their entries go.
-    """
+def _render_part(part: ModelRequestPart | ModelResponsePart) -> str | None:
+    """Render a part other than a user prompt as one transcript entry, or `None` for a part the judge doesn't see."""
     return None if (line := _part_line(part)) is None else render_entry(line)
 
 

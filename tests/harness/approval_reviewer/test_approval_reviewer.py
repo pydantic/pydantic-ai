@@ -662,7 +662,8 @@ class TestConversationContext:
             ran=[],
         )
         await agent.run('a very long instruction that will not fit in the window')
-        assert clamped[0].split('\n\n')[0] == '<conversation>\nwith {"x":1}\n</conversation>'
+        # The cut is mid-line, so its first characters are blanked: a fragment can't start an entry at column 0.
+        assert clamped[0].split('\n\n')[0] == '<conversation>\n  th {"x":1}\n</conversation>'
 
     async def test_blocks_are_embedded_as_written_except_framework_tags(self) -> None:
         """The reviewer reads the characters a person would; only the `<` of a framework tag is escaped."""

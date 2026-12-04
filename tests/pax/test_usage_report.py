@@ -462,7 +462,7 @@ async def test_persisted_session_auxiliary_usage_isolation_fork_resume_and_clear
     assert len(session.auxiliary_usage) == 1 and session.auxiliary_usage[0].usage.cost == Decimal('0.002')
 
     # Fork starts with empty auxiliary usage while the original keeps its persisted rows.
-    await session._fork()  # pyright: ignore[reportPrivateUsage]
+    await session.fork()
     assert session.auxiliary_usage == ()
     await session.resume(saved_id)
     assert len(session.auxiliary_usage) == 1 and session.auxiliary_usage[0].usage.cost == Decimal('0.002')
