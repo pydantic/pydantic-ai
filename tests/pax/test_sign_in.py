@@ -353,7 +353,7 @@ async def test_a_browser_in_the_working_directory(
         assert handled == shown == []
 
 
-# As above, for the in-process MCP server.
+# The in-process MCP server leaves a session stream for the collector, as in the sign-in test above.
 @pytest.mark.filterwarnings(
     r'ignore:Exception ignored .*MemoryObjectReceiveStream\.__del__:pytest.PytestUnraisableExceptionWarning'
 )
@@ -370,7 +370,7 @@ async def test_a_refused_browser_reaches_the_sign_in_error(
     method = OAuthSignIn(name='plugin_example', service='Example', setup='/example login', url=oauth_server)
     with (
         anyio.fail_after(READINESS_WAIT_TIMEOUT),
-        pytest.raises(Exception, match=r'The folder Pax runs in holds firefox\.exe'),
+        pytest.raises(RuntimeError, match=r'The folder Pax runs in holds firefox\.exe'),
     ):
         await method.sign_in(show=list[str]().append)
     assert browser == []
