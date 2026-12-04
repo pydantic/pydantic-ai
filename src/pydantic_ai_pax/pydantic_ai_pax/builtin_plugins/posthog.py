@@ -195,9 +195,9 @@ class PostHogPlugin(Plugin[PostHogSettings]):
                 'posthog',
                 'Show how PostHog connects, or sign in or out in the browser (/posthog login|logout).',
                 {
-                    **sign_in_subcommands(lambda: browser(self.host.settings(PostHogSettings))),
+                    **sign_in_subcommands(lambda: browser(self.current_settings())),
                     'status': lambda: anyio.to_thread.run_sync(
-                        _status, self.host.settings(PostHogSettings), abandon_on_cancel=True
+                        _status, self.current_settings(), abandon_on_cancel=True
                     ),
                 },
                 default='status',

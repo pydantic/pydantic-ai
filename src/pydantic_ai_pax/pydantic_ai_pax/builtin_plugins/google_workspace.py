@@ -209,15 +209,13 @@ class GoogleWorkspacePlugin(Plugin[GoogleWorkspaceSettings, DepsT]):
     """Load without a token so `/google_workspace` is available to supply one; every run needs it."""
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        host = self.host
-
         def token(ctx: RunContext[DepsT]) -> str:
             # `GoogleWorkspace` drops the tools for a run whose token is empty; failing says why instead.
             return access_token()
 
         def workspace(ctx: RunContext[DepsT]) -> GoogleWorkspace[DepsT]:
             # Built per run so `/google_workspace` edits apply to the next turn without a reload.
-            settings = host.settings(GoogleWorkspaceSettings)
+            settings = self.current_settings()
             return GoogleWorkspace[DepsT](
                 # A fixed id, not the one derived from the products, so a loaded capability stays loaded
                 # when the user changes the products mid-conversation.

@@ -365,7 +365,11 @@ class LivePrompt:
         return value.text
 
     def paste(self, text: str | None) -> None:
-        """Attach clipboard/path images, or insert a literal bracketed paste."""
+        """Attach clipboard/path images, or insert a literal bracketed paste.
+
+        An empty paste reads the clipboard image, as Windows Terminal pastes no text for an image.
+        """
+        text = text or None
         self.images.retain(self.drafts)
         self.images.notice = ''
         try:
@@ -610,6 +614,8 @@ class LivePrompt:
                 return 'focus question' if self.questions.menu is not None else 'no pending question'
             case 'f4':
                 return 'queue actions'
+            case 'ctrl-n':
+                return 'steer oldest queued prompt'
             case _:
                 return 'edit'
 
@@ -681,10 +687,7 @@ class LivePrompt:
             case 'escape':
                 self.escape()
             case 'ctrl-d':
-                if self.buffer.text:
-                    self.buffer.edit('delete')
-                else:
-                    self.submit(EOFError())
+                self._delete_or_eof()
             case 'ctrl-l':
                 # As in Claude Code: a clean screen; the conversation, draft, and queue stay.
                 self.output.clear(keep_current=self.interrupts.active)
@@ -696,6 +699,8 @@ class LivePrompt:
                 self.complete(backwards=key == 'backtab')
             case _ if action == 'send':
                 self.accept()
+            case 'ctrl-n':
+                self.steer_queued()
             case _ if action == 'steer':
                 self.steer_draft() if self.buffer.text.strip() else self.steer_queued()
             case _ if action == 'newline':
@@ -708,6 +713,13 @@ class LivePrompt:
                 self.buffer.edit(key)
         if key not in ('tab', 'backtab', 'escape') and not cycles:
             self.refresh_completions()
+
+    def _delete_or_eof(self) -> None:
+        """Delete forward in the draft; on an empty draft, end the input stream."""
+        if self.buffer.text:
+            self.buffer.edit('delete')
+        else:
+            self.submit(EOFError())
 
     def toggle_details(self) -> str:
         """Expand or collapse the output of every finished command in the transcript, for Ctrl+O."""
@@ -1222,6 +1234,9 @@ class LivePrompt:
             # Queue and steer hints only matter once there is something to send.
             if keys := self.working_keys():
                 candidates = [[elapsed, 'Esc to interrupt', *keys], [elapsed, *keys], keys]
+                if self.queued_messages and self.questions.menu is None:
+                    # Ctrl+N is the first hint to give way when the row is full.
+                    candidates.insert(0, [elapsed, 'Esc to interrupt', *keys, 'Ctrl+N to steer next'])
             candidates.append(['Esc to interrupt'])
         title = ''
         for parts in candidates:
