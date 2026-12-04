@@ -1488,7 +1488,8 @@ def _check_file_provenance(value: Any) -> Any:
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
     mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile` or a non-HTTP URL stays a mapping.
+    URL with `force_download` reset. An `UploadedFile`, a Google Files API file URL or a non-HTTP URL stays a
+    mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1497,7 +1498,9 @@ def _check_file_provenance(value: Any) -> Any:
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
         if mapping.get('kind') == 'uploaded-file' or not (
-            isinstance(url, str) and urlparse(url).scheme.lower() in ('http', 'https')
+            isinstance(url, str)
+            and urlparse(url).scheme.lower() in ('http', 'https')
+            and not _names_google_files_api_file(url)
         ):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
@@ -7144,8 +7147,10 @@ def sanitize_messages(
       background task's report, so a client that can set it could make its own text pass as theirs.
     - [`UploadedFile`][pydantic_ai.messages.UploadedFile] items unless `allow_uploaded_files=True`.
       Like a non-HTTP `FileUrl`, an `UploadedFile` references an object the model provider fetches
-      using the server-side IAM role. Applies to uploaded files in user content and those nested in
-      tool return parts.
+      using the server-side IAM role. A [`FileUrl`][pydantic_ai.messages.FileUrl] whose URL is a
+      Google Files API file (`https://generativelanguage.googleapis.com/v1/files/...` or
+      `/v1beta/files/...`) is treated as an uploaded file. Applies to uploaded files in user content
+      and those nested in tool return parts.
     - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref], resetting it
       to `None` (disable with `strip_workspace_refs=False`). The most recent reference in history is
       otherwise offered to a capability's `get_workspace`, so a client that can set it could point a
@@ -7218,9 +7223,9 @@ def sanitize_messages(
         allowed_file_url_force_download: Additional
             [`FileUrl.force_download`][pydantic_ai.messages.FileUrl.force_download] values to allow.
             `False` is always allowed. Defaults to no additional values.
-        allow_uploaded_files: Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] items
-            from the untrusted input. Off by default, since an uploaded file references an object the model
-            provider fetches using the server-side IAM role.
+        allow_uploaded_files: Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] items, and
+            file URLs that name a Google Files API file, from the untrusted input. Off by default, since an uploaded
+            file references an object the model provider fetches using the server-side IAM role.
         strip_workspace_refs: Whether to reset
             [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] to `None`.
             On by default; pass `False` only when the history comes from storage the application
@@ -7409,7 +7414,8 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
     if context.dropped_uploaded_file_providers:
         warnings.warn(
             f'Client-submitted uploaded file(s) for provider(s) {sorted(context.dropped_uploaded_file_providers)!r} '
-            f'were dropped because `allow_uploaded_files` is `False` (the default). Like a non-HTTP file URL, '
+            f'were dropped because `allow_uploaded_files` is `False` (the default). A Google Files API file URL '
+            f'counts as an uploaded file. Like a non-HTTP file URL, '
             f'an uploaded file references an object the model provider fetches using the server-side IAM role '
             f'or service account, so it should only be accepted from trusted clients. To keep uploaded files '
             f'from the client, set `allow_uploaded_files=True`, or pass them on trusted server-side '
@@ -7627,6 +7633,14 @@ def _sanitize_request_parts(
     return new_parts, stripped_system_prompt, dropped_capability_part
 
 
+def _names_google_files_api_file(url: str) -> bool:
+    """Whether a URL starts with the `v1` or `v1beta` Google Files API file prefix, compared literally.
+
+    Matches every URL `is_google_files_api_url` does.
+    """
+    return _utils.is_google_files_api_url(url) or url.startswith('https://generativelanguage.googleapis.com/v1/files')
+
+
 def _filter_user_content(
     content: Sequence[UserContent],
     allowed_file_url_schemes: set[str],
@@ -7640,7 +7654,7 @@ def _filter_user_content(
 
     Drops file URLs whose scheme isn't in the allowlist, and resets `force_download` values that
     aren't `False` and aren't in `allowed_file_url_force_download` on kept items to `False`. Drops
-    uploaded files unless `allow_uploaded_files` is set.
+    uploaded files, and file URLs that name a Google Files API file, unless `allow_uploaded_files` is set.
 
     `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded
@@ -7652,6 +7666,9 @@ def _filter_user_content(
             scheme = urlparse(item.url).scheme.lower()
             if scheme and scheme not in allowed_file_url_schemes:
                 disallowed_schemes.add(scheme)
+                continue
+            if not allow_uploaded_files and _names_google_files_api_file(item.url):
+                dropped_uploaded_file_providers.add('google')
                 continue
             item = _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
         elif isinstance(item, UploadedFile) and not allow_uploaded_files:
@@ -7755,8 +7772,8 @@ def _sanitize_tool_return_content(
     Tool return content is an arbitrarily nested structure of files, sequences, and mappings,
     so any `FileUrl` or `UploadedFile` it contains — including those introduced by multimodal tool
     returns — is walked and sanitized the same way file references in user content are: file URL
-    schemes and `force_download` are checked, and uploaded files are dropped unless `allow_uploaded_files`
-    is set.
+    schemes and `force_download` are checked, and uploaded files, and file URLs that name a Google Files API
+    file, are dropped unless `allow_uploaded_files` is set.
 
     The reserved `__pydantic_ai__` key of any [`TextContent`][pydantic_ai.messages.TextContent]'s metadata
     is dropped too, keeping the application's own keys: the framework keeps state there, such as the mark an earlier
@@ -7838,6 +7855,9 @@ def _sanitize_tool_return_item(
         if scheme and scheme not in allowed_file_url_schemes:
             disallowed_schemes.add(scheme)
             return False, item
+        if not allow_uploaded_files and _names_google_files_api_file(item.url):
+            dropped_uploaded_file_providers.add('google')
+            return False, item
         return True, _sanitize_file_url(item, allowed_file_url_force_download, reset_force_download_values)
     if not allow_uploaded_files:
         dropped_uploaded_file_providers.add(item.provider_name)
@@ -7862,9 +7882,9 @@ def _sanitize_response_parts(
     on tool call and return parts. Drops
     non-allowlisted schemes and resets non-allowlisted `force_download` values on
     [`FileUrl`][pydantic_ai.messages.FileUrl]s nested in tool return parts, and drops
-    [`UploadedFile`][pydantic_ai.messages.UploadedFile]s nested in tool return parts unless
-    `allow_uploaded_files` is set. Unresolved (dangling) tool calls are stripped separately, from
-    the surviving tail, by `sanitize_messages`.
+    [`UploadedFile`][pydantic_ai.messages.UploadedFile]s, and file URLs that name a Google Files API file,
+    nested in tool return parts unless `allow_uploaded_files` is set. Unresolved (dangling) tool calls are
+    stripped separately, from the surviving tail, by `sanitize_messages`.
 
     `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
     updated in place with any disallowed schemes, reset `force_download` values, and dropped uploaded

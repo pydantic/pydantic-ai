@@ -93,6 +93,8 @@ from ._inline_snapshot import snapshot
 from .conftest import IsDatetime, legacy_retry_prompt_part, message, message_part
 from .manifests import assert_classified
 
+_FILES_API_URL = 'https://generativelanguage.googleapis.com/v1beta/files/abc123'
+
 
 def test_sanitize_messages_keeps_resolved_trailing_tool_call():
     messages: list[ModelMessage] = [
@@ -543,6 +545,58 @@ def test_sanitize_messages_drops_a_deferred_pause_record_silently():
     assert message(sanitized, ModelRequest, index=-1).metadata == {'tenant': 'acme'}
 
 
+def test_sanitize_messages_counts_files_api_urls_in_the_uploaded_files_warning():
+    """A Google Files API file URL nested in a tool return is dropped and named in the same warning as an `UploadedFile`."""
+    files_api_url = DocumentUrl(_FILES_API_URL, media_type='application/pdf')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(['look', UploadedFile('file-1', 'anthropic')])]),
+        ModelRequest(parts=[ToolReturnPart('fetch', ['see file', {'file': files_api_url}], tool_call_id='call-1')]),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        sanitized = sanitize_messages(messages)
+
+    assert [str(warning.message) for warning in caught] == snapshot(
+        [
+            "Client-submitted uploaded file(s) for provider(s) ['anthropic', 'google'] were dropped because `allow_uploaded_files` is `False` (the default). A Google Files API file URL counts as an uploaded file. Like a non-HTTP file URL, an uploaded file references an object the model provider fetches using the server-side IAM role or service account, so it should only be accepted from trusted clients. To keep uploaded files from the client, set `allow_uploaded_files=True`, or pass them on trusted server-side `message_history` directly to `Agent.run`."
+        ]
+    )
+    assert message_part(sanitized, UserPromptPart).content == ['look']
+    assert message_part(sanitized, ToolReturnPart, message_index=1).content == ['see file', {}]
+    assert sanitize_messages(messages, allow_uploaded_files=True) == messages
+
+
+@pytest.mark.parametrize(
+    ('url', 'kept'),
+    [
+        pytest.param('https://generativelanguage.googleapis.com/v1/files/abc123', False, id='v1'),
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/files/abc123', False, id='v1beta'),
+        pytest.param('http://generativelanguage.googleapis.com/v1beta/files/abc123', True, id='http'),
+        pytest.param('https://generativelanguage.googleapis.com:8443/v1beta/files/abc123', True, id='other-port'),
+        pytest.param('https://generativelanguage.googleapis.com.example/v1beta/files/abc123', True, id='other-host'),
+        pytest.param('https://generativelanguage.googleapis.com/v1beta/models/abc123', True, id='other-path'),
+    ],
+)
+def test_sanitize_messages_files_api_url_forms(url: str, kept: bool):
+    """Each URL form is dropped or kept alike in user content and nested in a tool return."""
+    item = DocumentUrl(url, media_type='application/pdf')
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(['look', item])]),
+        ModelRequest(parts=[ToolReturnPart('fetch', ['see file', {'file': item}], tool_call_id='call-1')]),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        sanitized = sanitize_messages(messages)
+
+    assert message_part(sanitized, UserPromptPart).content == (['look', item] if kept else ['look'])
+    assert message_part(sanitized, ToolReturnPart, message_index=1).content == (
+        ['see file', {'file': item}] if kept else ['see file', {}]
+    )
+    assert any("provider(s) ['google']" in str(warning.message) for warning in caught) is not kept
+
+
 def test_sanitize_messages_keeps_application_metadata_silently():
     messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('hi')], metadata={'tenant': 'acme'})]
 
@@ -877,8 +931,26 @@ POLICY: dict[type, Fields | Dropped] = {
             'url': Rewrite(
                 'drop',
                 'The model provider fetches a non-HTTP URL such as `s3://` with the server-side IAM role, so a file '
-                'URL whose scheme is not in `allowed_file_url_schemes` is dropped.',
-                (_dropped_by_scheme(ImageUrl('s3://bucket/key.png')),),
+                'URL whose scheme is not in `allowed_file_url_schemes` is dropped. A Google Files API file URL names '
+                'an uploaded file, so it is dropped like an `UploadedFile` unless `allow_uploaded_files=True`.',
+                (
+                    _dropped_by_scheme(ImageUrl('s3://bucket/key.png')),
+                    Sentinel(
+                        before=[
+                            _request(
+                                _prompt(
+                                    'look',
+                                    ImageUrl(_FILES_API_URL, media_type='image/png'),
+                                    DocumentUrl(_FILES_API_URL, media_type='application/pdf'),
+                                    ImageUrl('https://example.com/ok.png'),
+                                )
+                            )
+                        ],
+                        after=[_request(_prompt('look', ImageUrl('https://example.com/ok.png')))],
+                        warns=r"uploaded file\(s\) for provider\(s\) \['google'\] were dropped",
+                        kept_with={'allow_uploaded_files': True},
+                    ),
+                ),
             ),
             'force_download': Rewrite(
                 'reset',
@@ -910,7 +982,8 @@ POLICY: dict[type, Fields | Dropped] = {
             {
                 'url': Rewrite(
                     'drop',
-                    'Dropped when its scheme is not allowed, as `FileUrl.url` says.',
+                    'Dropped when its scheme is not allowed or it is a Google Files API file URL, as `FileUrl.url` '
+                    'says.',
                     (_dropped_by_scheme(url_type('gs://bucket/key')),),
                 ),
                 'kind': _KIND,

@@ -1134,14 +1134,16 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     """
 
     allow_uploaded_files: bool = False
-    """Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] references from
-    client-submitted messages.
+    """Whether to honor [`UploadedFile`][pydantic_ai.messages.UploadedFile] references and Google Files API
+    file URLs from client-submitted messages.
 
     Defaults to `False`. By default, `UploadedFile` items in client-submitted messages are
     dropped with a warning before the messages are passed to the agent, mirroring how
     [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] filters
-    [`FileUrl`][pydantic_ai.messages.FileUrl] parts. This applies both to uploaded files in
-    user content and to those nested in tool return parts.
+    [`FileUrl`][pydantic_ai.messages.FileUrl] parts. A `FileUrl` whose URL is a Google Files API
+    file (`https://generativelanguage.googleapis.com/v1/files/...` or `/v1beta/files/...`) is
+    treated as an uploaded file too. This applies both to uploaded files in user content and to those nested in tool
+    return parts.
 
     Like a non-HTTP `FileUrl`, an `UploadedFile` references an object that the model provider
     fetches using the server-side IAM role or service account, so a client that can supply
@@ -1217,7 +1219,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             allowed_file_url_force_download: Additional `FileUrl.force_download` values allowed on file URL parts
                 from the client. See
                 [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download].
-            allow_uploaded_files: Whether to honor `UploadedFile` references from client-submitted messages. See
+            allow_uploaded_files: Whether to honor `UploadedFile` references and Google Files API file URLs from
+                client-submitted messages. See
                 [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files].
             strip_workspace_refs: Whether to reset `ModelResponse.workspace_ref` on client-submitted messages. See
                 [`UIAdapter.strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs].
@@ -1335,7 +1338,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         - File URL schemes and `force_download` values are checked against
           [`allowed_file_url_schemes`][pydantic_ai.ui.UIAdapter.allowed_file_url_schemes] and
           [`allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download],
-          and [`UploadedFile`][pydantic_ai.messages.UploadedFile]s are kept only when
+          and [`UploadedFile`][pydantic_ai.messages.UploadedFile]s and Google Files API file URLs are kept only when
           [`allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files] is `True`.
         - [`ModelResponse.workspace_ref`][pydantic_ai.messages.ModelResponse.workspace_ref] is reset
           unless [`strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs] is `False`.
@@ -1976,7 +1979,8 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
             allowed_file_url_force_download: Additional `FileUrl.force_download` values allowed on file URL parts from
                 the client (beyond `False`, which is always allowed). See
                 [`UIAdapter.allowed_file_url_force_download`][pydantic_ai.ui.UIAdapter.allowed_file_url_force_download].
-            allow_uploaded_files: Whether to honor `UploadedFile` references from client-submitted messages. See
+            allow_uploaded_files: Whether to honor `UploadedFile` references and Google Files API file URLs from
+                client-submitted messages. See
                 [`UIAdapter.allow_uploaded_files`][pydantic_ai.ui.UIAdapter.allow_uploaded_files].
             strip_workspace_refs: Whether to reset `ModelResponse.workspace_ref` on client-submitted messages. See
                 [`UIAdapter.strip_workspace_refs`][pydantic_ai.ui.UIAdapter.strip_workspace_refs].
