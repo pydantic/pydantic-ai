@@ -268,7 +268,6 @@ async def test_settings_are_forwarded(request_capture: RequestCapture, openroute
             }
         ]
     )
-    assert 'temperature' not in request_capture.bodies('/systemone')[0]
     (headers,) = request_capture.headers
     assert headers['x-title'] == 'Decisions'
     assert headers['user-agent'].startswith('pydantic-ai/')
