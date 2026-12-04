@@ -5583,7 +5583,7 @@ class TestReceiptSpanEvent:
         ctx = _make_ctx_with_tracer(messages)
         ctx.capabilities = {'sp': _FakeTranscriptStore('run 77, not an id')}
         result = await sw.before_model_request(ctx, _make_request_context(messages))
-        events = _compact_spans(capfire)[0].get('events') or []
+        events: list[dict[str, Any]] = _compact_spans(capfire)[0].get('events') or []
         receipt_events = [e for e in events if e['name'] == 'compaction.receipt']
         assert receipt_events[0]['attributes']['compaction.receipt.handle'] == 'run 77, not an id'
         assert 'Persisted run handle' not in _receipt_parts(result.messages)[0]
