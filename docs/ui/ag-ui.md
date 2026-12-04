@@ -435,7 +435,9 @@ Pydantic AI tools can also attach [AG-UI events](https://docs.ag-ui.com/concepts
 [`ToolReturn`](../tools-advanced.md#advanced-tool-returns) object with a
 [`BaseEvent`](https://docs.ag-ui.com/sdk/python/core/events#baseevent) (or a list of events) as `metadata`.
 Unlike emitted events, these are stored with the tool result in the message history; the trade-off is that they are sent when the tool returns rather than while it runs.
-Only the event stream sends them: [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] doesn't write them, and an event that has been through JSON, such as when a [durable execution](../durable_execution/overview.md) engine journals the tool result, comes back as a plain `dict` and isn't sent.
+Only the event stream sends them: [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] doesn't write them.
+An event that has been through JSON, such as when a [durable execution](../durable_execution/overview.md) engine journals the tool result, comes back as a plain `dict`: the adapter validates a metadata `dict` with a `type` key back into a `STATE_SNAPSHOT`, `STATE_DELTA` or `CUSTOM` event, or, when [`ag_ui_version`][pydantic_ai.ui.ag_ui.AGUIAdapter.ag_ui_version] is 0.1.19 or later, an `ACTIVITY_SNAPSHOT` or `ACTIVITY_DELTA` event. Any other event type isn't sent once it has been through JSON.
+So a `dict` in `metadata` that validates as one of these events is sent as that event, even if your application wrote it as a plain `dict`.
 
 ```python {title="ag_ui_tool_events.py"}
 from dataclasses import replace
@@ -611,6 +613,8 @@ CopilotKit's MCP Apps renderer loads the page and relays its requests by posting
 Every streamed tool call carries a `parentMessageId` naming the assistant message that owns it, and that message is always announced by a [`TEXT_MESSAGE_START`](https://github.com/ag-ui-protocol/ag-ui/blob/11f03fa65c4fa22a8637d3f6e06e77d8c1b9ae78/docs/sdk/python/core/events.mdx#L170-L187) first — including when the model's response is nothing but tool calls, in which case the message carries no content and is closed immediately. A frontend that rebuilds the conversation from the event stream alone therefore never has to infer that a message exists.
 
 Tool calls attach to whichever assistant message is open when they stream: text appearing before them in the same response shares their message, and text appearing after starts a new one that any later tool calls attach to instead. A compaction part also starts a new assistant message, as does a reasoning part from `ag-ui-protocol` 0.1.11 and a file part under [`AGUIAdapter.preserve_file_data`][pydantic_ai.ui.ag_ui.AGUIAdapter.preserve_file_data]: each of those is a message of its own in history, so a tool call after it can't join the assistant message before it without moving ahead of it. [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] splits a response at the same places, so a frontend holds the same assistant messages whether it built the conversation from the stream or loaded it.
+
+A reasoning message is announced the same way. From `ag-ui-protocol` 0.1.11, a reasoning part's metadata, such as its signature, streams as a `REASONING_ENCRYPTED_VALUE` naming the part's reasoning message. A part with no text, such as redacted thinking, still streams a `REASONING_MESSAGE_START` and `REASONING_MESSAGE_END` with no content before it, so the client holds an empty reasoning message for the part and sends it back with the history, as [`AGUIAdapter.dump_messages`][pydantic_ai.ui.ag_ui.AGUIAdapter.dump_messages] writes it.
 
 ### Rejected responses
 

@@ -56,7 +56,7 @@ from pydantic_ai_harness._workspace import READ_ONLY_FAILURE
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.code_mode import CodeMode
 from pydantic_ai_harness.shell import LLM_API_KEY_ENV_PATTERNS, Shell
-from pydantic_ai_harness.shell._jobs import Job
+from pydantic_ai_harness.shell._jobs import Job, JobClaimedError
 from pydantic_ai_harness.shell._policy import is_interactive_command
 from pydantic_ai_harness.shell._toolset import ShellToolset
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -568,7 +568,10 @@ class TestDurableJob:
                 await anyio.sleep(0.05)  # pragma: lax no cover
         assert (shell_dir / 'side-effects.txt').read_text().splitlines() == ['one']
 
-    async def test_retry_of_a_launch_without_a_handle_is_not_launched_again(self, shell_dir: Path) -> None:
+    async def test_retry_of_a_launch_without_a_handle_is_not_launched_again(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr('pydantic_ai_harness.shell._jobs._CLAIM_READS', 1)
         toolset = _shell_toolset(shell_dir)
         ctx = _ctx(shell_dir)
         ctx.run_id = 'durable-run'
@@ -580,11 +583,42 @@ class TestDurableJob:
                 await anyio.sleep(0.01)  # pragma: lax no cover
         # A claimed job directory without a handle is a launch still in flight, or one that ended before recording it.
         (Path(job.directory) / 'handle').unlink()
-        with pytest.raises(
-            ModelRetry, match=r'^Background command launch is pending; retry with the same tool call ID\.$'
-        ):
+        # Not a `ModelRetry`: the model can't make the same call again, and a new call would launch it again.
+        with pytest.raises(JobClaimedError, match='is claimed by an earlier launch of this tool call that recorded no'):
             await toolset.start_command(ctx, command)
         assert (shell_dir / 'side-effects.txt').read_text().splitlines() == ['one']
+
+    @pytest.mark.parametrize('recorded', [True, False], ids=['recorded', 'never-recorded'])
+    async def test_a_claim_is_read_until_its_handle_is_recorded(
+        self, shell_dir: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool
+    ) -> None:
+        # A launch still in flight records its handle within moments, so the retry reads the claim a few times
+        # before failing, and attaches once the handle is there.
+        monkeypatch.setattr('pydantic_ai_harness.shell._jobs._CLAIM_READS', 3)
+        toolset = _shell_toolset(shell_dir)
+        ctx = _ctx(shell_dir)
+        ctx.run_id = 'durable-run'
+        ctx.tool_call_id = 'launch-1'
+        command = 'echo one >> side-effects.txt'
+        first = await toolset.start_command(ctx, command)
+        job = await _job(toolset, ctx, _parse_command_id(first))
+        handle = Path(job.directory) / 'handle'
+        recorded_handle = handle.read_text()
+        handle.unlink()
+
+        backend = _HandleRecordedLate(shell_dir, recorded_handle if recorded else None)
+        retry = _run_context(Workspace(backend))
+        retry.run_id = 'durable-run'
+        retry.tool_call_id = 'launch-1'
+        if recorded:
+            # The same job ID and PID: the retry attached rather than launching again.
+            assert await toolset.start_command(retry, command) == first
+        else:
+            with pytest.raises(
+                JobClaimedError, match='is claimed by an earlier launch of this tool call that recorded no'
+            ):
+                await toolset.start_command(retry, command)
+            assert backend.handle_reads == 3
 
     async def test_launcher_the_shell_cannot_start_is_not_a_pending_launch(self, shell_dir: Path) -> None:
         """A shell exits 126 when it cannot start the launcher, as an SSH host's does for an argument over 128 KiB."""
@@ -596,6 +630,23 @@ class TestDurableJob:
             ModelRetry, match=r'^Shell supervisor exited with 126: sh: 1: exec: sh: Argument list too long$'
         ):
             await toolset.start_command(ctx, 'echo one')
+
+
+class _HandleRecordedLate(LocalWorkspaceBackend):
+    """Counts reads of a job's `handle`, and records `handle` before the second, as a launch in flight does later."""
+
+    def __init__(self, working_dir: Path, handle: str | None) -> None:
+        super().__init__(working_dir)
+        self.handle = handle
+        self.handle_reads = 0
+
+    async def read_bytes(self, path: str) -> bytes:
+        # A retry that attaches reads the job's `handle` and nothing else.
+        assert Path(path).name == 'handle', path
+        self.handle_reads += 1
+        if self.handle_reads == 2 and self.handle is not None:
+            await super().write_bytes(path, self.handle.encode())
+        return await super().read_bytes(path)
 
 
 class _LauncherNotStarted(LocalWorkspaceBackend):
