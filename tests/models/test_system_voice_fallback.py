@@ -1199,7 +1199,7 @@ async def test_google_notes_a_lookalike_in_the_file_id_of_a_failed_tool_results_
     'kind,noted',
     [('document', True), ('video', True), ('image', False), ('uploaded', False)],
 )
-def test_bedrock_notes_a_lookalike_in_the_identifier_of_a_file_sent_outside_the_tool_result(
+async def test_bedrock_notes_a_lookalike_in_the_identifier_of_a_file_sent_outside_the_tool_result(
     kind: str, noted: bool, bedrock_provider: BedrockProvider
 ):
     """A file the `toolResult` can't hold is named by identifier, and one it holds isn't."""
@@ -1211,7 +1211,15 @@ def test_bedrock_notes_a_lookalike_in_the_identifier_of_a_file_sent_outside_the_
         'uploaded': UploadedFile('s3://bucket/a.pdf', provider_name='bedrock', identifier=LOOKALIKE),
     }
 
-    assert len(tool_result_notes(model, fetched(files[kind]))) == noted
+    result = fetched(files[kind])
+    messages: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('fetch', {}, tool_call_id='call_1')]),
+        ModelRequest(parts=[result]),
+    ]
+    _, mapped = await model._map_messages(messages, ModelRequestParameters(), None)  # pyright: ignore[reportPrivateUsage]
+
+    assert ('See file' in str(mapped)) == noted
+    assert len(tool_result_notes(model, result)) == noted
 
 
 COMPUTER_CALL = {
