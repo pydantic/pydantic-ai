@@ -25,6 +25,24 @@ their initialization contributes to startup time.
 `/login` offers both Codex and GitHub Copilot without loading their integrations for
 completion. Copilot requests use your saved login through the lazy provider resolver.
 
+Once enabled plugins have loaded, the terminal prints a line for each loaded
+plugin Pax doesn't ship (a drop-in, installed, or project plugin; a declaration of
+a built-in's factory counts as shipped), naming the function tools its capabilities give the model:
+`Plugin scanner: tools port_scan, whois`. Pax reads the names without running
+anything, so when it can't tell all of them before a run it prints the plugin's
+`/plugins` summary instead, such as `1 capability`, rather than a list missing some:
+when any capability or toolset is a function built per run, a toolset isn't a
+`FunctionToolset` (an MCP server's tools aren't known until a run), a toolset sits
+under a wrapper toolset that can rename its tools (`prefixed()`, `renamed()`), a
+capability's `get_toolset` raises before `for_agent` binds it, or the plugin declares
+no function tools. A `get_toolset` that raises never fails the launch.
+
+`pax --minimal`, or `chat(only_plugins=...)`, loads only the plugins it names for
+that launch. Every other plugin counts as disabled until the process ends, so yours
+may be held off although it is enabled; nothing is saved for it. `/plugins enable
+NAME` loads it for the rest of the launch, saving nothing when only the launch held
+it off, and `/plugins add` loads a new one.
+
 ## Connect MCP servers
 
 `/mcp` is the front door for MCP servers, modelled on Code Puppy's `/mcp`. The
@@ -208,12 +226,15 @@ Because a stdio server runs a program, project servers do not load until you run
 `/mcp trust accept`, which accepts every project file found. Trust is
 stored in your `mcp.json`, keyed by each file's path and a SHA-256 of its
 contents: any change to a file unloads its servers until you accept again, and
-a repository cannot trust itself. A symlinked project file or `.clai` folder is
-never trusted, so a repository cannot point at a file you trusted elsewhere.
-`/mcp stop` on a project server lasts for the
-session; edit the project file to change it permanently. When a name exists in
-more than one place, your own server wins, then plugin settings, then
-`.clai/mcp_servers.json`, then `.mcp.json`.
+a repository cannot trust itself. A stdio server whose `command` is a relative
+path (such as `./scripts/mcp-server`) resolves against the folder holding
+`.mcp.json` or `.clai`, while its `cwd` stays relative to the session's folder;
+trust covers the project MCP file's bytes, not the programs it invokes. A
+symlinked project file or `.clai` folder is never trusted, so a repository
+cannot point at a file you trusted elsewhere. `/mcp stop` on a project server
+lasts for the session; edit the project file to change it permanently. When a
+name exists in more than one place, your own server wins, then plugin settings,
+then `.clai/mcp_servers.json`, then `.mcp.json`.
 
 ### Plugin settings and gaps
 
@@ -501,6 +522,52 @@ no notification-specific telemetry.
 `/plugins enable notifications` to load it again or `/plugins remove notifications`
 to restore the built-in default. Normal plugin unloading discards its handlers;
 there are no background workers to stop.
+
+## Terminal status
+
+The default-enabled `terminal_status` plugin (`pydantic_ai_pax.builtin_plugins.terminal_status`)
+writes [OSC 7501](https://control-codes.page/proposals/osc-7501/) Program Status
+reports to the session's console, which Ghostty-based terminals such as cmux show
+per pane. Each one is for the terminal's root record and carries `app=pax`. `msg`
+is base64, as the protocol requires, and holds only generic status text, never
+conversation content or errors. It registers no tools or instructions and has no
+plugin settings.
+
+It observes `session_start`, `turn_start`, `turn_end`, and `session_end`, and
+contributes one capability that wraps each run and observes
+`AskUserRequestedEvent`, `AskUserAnsweredEvent`, and core's
+`DeferredToolRequestsEvent` and `DeferredToolResultsEvent`. It also follows its
+session's user waits, where `wait_for_sign_in` (`pydantic_ai_pax.plugins.sign_in`)
+reports `SIGNING_IN` while its waiting screen is open. At each change it reports
+the state they add up to, the first that applies:
+
+- `blocked` with `kind=permission` while `/permissions` holds a tool call for
+  the user to approve
+- `blocked` with `kind=question` while any `ask_user` question waits
+- `blocked` with `kind=auth` while a sign-in waits for the browser
+- `working` while any turn is open; a `/fork` runs one beside the foreground
+- otherwise how the last turn to end finished: `done` when it completed, `error`
+  when it failed, and `idle` when it was cancelled or before the first turn
+- `clear` on `session_end`
+
+A cancelled run's open questions and approvals get no answer event, so they end
+with the run.
+
+Reports need a terminal console but not a local desktop, so SSH sessions send
+them. Headless runs, redirected output, a terminal with `TERM=dumb` (or
+`unknown`), and a legacy Windows console without VT processing get none, since
+the last two would print the sequence as text. They are sent without
+querying support first, since terminals ignore an OSC they do not know. tmux and
+screen drop OSC sequences they do not know, so a session inside them does not
+update the outer terminal.
+
+A live session the terminal does not show writes nothing. It follows its
+session's changes, so when the terminal switches to it, it reports its current
+state at once.
+
+`/plugins disable terminal_status` persists an off override, and
+`/plugins remove terminal_status` restores the built-in default. Disabling it
+sends `clear`.
 
 ## Lifecycle hooks: commands from settings
 
@@ -1204,14 +1271,15 @@ settings using the former import paths are redirected to the new modules.
 
 | Id | Backed by | Settings | Does |
 |---|---|---|---|
-| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, and Agent Skills with a `/command` each |
+| `coder` | `pydantic_ai_pax.builtin_plugins.coder` | `{"unrestricted_filesystem": true, "repo_context": false, "sub_agents": true, "agent_folders": ["agents"]}` | the file and shell tools, task delegation and disk agents, Agent Skills with a `/command` each, and repo-scoped `search_conversation_history` recall over saved sessions |
 | `ask_user` | `pydantic_ai_pax.builtin_plugins.ask_user_menu` | `{}` | the `ask_user_question` tool: multiple-choice questions answered from the terminal |
 | `repo_context` | `pydantic_ai_pax.builtin_plugins.repo_context` | `{}` | reads the instruction files (`AGENTS.md`, else `CLAUDE.md`) of the launch directory and its ancestors into the instructions, and a subdirectory's as the agent works there |
 | `persistence` | `pydantic_ai_pax.runtime.sessions` | `{}` | Harness step checkpoints for interrupted session recovery |
 | `compaction` | `pydantic_ai_pax.builtin_plugins.compaction` | `{}` | automatic summarisation with a truncation fallback, `/compact`, `/auto-compact`, and the context warning |
-| `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine`: the model reviews and revises its last answer |
+| `refinement` | `pydantic_ai_pax.builtin_plugins.refinement` | `{}` | `/refine` (review and revise the last answer) and `/reflect` (propose `AGENTS.md`, skill, hook, or plugin edits from session and repo-history friction) |
 | `system_one` | `pydantic_ai_pax.builtin_plugins.system_one` | `{}` | while the `run.decision_model` setting names a decision model, the `system_one` tool and `smart_search` judged by it; nothing while unset; `compaction` reads the same setting on its own; see [A System One decision model](docs/reference.md#a-system-one-decision-model) |
 | `detect_loops` | `pydantic_ai_pax.builtin_plugins.detect_loops` | `{}` | nudges the model to change its approach when it repeats the same tool calls or responses; see [Loop detection](docs/reference.md#loop-detection) |
+| `planning` (off until enabled) | `pydantic_ai_pax.builtin_plugins.planning` | `{}` | harness `Planning`: a todo plan the model keeps per saved conversation, in `plan.db` beside `sessions.db`, drawn under each plan tool call that changes it; see [Planning](docs/reference.md#planning-a-todo-plan-per-conversation) |
 | `hooks` | `pydantic_ai_pax.builtin_plugins.hooks` | `{}` | runs your commands before and after tool calls and turns; see [lifecycle hooks](#lifecycle-hooks-commands-from-settings) |
 | `sandbox` | `pydantic_ai_pax.builtin_plugins.sandbox` | `{}` | `/sandbox`: runs a new conversation in a sandbox, a VM on this machine (`local smol` or `local boxlite`) or a cloud one, signed in to GitHub as your `gh` login; `/computer-use` lets the model use its desktop; see [Sandboxes](docs/reference.md#sandboxes-sandbox) and [Computer use](docs/reference.md#computer-use-computer-use) |
 | `slack` (off until enabled) | `pydantic_ai_pax.builtin_plugins.slack` | `{}` | Slack's hosted tools as you, read-only by default; see [below](#slack-your-slack-workspace-as-you) |
@@ -1326,6 +1394,25 @@ parent history. Review is off by default and does not select a model. The settin
 tagged `coder-delegate-models` and `coder-review-agent`, so older builds ignore them without
 deleting them. The [reference](docs/reference.md#delegate-models-and-review-directory) covers directory
 selection and saved model chains.
+
+`require_verification=true` adds harness `RequireVerification` beside `Coder`, so a turn that
+edited code and answers without a passing check since its last edit is sent back, at most twice,
+to run its tests, lint, type checks, or build. While it is on, a separate harness
+`RequireVerification` plugin stays off (`included in coder`). It is off by default, and with it off
+the requests are unchanged. The setting is tagged `coder-require-verification`, so older builds
+ignore it without deleting it. The [reference](docs/reference.md#verifying-edits) covers what
+counts as an edit and a check, and the instruction the model gets.
+
+`session_recall=true` (the default) adds repo-scoped harness `ConversationSearch`
+(`search_conversation_history`) beside `Coder` in interactive sessions with persistence configured,
+covering this conversation (including messages dropped by compaction) and earlier unarchived saved
+sessions in the same repository and its verified worktrees (or the exact directory outside Git).
+While it is on only by default, earlier sessions are restricted to those held with the current model
+(excluding imported sessions with no recorded model), matching background naming's privacy default;
+saving `session_recall=true` in `/plugins configure coder` opts in to searching across all models in
+the repository, and `session_recall=false` omits the tool and its instructions. The setting is
+tagged `coder-session-recall`, so older builds ignore a saved setting without deleting it.
+`open_stock_agent` has no session catalog or step store and leaves the tool out.
 
 `agent_folders` is stored as a JSON list of folder names or paths for disk-defined
 agents (Claude `*.md` or Codex `*.toml`). A name searches `.agents/<name>`,
@@ -2645,7 +2732,8 @@ available only inside a Pax session, since the agent can run `pax` from its shel
 | `/reload` | reload Pax's own Python modules for development and rebuild the shell without restarting the process |
 
 `/reload` takes no arguments. It uses `importlib.reload`, preserves the conversation,
-agent, selected model, and active settings, and reloads enabled plugins against
+agent, and the session's settings, applies settings saved since the session applied
+them as a restart would, and reloads enabled plugins against
 the refreshed shell types. Each loaded plugin receives `session_end` before reload
 and `session_start` when loaded again. Plugin hosts and their registrations are
 recreated, but installed module globals not overwritten by the new source can
@@ -2780,7 +2868,7 @@ contributes nothing:
 | `get_model_providers()` | `PREFIX:NAME` models Pax can run |
 | `get_side_panels()` | pages the web UI shows beside the conversation |
 | `configure()` | the settings menu `/plugins` opens |
-| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
+| `on_session_start` / `on_session_end` / `on_turn_start` / `on_turn_end` / `on_conversation_changed` / `on_conversation_deleted` / `on_command_end` / `on_plugin_load_failed` / `on_task_progress` / `on_fork_end` / `on_install_progress` | handlers for Pax's own moments |
 
 The class says what settings it takes, and `self.host` is what it can reach at
 runtime: the console, the conversation, the status row, the full screen, its
@@ -2790,9 +2878,9 @@ call `super().__init__(host, settings)` first. Each live session gets its own
 instance unless the class sets `scope = 'process'`; see
 [Several live sessions](#several-live-sessions).
 
-### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`
+### React to Pax's moments: `on_session_start`, `on_session_end`, `on_turn_start`, `on_turn_end`, `on_conversation_changed`, `on_conversation_deleted`, `on_command_end`, `on_plugin_load_failed`, `on_task_progress`, `on_fork_end`, `on_install_progress`
 
-Ten `async` methods fire outside the agent run, in the shell:
+Eleven `async` methods fire outside the agent run, in the shell:
 
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
@@ -2801,6 +2889,7 @@ Ten `async` methods fire outside the agent run, in the shell:
 | `on_turn_start` | you pressed Enter on a prompt, or a plugin sent one with `send_input` | `text` | yes: edit `event.text`, or `event.cancel()` |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
+| `on_conversation_deleted` | a saved conversation was deleted, or a new conversation claimed an explicit unused ID | `conversation_id`, `reason`: `deleted` or `reused` | no |
 | `on_command_end` | a `/command` finished | `text`, `output`, `error` | no |
 | `on_plugin_load_failed` | startup loading finished, once per reported plugin failure | `plugin`, `error` | no |
 | `on_task_progress` | a delegated task of the current conversation started, streamed an event, or finished | `task`, `event` | no |
@@ -2824,6 +2913,14 @@ conversation in `host.conversation`, and `SessionStart.conversation_chosen` says
 picked from the `--resume` browser arrives as this event. The event fires once per change,
 never for a background `/fork`, and a name from background naming waits until no turn or
 command is running.
+
+`on_conversation_deleted` receives a `ConversationDeleted` event with `conversation_id` and
+`reason`: `'deleted'` after a saved conversation is deleted in `/resume` (once the browser closes)
+or through `host.sessions.delete`, and `'reused'` when `--session-id`, `Session.clear(id)`, or a
+fork with an explicit ID claims an unused ID (after startup plugins load when `--session-id` ran
+before them), so a plugin that keeps state per conversation can drop any rows left under that ID
+while plugins tracking real deletions can check `event.reason == 'deleted'`. A failure is printed
+and Pax goes on.
 
 `on_command_end` receives a `CommandEnd` event once a `/command` has run, typed at the prompt,
 opened mid-turn, or entered with `host.send_input`: `text` is the command as entered, `output`
@@ -3122,7 +3219,7 @@ prompt the keyboard does:
   `sessions.naming_model` or a saved `sessions.naming true`, only sessions held with the current model are named
   or listed in a naming prompt. Renaming the current
   conversation fires `on_conversation_changed` at once, even while a turn runs, unlike background
-  naming.
+  naming; deleting one fires `on_conversation_deleted`.
   `follows_workspace` says whether `/resume ID` moves the session into the directory it was saved
   in (its `host.workspace`; the process's working directory never changes), as under
   `pax --web`, rather than refusing a session saved elsewhere.
@@ -3666,7 +3763,9 @@ menu or a command, and runs use only what is already stored.
   without one, it shows in the terminal. In the terminal, each URL in that text is a
   clickable link, and a line that holds one is folded at the pane's width, so put the
   URL on its own line. URLs over 2,048 characters, or with control characters, stay
-  plain text.
+  plain text. While the screen is open, the session being handled reports the
+  user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
+  that value and the web UI and live registry show it as waiting.
 - `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
   `run_subcommand(method, args)` handles the same words inside a command that has
   more of its own.
@@ -3713,8 +3812,16 @@ again. Services with Dynamic Client Registration need none of this: add them as
 ### Reach the conversation and the status row: `host.conversation`, `host.status`
 
 `host.conversation` is the retained history: `messages` is a snapshot,
-`await commit_messages(...)` persists and swaps it between turns, and `resolved_model()` is the
-model Pax or the user selected for the next prompt. A capability that selects a model, such as
+`auxiliary_usage` returns a tuple of `AuxiliaryUsage` entries (exported from
+`pydantic_ai_pax.plugins`, with `source: str`, `usage: RunUsage`, and
+`unpriced: tuple[str, ...]` naming models whose responses had no price data),
+`await record_usage(source, messages, *, conversation_id=None)` aggregates usage and
+unpriced models from the `ModelResponse`s in `messages` (such as `(response,)` or
+`result.all_messages()`) into `/cost`, `/usage`, and the footer cost without
+modifying `messages`, `await commit_messages(...)` persists and swaps history between turns,
+`model` is the model chosen for this conversation or `None` for Pax's unchosen default (the value
+recorded as `ConversationSummary.model`, for comparing against saved summaries), and `resolved_model()`
+is what the next prompt actually runs on. A capability that selects a model, such as
 Logfire's `AgentControl`, can replace Pax's default per request; `resolved_model()` and the
 status row still name the selected one, and `/compact` and session naming (without a
 `sessions.naming_model`) run on it. `conversation_id` is the ID `--resume` restores it by, and
@@ -3770,8 +3877,8 @@ selected model has run in the conversation, a `None` `context_window` shows
 conversation reads `0`, and a resumed one its last response's context. A host built
 outside the shell gets an in-memory `Transcript` and a detached `Status`, so
 tests need no special case. The status row itself is Pax's; a plugin adds to it
-with `get_status_segments`. `cost` is the retained-history cost; when retained
-responses omitted usage information, the shell sets `cost_is_lower_bound` and the
+with `get_status_segments`. `cost` is the combined retained-history and auxiliary cost; when retained
+or auxiliary responses omitted usage information, the shell sets `cost_is_lower_bound` and the
 row prefixes the value with `>=`. While the main run waits on a subagent, the row
 shows that subagent's figures instead. These fields keep the main conversation's
 values meanwhile and show again when it settles. Plugin fragments stay with the

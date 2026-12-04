@@ -88,7 +88,7 @@ from pydantic_ai.realtime.codec import (
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
-from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+from .function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 from .realtime_connections import InferredConnection
 
 with try_import() as imports_successful:
@@ -184,6 +184,7 @@ _MOVES_CACHE_PREFIX = {
     'output_functions.py': (
         'the router hands its conversation, without its last response, to an agent with other instructions and tools'
     ),
+    'request_only_history.py': HOOK_REWRITES_REQUEST,
     'wrap_up_near_request_limit.py': (
         'a request-scoped prompt counts down the requests left, and the last request withdraws the function tools'
     ),

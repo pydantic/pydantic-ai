@@ -317,8 +317,7 @@ def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> 
     """Make the lowest and highest level of a `UseAsRubric` enum its `minimum` and `maximum`.
 
     Plain JSON Schema bounds say the levels lie on one scale, where a custom keyword would be rejected by a
-    provider's strict mode. They are set before the docstrings are read, so a rubric whose docstrings cannot be
-    read is still a rubric, and a decision model says what is missing.
+    provider's strict mode.
     """
     levels = json_schema.get('enum', ())
     if not levels or not all(isinstance(level, int) and not isinstance(level, bool) for level in levels):
@@ -328,6 +327,29 @@ def _bound_rubric_levels(enum_cls: type[Enum], json_schema: JsonSchemaValue) -> 
         )
     json_schema['minimum'] = min(levels)
     json_schema['maximum'] = max(levels)
+
+
+def _require_rubric_descriptions(enum_cls: type[Enum], declared: dict[str, str] | None) -> None:
+    """Refuse a `UseAsRubric` enum with a level whose docstring is missing or cannot be read.
+
+    Refused here rather than by a decision model, so that the bounds only ever mark levels that are all described: a
+    bounded whole-number set without descriptions is how a plain bounded choice is often written by hand, and a
+    decision model has to keep asking it as one.
+    """
+    if declared is None:
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but the source its level docstrings are read from is '
+            'not available, and every level of a rubric has to say what it means. Define it with a `class` statement '
+            'in a notebook cell or in a module whose `.py` source is installed, or build the levels with `Rubric()`.'
+        )
+    # An alias's docstring describes the member it is an alias of, as in `GenerateToolJsonSchema.enum_schema`.
+    # A blank docstring says nothing about its level, so it counts as missing.
+    described = {member.name for name, member in enum_cls.__members__.items() if declared.get(name, '').strip()}
+    if undescribed := [member.name for member in enum_cls if member.name not in described]:
+        raise UserError(
+            f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but {undescribed!r} have no docstring, and every '
+            'level of a rubric has to say what it means. Write a docstring under each member.'
+        )
 
 
 class GenerateToolJsonSchema(GenerateJsonSchema):
@@ -354,6 +376,8 @@ class GenerateToolJsonSchema(GenerateJsonSchema):
         # for; `setdefault` keeps the canonical name's own docstring when both have one, since `__members__`
         # lists a member before its aliases.
         declared = _utils.enum_member_docstrings(enum_cls)
+        if issubclass(enum_cls, UseAsRubric):
+            _require_rubric_descriptions(enum_cls, declared)
         if declared is None:
             _warn_enum_source_unavailable(enum_cls)
             return json_schema
@@ -416,6 +440,7 @@ class Tool(Generic[ToolAgentDepsT]):
     requires_approval: bool
     metadata: dict[str, Any] | None
     tool_kind: ToolPartKind | None
+    annotations: ToolAnnotations | None
     timeout: float | None
     durable: bool | None
     ui_visibility: ToolUIVisibility | None
@@ -451,6 +476,7 @@ class Tool(Generic[ToolAgentDepsT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: ToolUIVisibility | None = None,
@@ -523,6 +549,8 @@ class Tool(Generic[ToolAgentDepsT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -562,6 +590,7 @@ class Tool(Generic[ToolAgentDepsT]):
         self.requires_approval = requires_approval
         self.metadata = metadata
         self.tool_kind = _tool_kind_id(tool_kind)
+        self.annotations = annotations
         self.timeout = timeout
         self.durable = durable
         self.ui_visibility = ui_visibility
@@ -639,6 +668,7 @@ class Tool(Generic[ToolAgentDepsT]):
             sequential=self.sequential and not (without_toolset and self._sequential_from_toolset),
             metadata=self.metadata,
             tool_kind=self.tool_kind,
+            annotations=self.annotations,
             timeout=self.timeout,
             durable=self.durable,
             ui_visibility=self.ui_visibility,
@@ -766,6 +796,51 @@ class KindedToolDecorator(Protocol[_DecoratorDepsT, _KindArgsT_co, _KindContentT
 
 
 @dataclass(repr=False, kw_only=True)
+class ToolAnnotations:
+    """Hints describing how a tool behaves, mirroring the [MCP `ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#tool) vocabulary, plus `long_running`.
+
+    They state the tool author's intent so that capabilities (permission safelists, mutation tracking,
+    staleness/checkpointing) can reason about what a tool does to the world without pattern-matching tool
+    names. A capability may act on an annotation that's set, since it was set on purpose; one left `None`
+    means nothing and never changes behavior. They're never sent to the model. Annotations on tools from
+    an MCP server are what that server declares, so only act on them for servers you trust.
+
+    The default for every hint is `None`, meaning "unknown/unspecified", which is distinct from an
+    explicit `True` or `False`.
+    """
+
+    read_only: bool | None = None
+    """If `True`, the tool does not modify its environment (MCP `readOnlyHint`)."""
+
+    destructive: bool | None = None
+    """If `True`, the tool may perform destructive updates; if `False`, it performs only additive updates (MCP `destructiveHint`).
+
+    Only meaningful when `read_only` is not `True`.
+    """
+
+    idempotent: bool | None = None
+    """If `True`, calling the tool repeatedly with the same arguments has no additional effect (MCP `idempotentHint`).
+
+    Only meaningful when `read_only` is not `True`.
+    """
+
+    open_world: bool | None = None
+    """If `True`, the tool may interact with an "open world" of external entities; if `False`, its domain of interaction is closed (MCP `openWorldHint`).
+
+    For example, a web search tool's world is open, whereas a memory tool's is not.
+    """
+
+    long_running: bool | None = None
+    """If `True`, the tool typically takes seconds or more to complete; if `False`, it returns quickly.
+
+    Consumers such as realtime sessions, durable execution engines, and UIs may act on it when it's set. MCP has
+    no equivalent hint, so it's never set on tools loaded from an MCP server.
+    """
+
+    __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+@dataclass(repr=False, kw_only=True)
 class ToolDefinition:
     """Definition of a tool passed to a model.
 
@@ -829,7 +904,15 @@ class ToolDefinition:
     metadata: dict[str, Any] | None = None
     """Tool metadata that can be set by the toolset this tool came from. It is not sent to the model, but can be used for filtering and tool behavior customization.
 
-    For MCP tools, this contains the `meta` and `annotations` fields from the tool definition, as well as a `task` flag indicating whether the toolset will use task-augmented execution for the tool.
+    For MCP tools, this contains the `meta` and `annotations` fields from the tool definition, as well as a `task` flag indicating whether the toolset will use task-augmented execution for the tool. The typed form of an MCP tool's annotations is [`annotations`][pydantic_ai.tools.ToolDefinition.annotations]; the raw `annotations` entry here is kept as the server sent it.
+    """
+
+    annotations: ToolAnnotations | None = None
+    """Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] describing what this tool does to the world (read-only, destructive, idempotent, open-world, long-running).
+
+    They're never sent to the model. They let capabilities reason
+    about tool behavior instead of pattern-matching tool names. Populated from a tool's MCP `ToolAnnotations`
+    or from the `annotations` argument on `@agent.tool` / `Tool(...)`. Defaults to `None` (unknown).
     """
 
     timeout: float | None = None

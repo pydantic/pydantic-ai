@@ -2200,15 +2200,20 @@ def _whole_numbers(options: dict[Any, str | None]) -> bool:
 
 
 def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) -> bool:
-    """Whether a field says it is a rubric: whole-number options with the lowest and highest level as its bounds.
+    """Whether a field says it is a rubric: described whole-number options with the lowest and highest as its bounds.
 
     That is how `Rubric()` and `UseAsRubric` spell it in plain JSON Schema, which an `Annotated` `Field(ge=, le=)`
-    on a described whole-number field does too. Whole numbers without those bounds are a pick-one. A `type: number`
-    field carrying them is a rubric whose value is the position between the levels, `Annotated[float, MyRubric]`.
+    on a described whole-number field does too. Whole numbers without those bounds are a pick-one, and so are bounded
+    ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
+    bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
+    needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed. A
+    `type: number` field carrying them is a rubric whose value is the position between the levels,
+    `Annotated[float, MyRubric]`.
     """
     return (
         bool(options)
         and _whole_numbers(options)
+        and all(options.values())
         and prop.get('minimum') == min(options)
         and prop.get('maximum') == max(options)
     )
@@ -2219,8 +2224,8 @@ def _rubric(name: str, prop: dict[str, Any], options: dict[Any, str | None], lim
 
     A rubric is marked as one, and a marked rubric the model cannot score is an error, not a pick-one: the field was
     said to be ordered levels, and asking it as unrelated labels would answer a different question than the one
-    written. It needs two or more levels, from its lowest number to its highest without a gap, every one described
-    and no more of them than the model scores against.
+    written. It needs two or more levels, from its lowest number to its highest without a gap, and no more of them
+    than the model scores against. Every one is described, or it would not be marked.
     """
     if not _marked_rubric(prop, options):
         return _inferred_rubric(options, limits)
@@ -2232,11 +2237,6 @@ def _rubric(name: str, prop: dict[str, Any], options: dict[Any, str | None], lim
         )
     if len(levels) < 2:
         raise UserError(f'Output field {name!r} is a rubric, but it has one level: a rubric needs at least two.')
-    if undescribed := [level for level in levels if not options[level]]:
-        raise UserError(
-            f'Output field {name!r} is a rubric, but level {undescribed} has no description, and every level has '
-            'to say what it means. Write a docstring under each member of an enum, and make sure its source can be read.'
-        )
     if limits.score_levels is not None and len(levels) > limits.score_levels:
         raise UserError(
             f'Output field {name!r} is a rubric of {len(levels)} levels, and this model scores at most '
@@ -2478,8 +2478,9 @@ def _option_question(
                 f'0 to {len(options) - 1}, each described. Whole numbers are a pick-one in Pydantic AI v3, '
                 'unless the field says it is a rubric: build it with `Rubric(...)`, or mix `UseAsRubric` into the '
                 '`IntEnum`. Until then it is still scored.',
+                # No `stacklevel`: this runs while the request is prepared, well below anything the user wrote, and
+                # the message names the field.
                 PydanticAIDeprecationWarning,
-                stacklevel=2,
             )
         return ScoreQuestion(instructions=asked, criteria=cast('list[JsonValue]', criteria))
     if _rubric_levels(options, limits) and any(options.values()):

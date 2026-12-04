@@ -190,6 +190,13 @@ class Settings(BaseModel):
     session_namer_model: str | None = Field(
         default=None, description='Naming model override; null uses the current model.'
     )
+    session_import_external: bool = Field(
+        default=True,
+        description=(
+            'List Claude Code and Codex sessions in the /resume browser next to saved ones. '
+            'Off, /resume claude and /resume codex still import them.'
+        ),
+    )
     decision_model: str | None = Field(
         default=None,
         pattern=r'^system-one(@[^:]+)?:.+',
@@ -337,6 +344,7 @@ SETTING_FIELDS = {
     'accounts.pool': 'pool_accounts',
     'sessions.naming': 'session_namer',
     'sessions.naming_model': 'session_namer_model',
+    'sessions.import_external': 'session_import_external',
     'run.decision_model': 'decision_model',
     'updates.channel': 'update_channel',
     'repo_context.walk_up_roots': 'repo_context_walk_up_roots',

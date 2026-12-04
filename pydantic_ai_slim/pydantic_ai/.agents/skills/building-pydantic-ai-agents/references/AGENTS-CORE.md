@@ -58,7 +58,7 @@ If the user is choosing between output modes:
 Use `Choices({key: description})` when the model has to pick one of a set that only exists once the run is under
 way — the records a search returned, the actions available on a screen. Each option carries its meaning into the
 schema, the output is validated against the keys, and it is a type, so the same value also works as a model field
-or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`. For a set you know when you write the code, use a `Literal` or an `Enum` (with
+or a tool parameter — there, write `Annotated[str, Intent]` so type checkers see a `str`, where `Intent = Choices({...})` is the set bound to a name (`list[Annotated[str, Intent]]` for several). For a set you know when you write the code, use a `Literal` or an `Enum` (with
 `UseEnumMemberDocstrings` for per-member descriptions), which give exhaustiveness checking. Keys can be whole
 numbers (all of them) for an `int` output: a pick-one, whose options have no order. For ordered levels on one scale
 (scored by a decision model rather than picked from), use `Rubric([...])` or `Rubric({1: ..., 2: ...})`, or mix
@@ -165,6 +165,9 @@ async def check_orders_exist(ctx: RunContext[RefundDeps], output: list[Refund]) 
 - The validator may return a modified output; what it returns is `result.output`.
 - When the valid ids are known as the run starts and the model must pick one, `Choices` (above) puts them in the
   schema itself; a validator also covers ids nested in larger outputs and checks that need I/O.
+- For an id the model passes to a tool rather than returns as output, the same check goes in the tool's `args_validator=`
+  (raise `ModelRetry`), or a `Choices` parameter when the set is known as the run starts. See
+  [Validate or Require Approval Before Tool Execution](./TOOLS-ADVANCED.md#validate-or-require-approval-before-tool-execution).
 - To ground facts extracted from text you hold, give each fact a verbatim `quote` field and check in the validator
   that every quote, with whitespace collapsed, is a substring of the source. See
   [Checking quoted evidence against the source](https://pydantic.dev/docs/ai/core-concepts/output/#grounding-validators).
@@ -349,7 +352,7 @@ async def process(ctx: RunContext, count: int) -> str:
 
 ## Handle Provider Failures
 
-Use the `ModelFallback` capability when the user wants automatic provider or model failover. The chain is the model selected for the step (the agent's, `run(model=...)`'s, or `SelectModel`'s), then the capability's models.
+Before building a retry or failover loop around `agent.run()`, check the built-in capabilities: `ModelFallback` and `RetryOnModelErrors` cover provider failures, and [`SelectModel`](./CAPABILITIES-AND-HOOKS.md#select-a-model-dynamically) covers escalating after a rejected output. Use the `ModelFallback` capability when the user wants automatic provider or model failover. The chain is the model selected for the step (the agent's, `run(model=...)`'s, or `SelectModel`'s), then the capability's models.
 
 ```python
 from pydantic_ai import Agent
@@ -393,6 +396,15 @@ cost limits, but not in the answering response's `usage`. Neither they nor faile
 `UsageLimits.request_limit`, which bounds the model responses the agent acts on, not requests sent to the provider.
 
 `UsageLimits` also takes `tool_calls_limit`, token limits (`input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit`, `per_request_input_tokens_limit`) and `cost_limit`. To cap how many runs an agent executes at once, pass `Agent(max_concurrency=...)`; to cap concurrent requests to one model across agents in a process, wrap it in `ConcurrencyLimitedModel`. Both limit concurrency, not requests per minute, so still handle rate-limit errors.
+
+### Migrate From a Run-Level Fallback Loop
+
+A loop that catches errors around `agent.run()` and calls it again with another model restarts the run: unless it passes the history along, completed tool calls are discarded and re-executed, and the new run gets a fresh request budget. Replace it with the capability that matches why the loop retried, so one run keeps its history, tool results and usage:
+
+- Transport and provider errors (rate limits, 5xx, timeouts, refusals, cut-off responses): `ModelFallback`, plus `RetryOnModelErrors` to retry the same model first. Reject an unusable but successful response with a response handler in `fallback_on`.
+  On a streamed run (`run_stream()`, `run_stream_events()`, an event stream handler), refusals and response handlers aren't fallen back from, so keep catching `ContentFilterError` there and run again with another model, passing the messages captured with `capture_run_messages` (without the refused response) as `message_history` so completed tool calls aren't re-run. See [Catching a refusal yourself](https://pydantic.dev/docs/ai/capabilities/model-fallback/#catching-a-refusal).
+- A rejected output (an output validator or output validation raising `ModelRetry`): `SelectModel` with a selector that returns a stronger model once `ctx.retry >= 1`. See [Route an output retry to another model](https://pydantic.dev/docs/ai/capabilities/select-model/#route-an-output-retry-to-another-model).
+- Usage limits and run timeouts: nothing falls back. `UsageLimitExceeded` and `RunTimedOut` stop the run whatever `fallback_on` says, as another model wouldn't change that; raise the `UsageLimits` setting or `timeout=` if it was set too low.
 
 To react to a specific kind of failure regardless of provider, catch an error category rather than inspecting status codes or provider exceptions: `ModelRateLimitError` (with `retry_after`), `ModelQuotaExceededError` (exhausted quota or billing, only when the provider says so; waiting won't help), `ModelUnavailableError` and its `ModelOverloadedError` (only when the provider says overloaded, e.g. HTTP 529), `ModelServerError` (other 5xx), `ModelConnectionError` (and its `ModelTimeoutError`, which includes an HTTP 408), or `ModelRequestRejectedError` (a 400/413/422 or other rejection that resending unchanged won't fix) and its `ModelAuthenticationError` (401/403, bad or unauthorized credentials), `ModelNotFoundError` (404, unknown model or resource), `ModelContextWindowExceededError` and `ModelSchemaTooComplexError` (the provider couldn't compile the strict schemas, like Anthropic's "schema is too complex" 400; when it rejects the Native Output a bare structured `output_type` inferred, the run sends the request again in Tool Output on the same model instead of raising it, before `ModelFallback` moves on; a `FallbackModel` handles the error itself instead, so use `ModelFallback` or wrap the type in `ToolOutput`). A specific category wins over the generic rejection: a 400 context overflow is a `ModelContextWindowExceededError`, and Anthropic's out-of-credits 400 is a `ModelQuotaExceededError`, not a rejection. A retry predicate can skip permanent failures with `isinstance(e, ModelRequestRejectedError | ModelQuotaExceededError)`. A successful request whose response the model can't use is a model error too: `ModelEmptyResponseError` (no response, e.g. an empty stream or no `choices`; often transient) or `ModelInvalidResponseError` (a response that doesn't match the API's schema); both are also `UnexpectedModelBehavior` for existing `except` clauses, while a response the agent loop rejects after the model returned it stays a plain `UnexpectedModelBehavior`. Some adapters still raise a plain `ModelAPIError` for the same kind of response (e.g. OpenRouter's `null` `choices`, or a non-JSON body on most providers), so catch `ModelAPIError` to handle all of them. All are `ModelAPIError`s, so `ModelFallback` and `FallbackModel` fall back on them by default; one that came with an HTTP status is also a `ModelHTTPError`, and a custom model can raise such a combined error with `ModelHTTPError.for_category(category, status_code=..., model_name=...)`. An error inside an already open stream gets the status the same error has before the stream opens, with `in_stream=True`, so errors don't depend on whether the request was streamed. Provider details are on `provider_error_code`, `provider_error_type`, and `body`; `retry_after` is on every `ModelAPIError`, `ModelHTTPError.provider_retry_hint` reads `x-should-retry`, and `ModelConnectionError.phase` (`'pool'`, `'connect'`, `'write'`, `'read'`) says whether the request may have reached the provider. Embedding models (`Embedder`) raise the same errors, and so does a realtime model whose connection the provider rejects with an HTTP status.
 
