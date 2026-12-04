@@ -382,6 +382,8 @@ class _Compared:
 
     def lost(self) -> Counter[Signature]:
         """The kept parts missing from the output, or changed."""
+        if self.transform.creates_part is not None:
+            return self.kept - self.carried
         return self.kept - Counter(signature(part) for part in self.output)
 
     def gained(self) -> list[ModelRequestPart]:
@@ -786,6 +788,15 @@ def test_a_created_part_of_a_kept_kind(dropped: ModelRequestPart, gains: bool) -
     compared = _Compared([UserPromptPart('go'), dropped], [UserPromptPart('go'), receipt], transform)
     assert (compared.lost(), compared.new(), compared.created) == (Counter(), Counter(), [receipt])
     assert compared.gained() == ([receipt] if gains else [])
+
+
+def test_a_receipt_does_not_stand_in_for_a_kept_prompt() -> None:
+    """With `creates_part` set, a created `UserPromptPart` isn't counted as the kept `UserPromptPart` still there."""
+    kept = UserPromptPart('go')
+    transform = Transform('summarizing', _type_adapter, drops=lambda part: part is not kept, creates_part=_receipt)
+    native: list[ModelRequestPart] = [kept, ToolReturnPart('fetch', 'data', tool_call_id='call_0')]
+    compared = _Compared(native, [UserPromptPart('receipt')], transform)
+    assert compared.lost() == Counter({('UserPromptPart', None, 'user', None): 1})
 
 
 _REPLACED = 'the fetched page, long enough to be carried'
