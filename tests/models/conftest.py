@@ -12,6 +12,8 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pytest_mock import MockerFixture
 
+from pydantic_ai.messages import ImageUrl
+
 from ..conftest import RequestCapture, try_import
 
 if TYPE_CHECKING:
@@ -216,6 +218,17 @@ def serve_text_files(monkeypatch: pytest.MonkeyPatch, sizes: dict[str, int]) -> 
 
     mock_downloads(monkeypatch, handle_request)
     return in_flight
+
+
+def serve_images(monkeypatch: pytest.MonkeyPatch, *, force_download: bool = False) -> list[ImageUrl]:
+    """Serve a 1 KiB PNG at every URL, and return three of them: each under the per-file cap, together over a 2560-byte total."""
+    mock_downloads(
+        monkeypatch,
+        lambda request: httpx2.Response(
+            200, content=b'x' * 1024, headers={'content-type': 'image/png'}, request=request
+        ),
+    )
+    return [ImageUrl(url=f'https://93.184.215.14/img{i}.png', force_download=force_download) for i in range(3)]
 
 
 class InfAsString(BaseModel):

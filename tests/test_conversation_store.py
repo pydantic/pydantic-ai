@@ -196,7 +196,7 @@ async def test_a_fork_shares_the_history_it_keeps() -> None:
     stored_entries = _entry_count(store)
 
     whole = await store.fork(original.conversation_id, new_conversation_id='whole')
-    first_only = await store.fork(original.conversation_id, at=1, scope='user-2')
+    first_only = await store.fork(original.conversation_id, at=1, scope='user-2', source_scope='user-1')
 
     assert whole.messages == original.messages
     assert whole.usage == original.usage
@@ -2616,6 +2616,13 @@ async def test_a_scope_keeps_a_conversation_to_its_owner() -> None:
         await store.branch(conversation_id, at=0, expected_revision=conversation.revision, scope='bob')
     with pytest.raises(UserError, match='is not in the store'):
         await store.fork(conversation_id, source_scope='bob')
+    with pytest.raises(UserError, match='is not in the store'):
+        # A fork into an owner's scope only copies that owner's conversations, unless `source_scope=` says otherwise.
+        await store.fork(conversation_id, scope='bob')
+    assert (await store.fork(conversation_id, scope='alice')).messages == conversation.messages
+    copied = await store.fork(conversation_id, scope='bob', source_scope='alice')
+    assert (await store.load(copied.conversation_id, scope='bob')) is not None
+    assert (await store.fork(conversation_id, scope='bob', source_scope=None)).messages == conversation.messages
     with pytest.raises(ConversationConflict):
         await store.save(conversation, scope='bob')
     await store.delete(conversation_id, scope='bob')
