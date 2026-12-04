@@ -4522,6 +4522,52 @@ async def test_approval_answerer_is_not_inherited_by_calls_dispatched_inside_the
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_handler_answered_by_on_a_call_approved_inline(capfire: CaptureLogfire) -> None:
+    """A handler approving a call that a wrapper tool dispatches (as `run_code` does) records who answered on its span."""
+    seen: dict[str, str | None] = {}
+
+    def inner(ctx: RunContext[None]) -> str:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired
+        seen['inner'] = ctx._answered_by  # pyright: ignore[reportPrivateUsage]
+        return 'inner done'
+
+    def handler(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        return requests.build_results(
+            approvals={call.tool_call_id: True for call in requests.approvals},
+            answered_by={call.tool_call_id: 'policy' for call in requests.approvals},
+        )
+
+    agent = Agent(
+        TestModel(call_tools=['outer']),
+        deps_type=type(None),
+        capabilities=[HandleDeferredToolCalls(handler), Instrumentation(settings=InstrumentationSettings(version=5))],
+    )
+
+    @agent.tool
+    async def outer(ctx: RunContext[None]) -> str:
+        assert ctx.tool_manager is not None
+        toolset = FunctionToolset[None]([inner])
+        nested = ToolManager[None](
+            toolset=toolset,
+            root_capability=ctx.tool_manager.root_capability,
+            ctx=ctx,
+            tools=await toolset.get_tools(ctx),
+        )
+        return str(await nested.handle_call(ToolCallPart('inner', {}, tool_call_id='inner-1')))
+
+    await agent.run('Hello')
+
+    assert seen == {'inner': 'policy'}
+    tool_spans = {
+        s['attributes']['gen_ai.tool.name']: s['attributes'].get('pydantic_ai.approval.answered_by')
+        for s in _get_spans(capfire)
+        if s['attributes'].get('gen_ai.operation.name') == 'execute_tool'
+    }
+    assert tool_spans == {'outer': None, 'inner': 'policy'}
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 def test_handler_answered_by_on_execute_tool_span(capfire: CaptureLogfire) -> None:
     """A handler's `answered_by` reaches the `execute_tool` span of the call it approves in the same run."""
 
