@@ -1192,14 +1192,14 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 Unlike `run()`, `usage=` may be passed alongside `conversation=` to accumulate side-turn usage into
                 a dedicated bucket.
             message_history: Optional message history to ground the side turn on (read-only; never mutated).
-            tools: Tool policy for this side turn: `'none'` (default; forces `tool_choice='none'`, drops native tools
-                and deferred capability loaders, and returns a retry prompt without running function or deferred tool
-                calls while keeping function tool declarations intact for provider compatibility and prompt-cache
-                stability; structured `output_type` still works), `'all'` (keeps all tools and preserves the
-                prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
-                metadata `dict`, or predicate callable, which drops native/deferred tools and filters function tools
-                before wrapper capabilities such as `CodeMode` and `ToolSearch`; applies only to the side turn's own
-                tools, not to nested agents invoked by a selected delegation tool).
+            tools: Tool policy for this side turn: `'none'` (default; forces `tool_choice='none'`, drops native tools,
+                and returns a retry prompt without running function, deferred, or `load_capability` calls while keeping
+                function tool declarations — including `load_capability` — intact for provider compatibility and
+                prompt-cache stability; structured `output_type` still works), `'all'` (keeps all tools and preserves
+                the prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
+                metadata `dict`, or predicate callable, which drops native tools and deferred capability loaders and
+                filters function tools before wrapper capabilities such as `CodeMode` and `ToolSearch`; applies only to
+                the side turn's own tools, not to nested agents invoked by a selected delegation tool).
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
                 (`DataCapabilityPart`, data voice / `'none'` authority, `ModelSource`) host note to
                 `result.all_messages()`, `result.new_messages()`, and `result.conversation`: `True` records the

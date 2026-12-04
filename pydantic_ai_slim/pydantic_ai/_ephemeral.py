@@ -45,10 +45,10 @@ __all__ = (
 EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
 """Which tools [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] exposes to the side turn.
 
-- `'none'` (default): forces `tool_choice='none'`, drops native tools and deferred capability loaders, and returns
-  a retry prompt without running any function or deferred tool call the model emits, while keeping function tool
-  declarations intact for provider compatibility (e.g. Bedrock Converse on tool-bearing histories) and prompt-cache
-  stability. Output tools for structured `output_type` still run.
+- `'none'` (default): forces `tool_choice='none'`, drops native tools, and returns a retry prompt without running
+  any function, deferred, or `load_capability` tool call the model emits, while keeping function tool declarations
+  (including `load_capability`) intact for provider compatibility (e.g. Bedrock Converse on tool-bearing histories)
+  and prompt-cache stability. Output tools for structured `output_type` still run.
 - `'all'`: keeps all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
   callable): drops native tools and deferred capability loaders, and filters function tools before wrapper
