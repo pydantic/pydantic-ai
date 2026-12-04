@@ -1458,8 +1458,10 @@ def _warn_near_default_request_limit(deps: GraphAgentDeps[Any, Any], usage: _usa
 
     In a durable run, a request the engine replays already warned when it first ran, so it doesn't warn again, where
     the engine can tell (Temporal can; DBOS, Prefect and AWS Lambda can't, so a resumed run may warn again). And a
-    filter that turns the warning into an error doesn't fail a durable run: under Temporal, an error raised in
-    workflow code fails the workflow task, which is retried forever, so the run would hang instead of failing.
+    filter that turns the warning into an error is dropped under Temporal and the harness's AWS Lambda engine (the
+    ones that install `replay_scope()`): an error raised in Temporal workflow code fails the workflow task, which is
+    retried forever, so the run would hang instead of failing. Under DBOS, Prefect and the other engines it's
+    raised as usual.
     """
     if not deps.warn_near_request_limit:
         return

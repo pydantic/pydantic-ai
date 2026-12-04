@@ -1261,7 +1261,7 @@ print(result.output)
 #> Fixed the two failing tests in `test_parser.py`.
 ```
 
-A run on the default limits that is about to make its 40th request, 80% of the limit, emits a [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning], once per run, so reaching the limit isn't a surprise. A run you pass `usage_limits` to never emits it, whatever its `request_limit`. In a [durable](durable_execution/overview.md) run, a request the engine replays doesn't warn again where the engine can tell it's replaying, as Temporal can, and a filter that turns the warning into an error never fails the run. To keep the default limit without the warning, use a warnings filter:
+A run on the default limits that is about to make its 40th request, 80% of the limit, emits a [`RequestLimitApproachingWarning`][pydantic_ai.exceptions.RequestLimitApproachingWarning], once per run, so reaching the limit isn't a surprise. A run you pass `usage_limits` to never emits it, whatever its `request_limit`. In a [durable](durable_execution/overview.md) run, a request the engine replays doesn't warn again where the engine can tell it's replaying, as Temporal can, and under Temporal (and the harness's AWS Lambda engine), where an error would fail the workflow task and retry it forever, a filter that turns the warning into an error is dropped instead; under the other engines it is raised as usual. To keep the default limit without the warning, use a warnings filter:
 
 ```python {title="silence_request_limit_warning.py"}
 import warnings

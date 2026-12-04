@@ -172,6 +172,43 @@ async def test_request_limit_approaching_warning_not_emitted() -> None:
         await agent.run('go', usage_limits=UsageLimits(request_limit=None))
 
 
+async def test_request_limit_approaching_warning_skipped_while_the_engine_replays() -> None:
+    """A durable engine that reports replaying, like Temporal, doesn't warn again for a request that already warned."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter('always')
+        with replay_scope(is_replaying=lambda: True):
+            result = await agent.run('go')
+    assert result.output == 'done'
+    assert not [w for w in record if issubclass(w.category, RequestLimitApproachingWarning)]
+
+
+async def test_request_limit_approaching_warning_as_error_does_not_fail_a_durable_run() -> None:
+    """An error filter would fail a Temporal workflow task, which is retried forever, so a run in a replay scope drops it."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        with replay_scope():
+            result = await agent.run('go')
+    assert result.output == 'done'
+
+
+async def test_request_limit_approaching_warning_as_error_fails_a_run_outside_a_durable_run() -> None:
+    """The counterpart of the durable case: outside a replay scope, an error filter raises at the 40th request."""
+    agent = _looping_agent(44)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RequestLimitApproachingWarning)
+        with pytest.raises(RequestLimitApproachingWarning, match='model request 40'):
+            await agent.run('go')
+
+
+async def test_request_limit_approaching_warning_warns_in_a_durable_run_that_is_not_replaying() -> None:
+    agent = _looping_agent(44)
+    with pytest.warns(RequestLimitApproachingWarning) as record, replay_scope(is_replaying=lambda: False):
+        await agent.run('go')
+    assert len(record) == 1
+
+
 async def test_streamed_text_limits() -> None:
     m = TestModel()
 
@@ -1783,40 +1820,3 @@ async def test_calling_usage_like_a_v1_method_warns_and_returns_the_usage():
     # A stream builds its usage on each access, so this compares values rather than identity.
     with pytest.warns(PydanticAIDeprecationWarning, match=re.escape('use `.usage` instead of `.usage()`')):
         assert stream.usage() == stream.usage  # pyright: ignore[reportDeprecated]
-
-
-async def test_request_limit_approaching_warning_skipped_while_the_engine_replays() -> None:
-    """A durable engine that reports replaying, like Temporal, doesn't warn again for a request that already warned."""
-    agent = _looping_agent(44)
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter('always')
-        with replay_scope(is_replaying=lambda: True):
-            result = await agent.run('go')
-    assert result.output == 'done'
-    assert not [w for w in record if issubclass(w.category, RequestLimitApproachingWarning)]
-
-
-async def test_request_limit_approaching_warning_as_error_does_not_fail_a_durable_run() -> None:
-    """An error filter would fail a Temporal workflow task, which is retried forever, so a durable run drops it."""
-    agent = _looping_agent(44)
-    with warnings.catch_warnings():
-        warnings.simplefilter('error', RequestLimitApproachingWarning)
-        with replay_scope():
-            result = await agent.run('go')
-    assert result.output == 'done'
-
-
-async def test_request_limit_approaching_warning_as_error_fails_a_run_outside_a_durable_run() -> None:
-    """The counterpart of the durable case: outside a replay scope, an error filter raises at the 40th request."""
-    agent = _looping_agent(44)
-    with warnings.catch_warnings():
-        warnings.simplefilter('error', RequestLimitApproachingWarning)
-        with pytest.raises(RequestLimitApproachingWarning, match='model request 40'):
-            await agent.run('go')
-
-
-async def test_request_limit_approaching_warning_warns_in_a_durable_run_that_is_not_replaying() -> None:
-    agent = _looping_agent(44)
-    with pytest.warns(RequestLimitApproachingWarning) as record, replay_scope(is_replaying=lambda: False):
-        await agent.run('go')
-    assert len(record) == 1
