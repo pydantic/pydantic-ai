@@ -309,9 +309,10 @@ class ConversationStoreContract:
         assert await last(1) == messages[2:]
         assert await last(0) == []
 
+    @pytest.mark.parametrize('operation', ['branch', 'fork'])
     @pytest.mark.parametrize('delete', ['before the read', 'after the read', None])
-    async def test_branching_back_to_a_left_branch_while_the_conversation_is_deleted(
-        self, backend: Backend, delete: str | None, monkeypatch: pytest.MonkeyPatch
+    async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
+        self, backend: Backend, operation: str, delete: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         store = backend.store
         current, tip = await _left_branch(store)
@@ -326,20 +327,26 @@ class ConversationStoreContract:
             return history
 
         monkeypatch.setattr(store, 'read_history', read_around_delete)
-        branch = store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
-        if delete is None:
+        returned = (
+            store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+            if operation == 'branch'
+            else store.fork(current.conversation_id, from_entry=tip)
+        )
+        # A fork needs only the history, which a backend that keeps a deleted conversation's entries still has.
+        if delete is None or operation == 'fork' and not backend.collects_garbage:
             assert [
                 part.content
-                for message in (await branch).messages
+                for message in (await returned).messages
                 for part in message.parts
                 if isinstance(part, UserPromptPart)
             ] == ['first', 'old branch']
         else:
             with pytest.raises(ConversationConflict):
-                await branch
+                await returned
 
+    @pytest.mark.parametrize('operation', ['branch', 'fork'])
     async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_is_a_storage_error(
-        self, backend: Backend, monkeypatch: pytest.MonkeyPatch
+        self, backend: Backend, operation: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         store = backend.store
         current, tip = await _left_branch(store)
@@ -350,7 +357,10 @@ class ConversationStoreContract:
 
         monkeypatch.setattr(store, 'read_history', read_a_missing_entry)
         with pytest.raises(LookupError, match='missing-entry'):
-            await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+            if operation == 'branch':
+                await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+            else:
+                await store.fork(current.conversation_id, from_entry=tip)
 
     async def test_deleting_a_conversation_keeps_a_branch_a_fork_left(self, backend: Backend) -> None:
         store = backend.store

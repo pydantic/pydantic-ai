@@ -496,7 +496,7 @@ class ConversationStore(ABC):
         record, history = loaded
         if record.revision != expected_revision:
             raise ConversationConflict(conversation_id)
-        kept = await self._kept_history(record, history, at=at, from_entry=from_entry, revision_aware=True)
+        kept = await self._kept_history(record, history, at=at, from_entry=from_entry)
         branches = list(record.branches)
         if history and history[-1].id not in {entry.id for entry in kept}:
             branches = _left(branches, history[-1].id)
@@ -528,7 +528,6 @@ class ConversationStore(ABC):
         at: int | None,
         from_entry: str | None,
         default_all: bool = False,
-        revision_aware: bool = False,
     ) -> list[ConversationEntry]:
         """The history up to `at` messages of `history`, or up to `from_entry` in it or a branch `record` left."""
         if at is not None and from_entry is not None or at is None and from_entry is None and not default_all:
@@ -540,25 +539,15 @@ class ConversationStore(ABC):
                     f'`at` must be between 0 and {len(history)}, the number of messages in the conversation.'
                 )
             return history[:keep]
-        return await self._history_to_entry(record, history, from_entry, revision_aware=revision_aware)
+        return await self._history_to_entry(record, history, from_entry)
 
     async def _history_to_entry(
-        self,
-        record: ConversationRecord,
-        history: list[ConversationEntry],
-        from_entry: str,
-        *,
-        revision_aware: bool = False,
+        self, record: ConversationRecord, history: list[ConversationEntry], from_entry: str
     ) -> list[ConversationEntry]:
         for tip in [None, *reversed(record.branches)]:
-            if tip is None:
-                line = history
-            elif revision_aware:
-                line = await self._history_of(record, up_to=tip)
-                if line is None:
-                    raise ConversationConflict(record.conversation_id)
-            else:
-                line = await self.read_history(tip)
+            line = history if tip is None else await self._history_of(record, up_to=tip)
+            if line is None:
+                raise ConversationConflict(record.conversation_id)
             for index, entry in enumerate(line):
                 if entry.id == from_entry:
                     return line[: index + 1]
@@ -592,7 +581,8 @@ class ConversationStore(ABC):
         Raises:
             UserError: If the store doesn't have the conversation, `at` is out of range, `from_entry`
                 isn't in its history or a branch it left, or both `at` and `from_entry` are given.
-            ConversationConflict: If a conversation with `new_conversation_id` is already stored.
+            ConversationConflict: If a conversation with `new_conversation_id` is already stored, or the source
+                was deleted while it was forked and the history to keep went with it.
         """
         loaded = await self._read(conversation_id, scope=source_scope)
         if loaded is None:

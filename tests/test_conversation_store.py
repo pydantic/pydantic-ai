@@ -1540,9 +1540,10 @@ async def _left_branch(store: ConversationStore) -> tuple[Conversation, str]:
     return current, tip
 
 
+@pytest.mark.parametrize('operation', ['branch', 'fork'])
 @pytest.mark.parametrize('delete', ['before the read', 'after the read', None])
-async def test_branching_back_to_a_left_branch_while_the_conversation_is_deleted(
-    delete: str | None, monkeypatch: pytest.MonkeyPatch
+async def test_returning_to_a_left_branch_while_the_conversation_is_deleted(
+    operation: str, delete: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = InMemoryConversationStore()
     current, tip = await _left_branch(store)
@@ -1557,11 +1558,15 @@ async def test_branching_back_to_a_left_branch_while_the_conversation_is_deleted
         return history
 
     monkeypatch.setattr(store, 'read_history', read_around_delete)
-    branch = store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+    returned = (
+        store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+        if operation == 'branch'
+        else store.fork(current.conversation_id, from_entry=tip)
+    )
     if delete is None:
         assert [
             part.content
-            for message in (await branch).messages
+            for message in (await returned).messages
             for part in message.parts
             if isinstance(part, UserPromptPart)
         ] == [
@@ -1570,11 +1575,12 @@ async def test_branching_back_to_a_left_branch_while_the_conversation_is_deleted
         ]
     else:
         with pytest.raises(ConversationConflict):
-            await branch
+            await returned
 
 
+@pytest.mark.parametrize('operation', ['branch', 'fork'])
 async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_is_a_storage_error(
-    monkeypatch: pytest.MonkeyPatch,
+    operation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = InMemoryConversationStore()
     current, tip = await _left_branch(store)
@@ -1585,7 +1591,10 @@ async def test_an_entry_missing_from_a_left_branch_of_an_unchanged_conversation_
 
     monkeypatch.setattr(store, 'read_history', read_a_missing_entry)
     with pytest.raises(LookupError, match='missing-entry'):
-        await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+        if operation == 'branch':
+            await store.branch(current.conversation_id, from_entry=tip, expected_revision=current.revision)
+        else:
+            await store.fork(current.conversation_id, from_entry=tip)
 
 
 async def test_branching_keeps_what_a_paused_conversation_waits_on_only_when_nothing_is_dropped() -> None:
