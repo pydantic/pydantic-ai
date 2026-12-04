@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import anyio
@@ -22,7 +22,10 @@ from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.capabilities.abstract import ValidatedToolArgs
 from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
 from pydantic_ai.durable_exec._base import BaseDurabilityCapability
-from pydantic_ai.durable_exec._codec import JSON_CODEC
+from pydantic_ai.durable_exec._codec import (
+    JSON_CODEC,
+    _JsonCodec,  # pyright: ignore[reportPrivateUsage]
+)
 from pydantic_ai.durable_exec._operation import DurableOperationId, OperationConfigRole
 from pydantic_ai.durable_exec._operation_backend import CallableOperationBackend
 from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
@@ -53,7 +56,9 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
 
+from .._inline_snapshot import snapshot
 from .._timeouts import READINESS_WAIT_TIMEOUT
+from ..unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
 
 
 @dataclass(kw_only=True)
@@ -906,3 +911,40 @@ async def test_durable_model_request_hook_enqueue_keeps_the_hook_authority(capab
     assert isinstance(source, CapabilitySource) and source.authority == 'user'
     assert delivered(first.all_messages()) == delivered(plain.all_messages())
     assert delivered(replayed.all_messages()) == delivered(plain.all_messages())
+
+
+async def test_unit_results_decode_with_an_unbuildable_event_class_registered():
+    """A registered event class whose schema can't be built doesn't fail decoding unit results (#16264).
+
+    Every unit result carries the event family union, so before the class was left out of it, decoding any tool
+    result failed, even one that emitted nothing.
+    """
+
+    class FreshCodecDurability(JournalDurability):
+        # `JSON_CODEC` keeps the adapters it built first, possibly before the class registered; a codec of its own
+        # builds them with the class in the registry.
+        engine_spec = replace(JournalDurability.engine_spec, codec=_JsonCodec())
+
+    journal: dict[tuple[str, int], object] = {}
+    tool_runs: list[str] = []
+
+    def build() -> Agent[None, str]:
+        agent = Agent(
+            TestModel(), name='unbuildable', deps_type=type(None), capabilities=[FreshCodecDurability(journal)]
+        )
+
+        @agent.tool_plain
+        def charge() -> str:
+            tool_runs.append('charge')
+            return 'charged'
+
+        return agent
+
+    with unbuildable_event_registered(), pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
+        first = await build().run('Charge it')
+        replayed = await build().run('Charge it')
+
+    assert first.output == snapshot('{"charge":"charged"}')
+    assert replayed.output == first.output
+    # The replay decoded the recorded tool result rather than running the tool again.
+    assert tool_runs == ['charge']

@@ -11,6 +11,7 @@ import pydantic
 import pytest
 
 from pydantic_ai import Agent, CapabilityEvent, CustomEvent, RunContext, UnknownCapabilityEvent
+from pydantic_ai._enqueue import UnitSideEffects
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
@@ -37,6 +38,7 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, WrapperToolse
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
 from ._inline_snapshot import snapshot
+from .unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
 
 FILE_SYSTEM_EVENTS = 'test_file_system'
 
@@ -288,6 +290,33 @@ def test_unknown_kind_and_late_registration():
     with pytest.warns(UserWarning, match="Unknown event kind 'late.ready'"):
         assert isinstance(old_adapter.validate_python(wire), UnknownCapabilityEvent)
     assert pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent).validate_python(wire) == ReadyEvent(value=42)
+
+
+def test_unbuildable_event_class_degrades_to_unknown():
+    """A registered class whose schema can't be built is left out of the union, instead of failing every decode (#16264).
+
+    Its tag degrades to the unknown envelope as an unregistered one does, and a warning names the class. Durable unit
+    results carry the family union, so before this even an empty result failed to decode.
+    """
+    with unbuildable_event_registered():
+        with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
+            adapter = pydantic.TypeAdapter(UnitSideEffects)
+        assert adapter.validate_json(b'{"enqueued":[],"emitted":[]}').emitted == []
+
+        wire = (
+            b'{"enqueued":[],"emitted":[{"event_kind":"capability","kind":"unbuildable_test.charge","amount":"1.5"}]}'
+        )
+        with pytest.warns(UserWarning, match="Unknown event kind 'unbuildable_test.charge'"):
+            effects = adapter.validate_json(wire)
+        assert effects.emitted == snapshot(
+            [UnknownCapabilityEvent(kind='unbuildable_test.charge', data={'amount': '1.5'})]
+        )
+
+        # The stream event union, which plain runs build, degrades the same way.
+        with pytest.warns(UserWarning, match=UNBUILDABLE_EVENT_WARNING):
+            stream_adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+        event = FileReadEvent(path='a.txt')
+        assert stream_adapter.validate_python(stream_adapter.dump_python(event)) == event
 
 
 def test_mutable_decision_field_serializes():

@@ -241,7 +241,12 @@ def event_family_schema(
 ) -> pydantic_core.core_schema.CoreSchema:
     """Build the tagged union over an event registry, degrading unregistered tags to `unknown_type`.
 
-    `family` names what the registry holds in the warning about an unregistered tag.
+    `family` names what the registry holds in the warnings about an unregistered tag or an unbuildable class.
+
+    A registered class whose schema can't be built, e.g. because a postponed annotation names something only
+    imported under `TYPE_CHECKING`, is left out of the union with a warning, so its tag degrades to the unknown
+    envelope like an unregistered one. Otherwise that one class would fail every schema that includes the
+    family, including decoding values that never contain it.
 
     With `late_registration`, a class registered after this schema was built still validates to, and serializes
     as, itself rather than the unknown envelope, through an adapter of its own built with that config. Without it,
@@ -249,10 +254,9 @@ def event_family_schema(
     """
     # Snapshot the registry: the union's choices are fixed once this schema is built, so a class
     # registered later must degrade to the unknown envelope rather than produce a dangling tag.
-    known_tags = frozenset(registry)
+    registered_tags = frozenset(registry)
 
-    late_class = _late_class_finder(registry, known_tags, tag_field) if late_registration is not None else None
-    discriminator = _tag_discriminator(known_tags, tag_field, unknown_type, late_class)
+    late_class = _late_class_finder(registry, registered_tags, tag_field) if late_registration is not None else None
 
     unknown_schema = pydantic_core.core_schema.no_info_before_validator_function(
         _gather_unknown_payload(tag_field, unknown_type, envelope_fields, family),
@@ -269,7 +273,17 @@ def event_family_schema(
             raise UserError(  # pragma: no cover
                 f'Event class {event_cls.__qualname__} (registered as {tag!r}) must be a dataclass.'
             )
-        choices[tag] = _canonicalizing_schema(handler, event_cls)
+        try:
+            choices[tag] = _canonicalizing_schema(handler, event_cls)
+        except (pydantic.PydanticUndefinedAnnotation, pydantic.PydanticUserError) as e:
+            warnings.warn(
+                f"{family.capitalize()} class {event_cls.__qualname__} (registered as {tag!r}) can't be built, "
+                f'so its {family}s validate as {unknown_type.__name__}: {e}',
+                UserWarning,
+                stacklevel=2,
+            )
+    # Only the tags that have a choice: a skipped class's tag goes to the unknown envelope.
+    discriminator = _tag_discriminator(frozenset(choices), tag_field, unknown_type, late_class)
     choices[_UNKNOWN_TAG] = unknown_schema
     return pydantic_core.core_schema.tagged_union_schema(choices, discriminator)
 
