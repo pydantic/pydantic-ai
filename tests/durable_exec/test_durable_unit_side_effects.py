@@ -11,7 +11,7 @@ import asyncio
 import copy
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -29,7 +29,9 @@ from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     ToolConfig,
-    _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    record_tool_call_result,
+    tool_call_side_effects,
+    unwrap_tool_call_result,
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -44,6 +46,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolCallPart,
+    ToolReturn,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -384,29 +387,42 @@ def test_payload_without_side_effects_keeps_its_shape():
     assert JSON_CODEC.dump(CallToolResult, recorded) == payload
 
 
-async def test_temporal_payload_converter_round_trips_side_effects():
+@pytest.mark.parametrize(
+    'returned',
+    # The second item is deliberately not `UserContent`, which records the result as its raw-content variant.
+    ['synced', ToolReturn('synced', content=[cast(Any, {'not': 'user content'})])],
+    ids=['plain', 'raw_content'],
+)
+async def test_temporal_payload_converter_round_trips_side_effects(returned: str | ToolReturn):
     """Temporal serializes an activity's result without its type, and decodes it with the activity's result type."""
     temporal_converter = pytest.importorskip('temporalio.converter')
     from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
 
     converter = temporal_converter.DataConverter(payload_converter_class=PydanticAIPayloadConverter)
-    with recording_unit_side_effects() as effects:
-        ctx = RunContext[None](
-            deps=None,
-            model=TestModel(),
-            usage=RunUsage(),
-            tool_call_id='call-1',
-            tool_name='sync_files',
-            pending_messages=EnqueueGuard('activity', 'workflow'),
-            _event_stream_buffer=[],
-        )
+    ctx = RunContext[None](
+        deps=None,
+        model=TestModel(),
+        usage=RunUsage(),
+        tool_call_id='call-1',
+        tool_name='sync_files',
+        pending_messages=EnqueueGuard('activity', 'workflow'),
+        _event_stream_buffer=[],
+    )
+
+    async def sync_files() -> str | ToolReturn:
         ctx.enqueue('Sync finished.')
         await ctx.emit(SyncProgress(done=1, total=1))
-    payloads = await converter.encode([_ToolReturn(result='synced', side_effects=effects)])
+        return returned
+
+    result = await record_tool_call_result(sync_files())
+    effects = tool_call_side_effects(result)
+    assert effects is not None
+    payloads = await converter.encode([result])
 
     [decoded] = await converter.decode(payloads, [CallToolResult])
 
     assert decoded.side_effects is not None
+    assert unwrap_tool_call_result(decoded) == returned
     [pending] = decoded.side_effects.enqueued
     assert pending.enqueue_id == effects.enqueued[0].enqueue_id
     assert pending._tool_call == ('call-1', 0)
