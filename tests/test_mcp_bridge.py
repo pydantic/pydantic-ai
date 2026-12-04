@@ -575,15 +575,14 @@ async def test_a_server_with_no_authority_gets_no_native_mcp_tool():
     assert [[tool.name for tool in tools] for tools in received.tools] == [['docs_call_tool']]
 
 
-@pytest.mark.parametrize(
-    'capability',
-    [
-        pytest.param(MCP('https://docs.example.com/mcp', native=True, local=False, id='docs'), id='local=False'),
-        pytest.param(MCP(native=MCPServerTool(id='docs', url='https://docs.example.com/mcp')), id='no-url-for-local'),
-    ],
-)
-def test_native_mcp_alone_cannot_be_lowered_to_no_authority(capability: MCP[None]):
+@pytest.mark.parametrize('case', ['local=False', 'no-url-for-local'])
+def test_native_mcp_alone_cannot_be_lowered_to_no_authority(case: str):
     """A pre-request guard: it raises before any request exists to record, rather than dropping the server."""
+    capability: MCP[None] = (
+        MCP('https://docs.example.com/mcp', native=True, local=False, id='docs')
+        if case == 'local=False'
+        else MCP(native=MCPServerTool(id='docs', url='https://docs.example.com/mcp'))
+    )
     with pytest.raises(UserError, match="can't use native MCP alone"):
         capability.with_authority('none').get_toolset()
 
