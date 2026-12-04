@@ -176,7 +176,8 @@ A Pax build older than these keys rejects a `mcp.json` or project file that uses
 them. When servers given as plugin settings use them, `/plugins add`, `enable`, or
 `disable` in a session saves the `mcp` settings with the `mcp-defer-loading` feature
 tag, so an older build ignores every server saved in those settings, with a notice,
-instead of failing to load `mcp`.
+instead of failing to load `mcp`. A server that sets `authority` tags them with
+`mcp-authority` the same way, for builds from before that key.
 
 ### Project servers and trust
 

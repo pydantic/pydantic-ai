@@ -83,6 +83,9 @@ def __getattr__(name: str) -> object:
 DEFER_LOADING_FEATURE = 'mcp-defer-loading'
 """The feature saved plugin-settings servers need when they use `defer_loading` or `description`."""
 
+AUTHORITY_FEATURE = 'mcp-authority'
+"""The feature saved plugin-settings servers need when they set `authority`."""
+
 
 class MCPPlugin(Plugin[MCPSettings]):
     """Offer enabled servers to every run; nothing connects until a run, a load, or `/mcp start`."""
@@ -91,11 +94,16 @@ class MCPPlugin(Plugin[MCPSettings]):
     def from_host(cls, host: PluginHost[None]) -> Self:
         # Tags servers saved with the on-demand keys: a build without them drops the servers instead of failing.
         settings = host.settings(MCPSettings)
-        if any(
-            {'defer_loading', 'description', 'authority'} & server.model_fields_set
-            for server in settings.servers.values()
-        ):
-            settings = host.settings(MCPSettings, requires={'servers': [DEFER_LOADING_FEATURE]})
+        features = [
+            feature
+            for feature, keys in (
+                (DEFER_LOADING_FEATURE, {'defer_loading', 'description'}),
+                (AUTHORITY_FEATURE, {'authority'}),
+            )
+            if any(keys & server.model_fields_set for server in settings.servers.values())
+        ]
+        if features:
+            settings = host.settings(MCPSettings, requires={'servers': features})
         return cls(host, settings)
 
     def __init__(self, host: PluginHost[None], settings: MCPSettings, *, store: MCPStore | None = None) -> None:

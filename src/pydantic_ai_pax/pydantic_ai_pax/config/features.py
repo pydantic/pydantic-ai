@@ -24,6 +24,7 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset(
         'compaction-background',
         'compaction-threshold-tokens',
         'mcp-defer-loading',
+        'mcp-authority',
         'aoe-titles',
     }
 )
