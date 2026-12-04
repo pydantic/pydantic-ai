@@ -43,8 +43,9 @@ described `const`s. This is the enum counterpart to `model_config = ConfigDict(u
 on a Pydantic model — an `Enum` has no config to carry a flag, and any assigned class attribute becomes a
 member, so a base class is the marker.
 The docstrings are read from source (a notebook cell works). An enum built by calling an opted-in enum class
-(`Priority('Urgency', {...})`) has none, so it warns with `EnumDocstringsUnavailableWarning` and stays a plain
-list: use `Choices()` for options built at run time.
+(`Priority('Urgency', {...})`) has none, and neither does one in a module installed as bytecode only, without its
+`.py` file. Either way it warns with `EnumDocstringsUnavailableWarning` and stays a plain list: install the module's
+`.py` source, or use `Choices()` for options built at run time.
 
 ```python
 from enum import StrEnum
@@ -102,6 +103,42 @@ Useful `RunContext` fields include:
 Inside a realtime tool, `await ctx.realtime_session.close()` hangs up cleanly: the calling tool does
 not resume, and its call is recorded as interrupted. Use `ctx.cancel()` instead when the session
 context should raise `RunCancelled`; that route also records the call as interrupted.
+
+## Take Trusted Ids and Scope From Deps, Not Tool Parameters
+
+Every tool parameter is filled in by the model, so anything the model can be talked into writing is untrusted: a tenant, user, account or partner id, a role, or a scope or filter that limits which rows a query may touch. Don't expose these as parameters, even with a docstring saying "the current user". Put them in `deps`, set by your application from the authenticated session, and read them with `ctx.deps` in an `@agent.tool`. The model then only chooses what is its to choose, such as the status to filter by, and the tool applies the scope itself.
+
+```python
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext
+
+
+@dataclass
+class SupportDeps:
+    partner_id: str  # from the authenticated session
+
+
+agent = Agent('openai:gpt-5.2', name='orders_agent', deps_type=SupportDeps)
+
+
+def fetch_orders(partner_id: str, status: str) -> list[str]:
+    return []  # query your database
+
+
+# Don't: the model can pass any partner's id.
+@agent.tool_plain
+def list_orders_unsafe(partner_id: str, status: str) -> list[str]:
+    return fetch_orders(partner_id, status)
+
+
+# Do: the scope comes from deps; the model only picks the status.
+@agent.tool
+def list_orders(ctx: RunContext[SupportDeps], status: str) -> list[str]:
+    return fetch_orders(ctx.deps.partner_id, status)
+```
+
+When the model must choose among ids it may legitimately use, validate its choice against deps in the tool and raise `ModelRetry` listing the allowed ones, the same way an output validator does (see [Validate Output Against Your Domain](./AGENTS-CORE.md#validate-output-against-your-domain)). The same rule applies to dynamic instructions: a function passed to `@agent.instructions` should read the tenant or role from `ctx.deps`, not from anything the model wrote earlier in the run, such as a tool's arguments or result.
 
 ## Use MCP Servers
 
