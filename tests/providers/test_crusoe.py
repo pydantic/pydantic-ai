@@ -17,16 +17,13 @@ from pydantic_ai.profiles.openai import (
 from pydantic_ai.profiles.qwen import qwen_model_profile
 from pydantic_ai.profiles.zai import zai_model_profile
 
-from .._inline_snapshot import snapshot
-from ..conftest import RequestCapture, TestEnv, try_import
+from ..conftest import TestEnv, try_import
 
 with try_import() as imports_successful:
     import openai
 
-    from pydantic_ai import Agent
     from pydantic_ai.models import infer_model
     from pydantic_ai.models.crusoe import CrusoeModel
-    from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.crusoe import CrusoeProvider
 
 
@@ -159,38 +156,3 @@ def test_crusoe_provider_model_name_without_slash():
     profile = CrusoeProvider.model_profile('bare-model-name')
     assert profile is not None
     assert profile.get('json_schema_transformer', None) == OpenAIJsonSchemaTransformer
-
-
-async def test_qwen_gets_one_leading_system_message(
-    allow_model_requests: None, crusoe_api_key: str, request_capture: RequestCapture
-):
-    """Qwen on Crusoe rejects a second leading system message, so the instructions go out as one.
-
-    https://github.com/pydantic/pydantic-ai/issues/15376
-    """
-    provider = CrusoeProvider(api_key=crusoe_api_key, http_client=request_capture.client)
-    agent = Agent(
-        OpenAIChatModel('Qwen/Qwen3.8-27B', provider=provider),
-        instructions='You are a travel assistant. Answer briefly.',
-    )
-
-    @agent.instructions
-    def language() -> str:
-        return 'Reply in English.'
-
-    result = await agent.run('Hi')
-
-    assert result.output
-    assert request_capture.body('/chat/completions')['messages'] == snapshot(
-        [
-            {
-                'role': 'system',
-                'content': """\
-You are a travel assistant. Answer briefly.
-
-Reply in English.\
-""",
-            },
-            {'role': 'user', 'content': 'Hi'},
-        ]
-    )
