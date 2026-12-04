@@ -854,7 +854,7 @@ whatever you have set now. Cloudflare suggestions use a representative verified 
 chat models and the Clef decision models, under `cloudflare-decisions:`; embedding and image IDs are excluded. The left side shows model names and marks the current
 model; token counts stay in the details. The right side shows the provider, context window,
 prices, and any settings you have saved for that model. Type to filter. Enter
-saves it in your model list and makes it the model for the next prompt. `Ctrl+S` opens that model's settings:
+saves it in your model list and makes it the model for the next prompt. `Tab` opens that model's settings:
 the model-aware request and thinking controls described below. They are
 saved per model and passed to every run with that model. Unsupported settings
 may be ignored or rejected by the provider; select only settings your provider supports. `/model NAME` sets the model without the menu.
@@ -883,7 +883,7 @@ uv run --package pydantic-ai-pax --extra bedrock pax
 model without changing the active model. Esc returns from settings to this list;
 Esc again closes it. `/model settings PROVIDER:NAME` opens that model directly.
 Tab completes added models.
-`Ctrl+S` in `/model add` opens the same editor. Edits save immediately and apply
+`Tab` in `/model add` opens the same editor. Edits save immediately and apply
 from the model's next request, even in a running turn. Space cycles fields with
 multiple declared choices in order and wraps to the first; an unset or unlisted
 value starts at the first choice. Action and submenu rows, free-text fields, and
@@ -1207,7 +1207,7 @@ code's expiry. No localhost callback or pasted token is needed.
 
 GitHub authorization alone does not establish Copilot access. Login and the model
 menu query your account's catalog and keep only picker-enabled models with
-`/chat/completions` support. The shared model menu includes details and `Ctrl+S`
+`/chat/completions` support. The shared model menu includes details and `Tab`
 settings. Your subscription and organization policy still control inference access.
 You can also select a known ID with `/model github-copilot:claude-haiku-4.5`.
 

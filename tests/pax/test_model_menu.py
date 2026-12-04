@@ -13,6 +13,7 @@ from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from termflow.tui import MenuItem
 from termflow.tui.completion import CompleteEvent, Document
+from termflow.tui.keys import Key, parse_key
 from termflow.tui.menu import Menu, MenuResult
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
@@ -187,16 +188,38 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
 
 
-def test_settings_shortcut_does_not_consume_search(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_settings_shortcut_does_not_consume_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', 'ctrl-s'])
+    tab = parse_key('\t')
+    assert tab == Key.TAB
+    keys = iter(['s', tab])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
+    output = capsys.readouterr().out
     assert widget.highlighted is not None
     assert 's' in str(widget.highlighted.value).lower()
     assert result == menu.settings_marker(widget, widget.highlighted)
+    assert 'Tab settings' in output
+    assert 'Ctrl+S' not in output
+    with pytest.raises(StopIteration):
+        next(keys)
+
+
+def test_settings_shortcut_ignores_flow_control_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """XOFF/XON (`Ctrl+S` / `Ctrl+Q`) must not be bound as the `/model add` settings shortcut."""
+    context, _ = make_context(tmp_path)
+    menu = ModelMenu(context)
+    xoff = parse_key('\x13')
+    xon = parse_key('\x11')
+    assert xoff == 'ctrl-s' and xon == 'ctrl-q'
+    keys = iter([xoff, xon, Key.ESCAPE])
+    monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
+    result = menu.build().run()
+    assert result.cancelled
     with pytest.raises(StopIteration):
         next(keys)
 
@@ -218,7 +241,7 @@ async def test_model_menu_rows_details_and_flow(tmp_path: Path) -> None:
     assert menu.details(MenuItem('stray', value='nope')) == ''
     assert menu.build() is not None
     marker = menu.settings_marker(object(), priced)
-    # `Ctrl+S` closes the list for the model's settings menu, then the list opens again on that model.
+    # `Tab` closes the list for the model's settings menu, then the list opens again on that model.
     script = Script(
         lists=[pick('anthropic'), marker, pick('max_tokens'), MenuResult(cancelled=True), pick(priced.value)],
         choices=[],
