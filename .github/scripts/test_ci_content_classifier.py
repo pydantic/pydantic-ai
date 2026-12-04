@@ -427,6 +427,8 @@ def test_agent_data_uses_content_only_route(tmp_path: Path, changed_files: list[
         ('tests/models/conftest.py', 'false'),
         ('tests/cassette_utils.py', 'true'),
         ('tests/cassette_hooks.py', 'true'),
+        ('tests/harness/__init__.py', 'true'),
+        ('tests/harness/_replay_model.py', 'true'),
         ('tests/benchmarks/data/input.json', 'true'),
         ('examples/pydantic_ai_examples/weather_agent.py', 'false'),
         ('pydantic_ai_slim/pydantic_ai/agent/__init__.py', 'true'),
