@@ -31,11 +31,18 @@ from pydantic_ai.capabilities.abstract import (
 )
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
+    AgentInstructionSource,
     Authority,
+    CapabilityInstructionSource,
     CapabilityPart,
+    InstructionBaselinePart,
     InstructionCapabilityPart,
+    InstructionDeltaPart,
+    InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
+    ModelRequestPart,
     ModelResponse,
     ModelSource,
     OperatorSource,
@@ -44,13 +51,16 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    ToolsetInstructionSource,
+    UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext, _SystemVoiceLeak  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, _SystemVoiceLeak  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces._authority_paths import AUTHORITY_RANK  # pyright: ignore[reportPrivateUsage]
 
 from ..append_only import OneCallPerResponse, build_calls, build_capabilities, drain_events, skip_unless_installed
 from ..capability_cases import (
@@ -130,6 +140,10 @@ def _comparable(content: object, directory: Path) -> object:
     return _GENERATED_ID.sub('<id>', content.replace(str(directory), '<dir>'))
 
 
+RUN_PROMPT = 'go'
+"""The prompt every run here starts with, which is the run's own and no capability's stream."""
+
+
 async def _run_calls(
     case: CapabilityCase,
     directory: Path,
@@ -153,7 +167,7 @@ async def _run_calls(
     model = OneCallPerResponse(case.calls.made, prefix='p_' if prefixed else '').model
     # Streamed, so a tool that emits a capability event has a handler to deliver it to.
     return await Agent(model, capabilities=capabilities).run(
-        'go', event_stream_handler=drain_events, usage_limits=usage_limits
+        RUN_PROMPT, event_stream_handler=drain_events, usage_limits=usage_limits
     )
 
 
@@ -704,8 +718,6 @@ def test_pending_streams_backfill() -> None:
     assert len(pending) == 130, pending
 
 
-_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
-
 Sent = tuple[Channel, SourceKind, Authority]
 """A stream as a run sends it: the channel it reached the model in, who wrote it, and the authority it carried."""
 
@@ -720,6 +732,9 @@ def _as_the_model_sees_it(tool: ToolDefinition) -> tuple[object, ...]:
         tool.kind,
         tool.include_return_schema,
         tool.return_schema,
+        tool.defer_loading,
+        tool.unless_native,
+        tool.with_native,
     )
 
 
@@ -729,32 +744,74 @@ def _plain_echo() -> tuple[object, ...]:
     return _as_the_model_sees_it(echo_toolset().tools[echo.__name__].tool_def)
 
 
-def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> set[Sent]:
+@dataclass(frozen=True)
+class _Sent:
+    """What a run sent: the streams that map to a channel, and the parts no channel covers."""
+
+    streams: set[Sent]
+    unclaimed: set[tuple[str, Authority]]
+    """The type and authority of each part the run didn't contribute itself and that no channel covers."""
+
+
+def _sent(requests: Sequence[RecordedRequest], messages: Sequence[ModelMessage]) -> _Sent:
     """Every stream a run sent, read from what its model received and what it added to the history.
 
-    The `echo` tool `with_echo` adds is the case's stand-in, not a stream of the capability beside it, unless the
-    capability changed how the model sees its definition.
+    What the run contributes itself is left out: its prompt, the model's responses, and the `echo` tool `with_echo`
+    adds, the case's stand-in rather than a stream of the capability beside it, unless the capability changed how
+    the model sees its definition. Every other part either maps to a channel or is `unclaimed`, so a part type no
+    stream covers fails C7 instead of going unseen.
     """
-    sent: set[Sent] = set()
+    sent = _Sent(set(), set())
     for request in requests:
-        parameters = request.model_request_parameters
-        if parameters.instruction_parts:
-            sent.add(('instructions', 'operator', 'operator'))
-        if any(_as_the_model_sees_it(tool) != _plain_echo() for tool in parameters.function_tools):
-            sent.add(('tool_definitions', 'operator', 'operator'))
+        _read_request(request, sent)
     for message in messages:
-        if not isinstance(message, ModelRequest):
-            continue
-        for part in message.parts:
-            if isinstance(part, CapabilityPart):
-                sent.add(('capability_parts', part.source.source_kind, effective_authority(part)))
-            elif isinstance(part, ToolReturnPart) and part.tool_name != echo.__name__:
-                sent.add(('tool_returns', 'tool-result', effective_authority(part)))
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                _read_part(part, sent)
     return sent
 
 
+def _read_request(request: RecordedRequest, sent: _Sent) -> None:
+    """Add what `request`'s parameters and the text a hook or history processor added to it say it sent."""
+    parameters = request.model_request_parameters
+    for instruction in parameters.instruction_parts or []:
+        # Only what a capability or a toolset wrote: the agent's and the run's own instructions are not its.
+        if instruction.id is not None and isinstance(
+            instruction.id.source, (CapabilityInstructionSource, ToolsetInstructionSource)
+        ):
+            sent.streams.add(('instructions', 'operator', 'operator'))
+    if any(_as_the_model_sees_it(tool) != _plain_echo() for tool in parameters.function_tools):
+        sent.streams.add(('tool_definitions', 'operator', 'operator'))
+    # The model gets a capability part as framed user text, which the history says the kind of. Text it got that is
+    # neither the run's prompt nor framed that way was added by a hook or a history processor, with no part to
+    # classify it by.
+    for message in request.messages:
+        for part in message.parts if isinstance(message, ModelRequest) else []:
+            if type(part) is UserPromptPart and part.content != RUN_PROMPT and not _is_framed(part):
+                sent.unclaimed.add((type(part).__name__, effective_authority(part)))
+
+
+def _read_part(part: ModelRequestPart, sent: _Sent) -> None:
+    """Add the stream `part`, one the run put in the history, belongs to, or note that none covers it."""
+    if isinstance(part, CapabilityPart):
+        sent.streams.add(('capability_parts', part.source.source_kind, effective_authority(part)))
+    elif isinstance(part, (InstructionDeltaPart, InstructionBaselinePart)):
+        sent.streams.add(('instructions', 'operator', effective_authority(part)))
+    elif getattr(part, 'tool_name', None) == echo.__name__:
+        return
+    elif isinstance(part, ToolReturnPart):
+        sent.streams.add(('tool_returns', 'tool-result', effective_authority(part)))
+    elif not (isinstance(part, UserPromptPart) and part.content == RUN_PROMPT):
+        sent.unclaimed.add((type(part).__name__, effective_authority(part)))
+
+
+def _is_framed(part: UserPromptPart) -> bool:
+    """Whether `part` is a capability part rendered as user text, which the framework frames as `<system>...</system>`."""
+    return isinstance(part.content, str) and part.content.startswith('<system>') and part.content.endswith('</system>')
+
+
 def _stream_breaks(
-    capability_type: type[AbstractCapability[None]], declared: tuple[Stream, ...], sent: set[Sent]
+    capability_type: type[AbstractCapability[None]], declared: tuple[Stream, ...], sent: _Sent
 ) -> list[str]:
     """How what a run sent breaks what the case declares: an undeclared stream, one above its declared authority,
     and a declared override that isn't an `__init__` argument."""
@@ -763,16 +820,18 @@ def _stream_breaks(
     for stream in declared:
         if stream.override is not None and stream.override not in parameters:
             breaks.append(f'its `{stream.channel}` stream declares `{stream.override}`, which `__init__` does not take')
-    for channel, author, authority in sorted(sent):
+    for channel, author, authority in sorted(sent.streams):
         matching = [stream for stream in declared if (stream.channel, stream.author) == (channel, author)]
         if not matching:
             breaks.append(f'it sends `{author}` text in `{channel}`, which it does not declare')
-        elif _RANK[authority] > max(_RANK[stream.authority] for stream in matching):
-            declared_authority = max(matching, key=lambda stream: _RANK[stream.authority]).authority
+        elif AUTHORITY_RANK[authority] > max(AUTHORITY_RANK[stream.authority] for stream in matching):
+            declared_authority = max(matching, key=lambda stream: AUTHORITY_RANK[stream.authority]).authority
             breaks.append(
                 f'it sends `{author}` text in `{channel}` with {authority!r} authority, '
                 f'above the declared {declared_authority!r}'
             )
+    for part_type, authority in sorted(sent.unclaimed):
+        breaks.append(f'it sends a `{part_type}` with {authority!r} authority, which no channel covers')
     return breaks
 
 
@@ -791,7 +850,7 @@ async def _run_for_streams(
         )
         workspace = [] if _supplies_workspace(capabilities) else [LocalWorkspace[None](directory)]
         model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('done')]))
-        result = await Agent(model, deps_type=type(None), capabilities=[*capabilities, *workspace]).run('go')
+        result = await Agent(model, deps_type=type(None), capabilities=[*capabilities, *workspace]).run(RUN_PROMPT)
     # A nested run's requests, such as a sub-agent's, go to other models.
     return [r for r in recorder.requests if r.model is recorder.requests[0].model], result.all_messages()
 
@@ -816,7 +875,7 @@ async def test_a_capability_that_changes_the_stand_in_tool_sends_tool_definition
     case = CASES['IncludeToolReturnSchemas']
     _prepare('IncludeToolReturnSchemas', case, monkeypatch)
     requests, messages = await _run_for_streams('IncludeToolReturnSchemas', case, tmp_path / 'run', monkeypatch)
-    assert ('tool_definitions', 'operator', 'operator') in _sent(requests, messages)
+    assert ('tool_definitions', 'operator', 'operator') in _sent(requests, messages).streams
 
 
 @dataclass(kw_only=True)
@@ -831,11 +890,16 @@ class _Notifier(AbstractCapability[None]):
     source: ModelSource | OperatorSource = field(default_factory=OperatorSource)
     nudge: str | None = None
     """The `__init__` argument a stream declares as its `override`."""
+    as_user_text: bool = False
+    """Enqueues plain user text, which becomes a `UserPromptPart`, no channel's stream, instead of a notice."""
 
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        ctx.enqueue(_NoticePart(content=OperatorText('Mind the budget.'), source=self.source, scope='request'))
+        if self.as_user_text:
+            ctx.enqueue('Mind the budget.')
+        else:
+            ctx.enqueue(_NoticePart(content=OperatorText('Mind the budget.'), source=self.source, scope='request'))
         return request_context
 
 
@@ -844,10 +908,10 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
 ) -> None:
     """A part from an author the case doesn't declare, or with more authority than its stream declares, breaks it."""
 
-    async def breaks(source: ModelSource | OperatorSource, *streams: Stream) -> list[str]:
+    async def breaks(source: ModelSource | OperatorSource, *streams: Stream, as_user_text: bool = False) -> list[str]:
         case = CapabilityCase(
             Anonymous('built only here'),
-            calls=Calls(ECHO, lambda _: [_Notifier(source), Toolset(echo_toolset())]),
+            calls=Calls(ECHO, lambda _: [_Notifier(source, as_user_text=as_user_text), Toolset(echo_toolset())]),
             streams=streams,
         )
         directory = tmp_path / str(len(list(tmp_path.iterdir())))
@@ -867,10 +931,27 @@ async def test_a_stream_that_is_undeclared_or_above_its_authority_breaks_c7(
     ]
     # A model's text can't be sent above `'none'`, whatever its kind asks for, so the lower declaration holds.
     assert await breaks(ModelSource('judge'), Stream('capability_parts', 'model', 'none', None)) == []
+    # A part no channel covers is reported, not skipped, even from a case that declares no streams.
+    assert await breaks(OperatorSource(), as_user_text=True) == [
+        "it sends a `UserPromptPart` with 'user' authority, which no channel covers"
+    ]
     assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'nudge')) == []
     assert await breaks(OperatorSource(), Stream('capability_parts', 'operator', 'operator', 'missing')) == [
         'its `capability_parts` stream declares `missing`, which `__init__` does not take'
     ]
+
+
+def test_only_instructions_a_capability_or_toolset_wrote_are_its_instructions_stream() -> None:
+    def sent_with(source: AgentInstructionSource | CapabilityInstructionSource | ToolsetInstructionSource) -> _Sent:
+        parameters = ModelRequestParameters(instruction_parts=[InstructionPart('Be brief.', id=InstructionId(source))])
+        sent = _Sent(set(), set())
+        _read_request(RecordedRequest(TestModel(), [], None, parameters), sent)
+        return sent
+
+    instructions: set[Sent] = {('instructions', 'operator', 'operator')}
+    assert sent_with(AgentInstructionSource()).streams == set()
+    assert sent_with(CapabilityInstructionSource('notifier')).streams == instructions
+    assert sent_with(ToolsetInstructionSource('notifier')).streams == instructions
 
 
 KEYWORD_ONLY_AFTER_THE_SUBJECT = (
