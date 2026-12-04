@@ -811,16 +811,18 @@ def test_adapter_narrowing_applies_over_the_user_profile():
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
-def test_vertex_reads_tiff_where_the_gemini_api_does_not():
+def test_tiff_support_differs_by_gemini_family_and_transport():
     """Gemini 2.5 rejected TIFF on the Gemini API only; Gemini 3 reads it on both."""
     vertex = GoogleCloudProvider(project='test', location='us-central1')
     gemini_2_5_api = GoogleModel('gemini-2.5-flash', provider=GoogleProvider(api_key='test'))
     gemini_2_5_vertex = GoogleModel('gemini-2.5-flash', provider=vertex)
     gemini_3_api = GoogleModel('gemini-3-flash-preview', provider=GoogleProvider(api_key='test'))
+    gemini_3_vertex = GoogleModel('gemini-3-flash-preview', provider=vertex)
 
     assert 'image/tiff' not in gemini_2_5_api.profile.get('supported_image_media_types', ())
     assert 'image/tiff' in gemini_2_5_vertex.profile.get('supported_image_media_types', ())
     assert 'image/tiff' in gemini_3_api.profile.get('supported_image_media_types', ())
+    assert 'image/tiff' in gemini_3_vertex.profile.get('supported_image_media_types', ())
 
 
 @pytest.mark.skipif(not google_available(), reason='google not installed')
