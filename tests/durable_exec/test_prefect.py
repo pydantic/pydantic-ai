@@ -2763,7 +2763,8 @@ def test_cache_policy_keys_for_unset_unforced_tool_choice_are_pinned():
     """An unset `_unforced_tool_choice` stays out of the key, so a flow retried across the upgrade that added it hits.
 
     The digest was computed before the field existed. A run that unforced its tool choice sends a different request, so
-    the flag forks the key once set.
+    the flag forks the key once set. Unit test because the key is computed from separately constructed
+    `ModelRequestParameters` that no recorded exchange carries, so the unset and set digests can only be pinned here.
     """
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
