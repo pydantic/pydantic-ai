@@ -55,6 +55,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition, ToolDenied
 from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
@@ -4487,6 +4488,37 @@ def test_approval_answered_by_on_execute_tool_span(
         assert tool_span['attributes'].get('pydantic_ai.approval.answered_by') == (
             None if decision == 'approved-unattributed' else 'alice'
         )
+
+
+async def test_approval_answerer_is_not_inherited_by_calls_dispatched_inside_the_approved_call() -> None:
+    """A wrapper tool that dispatches other tools through a nested `ToolManager`, as `run_code` does, hands its context on.
+
+    The answerer approved the wrapper call only, so the calls it dispatches don't carry it.
+    """
+    seen: dict[str, str | None] = {}
+
+    def inner(ctx: RunContext[None]) -> str:
+        seen['inner'] = ctx._answered_by  # pyright: ignore[reportPrivateUsage]
+        return 'inner done'
+
+    agent = Agent(TestModel(call_tools=['outer']), deps_type=type(None), output_type=[str, DeferredToolRequests])
+
+    @agent.tool(requires_approval=True)
+    async def outer(ctx: RunContext[None]) -> str:
+        seen['outer'] = ctx._answered_by  # pyright: ignore[reportPrivateUsage]
+        toolset = FunctionToolset[None]([inner])
+        nested = ToolManager[None](toolset=toolset, ctx=ctx, tools=await toolset.get_tools(ctx))
+        return str(await nested.handle_call(ToolCallPart('inner', {}, tool_call_id='inner-1')))
+
+    first = await agent.run('Hello')
+    assert isinstance(first.output, DeferredToolRequests)
+    tool_call_id = first.output.approvals[0].tool_call_id
+    await agent.run(
+        message_history=first.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={tool_call_id: True}, answered_by={tool_call_id: 'alice'}),
+    )
+
+    assert seen == {'outer': 'alice', 'inner': None}
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')

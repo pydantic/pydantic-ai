@@ -658,6 +658,8 @@ class ToolManager(Generic[AgentDepsT]):
             max_retries=tool.max_retries,
             tool_call_approved=approved,
             tool_call_metadata=metadata,
+            # Who answered an approval is for that call alone, not the calls a wrapper (`run_code`) dispatches inside it.
+            _answered_by=None,
             partial_output=allow_partial,
         )
 

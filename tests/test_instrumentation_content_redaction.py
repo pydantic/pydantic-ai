@@ -197,41 +197,6 @@ async def test_workspace_identity_is_recorded_without_content(tmp_path: Path) ->
     assert attributes['pydantic_ai.workspace.id'] == str(tmp_path)
 
 
-async def test_approval_answerer_is_recorded_without_content() -> None:
-    """Who approved a call is identity, so the approved call's `execute_tool` span records it with content off."""
-    settings, exporter = redacted_setup(include_content=False)
-
-    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
-        if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('transfer', {'account': 'a'}, tool_call_id='approved')])
-        return ModelResponse(parts=[TextPart('done')])
-
-    def transfer(account: str) -> str:
-        return account
-
-    agent = Agent(
-        FunctionModel(respond),
-        output_type=[str, DeferredToolRequests],
-        tools=[Tool(transfer, requires_approval=True)],
-        capabilities=[Instrumentation(settings=settings)],
-    )
-    paused = await agent.run('go')
-    assert isinstance(paused.output, DeferredToolRequests)
-    await agent.run(
-        message_history=paused.all_messages(),
-        deferred_tool_results=DeferredToolResults(approvals={'approved': True}, answered_by={'approved': 'approver-7'}),
-    )
-
-    tool_spans = [
-        span
-        for span in exporter.get_finished_spans()
-        if span.attributes and span.attributes.get('gen_ai.operation.name') == 'execute_tool'
-    ]
-    assert [span.attributes and span.attributes.get('pydantic_ai.approval.answered_by') for span in tool_spans] == [
-        'approver-7'
-    ]
-
-
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:
     """Assert the run exported something, and that it leaked exactly what it should.
 
@@ -1098,7 +1063,7 @@ async def test_no_content_reaches_telemetry_from_deferred_tool_results(include_c
                 'denied': ToolDenied(SECRETS['denial_message']),
             },
             calls={'external': SECRETS['external_tool_result']},
-            # Identity, exported by design: `test_approval_answerer_is_recorded_without_content`.
+            # Identity, exported by design: `tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.
             answered_by={'approved': 'approver-7', 'denied': 'approver-7'},
         ),
     )
@@ -1650,7 +1615,7 @@ ENTRY_POINT_PARAMETERS: dict[tuple[EntryPointGroup, str], Swept | NotExported | 
         channels=('approval_override_args', 'denial_message', 'external_tool_result'),
         reason='In `test_no_content_reaches_telemetry_from_deferred_tool_results`. Its `answered_by` is exported by '
         "design as the approved call's `pydantic_ai.approval.answered_by`, per "
-        '`test_approval_answerer_is_recorded_without_content`.',
+        '`tests/test_logfire.py::test_approval_answered_by_on_execute_tool_span`.',
     ),
     ('run', 'conversation_id'): ExportedByDesign(
         "The run span's `gen_ai.conversation.id`, per `docs/message-history.md`."
