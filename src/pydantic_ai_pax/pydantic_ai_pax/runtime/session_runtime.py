@@ -1168,11 +1168,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             lambda: 'read-only' if self.plan_mode.pending_on else self.context.settings.permissions
         )
 
+    def _existing_capabilities(self) -> tuple[AgentCapability[DepsT], ...]:
+        """Supplied capabilities, plugin capabilities, and the agent's own capabilities (excluding session plan mode)."""
+        return (*self.plugins, *self.loader.run_capabilities(), *(agent_capabilities(self.agent) or ()))
+
     def _has_external_plan_mode(self) -> bool:
         """Whether the supplied agent or a plugin already binds its own `PlanModeGuard`."""
-        supplied = (*self.plugins, *self.loader.run_capabilities())
-        own = agent_capabilities(self.agent)
-        return has_plan_mode_guard((*supplied, *(own or ())))
+        return has_plan_mode_guard(self._existing_capabilities())
 
     def _plan_approval_handler(self) -> HandleDeferredToolCalls[DepsT]:
         """Terminal fallback answering `exit_plan_mode` when plugins (such as `ask_user`) are off, e.g. `pax --agent`."""
@@ -1188,7 +1190,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         _refresh_status_cost(self.status, self.session.messages, self.session)
 
     def run_plugins(self) -> tuple[AgentCapability[DepsT], ...]:
-        """Capabilities bound to the next run: supplied, plugin-registered (guarded), strict mode off, then speculation.
+        """Capabilities bound to the next run: supplied, plugin-registered (guarded), plan mode and its terminal approval fallback, permissions, UI hooks, strict mode off, then speculation.
 
         Speculation sees the others unguarded, and the agent's own capabilities too, so its sandbox
         mount stays within every `FileSystem`, `ToolGuardrail`, `ToolCallJudge`, `Hooks` and `Permissions`
@@ -1196,8 +1198,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         """
         supplied = (*self.plugins, *self.loader.run_capabilities())
         own = agent_capabilities(self.agent)
-        existing = (*supplied, *(own or ()))
-        has_own_plan = has_plan_mode_guard(existing)
+        existing = self._existing_capabilities()
+        has_own_plan = self._has_external_plan_mode()
         plan_caps = self.plan_mode.capabilities(
             has_plan_mode=has_own_plan,
             has_planning=has_planning_capability(existing),
@@ -1956,7 +1958,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         # this model's saved settings reach its next request. A menu still open when it ends delays
         # the next prompt.
         ended = TurnEnd(text=start.text, outcome='cancelled')
-        plan_bound = has_plan_mode_guard((*self.session.plugins, *(agent_capabilities(self.agent) or ())))
+        plan_bound = has_plan_mode_guard((*self._existing_capabilities(), *self.session.plugins))
         with self.session_settings.turn(), self.speculation.turn(), self.plan_mode.turn(bound=plan_bound):
             send, receive = create_memory_object_stream[str](math.inf)
             steering_send, steering_receive = create_memory_object_stream[str](math.inf)

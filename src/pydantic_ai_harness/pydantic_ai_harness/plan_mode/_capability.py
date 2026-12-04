@@ -14,7 +14,13 @@ from pydantic import BaseModel, ValidationError
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CombinedCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
-from pydantic_ai.messages import InstructionPart, ModelMessage, ModelRequest, ToolCallPart
+from pydantic_ai.messages import (
+    _PYDANTIC_AI_METADATA_KEY,  # pyright: ignore[reportPrivateUsage]
+    InstructionPart,
+    ModelMessage,
+    ModelRequest,
+    ToolCallPart,
+)
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -56,7 +62,6 @@ DEFAULT_PLAN_MODE_INSTRUCTIONS = (
 """Default instructions stated while plan mode is active."""
 
 _PlanAction = Literal['write', 'command', 'delegate', 'exit']
-_FRAMEWORK_METADATA_KEY = '__pydantic_ai__'
 _APPROVED_KEY = 'plan_mode_approved'
 
 
@@ -446,16 +451,16 @@ def _record_approval(history: list[ModelMessage], run_id: str | None) -> None:
     message = history[index]
     assert isinstance(message, ModelRequest)
     metadata = message.metadata or {}
-    existing: Any = metadata.get(_FRAMEWORK_METADATA_KEY)
+    existing: Any = metadata.get(_PYDANTIC_AI_METADATA_KEY)
     framework: dict[str, Any] = dict(existing) if is_str_dict(existing) else {}
     framework[_APPROVED_KEY] = _PlanApproved(run_id=run_id).model_dump()
-    history[index] = replace(message, metadata={**metadata, _FRAMEWORK_METADATA_KEY: framework})
+    history[index] = replace(message, metadata={**metadata, _PYDANTIC_AI_METADATA_KEY: framework})
 
 
 def _approval_from(message: ModelMessage) -> _PlanApproved | None:
     if not isinstance(message, ModelRequest) or not message.metadata:
         return None
-    framework: Any = message.metadata.get(_FRAMEWORK_METADATA_KEY)
+    framework: Any = message.metadata.get(_PYDANTIC_AI_METADATA_KEY)
     if not is_str_dict(framework) or _APPROVED_KEY not in framework:
         return None
     try:
