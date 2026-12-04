@@ -1426,11 +1426,13 @@ def test_a_use_as_rubric_enum_missing_a_docstring_is_refused():
         low = 0
         """It can wait a few days."""
         high = 1
+        urgent = 2
+        """ """
 
     with pytest.raises(
         UserError,
         match=re.escape(
-            "`test_a_use_as_rubric_enum_missing_a_docstring_is_refused.<locals>.Unfinished` mixes in `UseAsRubric`, but ['high'] have no docstring"
+            "`test_a_use_as_rubric_enum_missing_a_docstring_is_refused.<locals>.Unfinished` mixes in `UseAsRubric`, but ['high', 'urgent'] have no docstring"
         ),
     ):
         TypeAdapter(Unfinished).json_schema(schema_generator=GenerateToolJsonSchema)

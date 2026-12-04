@@ -343,7 +343,8 @@ def _require_rubric_descriptions(enum_cls: type[Enum], declared: dict[str, str] 
             'in a notebook cell or in a module whose `.py` source is installed, or build the levels with `Rubric()`.'
         )
     # An alias's docstring describes the member it is an alias of, as in `GenerateToolJsonSchema.enum_schema`.
-    described = {member.name for name, member in enum_cls.__members__.items() if name in declared}
+    # A blank docstring says nothing about its level, so it counts as missing.
+    described = {member.name for name, member in enum_cls.__members__.items() if declared.get(name, '').strip()}
     if undescribed := [member.name for member in enum_cls if member.name not in described]:
         raise UserError(
             f'`{enum_cls.__qualname__}` mixes in `UseAsRubric`, but {undescribed!r} have no docstring, and every '
