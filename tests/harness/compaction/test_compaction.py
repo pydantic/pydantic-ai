@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import dataclasses
@@ -11,6 +12,7 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -20,12 +22,13 @@ from dirty_equals import IsStr
 from inline_snapshot import snapshot
 from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
 
+import pydantic_ai
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ToolSearch
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback, ToolSearch
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -85,7 +88,8 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings, ToolOrOutput, merge_model_settings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets._tool_search import parse_discovered_tools
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
@@ -94,6 +98,7 @@ from pydantic_ai_harness.background_tools import BackgroundToolResultPart
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
+    CompactionReceiptPart,
     DeduplicateFileReads,
     FallbackCompaction,
     LimitWarningPart,
@@ -145,6 +150,7 @@ from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersiste
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
 from tests.conftest import legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+from tests.harness._recording_durability import SerializedContextDurability
 from tests.harness.conftest import agent_run_names
 
 with try_import() as anthropic_imports:
@@ -153,6 +159,22 @@ with try_import() as anthropic_imports:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+
+with try_import() as openai_imports:
+    from pydantic_ai.models.openai import OpenAIResponsesModelSettings
+    from pydantic_ai.models.openrouter import OpenRouterModelSettings
+
+with try_import() as xai_imports:
+    from pydantic_ai.models.xai import XaiModelSettings
+
+with try_import() as google_imports:
+    from google.genai.types import HarmBlockThreshold, HarmCategory
+
+    from pydantic_ai.models.google import GoogleModelSettings
+    from pydantic_ai.models.google_interactions import GoogleInteractionsModelSettings
+
+with try_import() as bedrock_imports:
+    from pydantic_ai.models.bedrock import BedrockModelSettings
 
 try:
     from logfire.testing import CaptureLogfire
@@ -188,6 +210,7 @@ def _make_ctx(
         messages: list[ModelMessage] = dataclasses.field(default_factory=list[ModelMessage])
         usage_limits: UsageLimits | None = None
         model: Model = dataclasses.field(default_factory=TestModel)
+        model_settings: ModelSettings | None = None
         deps: None = None
         conversation_id: str | None = None
         tracer: Tracer = dataclasses.field(default_factory=NoOpTracer)
@@ -201,6 +224,10 @@ def _make_ctx(
 
         def enqueue(self, *content: Any) -> None:
             self.enqueued.extend(content)
+
+        def _calling_capability_id(self) -> str | None:
+            # As outside any capability's hook: a strategy called directly runs under none.
+            return None
 
     return _FakeCtx(usage=usage, messages=list(messages or ()), usage_limits=usage_limits)
 
@@ -216,6 +243,7 @@ def _make_request_context(messages: list[ModelMessage], model: Model | None = No
     class _FakeModel:
         model_id: str = 'test-model'
         model_name: str = 'test-model'
+        context_window: int | None = None
 
     return ModelRequestContext(
         model=model if model is not None else _FakeModel(),  # type: ignore[arg-type]
@@ -1144,6 +1172,198 @@ Complete the current task immediately and avoid unnecessary tool calls.</system>
 # ---------------------------------------------------------------------------
 
 
+def _settings_recorder() -> tuple[FunctionModel, list[ModelSettings | None]]:
+    """A model that replies with text and records the model settings of each request it gets."""
+    observed_settings: list[ModelSettings | None] = []
+
+    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        observed_settings.append(info.model_settings)
+        return ModelResponse(parts=[TextPart(content='A reply.')])
+
+    return FunctionModel(respond), observed_settings
+
+
+async def _run_summary_settings(
+    run_settings: ModelSettings, *, summary_settings: ModelSettings | None = None
+) -> list[ModelSettings | None]:
+    model, observed_settings = _settings_recorder()
+
+    def lookup() -> str:
+        return 'found'  # pragma: no cover
+
+    comp = SummarizingCompaction(max_messages=2, keep_messages=1, model_settings=summary_settings)
+    agent = Agent(model, tools=[lookup], capabilities=[comp])
+
+    def _dynamic_settings(_ctx: RunContext[object]) -> ModelSettings:
+        return run_settings
+
+    await agent.run(
+        'latest',
+        message_history=[_user('first'), _assistant('response')],
+        model_settings=_dynamic_settings,
+    )
+    return observed_settings
+
+
+# Expected allowlist of data-handling settings inherited on `model=None` summaries.
+# Every key here is pinned behaviorally through `Agent(..., capabilities=[SummarizingCompaction(...)])` below.
+_EXPECTED_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+    {
+        'anthropic_inference_geo',
+        'anthropic_metadata',
+        'bedrock_guardrail_config',
+        'bedrock_inference_profile',
+        'bedrock_request_metadata',
+        'extra_headers',
+        'google_interactions_safety_settings',
+        'google_labels',
+        'google_model_armor_config',
+        'google_safety_settings',
+        'openai_moderation',
+        'openai_prompt_cache_retention',
+        'openai_safety_identifier',
+        'openai_store',
+        'openai_user',
+        'openrouter_provider',
+        'xai_store_messages',
+        'xai_user',
+    }
+)
+
+# Every core `ModelSettings` / provider `*ModelSettings` key deliberately NOT inherited on `model=None` summaries.
+# Adding a setting in core fails `test_every_core_model_setting_is_classified_for_summary_inheritance` until it is
+# classified either here or in `_EXPECTED_INHERITED_SUMMARY_SETTINGS`.
+_NOT_INHERITED_SUMMARY_SETTINGS: frozenset[str] = frozenset(
+    {
+        'anthropic_betas',
+        'anthropic_cache',
+        'anthropic_cache_diagnostics',
+        'anthropic_cache_instructions',
+        'anthropic_cache_messages',
+        'anthropic_cache_tool_definitions',
+        'anthropic_code_execution_tool_version',
+        'anthropic_container',
+        'anthropic_context_management',
+        'anthropic_eager_input_streaming',
+        'anthropic_effort',
+        'anthropic_previous_message_id',
+        'anthropic_service_tier',
+        'anthropic_speed',
+        'anthropic_task_budget',
+        'anthropic_thinking',
+        'anthropic_thinking_display',
+        'anthropic_web_tools_allowed_callers',
+        'bedrock_additional_model_requests_fields',
+        'bedrock_additional_model_response_fields_paths',
+        'bedrock_cache_instructions',
+        'bedrock_cache_messages',
+        'bedrock_cache_tool_definitions',
+        'bedrock_performance_configuration',
+        'bedrock_prompt_variables',
+        'bedrock_service_tier',
+        'bedrock_thinking_display',
+        'cache',
+        'cerebras_clear_thinking',
+        'cerebras_disable_reasoning',
+        'citations',
+        'decision_boolean_threshold',
+        'decision_route_threshold',
+        'extra_body',
+        'first_event_timeout',
+        'framing_announcement',
+        'frequency_penalty',
+        'google_cached_content',
+        'google_cloud_service_tier',
+        'google_interactions_generation_config',
+        'google_interactions_native_tools',
+        'google_interactions_response_format',
+        'google_interactions_service_tier',
+        'google_interactions_thinking_level',
+        'google_interactions_thinking_summaries',
+        'google_logprobs',
+        'google_thinking_config',
+        'google_top_logprobs',
+        'google_video_resolution',
+        'groq_reasoning_effort',
+        'groq_reasoning_format',
+        'groq_service_tier',
+        'huggingface_logprobs',
+        'huggingface_top_logprobs',
+        'logit_bias',
+        'max_retries',
+        'max_tokens',
+        'mcp_model_preferences',
+        'mistral_prompt_cache_key',
+        'openai_background',
+        'openai_cache_instructions',
+        'openai_context_management',
+        'openai_continuous_usage_stats',
+        'openai_conversation_id',
+        'openai_include_code_execution_outputs',
+        'openai_include_file_search_results',
+        'openai_include_raw_annotations',
+        'openai_include_unmapped_response_data',
+        'openai_include_web_search_results',
+        'openai_include_web_search_sources',
+        'openai_logprobs',
+        'openai_native_tools',
+        'openai_prediction',
+        'openai_previous_response_id',
+        'openai_prompt_cache_diagnostics',
+        'openai_prompt_cache_key',
+        'openai_prompt_cache_options',
+        'openai_reasoning_context',
+        'openai_reasoning_effort',
+        'openai_reasoning_mode',
+        'openai_reasoning_summary',
+        'openai_send_reasoning_ids',
+        'openai_service_tier',
+        'openai_text_verbosity',
+        'openai_top_logprobs',
+        'openai_transport',
+        'openai_truncation',
+        'openrouter_cache_instructions',
+        'openrouter_cache_messages',
+        'openrouter_cache_tool_definitions',
+        'openrouter_models',
+        'openrouter_preset',
+        'openrouter_reasoning',
+        'openrouter_transforms',
+        'openrouter_usage',
+        'parallel_tool_calls',
+        'presence_penalty',
+        'request_timeout',
+        'seed',
+        'service_tier',
+        'snowflake_reasoning',
+        'stop_sequences',
+        'temperature',
+        'thinking',
+        'thinking_summary',
+        'timeout',
+        'top_k',
+        'top_p',
+        'typesafe_boolean_threshold',
+        'typesafe_tool_call_threshold',
+        'xai_agent_count',
+        'xai_include_attachment_search_output',
+        'xai_include_code_execution_output',
+        'xai_include_collections_search_output',
+        'xai_include_encrypted_content',
+        'xai_include_inline_citations',
+        'xai_include_mcp_output',
+        'xai_include_web_search_output',
+        'xai_include_x_search_output',
+        'xai_logprobs',
+        'xai_max_turns',
+        'xai_previous_response_id',
+        'xai_reasoning_effort',
+        'xai_top_logprobs',
+        'zai_clear_thinking',
+    }
+)
+
+
 class TestCompaction:
     async def test_registered_without_trigger_raises(self):
         agent = Agent(TestModel(), capabilities=[SummarizingCompaction(model='test')])
@@ -1262,6 +1482,455 @@ class TestCompaction:
         assert observed_settings == [ModelSettings(temperature=1.0, max_tokens=1_024)]
         assert summary_settings == original_summary_settings
         assert model_defaults == original_model_defaults
+
+    @pytest.mark.parametrize(
+        ('summary_settings', 'run_settings', 'expected'),
+        [
+            pytest.param(
+                None,
+                ModelSettings(extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(extra_headers={'x-tenant': 'acme'}),
+                id='inherits-extra-headers',
+            ),
+            pytest.param(
+                ModelSettings(extra_headers={'x-tenant': 'summary'}),
+                ModelSettings(extra_headers={'x-tenant': 'run'}),
+                ModelSettings(extra_headers={'x-tenant': 'summary'}),
+                id='summary-settings-override',
+            ),
+            pytest.param(
+                ModelSettings(max_tokens=1_000),
+                ModelSettings(max_tokens=256, extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(max_tokens=1_000, extra_headers={'x-tenant': 'acme'}),
+                id='summary-max-tokens-override',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(
+                    temperature=1.0,
+                    top_p=0.9,
+                    seed=42,
+                    max_tokens=256,
+                    stop_sequences=['END'],
+                    timeout=15.0,
+                    request_timeout=10.0,
+                    first_event_timeout=5.0,
+                    max_retries=2,
+                    service_tier='priority',
+                    tool_choice=ToolOrOutput(function_tools=['lookup']),
+                    parallel_tool_calls=False,
+                    extra_body={'store': False, 'tools': [{'type': 'web_search'}]},
+                    extra_headers={'x-tenant': 'acme'},
+                ),
+                ModelSettings(extra_headers={'x-tenant': 'acme'}),
+                id='excludes-non-allowlisted-settings',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                id='keeps-tools-off-none',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice=[], extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                id='keeps-tools-off-empty-list',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(tool_choice=ToolOrOutput(function_tools=[]), extra_headers={'x-tenant': 'acme'}),
+                ModelSettings(tool_choice='none', extra_headers={'x-tenant': 'acme'}),
+                id='keeps-tools-off-empty-tool-or-output',
+            ),
+            pytest.param(
+                None,
+                ModelSettings(temperature=1.0, max_tokens=256),
+                None,
+                id='all-settings-excluded',
+            ),
+        ],
+    )
+    async def test_summary_on_the_run_model_inherits_run_model_settings(
+        self, summary_settings: ModelSettings | None, run_settings: ModelSettings, expected: ModelSettings | None
+    ):
+        """Allowlisted data-handling and transport settings reach the summary request while other run settings do not."""
+        assert await _run_summary_settings(run_settings, summary_settings=summary_settings) == [expected, run_settings]
+
+    @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+    async def test_summary_inherits_openai_and_openrouter_allowlisted_settings(self):
+        """OpenAI/OpenRouter storage opt-outs and identifiers inherit while conversation, tool, and reasoning settings do not."""
+        openai_run = OpenAIResponsesModelSettings(
+            openai_store=False,
+            openai_prompt_cache_retention='in_memory',
+            openai_user='user-1',
+            openai_safety_identifier='safe-1',
+            openai_moderation={'model': 'omni-moderation-latest'},
+            openai_conversation_id='conv_123',
+            openai_previous_response_id='resp_123',
+            openai_context_management=[{'type': 'compaction', 'compact_threshold': 100_000}],
+            openai_native_tools=[{'type': 'web_search'}],
+            openai_prediction={'type': 'content', 'content': 'draft'},
+            openai_reasoning_effort='high',
+            openai_background=True,
+        )
+        openai_expected = OpenAIResponsesModelSettings(
+            openai_store=False,
+            openai_prompt_cache_retention='in_memory',
+            openai_user='user-1',
+            openai_safety_identifier='safe-1',
+            openai_moderation={'model': 'omni-moderation-latest'},
+        )
+        assert await _run_summary_settings(openai_run) == [openai_expected, openai_run]
+
+        # When `model.settings` carries native tools and the run disables tools, the summary keeps them off.
+        model_observed: list[ModelSettings | None] = []
+
+        def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            model_observed.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='A reply.')])
+
+        native_tools_model = FunctionModel(
+            respond, settings=OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}])
+        )
+        native_tools_agent = Agent(
+            native_tools_model, capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1)]
+        )
+        await native_tools_agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(tool_choice=ToolOrOutput(function_tools=[])),
+        )
+        assert model_observed == [
+            OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}], tool_choice='none'),
+            OpenAIResponsesModelSettings(
+                openai_native_tools=[{'type': 'web_search'}], tool_choice=ToolOrOutput(function_tools=[])
+            ),
+        ]
+
+        openrouter_run = OpenRouterModelSettings(
+            openrouter_provider={'data_collection': 'deny'},
+            openrouter_reasoning={'effort': 'high'},
+        )
+        openrouter_expected = OpenRouterModelSettings(openrouter_provider={'data_collection': 'deny'})
+        assert await _run_summary_settings(openrouter_run) == [openrouter_expected, openrouter_run]
+
+    @pytest.mark.skipif(not anthropic_imports(), reason='anthropic not installed')
+    async def test_summary_inherits_anthropic_allowlisted_settings(self):
+        """Anthropic residency and metadata inherit while thinking, threads, containers, and budgets do not."""
+        run_settings = AnthropicModelSettings(
+            anthropic_inference_geo='us',
+            anthropic_metadata={'user_id': 'user-1'},
+            anthropic_thinking={'type': 'enabled', 'budget_tokens': 2_048},
+            anthropic_previous_message_id='auto',
+            anthropic_container='container_123',
+            anthropic_task_budget={'type': 'tokens', 'total': 10_000, 'remaining': 500},
+            anthropic_context_management={'edits': []},
+        )
+        expected = AnthropicModelSettings(anthropic_inference_geo='us', anthropic_metadata={'user_id': 'user-1'})
+        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+
+    @pytest.mark.skipif(not xai_imports(), reason='xai not installed')
+    async def test_summary_inherits_xai_allowlisted_settings(self):
+        """xAI storage opt-outs and user IDs inherit while conversation continuation and reasoning do not."""
+        run_settings = XaiModelSettings(
+            xai_store_messages=False,
+            xai_user='user-1',
+            xai_previous_response_id='xai_123',
+            xai_reasoning_effort='high',
+        )
+        expected = XaiModelSettings(xai_store_messages=False, xai_user='user-1')
+        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+
+    @pytest.mark.skipif(not google_imports(), reason='google not installed')
+    async def test_summary_inherits_google_allowlisted_settings(self):
+        """Google labels, safety settings, and Model Armor inherit while caches, thinking, and formats do not."""
+        google_run = GoogleModelSettings(
+            google_labels={'env': 'prod'},
+            google_safety_settings=[
+                {
+                    'category': HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                    'threshold': HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+                }
+            ],
+            google_model_armor_config={'prompt_template_name': 'projects/p/locations/l/templates/t'},
+            google_cached_content='cachedContents/1',
+            google_thinking_config={'thinking_budget': 1_024},
+        )
+        google_expected = GoogleModelSettings(
+            google_labels={'env': 'prod'},
+            google_safety_settings=[
+                {
+                    'category': HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                    'threshold': HarmBlockThreshold.BLOCK_LOW_AND_ABOVE,
+                }
+            ],
+            google_model_armor_config={'prompt_template_name': 'projects/p/locations/l/templates/t'},
+        )
+        assert await _run_summary_settings(google_run) == [google_expected, google_run]
+
+        interactions_run = GoogleInteractionsModelSettings(
+            google_labels={'env': 'prod'},
+            google_interactions_safety_settings=[{'type': 'hate_speech', 'threshold': 'block_low_and_above'}],
+            google_interactions_response_format={'type': 'object'},
+            google_interactions_generation_config={'max_output_tokens': 256},
+            google_interactions_native_tools=[{'type': 'google_maps'}],
+        )
+        interactions_expected = GoogleInteractionsModelSettings(
+            google_labels={'env': 'prod'},
+            google_interactions_safety_settings=[{'type': 'hate_speech', 'threshold': 'block_low_and_above'}],
+        )
+        assert await _run_summary_settings(interactions_run) == [interactions_expected, interactions_run]
+
+    @pytest.mark.skipif(not bedrock_imports(), reason='bedrock not installed')
+    async def test_summary_inherits_bedrock_allowlisted_settings(self):
+        """Bedrock guardrails, inference profiles, and metadata inherit while prompt variables do not."""
+        run_settings = BedrockModelSettings(
+            bedrock_request_metadata={'tenant': 'acme'},
+            bedrock_guardrail_config={'guardrailIdentifier': 'guard-1', 'guardrailVersion': '1'},
+            bedrock_inference_profile='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+            bedrock_prompt_variables={'topic': {'text': 'billing'}},
+        )
+        expected = BedrockModelSettings(
+            bedrock_request_metadata={'tenant': 'acme'},
+            bedrock_guardrail_config={'guardrailIdentifier': 'guard-1', 'guardrailVersion': '1'},
+            bedrock_inference_profile='us.anthropic.claude-sonnet-4-5-20250929-v1:0',
+        )
+        assert await _run_summary_settings(run_settings) == [expected, run_settings]
+
+    @pytest.mark.parametrize(
+        'run_model_settings',
+        [
+            pytest.param(None, id='from-primary-model-settings'),
+            pytest.param(ModelSettings(extra_headers={'X-Tenant': 'acme'}), id='from-run-settings'),
+        ],
+    )
+    @pytest.mark.parametrize('wrap_primary', [False, True], ids=['bare', 'wrapped'])
+    @pytest.mark.parametrize(
+        ('summary_settings', 'expected_fallback'),
+        [
+            pytest.param(None, ModelSettings(extra_headers={'X-Api-Key': 'fallback-key'}), id='no-summary-settings'),
+            pytest.param(
+                ModelSettings(timeout=5.0),
+                ModelSettings(extra_headers={'X-Api-Key': 'fallback-key'}, timeout=5.0),
+                id='keeps-explicit-summary-settings',
+            ),
+        ],
+    )
+    async def test_summary_does_not_leak_primary_model_settings_to_summary_fallback(
+        self,
+        summary_settings: ModelSettings | None,
+        expected_fallback: ModelSettings,
+        wrap_primary: bool,
+        run_model_settings: ModelSettings | None,
+    ):
+        """Inherited settings stay scoped to the primary model so a summary fallback keeps its own credentials."""
+        primary_observed: list[ModelSettings | None] = []
+        fallback_observed: list[ModelSettings | None] = []
+        primary_calls = 0
+
+        def primary_respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal primary_calls
+            primary_calls += 1
+            primary_observed.append(info.model_settings)
+            if primary_calls == 1:
+                raise ModelAPIError(model_name='primary', message='summary endpoint failed')
+            return ModelResponse(parts=[TextPart(content='Main reply.')])
+
+        def fallback_respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            fallback_observed.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Fallback summary.')])
+
+        primary_defaults = ModelSettings(extra_headers={'X-Api-Key': 'primary-key'})
+        base_primary = FunctionModel(primary_respond, settings=primary_defaults)
+        primary_model: Model = WrapperModel(base_primary) if wrap_primary else base_primary
+        fallback_model = FunctionModel(
+            fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback-key'})
+        )
+        comp = SummarizingCompaction(
+            max_messages=2,
+            keep_messages=1,
+            model_settings=summary_settings,
+            summarization_capabilities=[ModelFallback(fallback_model)],
+        )
+        agent = Agent(primary_model, capabilities=[comp])
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=run_model_settings,
+        )
+
+        expected_primary_run = merge_model_settings(primary_defaults, run_model_settings)
+        expected_primary_summary = merge_model_settings(expected_primary_run, summary_settings)
+        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert fallback_observed == [expected_fallback]
+
+    def test_every_core_model_setting_is_classified_for_summary_inheritance(self):
+        """Every key on `ModelSettings` and provider `*ModelSettings` must be explicitly classified."""
+        assert pydantic_ai.__file__ is not None
+        core_root = Path(pydantic_ai.__file__).parent
+        class_def = re.compile(r'^class \w*ModelSettings\(', re.MULTILINE)
+        all_core_settings: set[str] = set()
+        for path in sorted(core_root.rglob('*.py')):
+            if 'realtime' in path.relative_to(core_root).parts:
+                continue
+            text = path.read_text(encoding='utf-8')
+            if not class_def.search(text):
+                continue
+            tree = ast.parse(text)
+            for node in tree.body:
+                if (
+                    isinstance(node, ast.ClassDef)
+                    and node.name.endswith('ModelSettings')
+                    and node.name not in {'StepModelSettings', 'RecordedModelSettings'}
+                ):
+                    for stmt in node.body:
+                        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                            all_core_settings.add(stmt.target.id)
+
+        assert set(ModelSettings.__annotations__) <= all_core_settings
+        assert _EXPECTED_INHERITED_SUMMARY_SETTINGS.isdisjoint(_NOT_INHERITED_SUMMARY_SETTINGS)
+        assert 'tool_choice' not in _EXPECTED_INHERITED_SUMMARY_SETTINGS
+        assert 'tool_choice' not in _NOT_INHERITED_SUMMARY_SETTINGS
+
+        classified = _EXPECTED_INHERITED_SUMMARY_SETTINGS | _NOT_INHERITED_SUMMARY_SETTINGS | {'tool_choice'}
+        unclassified = sorted(all_core_settings - classified)
+        stale = sorted(classified - all_core_settings)
+        assert unclassified == [], f'Classify new core ModelSettings keys for summary inheritance: {unclassified}'
+        assert stale == [], f'Remove stale ModelSettings keys from summary classification: {stale}'
+
+    @pytest.mark.parametrize(
+        ('run_settings', 'expected_primary_summary', 'expected_primary_run'),
+        [
+            pytest.param(
+                None,
+                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                ModelSettings(extra_headers={'X-Api-Key': 'primary'}),
+                id='from-primary-model-settings',
+            ),
+            pytest.param(
+                ModelSettings(
+                    extra_headers={'X-Tenant': 'acme'},
+                    tool_choice=ToolOrOutput(function_tools=[]),
+                    temperature=1.0,
+                ),
+                ModelSettings(extra_headers={'X-Tenant': 'acme'}, tool_choice='none'),
+                ModelSettings(
+                    extra_headers={'X-Tenant': 'acme'},
+                    tool_choice=ToolOrOutput(function_tools=[]),
+                    temperature=1.0,
+                ),
+                id='from-run-settings',
+            ),
+        ],
+    )
+    async def test_durable_summary_inherits_run_model_settings_across_serialized_context(
+        self,
+        run_settings: ModelSettings | None,
+        expected_primary_summary: ModelSettings,
+        expected_primary_run: ModelSettings,
+    ):
+        """Inherited settings cross the durable boundary even when `DurableRunContext` omits `model_settings`."""
+        primary_observed: list[ModelSettings | None] = []
+        fallback_observed: list[ModelSettings | None] = []
+        primary_calls = 0
+
+        def primary_respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal primary_calls
+            primary_calls += 1
+            primary_observed.append(info.model_settings)
+            if primary_calls == 1:
+                raise ModelAPIError(model_name='primary', message='summary endpoint failed')
+            return ModelResponse(parts=[TextPart(content='Main reply.')])
+
+        def fallback_respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            fallback_observed.append(info.model_settings)
+            return ModelResponse(parts=[TextPart(content='Fallback summary.')])
+
+        primary_model = FunctionModel(primary_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'primary'}))
+        fallback_model = FunctionModel(
+            fallback_respond, settings=ModelSettings(extra_headers={'X-Api-Key': 'fallback'})
+        )
+        agent = Agent(
+            primary_model,
+            name='durable_summary_settings',
+            capabilities=[
+                SummarizingCompaction(
+                    max_messages=2,
+                    keep_messages=1,
+                    summarization_capabilities=[ModelFallback(fallback_model)],
+                ),
+                SerializedContextDurability(),
+            ],
+        )
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert primary_observed == [expected_primary_summary, expected_primary_run]
+        assert fallback_observed == [ModelSettings(extra_headers={'X-Api-Key': 'fallback'})]
+
+    @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
+    async def test_durable_summary_preserves_provider_model_settings_across_boundary(self):
+        """Provider-specific allowlisted keys like `openai_store` survive durable operation serialization."""
+        model, observed_settings = _settings_recorder()
+        run_settings = OpenAIResponsesModelSettings(
+            openai_store=False,
+            openai_user='user-1',
+            openai_reasoning_effort='high',
+        )
+        agent = Agent(
+            model,
+            name='durable_openai_summary_settings',
+            capabilities=[SummarizingCompaction(max_messages=2, keep_messages=1), SerializedContextDurability()],
+        )
+
+        await agent.run('latest', message_history=[_user('first'), _assistant('response')], model_settings=run_settings)
+
+        assert observed_settings == [
+            OpenAIResponsesModelSettings(openai_store=False, openai_user='user-1'),
+            run_settings,
+        ]
+
+    async def test_summary_on_its_own_model_does_not_inherit_run_model_settings(self):
+        """The run's settings are meant for the run's model, so a summarizer on another model doesn't get them."""
+        summarizer, observed_settings = _settings_recorder()
+        comp = SummarizingCompaction(model=summarizer, max_messages=2, keep_messages=1)
+        agent = Agent(FunctionModel(_summary_response), capabilities=[comp])
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
+        )
+
+        assert observed_settings == [None]
+
+    @pytest.mark.parametrize('reroute', [False, True], ids=['settings-only', 'model-and-settings'])
+    async def test_summary_follows_the_settings_a_capability_sets_on_the_request(self, reroute: bool):
+        """A capability ahead of compaction that changes the request's settings changes the summary's too."""
+        request_model, observed_settings = _settings_recorder()
+        request_settings = ModelSettings(extra_headers={'x-tenant': 'capability-tenant'})
+
+        class SetRequest(AbstractCapability[None]):
+            async def before_model_request(
+                self, ctx: RunContext[None], request_context: ModelRequestContext
+            ) -> ModelRequestContext:
+                return dataclasses.replace(request_context, model=request_model, model_settings=request_settings)
+
+        agent = Agent(
+            FunctionModel(_summary_response) if reroute else request_model,
+            deps_type=type(None),
+            capabilities=[SetRequest(), SummarizingCompaction(max_messages=2, keep_messages=1)],
+        )
+
+        await agent.run(
+            'latest',
+            message_history=[_user('first'), _assistant('response')],
+            model_settings=ModelSettings(extra_headers={'x-api-key': 'run-model-key'}),
+        )
+
+        assert observed_settings == [request_settings, request_settings]
 
     async def test_compaction_replaces_old_messages(self):
         comp = SummarizingCompaction(model='test:m', max_messages=3, keep_messages=1, preserve_first_user_message=False)
@@ -2521,6 +3190,99 @@ class TestIterToolPairs:
         assert pairs[0].tool_name == 'g'
         assert pairs[0].order == 0
 
+    def test_reused_id_binds_to_the_call_that_precedes_its_return(self):
+        """Each return pairs with its own call, even when a later turn reuses the same id.
+
+        Ids are only unique within a response, so keeping one call per id would rewrite the earlier
+        pair's `call_part` with the later turn's call, and with it the tool name and file key that
+        strategies derive from it.
+        """
+        msgs: list[ModelMessage] = [
+            _read_call('c1', 'a.py'),
+            _read_return('c1', 'first'),
+            _read_call('c1', 'b.py'),
+            _read_return('c1', 'second'),
+        ]
+        pairs = iter_tool_pairs(msgs)
+        assert [_file_key(p.call_part) for p in pairs] == ['a.py', 'b.py']
+        assert [p.call_position for p in pairs] == [(0, 0), (2, 0)]
+        assert [p.return_position for p in pairs] == [(1, 0), (3, 0)]
+
+    def test_reused_id_pairs_returns_fifo(self):
+        """Two calls repeating an id inside one response are answered by the two returns in order."""
+        call = ModelResponse(
+            parts=[
+                ToolCallPart(tool_name='first', args='{}', tool_call_id='c1'),
+                ToolCallPart(tool_name='second', args='{}', tool_call_id='c1'),
+            ]
+        )
+        msgs: list[ModelMessage] = [
+            call,
+            _tool_return('first', 'c1'),
+            _tool_return('second', 'c1'),
+        ]
+        pairs = iter_tool_pairs(msgs)
+        assert [p.tool_name for p in pairs] == ['first', 'second']
+
+    def test_retried_return_consumes_its_call(self):
+        """A retried return answers its call, so the next return pairs with its own call.
+
+        A retried outcome isn't emitted as a pair, but it does settle the pairing: leaving its call
+        queued would pair a later turn's return -- one reusing the id -- with that stale call, and
+        strategies would attribute the later return to the stale call's tool name or file key.
+        """
+        msgs: list[ModelMessage] = [
+            _read_call('c1', 'a.py'),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='read_file', content='bad', tool_call_id='c1', outcome='retried')]
+            ),
+            _read_call('c1', 'a.py'),
+            _read_return('c1', 'second a'),
+            _read_call('c1', 'b.py'),
+            _read_return('c1', 'b body'),
+        ]
+        pairs = iter_tool_pairs(msgs)
+        assert [_file_key(p.call_part) for p in pairs] == ['a.py', 'b.py']
+        assert [p.call_position for p in pairs] == [(2, 0), (4, 0)]
+        assert [p.return_position for p in pairs] == [(3, 0), (5, 0)]
+
+    def test_a_legacy_retry_prompt_consumes_its_call(self):
+        """A named `RetryPromptPart` settles its call, so a reused id doesn't pair with the stale one.
+
+        `_is_tool_reply` already treats it as answering the call -- a caller-built history can hold one
+        -- so leaving the call queued here would pair the next turn's return with it instead.
+        """
+        # TODO(v3): remove along with `RetryPromptPart`
+        msgs: list[ModelMessage] = [
+            _read_call('c1', 'a.py'),
+            ModelRequest(parts=[legacy_retry_prompt_part('bad args', tool_name='read_file', tool_call_id='c1')]),
+            _read_call('c1', 'a.py'),
+            _read_return('c1', 'second a'),
+            _read_call('c1', 'b.py'),
+            _read_return('c1', 'b body'),
+        ]
+        pairs = iter_tool_pairs(msgs)
+        assert [_file_key(p.call_part) for p in pairs] == ['a.py', 'b.py']
+        assert [p.call_position for p in pairs] == [(2, 0), (4, 0)]
+        assert [p.return_position for p in pairs] == [(3, 0), (5, 0)]
+
+    def test_unanswered_call_does_not_pair_with_a_later_reuse_of_its_id(self):
+        """A call no reply answered before the next response is dropped when that response reuses its id.
+
+        A reply comes before the next response, so the earlier call was never answered (a run interrupted
+        before its tools ran, say). Left queued, it would pair with the later turn's return instead.
+        """
+        msgs: list[ModelMessage] = [
+            _read_call('c1', 'a.py'),
+            ModelRequest(parts=[UserPromptPart(content='continue')]),
+            _read_call('c1', 'b.py'),
+            _read_return('c1', 'b body'),
+        ]
+        pairs = iter_tool_pairs(msgs)
+        assert [_file_key(p.call_part) for p in pairs] == ['b.py']
+        assert [p.call_position for p in pairs] == [(2, 0)]
+        assert [p.return_position for p in pairs] == [(3, 0)]
+
 
 # ---------------------------------------------------------------------------
 # ClearToolResults
@@ -2616,6 +3378,37 @@ class TestClearToolResults:
         result = await cap.before_model_request(_make_ctx(rc.messages), rc)
         contents = _return_contents(result.messages)
         assert contents == ['[tool result cleared]', '[tool result cleared]', 'result content here']
+
+    async def test_reused_id_leaves_the_kept_pairs_alone(self):
+        """A turn reusing an older turn's `tool_call_id` doesn't make its result clearable.
+
+        `keep_pairs` counts pairs, so selecting the results to blank by id would also blank the kept
+        result of the newer turn that happens to reuse the id.
+        """
+        cap = ClearToolResults(max_messages=1, keep_pairs=1)
+        messages: list[ModelMessage] = [
+            *_pair('fn', 'tc1', 'oldest'),
+            *_pair('fn', 'tc2', 'middle'),
+            *_pair('fn', 'tc1', 'newest'),
+        ]
+        rc = _make_request_context(messages)
+        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        assert _return_contents(result.messages) == ['[tool result cleared]', '[tool result cleared]', 'newest']
+
+    async def test_reused_id_clears_only_the_selected_call_args(self):
+        """`clear_tool_inputs` blanks the arguments of the cleared pairs, not every call reusing their ids."""
+        cap = ClearToolResults(max_messages=1, keep_pairs=2, clear_tool_inputs=True)
+        messages: list[ModelMessage] = [
+            ModelResponse(parts=[ToolCallPart(tool_name='fn', args='{"q": 1}', tool_call_id='tc1')]),
+            _tool_return('fn', 'tc1', 'oldest'),
+            ModelResponse(parts=[ToolCallPart(tool_name='fn', args='{"q": 2}', tool_call_id='tc2')]),
+            _tool_return('fn', 'tc2', 'middle'),
+            ModelResponse(parts=[ToolCallPart(tool_name='fn', args='{"q": 3}', tool_call_id='tc1')]),
+            _tool_return('fn', 'tc1', 'newest'),
+        ]
+        rc = _make_request_context(messages)
+        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        assert _call_args(result.messages) == ['{}', '{"q": 2}', '{"q": 3}']
 
     async def test_token_trigger(self):
         cap = ClearToolResults(max_tokens=5, keep_pairs=0)
@@ -2823,6 +3616,42 @@ class TestDeduplicateFileReads:
         rc = _make_request_context(messages)
         result = await cap.before_model_request(_make_ctx(rc.messages), rc)
         assert _return_contents(result.messages) == ['[superseded file read]', 'second']
+
+    async def test_reused_id_keeps_the_latest_read(self):
+        """A read reusing an earlier read's id keeps its content; only the superseded read is blanked."""
+        cap = DeduplicateFileReads(file_key=_file_key)
+        messages: list[ModelMessage] = [
+            _read_call('tc1', 'a.py'),
+            _read_return('tc1', 'first a'),
+            _read_call('tc2', 'a.py'),
+            _read_return('tc2', 'second a'),
+            _read_call('tc1', 'b.py'),
+            _read_return('tc1', 'b body'),
+        ]
+        rc = _make_request_context(messages)
+        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        assert _return_contents(result.messages) == ['[superseded file read]', 'second a', 'b body']
+
+    async def test_retried_read_does_not_supersede_the_latest_read(self):
+        """A retried read doesn't leave its call queued, so the retry's result can't be blanked.
+
+        With a reused `tool_call_id`, a queued retried call would make the next read's return pair
+        with it, and the only successful read of the retried file would be blanked as superseded.
+        """
+        cap = DeduplicateFileReads(file_key=_file_key)
+        messages: list[ModelMessage] = [
+            _read_call('tc1', 'a.py'),
+            ModelRequest(
+                parts=[ToolReturnPart(tool_name='read_file', content='bad', tool_call_id='tc1', outcome='retried')]
+            ),
+            _read_call('tc1', 'a.py'),
+            _read_return('tc1', 'second a'),
+            _read_call('tc1', 'b.py'),
+            _read_return('tc1', 'b body'),
+        ]
+        rc = _make_request_context(messages)
+        result = await cap.before_model_request(_make_ctx(rc.messages), rc)
+        assert _return_contents(result.messages) == ['bad', 'second a', 'b body']
 
 
 # ---------------------------------------------------------------------------
@@ -3469,13 +4298,13 @@ class TestPublicPath:
         assert _summary_text(sent[-1]) == 'the summary'
 
     async def test_retries_field_absorbs_tool_call_imitations(self):
-        """`retries` raises the summary budget so consecutive tool-call imitations don't kill the run.
+        """`retries` raises the summary budget so consecutive tool-call imitations still produce a summary.
 
         The summary agent is toolless, so an emitted call is an unknown tool, which burns core's
         retry budget in one strike; at the default of 1 the second imitation raises
-        `UnexpectedModelBehavior` that escapes and kills the parent run, naming a tool the
-        summarizer never declared. The transcript it reads is full of calls to imitate, so a weak
-        summarizer model needs the budget raised from outside.
+        `UnexpectedModelBehavior`, and the automatic attempt is discarded without a summary. The
+        transcript it reads is full of calls to imitate, so a weak summarizer model needs the budget
+        raised from outside to get a summary at all.
         """
         responses = iter(
             [
@@ -3492,7 +4321,10 @@ class TestPublicPath:
             summarizer_calls += 1
             return next(responses)
 
+        sent: list[list[ModelMessage]] = []
+
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append(messages)
             return ModelResponse(parts=[TextPart(content='ok')])
 
         history: list[ModelMessage] = []
@@ -3514,34 +4346,9 @@ class TestPublicPath:
         result = await agent.run('next', message_history=history)
 
         assert result.output == 'ok'
-        # The imitations were retried within the raised budget, not fatal.
+        # The imitations were retried within the raised budget, not fatal, and the summary was committed.
         assert summarizer_calls == 4
-
-    async def test_persistently_empty_summary_raises_instead_of_replacing_history(self):
-        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-            return ModelResponse(parts=[TextPart(content=' \n')])
-
-        sent: list[list[ModelMessage]] = []
-
-        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
-            sent.append(messages)  # the run must fail before this request
-            return ModelResponse(parts=[TextPart(content='ok')])
-
-        history: list[ModelMessage] = []
-        for i in range(5):
-            history += [_user(f'q{i}'), _assistant(f'a{i}')]
-        agent = Agent(
-            FunctionModel(respond),
-            capabilities=[
-                SummarizingCompaction(
-                    FunctionModel(summarize), max_messages=4, keep_messages=1, preserve_first_user_message=False
-                )
-            ],
-        )
-
-        with pytest.raises(UnexpectedModelBehavior, match='Exceeded maximum output retries'):
-            await agent.run('next', message_history=history)
-        assert sent == []
+        assert _summary_text(sent[-1]) == 'the summary'
 
     @pytest.mark.parametrize('summary_text', ['', ' \n'])
     @pytest.mark.parametrize('request_limit', [2, 3])
@@ -4292,15 +5099,20 @@ def _part_text(part: UserPromptPart) -> str:
 
 
 def _receipt_parts(messages: list[ModelMessage]) -> list[str]:
+    """The receipt texts in *messages*: stored `CompactionReceiptPart`s, or as a model was sent them."""
     receipts: list[str] = []
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, UserPromptPart):
+            if isinstance(part, CompactionReceiptPart | SystemPromptPart):
+                text = part.content
+            elif isinstance(part, UserPromptPart):
                 text = _part_text(part)
-                if 'messages, ~' in text and 'was ' in text:
-                    receipts.append(text)
+            else:
+                continue
+            if 'messages, ~' in text and 'was ' in text:
+                receipts.append(text)
     return receipts
 
 
@@ -4642,9 +5454,9 @@ class TestSlidingWindowCompactionReceipts:
         first = result.messages[0]
         assert isinstance(first, ModelRequest)
         receipt = first.parts[0]
-        assert isinstance(receipt, UserPromptPart)
-        assert _part_text(receipt).startswith('[History before this point')
-        assert 'was dropped by the harness' in _part_text(receipt)
+        assert isinstance(receipt, CompactionReceiptPart)
+        assert receipt.content.startswith('[History before this point')
+        assert 'was dropped by the harness' in receipt.content
 
     async def test_receipt_reserves_a_message_slot(self):
         sw = SlidingWindowCompaction(max_messages=4, keep_messages=3, receipts=True, preserve_first_user_message=False)
@@ -5639,6 +6451,27 @@ class TestStructuralFeaturesThroughAgent:
         )
         assert len(prompts) == 1
         assert f'<message role="tool_return" name="read">\n{"z" * 600}\n</message>' in prompts[0]
+
+    async def test_fact_only_in_a_tool_return_reaches_the_summarizer_by_default(self):
+        """A fact deep in a tool result reaches the summarizer, which a 500-character default cut lost."""
+        prompts: list[str] = []
+        result = '\n'.join(f'line_{i} = compute({i})' for i in range(90)) + '\nDB_HOST = "pg-7f3a.internal"'
+        assert len(result) > 500  # built to exceed the old 500-character default cut
+        agent = Agent(
+            _recording_model([]),
+            capabilities=[SummarizingCompaction(model=_recording_summarizer(prompts), max_messages=3, keep_messages=1)],
+        )
+        await agent.run(
+            'go',
+            message_history=[
+                _tool_call('read_file', 'c1'),
+                _tool_return('read_file', 'c1', result),
+                _assistant('db.py connects to the database host from settings.'),
+                _user('recent'),
+            ],
+        )
+        assert len(prompts) == 1
+        assert f'<message role="tool_return" name="read_file">\n{result}\n</message>' in prompts[0]
 
     async def test_summary_events_reach_a_caller_supplied_handler(self):
         seen: list[list[ModelMessage]] = []

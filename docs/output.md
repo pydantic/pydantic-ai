@@ -251,7 +251,7 @@ Like other output functions, text output functions can optionally take [`RunCont
 
 The text is passed as a `str`. A function whose argument is a Pydantic model, dataclass or `TypedDict` instead, even one with a single `str` field, raises a [`UserError`][pydantic_ai.exceptions.UserError] when the agent is created. To turn the text into a model, take a `str` and build the model inside the function. An alias on the `str` argument must not be another argument's name: the text goes to that argument instead, and the run fails when the `str` argument has no default or is positional-only.
 
-Some models cannot write text at all, and say so through [`supports_text_output=False`][pydantic_ai.profiles.ModelProfile.supports_text_output] on their profile — [decision models](models/decision.md) such as [TypeSafe's Jev](models/typesafe.md) are. On those, any `output_type` that leaves text output available is a [`UserError`][pydantic_ai.exceptions.UserError] before a request is sent: the default `str`, a `str` among several output types, a `TextOutput` function, and [`PromptedOutput`](#prompted-output), which asks for its structured data as text. Give such a model a structured `output_type`, such as a `BaseModel` or a union of them, instead.
+Some models cannot write text at all, and say so through [`supports_text_output=False`][pydantic_ai.profiles.ModelProfile.supports_text_output] on their profile — [decision models](models/decision.md) such as [TypeSafe's Jev](models/typesafe.md) are. On those, any `output_type` that leaves text output available raises a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError], which is also a [`UserError`][pydantic_ai.exceptions.UserError], before a request is sent: the default `str`, a `str` among several output types, a `TextOutput` function, and [`PromptedOutput`](#prompted-output), which asks for its structured data as text. Give such a model a structured `output_type`, such as a `BaseModel` or a union of them, instead. Or add a [`ModelFallback`](capabilities/model-fallback.md) to a model that writes text, and the run moves on to it.
 
 !!! note
     When streaming, [`stream_text()`][pydantic_ai.result.StreamedRunResult.stream_text] does **not** apply the `TextOutput` function. To stream the value it produces, use [`stream_output()`][pydantic_ai.result.StreamedRunResult.stream_output] instead. See [Streaming Text](#streaming-text) for details.
@@ -372,6 +372,33 @@ print(repr(result.output))
 
 _(This example is complete, it can be run "as is")_
 
+##### Output tool parts in message history {#output-tool-parts-in-message-history}
+
+An output tool's call, and the result answering it, are recorded in the [message history](message-history.md) like any other tool's. To tell them apart from function tool calls, for example to leave them out of a history you hand to another agent, don't match on the tool's name: both parts carry [`tool_kind`][pydantic_ai.messages.ToolPartKind] `'output'`, whatever the tool is called, and [`is_output_tool_part()`][pydantic_ai.output.is_output_tool_part] checks it for you.
+
+```python {title="output_tool_parts.py"}
+from pydantic import BaseModel
+
+from pydantic_ai import Agent, ToolOutput
+from pydantic_ai.output import is_output_tool_part
+
+
+class Fruit(BaseModel):
+    name: str
+    color: str
+
+
+agent = Agent('{{ openai:medium }}', output_type=ToolOutput(Fruit, name='return_fruit'))
+result = agent.run_sync('What is a banana?')
+output_parts = [part for message in result.all_messages() for part in message.parts if is_output_tool_part(part)]
+print([part.part_kind for part in output_parts])
+#> ['tool-call', 'tool-return']
+```
+
+_(This example is complete, it can be run "as is")_
+
+Message histories stored by earlier versions of Pydantic AI don't mark output tool parts, so `is_output_tool_part()` recognizes an unmarked part by the default output tool name, [`DEFAULT_OUTPUT_TOOL_NAME`][pydantic_ai.output.DEFAULT_OUTPUT_TOOL_NAME] (`'final_result'`). An unmarked part of an output tool with a custom name, or a suffixed one like `final_result_Fruit`, looks like a function tool's, and a function tool you named `final_result` yourself looks like an output tool.
+
 #### Native Output
 
 Native Output mode uses a model's native "Structured Outputs" feature (aka "JSON Schema response format"), where the model is forced to only output text matching the provided JSON schema. Note that this is not supported by all models, and sometimes comes with restrictions. For example, [Gemini 3](https://ai.google.dev/gemini-api/docs/structured-output#structured_outputs_with_tools) supports Native Output alongside function and native tools, while earlier Gemini models cannot combine Native Output with function tools. [Groq](models/groq.md#structured-output) also cannot combine Native Output with function tools. On [Anthropic](models/anthropic.md#schema-complexity-limits), the schema is compiled into a grammar with complexity limits that a large schema can exceed, and on a request that thinks, a structured `output_type` uses Native Output even without the marker class, unless its schema is over those limits or Anthropic rejects it as too complex, in which case the run uses Tool Output instead, except inside a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] (see [Schema complexity limits](models/anthropic.md#schema-complexity-limits)). On [OpenAI](models/openai.md#structured-output-schemas), a schema over the strict-mode size limits is sent without strict mode.
@@ -474,6 +501,8 @@ Choose `'exhaustive'` to run every tool, including additional output tools whose
 
 When *every* output tool fails, function tools run and the run continues under all three strategies: there is no result to end on, so the output failures go back to the model as retries and the function tools the model also asked for are run, letting it react to both on the next round.
 
+A [deferred tool](deferred-tools.md) call in a response that ends on a final result still gets a result in the message history, since providers reject a tool call without one. A call deferred by its tool's kind, like a tool with `requires_approval=True`, didn't run, so its result says it wasn't executed. A call its tool deferred while running, by raising [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired] or [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], may have started work elsewhere first, so its result only says the run ended before its result was collected.
+
 !!! note "Native, prompted, and image output alongside tool calls"
     When your `output_type` uses [Native Output](#native-output), [Prompted Output](#prompted-output), or [image output](#image-output), the final result comes from the text or image the model returns rather than an output tool call. Because the model is asked to produce that output directly, it usually returns it on its own — but some models occasionally return it *and* a [function tool](tools.md#function-tools) call in the same response. Under `'early'`, a *valid* output ends the run and the co-emitted function tools are skipped, just like a successful output tool; output that fails validation falls through to normal tool execution instead. Under `'graceful'` and `'exhaustive'`, the function tools run and (outside [streaming](#parallel-output-tool-calls)) the run continues, so their results can inform the model's eventual output.
 
@@ -553,9 +582,35 @@ There's no tool call to answer, so a rejected submission doesn't use up an outpu
 
 If it's not feasible to define your desired structured output object using a Pydantic `BaseModel`, dataclass, or `TypedDict`, for example when you get a JSON schema from an external source or generate it dynamically, you can use the [`StructuredDict()`][pydantic_ai.output.StructuredDict] helper function to generate a `dict[str, Any]` subclass with a JSON schema attached that Pydantic AI will pass to the model.
 
-Note that Pydantic AI will not perform any validation of the received JSON object and it's up to the model to correctly interpret the schema and any constraints expressed in it, like required fields or integer value ranges.
+By default, Pydantic AI doesn't validate the received JSON object, so it's up to the model to correctly interpret the schema and any constraints expressed in it, like required fields or integer value ranges, and the output type is a `dict[str, Any]` your code should read defensively.
 
-The output type will be a `dict[str, Any]` and it's up to your code to defensively read from it in case the model made a mistake. You can use an [output validator](#output-validator-functions) to reflect validation errors back to the model and get it to try again.
+Pass `validate=True` to validate the output against the schema and send any mismatch back to the model to fix, like other [output validation errors](#output-validator-functions). It needs the [`jsonschema`](https://python-jsonschema.readthedocs.io/) package, installed with the `jsonschema` extra (`pip install "pydantic-ai[jsonschema]"`, or `"pydantic-ai-slim[jsonschema]"`):
+
+```python
+from pydantic_ai import Agent, StructuredDict
+
+Verdict = StructuredDict(
+    {
+        'type': 'object',
+        'properties': {'verdict': {'enum': ['pass', 'fail']}},
+        'required': ['verdict'],
+        'additionalProperties': False,
+    },
+    validate=True,
+)
+agent = Agent('{{ openai:medium }}', output_type=Verdict)
+result = agent.run_sync('Did the build pass?')
+print(result.output)
+#> {'verdict': 'pass'}
+```
+
+Values aren't converted: the output holds exactly the JSON the model sent, so `"42"` where the schema asks for an integer is an error rather than `42`. A few things to know about how the schema is applied:
+
+- It follows the schema's `$schema` dialect (Draft 2020-12 when it doesn't declare one), and a schema that isn't valid for that dialect raises a `UserError` when the `StructuredDict` is created.
+- String `format`s aren't checked.
+- [Streamed](#streaming-structured-output) partial outputs aren't checked, since a partial object rarely meets the schema yet; the final output is.
+- References inside the schema are resolved, but a remote `$ref` is never fetched.
+- `pattern` and `patternProperties` are checked with a linear-time regex engine, so crafted output can't stall a run. Up to v2.78.0, validating against a schema with a top-level `$schema` and a `$ref` to its own root (`'$ref': '#'`) checked the patterns it reached through that reference with Python's backtracking `re` instead. A pattern that uses lookarounds or backreferences, which that engine doesn't support, raises a `UserError` when the `StructuredDict` is created, as do `unevaluatedProperties` combined with `patternProperties`, and a `$schema` in a subschema.
 
 Along with the JSON schema, you can optionally pass `name` and `description` arguments to provide additional context to the model:
 
@@ -1354,6 +1409,8 @@ async def main():
 4. The final [`ModelResponse`][pydantic_ai.messages.ModelResponse] is marked with `state='interrupted'` so that downstream code can identify incomplete responses.
 
 _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())`; no other changes are needed.)_
+
+After `cancel()`, `get_output()` and `stream_output()` raise a [`UserError`][pydantic_ai.exceptions.UserError] like `result` does, as an interrupted response has no output to validate; `stream_text()` and `stream_response()` are unaffected. If the provider had already finished the response when `cancel()` arrived, it isn't interrupted: it is recorded in `all_messages()` and `result` becomes available once the stream is consumed, e.g. with `get_output()`.
 
 If you `break` out of `stream_text()` and then leave the surrounding `async with` block, the stream is cleaned up as the context exits. Use `cancel()` when you want to stop generation immediately instead of only stopping local consumption.
 

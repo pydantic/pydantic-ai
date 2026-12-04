@@ -91,6 +91,7 @@ class _ModelRequestPayload:
     model_request_parameters: ModelRequestParameters
     run_context: JSONObject
     model_id: str | None = None
+    attempt: int = 1
 
 
 @dataclass(kw_only=True)
@@ -284,6 +285,7 @@ class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[Model
             model_request_parameters=params.model_request_parameters,
             run_context=self._context_codec.dump(params.run_context),
             model_id=params.model_id,
+            attempt=params.attempt,
         )
         return dump_json_object(_ModelRequestPayload, payload)
 
@@ -296,6 +298,7 @@ class RenderModelRequestTransport(Generic[AgentDepsT], RenderJSONTransport[Model
             model_settings=model_settings_from_json(decoded.model_settings),
             model_request_parameters=decoded.model_request_parameters,
             run_context=self._context_codec.load(decoded.run_context),
+            attempt=decoded.attempt,
         )
 
 
@@ -402,6 +405,9 @@ class RenderWorkspaceCallTransport(Generic[AgentDepsT], RenderJSONTransport[Work
 
 class RenderParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Render child task as a JSON object."""
+
+    # `RenderFunctionCallTransport` dumps the arguments by alias.
+    _function_args_by_alias = True
 
     def __init__(self, codec: Callable[[], RenderRunContextCodec[Any]], *, engine_spec: DurabilityEngineSpec) -> None:
         self._codec = codec

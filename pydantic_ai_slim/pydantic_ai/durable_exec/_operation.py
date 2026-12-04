@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Protocol, TypeAlias, TypeVar, cast
 
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
@@ -57,6 +57,11 @@ class ModelRequestParams:
     model_settings: ModelSettings | None
     model_request_parameters: ModelRequestParameters
     run_context: RunContext[Any]
+    attempt: int = 1
+    """The [`attempt`][pydantic_ai.models.ModelRequestContext.attempt] at the request step this request is.
+
+    A streamed request's events record it in their [`origin`][pydantic_ai.messages.ModelResponseOrigin].
+    """
 
 
 @dataclass(frozen=True)
@@ -382,6 +387,15 @@ class ParameterTransports:
     [Durable units in another process](https://pydantic.dev/docs/ai/capabilities/durable_execution/backends/#durable-units-in-another-process).
     """
 
+    # When a subclass overrides `prepare_function_call`, the shared dispatch dumps function tool
+    # arguments whose schema takes a `Json` value or a secret before `function_call`'s transport
+    # dumps them, with the `by_alias` and `round_trip` that transport dumps them with. Pydantic AI's
+    # own engines set these; see `_engine_support.dump_function_call_args`. Other subclasses get the
+    # defaults: a model nested in such an argument dumps by alias, which `revalidate_function_call`
+    # always reads back, as Pydantic validates by alias.
+    _function_args_by_alias: ClassVar[bool | None] = True
+    _function_args_round_trip: ClassVar[bool] = False
+
     def model_request(self, result_type: object) -> ParameterTransport[ModelRequestParams, Any]:
         """Transport for model requests and the token counts ahead of them; `result_type` is the type the operation returns."""
         return IdentityParameterTransport()
@@ -419,7 +433,11 @@ class ParameterTransports:
 
         The default returns `params` unchanged. Engines whose arguments crossed the boundary as
         JSON return [`revalidate_function_call`][pydantic_ai.durable_exec.revalidate_function_call]'s
-        result, so the tool gets schema-validated Python values.
+        result, so the tool gets schema-validated Python values. Override it only to do that: when a
+        subclass overrides it, the arguments `function_call`'s transport dumps carry each `Json` value
+        as a JSON string and each `SecretStr`, `SecretBytes` or `Secret[T]` as its value, which only
+        revalidation turns back into the values the tool takes. So an override returns
+        `revalidate_function_call`'s result, or calls it first.
         """
         return params
 

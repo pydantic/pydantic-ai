@@ -1193,15 +1193,15 @@ class TestCodeMode:
         assert '(50 items total)' in message  # long list cut to its first few
         assert '(10000 items total)' in message  # mapping items are cut before rendering
 
-    async def test_temporal_disables_elapsed_time_limits_but_keeps_memory_limit(
+    async def test_durable_execution_disables_elapsed_time_limits_but_keeps_memory_limit(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Temporal replays `run_code`, so its elapsed timer cannot decide workflow control flow."""
+        """Durable engines replay `run_code`, so its elapsed timer cannot decide workflow control flow."""
 
-        def in_temporal_workflow() -> bool:
+        def in_durable_execution(ctx: object) -> bool:
             return True
 
-        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_temporal_workflow', in_temporal_workflow)
+        monkeypatch.setattr('pydantic_ai_harness.code_mode._toolset.in_durable_execution', in_durable_execution)
         options: tuple[CodeModeResourceLimits | None, ...] = (
             None,
             {'max_duration_seconds': 0.001, 'max_memory': 8 * 1024 * 1024},
@@ -3420,6 +3420,110 @@ class TestCodeMode:
         add_span = next(s for s in tool_spans if s['attributes']['gen_ai.tool.name'] == 'add')
         assert add_span['attributes']['gen_ai.tool.name'] == 'add'
         assert 'gen_ai.tool.call.id' in add_span['attributes']
+
+    @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+    @pytest.mark.parametrize(
+        ('include_binary_content', 'expected'),
+        [
+            pytest.param(
+                False,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'},
+                        {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'b9e1dd'},
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-excluded',
+            ),
+            pytest.param(
+                True,
+                snapshot(
+                    (
+                        {'type': 'blob', 'mime_type': 'image/png', 'modality': 'image', 'content': 'iVBORyBuZXN0ZWQ='},
+                        {
+                            'data': 'iVBORyBuZXN0ZWQ=',
+                            'media_type': 'image/png',
+                            'vendor_metadata': None,
+                            'kind': 'binary',
+                            'identifier': 'b9e1dd',
+                        },
+                        {
+                            'mcp_app': {
+                                'resource_uri': 'ui://charts/view',
+                                'tool_input': {},
+                                'result': {
+                                    'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                                    'isError': False,
+                                },
+                                'toolset_id': 'charts',
+                            }
+                        },
+                    )
+                ),
+                id='binary-included',
+            ),
+        ],
+    )
+    async def test_run_code_span_records_nested_tool_return_binary_content(
+        self, include_binary_content: bool, expected: object, capfire: CaptureLogfire
+    ) -> None:
+        """Without binary content, the return part `CodeMode` keeps for a nested call drops its binary data.
+
+        That covers an image and the base64 an MCP Apps record in the part's metadata keeps in wire form.
+        With binary content, the part keeps its own serialization.
+
+        The record is the one `MCPToolset` attaches to an MCP App tool's return, built by hand so this
+        module stays out of the CI lane that runs every module importing FastMCP under FastMCP 3.
+        """
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': 'await gen_image()'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent: Agent[object, str] = Agent(
+            FunctionModel(model_fn),
+            capabilities=[
+                CodeMode[object](),
+                Instrumentation(settings=InstrumentationSettings(include_binary_content=include_binary_content)),
+            ],
+        )
+
+        @agent.tool_plain
+        def gen_image() -> ToolReturnMsg:
+            """Generate an image."""
+            return ToolReturnMsg(
+                return_value=BinaryContent(data=b'\x89PNG nested', media_type='image/png'),
+                metadata={
+                    'mcp_app': {
+                        'resource_uri': 'ui://charts/view',
+                        'tool_input': {},
+                        'result': {
+                            'content': [{'type': 'image', 'data': 'aGk=', 'mimeType': 'image/png'}],
+                            'isError': False,
+                        },
+                        'toolset_id': 'charts',
+                    }
+                },
+            )
+
+        await agent.run('test')
+
+        spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+        result = next(s for s in spans if s['name'] == 'execute_tool run_code')['attributes']['gen_ai.tool.call.result']
+        [nested] = result['metadata']['tool_returns'].values()
+        assert (result['return_value'], nested['content'], nested['metadata']) == expected
 
     # ---------------------------------------------------------------------------
     # Error handling improvements

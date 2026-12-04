@@ -117,6 +117,21 @@ together when it changed. Pinned in the `[playwright]` extra as
   against a real Chromium. Source:
   <https://playwright.dev/python/docs/frames>. Re-check: the iframe scenario in
   `scripts/playwright_smoke.py`.
+- A selector moves into a child frame only through a top-level step of the
+  `internal:control` engine (`enter-frame`, `any-frame`), which is how frame
+  locators serialize, and a nested selector that enters a frame is rejected.
+  Verified 2026-12-03 against 1.65.2 (`parseSelectorString` and
+  `splitSelectorByFrame` in the bundled driver's `coreBundle.js`). Re-check:
+  grep the driver bundle for `splitSelectorByFrame`.
+- The other engine that moves a query into another frame is `aria-ref`, through
+  an `f<N>e<M>` body on a selector's first step. Verified 2026-12-04 against
+  1.65.2 (`_jumpToAriaRefFrameIfNeeded` in the bundled driver). Re-check: grep
+  the driver bundle for `_jumpToAriaRefFrameIfNeeded`.
+- A frame's `url` changes on the page's `frameattached`, `framenavigated` and
+  `framedetached` events; a navigation that fails emits none and keeps the URL.
+  Verified 2026-12-04 against 1.65.2 (`_impl/frame.py`, `_impl/page.py`,
+  `frameAbortedNavigation` in `coreBundle.js`). Re-check: grep those for
+  `FrameNavigated`.
 """
 
 from __future__ import annotations
@@ -216,6 +231,9 @@ The check runs on every tool call, so the wait is kept short: a frame still load
 costs each call at most this long before the call is refused as one to retry.
 """
 
+_WAIT_FRAME_CHECK_MS: int = 100
+"""How often `wait_for` checks whether the session withholds a child frame it waits on."""
+
 _DOCUMENT_CHECK_DEADLINE_MS: int = 5_000
 """Bound on one call's check of the default context's loaded documents, all frames together.
 
@@ -233,6 +251,33 @@ _INLINE_SUBFRAME_PREFIXES = ('about:srcdoc', 'data:', 'blob:')
 
 _WEB_URL_PREFIXES = ('http://', 'https://')
 """URL prefixes of documents loaded from a web origin, as opposed to pages the browser or a page supplies."""
+
+_FRAME_EVENTS: tuple[Literal['frameattached', 'framenavigated', 'framedetached'], ...] = (
+    'frameattached',
+    'framenavigated',
+    'framedetached',
+)
+"""The page events on which a frame's URL, or the set of frames, changes."""
+
+_FRAME_SWITCH_ENGINE = 'internal:control'
+"""The Playwright selector engine whose steps move a selector into a child frame; see the module docstring."""
+
+_FRAME_SWITCH_REFUSAL = (
+    f'Error: this browser does not accept selectors that switch frames (`{_FRAME_SWITCH_ENGINE}`). '
+    'Target an element inside an iframe with its `aria-ref=` handle from `snapshot`.'
+)
+
+_ARIA_REF_ENGINE = 'aria-ref'
+_BARE_ARIA_REF = re.compile(r'aria-ref=(f\d+)?e\d+', re.ASCII)
+"""A `snapshot` handle on its own, the one form of `aria-ref` the default CDP context accepts.
+
+`aria-ref` and `internal:control` are the engines that move a query into another frame; see the module docstring.
+"""
+
+_ARIA_REF_REFUSAL = (
+    f'Error: this browser accepts an `{_ARIA_REF_ENGINE}=` handle only on its own, as `snapshot` issues it. '
+    'Pass the handle alone, such as `aria-ref=e5`.'
+)
 
 _BLOCK_SERVICE_WORKER_REGISTRATION = (
     'if (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => {'
@@ -306,6 +351,9 @@ of a `BinaryContent` that would fail the next model request and abort the run.
 _WaitState = Literal['attached', 'detached', 'hidden', 'visible']
 """The `wait_for_selector` states the toolset asks for."""
 
+_VisibilityState = Literal['hidden', 'visible']
+"""The `wait_for_selector` states `wait_for` asks for."""
+
 
 class _Locator(Protocol):
     """The subset of `playwright.async_api.Locator` the toolset drives."""
@@ -322,6 +370,8 @@ class _Dialog(Protocol):
     def type(self) -> str: ...  # pragma: no cover
     @property
     def message(self) -> str: ...  # pragma: no cover
+    @property
+    def page(self) -> _Page | None: ...  # pragma: no cover
     async def accept(self, prompt_text: str | None = None) -> None: ...  # pragma: no cover
     async def dismiss(self) -> None: ...  # pragma: no cover
 
@@ -806,6 +856,8 @@ class _ConsoleMessage(Protocol):
     def type(self) -> str: ...  # pragma: no cover
     @property
     def text(self) -> str: ...  # pragma: no cover
+    @property
+    def page(self) -> _Page | None: ...  # pragma: no cover
 
 
 class _Response(Protocol):
@@ -819,6 +871,15 @@ class _Response(Protocol):
     def request(self) -> _FailedRequest: ...  # pragma: no cover
 
 
+class _RequestFrame(Protocol):
+    """The subset of `playwright.async_api.Frame` the session reads off a request."""
+
+    @property
+    def url(self) -> str: ...  # pragma: no cover
+    @property
+    def parent_frame(self) -> _RequestFrame | None: ...  # pragma: no cover
+
+
 class _FailedRequest(Protocol):
     """The subset of `playwright.async_api.Request` the session reads."""
 
@@ -828,6 +889,8 @@ class _FailedRequest(Protocol):
     def method(self) -> str: ...  # pragma: no cover
     @property
     def failure(self) -> str | None: ...  # pragma: no cover
+    @property
+    def frame(self) -> _RequestFrame: ...  # pragma: no cover
 
 
 CdpContextMode = Literal['new', 'default']
@@ -880,7 +943,7 @@ class PlaywrightBrowserSession:
         self._storage_state = storage_state
         self._cdp_url_function = None if cdp_url is None or isinstance(cdp_url, str) else cdp_url
         self._cdp_url = cdp_url if isinstance(cdp_url, str) else None
-        self._cdp_context = cdp_context
+        self._cdp_context: CdpContextMode = cdp_context
         self._auto_install_chromium = auto_install_chromium
         self._chromium_sandbox = chromium_sandbox
         self._launch_timeout_ms = launch_timeout_ms
@@ -905,6 +968,11 @@ class PlaywrightBrowserSession:
         self._browser: PlaywrightBrowserHandle | None = None
         self._context: PlaywrightBrowserContext | None = None
         self._event_tasks: set[asyncio.Task[None]] = set()
+        # Playwright hands a page error over without its page, so each tab gets a listener bound to it.
+        self._page_error_listeners: dict[_Page, Callable[[object], None]] = {}
+        self._frame_listeners: dict[_Page, Callable[[object], None]] = {}
+        self._withheld_tabs: dict[_Page, bool] = {}
+        """`_withholds_tab`'s verdict per wired page, dropped when a frame of the page changes."""
         self._launch_lock = anyio.Lock(fast_acquire=True)
         # The policy is fixed for the session, so a document's verdict depends only on its URL
         # and whether it is the top-level one. Kept across attach attempts: a retried attach
@@ -967,6 +1035,8 @@ class PlaywrightBrowserSession:
 
     def _on_console(self, message: _ConsoleMessage) -> None:
         """Record a console message, keeping the page's own severity."""
+        if self._withholds_tab(message.page):
+            return
         level: Literal['info', 'warning', 'error'] = 'info'
         if message.type == 'error':
             level = 'error'
@@ -974,12 +1044,16 @@ class PlaywrightBrowserSession:
             level = 'warning'
         self.record(BrowserEvent(kind='console', level=level, message=f'{message.type}: {message.text}'))
 
-    def _on_page_error(self, error: object) -> None:
-        """Record an uncaught exception from page scripts."""
+    def _on_page_error(self, page: _Page, error: object) -> None:
+        """Record an uncaught exception from the scripts of `page`."""
+        if self._withholds_tab(page):
+            return
         self.record(BrowserEvent(kind='page_error', level='error', message=str(error)))
 
     def _on_response(self, response: _Response) -> None:
         """Record a response, so the agent can find the request a page made for its data."""
+        if self._withholds_request(response.request):
+            return
         self.record(
             BrowserEvent(
                 kind='response',
@@ -999,7 +1073,7 @@ class PlaywrightBrowserSession:
         entry per refusal.
         """
         failure = request.failure or 'failed'
-        if failure == _ABORTED_FAILURE:
+        if failure == _ABORTED_FAILURE or self._withholds_request(request):
             return
         self.record(
             BrowserEvent(kind='request_failed', level='error', message=failure, url=request.url, method=request.method)
@@ -1059,11 +1133,12 @@ class PlaywrightBrowserSession:
             for event, handler in (
                 ('popup', self._on_popup),
                 ('console', self._on_console),
-                ('pageerror', self._on_page_error),
+                ('pageerror', self._page_error_listeners[page]),
                 ('response', self._on_response),
                 ('requestfailed', self._on_request_failed),
                 ('dialog', self._on_dialog),
                 ('close', self._on_page_closed),
+                *((event, self._frame_listeners[page]) for event in _FRAME_EVENTS),
             ):
                 page.remove_listener(event, handler)
             # The same bookkeeping as a tab that closed.
@@ -1228,9 +1303,64 @@ class PlaywrightBrowserSession:
         `snapshot` would read along with the page.
         """
         for index, frame in enumerate(page.frames):
-            if self._is_off_web(frame.url) and (index == 0 or not frame.url.startswith(_INLINE_SUBFRAME_PREFIXES)):
+            withheld = self._is_off_web(frame.url) if index == 0 else self.withholds_subframe(frame.url)
+            if withheld:
                 return frame.url
         return None
+
+    @property
+    def cdp_context(self) -> CdpContextMode:
+        """Which browser context the session uses."""
+        return self._cdp_context
+
+    def withholds_subframe(self, url: str) -> bool:
+        """Whether the session keeps a subframe showing `url` from the agent.
+
+        In the default context that is a subframe showing a document outside the web other than
+        an inline one; a tab holding it is left out too. Other contexts withhold no subframe.
+        """
+        return (
+            self._cdp_context == 'default' and self._is_off_web(url) and not url.startswith(_INLINE_SUBFRAME_PREFIXES)
+        )
+
+    def _withholds_tab(self, page: _Page | None) -> bool:
+        """Whether the default context keeps what `page` reports from the agent while it holds a withheld document.
+
+        Console messages, page errors and dialogs do not say which frame produced them, so the
+        whole tab is left out until the next call drops it. A page can report thousands of them, so
+        a wired page keeps its verdict until one of its frames changes.
+        """
+        if self._cdp_context != 'default' or page is None:
+            return False
+        withheld = self._withheld_tabs.get(page)
+        if withheld is None:
+            withheld = self._off_web_document(page) is not None
+            # An unwired page reports no frame changes, so its verdict is not kept.
+            if page in self._frame_listeners:
+                self._withheld_tabs[page] = withheld
+        return withheld
+
+    def _on_frames_changed(self, page: _Page, frame: object) -> None:
+        """Forget the verdict on `page`: a frame of it was attached, navigated or detached."""
+        self._withheld_tabs.pop(page, None)
+
+    def _withholds_request(self, request: _FailedRequest) -> bool:
+        """Whether the session keeps `request` from the agent: one a subframe it withholds makes or loads.
+
+        A main-frame request is kept: the tab guard judges that frame's document, and a refused
+        top-level navigation is what `failure_since_operation_start` reports. A request whose frame
+        cannot be read anymore is judged by its own URL.
+        """
+        if self._cdp_context != 'default':
+            return False
+        try:
+            frame = request.frame
+            if frame.parent_frame is None:
+                return False
+            frame_url = frame.url
+        except PlaywrightError:
+            frame_url = ''
+        return self.withholds_subframe(request.url) or self.withholds_subframe(frame_url)
 
     @staticmethod
     def _is_off_web(url: str) -> bool:
@@ -1383,7 +1513,7 @@ class PlaywrightBrowserSession:
         if reason is None:
             await route.continue_()
             return
-        await self._abort(route, request.url, reason)
+        await self._abort(route, request, reason)
 
     async def _websocket_guard(self, websocket: PlaywrightWebSocketRoute) -> None:
         """Apply the egress policy to WebSocket connections.
@@ -1406,9 +1536,10 @@ class PlaywrightBrowserSession:
             return
         websocket.connect_to_server()
 
-    async def _abort(self, route: PlaywrightRoute, url: str, reason: str) -> None:
+    async def _abort(self, route: PlaywrightRoute, request: PlaywrightRequest, reason: str) -> None:
         """Refuse a request and record why, so a blocked page is diagnosable."""
-        self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=url))
+        if not self._withholds_request(request):
+            self.record(BrowserEvent(kind='request_blocked', level='warning', message=reason, url=request.url))
         await route.abort()
 
     def _wire_page(self, page: PlaywrightPage) -> None:
@@ -1420,11 +1551,18 @@ class PlaywrightBrowserSession:
         """
         page.on('popup', self._on_popup)
         page.on('console', self._on_console)
-        page.on('pageerror', self._on_page_error)
+        on_page_error = partial(self._on_page_error, page)
+        self._page_error_listeners[page] = on_page_error
+        page.on('pageerror', on_page_error)
         page.on('response', self._on_response)
         page.on('requestfailed', self._on_request_failed)
         page.on('dialog', self._on_dialog)
         page.on('close', self._on_page_closed)
+        if self._cdp_context == 'default':
+            on_frames_changed = partial(self._on_frames_changed, page)
+            self._frame_listeners[page] = on_frames_changed
+            for event in _FRAME_EVENTS:
+                page.on(event, on_frames_changed)
 
     def _spawn(self, coro: Coroutine[object, object, None]) -> None:
         """Run work a synchronous page event cannot await, keeping a strong task reference.
@@ -1470,6 +1608,13 @@ class PlaywrightBrowserSession:
     def _on_page_closed(self, closed: object) -> None:
         """Drop a tab that has closed, and move the active pointer off it."""
         self.pages = [page for page in self.pages if page is not closed]
+        self._page_error_listeners = {
+            page: listener for page, listener in self._page_error_listeners.items() if page is not closed
+        }
+        self._frame_listeners = {
+            page: listener for page, listener in self._frame_listeners.items() if page is not closed
+        }
+        self._withheld_tabs = {page: verdict for page, verdict in self._withheld_tabs.items() if page is not closed}
         if self.page is closed and self.pages:
             self.page = self.pages[-1]
 
@@ -1478,26 +1623,41 @@ class PlaywrightBrowserSession:
 
         Registering any handler takes Playwright out of its auto-dismiss mode and
         leaves the page blocked until the dialog is answered, so every path here
-        answers. The default is to dismiss, which is what Playwright does on its
-        own: the cancelling branch of a `confirm`, and an empty `prompt`.
-        """
-        decision = self.dialog_decision
-        self.dialog_decision = None
-        accepted = decision is not None and decision.accept
-        self.record(
-            BrowserEvent(
-                kind='dialog',
-                level='warning',
-                message=f'{dialog.type} {"accepted" if accepted else "dismissed"}: {dialog.message}',
-            )
-        )
-        self._spawn(self._answer_dialog(dialog, decision))
+        answers. A `beforeunload` is accepted, as it is by Playwright on its own,
+        so the navigation that raised it goes through. Every other dialog is
+        dismissed unless `handle_next_dialog` armed an accepting decision:
+        `alert` and `confirm` take the cancelling branch, and a `prompt` is left
+        empty. A `beforeunload` does not consume that decision; it stays armed for
+        the next `alert`, `confirm` or `prompt`.
 
-    async def _answer_dialog(self, dialog: _Dialog, decision: _DialogDecision | None) -> None:
+        A dialog from a tab the default context leaves out is not recorded. An
+        `alert`, `confirm` or `prompt` from it is dismissed without consuming the
+        decision.
+        """
+        withheld = self._withholds_tab(dialog.page)
+        if dialog.type == 'beforeunload':
+            accepted, prompt_text = True, None
+        elif withheld:
+            accepted, prompt_text = False, None
+        else:
+            decision, self.dialog_decision = self.dialog_decision, None
+            accepted = decision is not None and decision.accept
+            prompt_text = decision.prompt_text if decision is not None else None
+        if not withheld:
+            self.record(
+                BrowserEvent(
+                    kind='dialog',
+                    level='warning',
+                    message=f'{dialog.type} {"accepted" if accepted else "dismissed"}: {dialog.message}',
+                )
+            )
+        self._spawn(self._answer_dialog(dialog, accepted, prompt_text))
+
+    async def _answer_dialog(self, dialog: _Dialog, accepted: bool, prompt_text: str | None) -> None:
         """Accept or dismiss a dialog. Errors are swallowed: the page may already be gone."""
         try:
-            if decision is not None and decision.accept:
-                await dialog.accept(decision.prompt_text)
+            if accepted:
+                await dialog.accept(prompt_text)
             else:
                 await dialog.dismiss()
         except PlaywrightError:
@@ -1581,6 +1741,9 @@ class PlaywrightBrowserSession:
                 if browser is not None:
                     self.page = None
                     self.pages = []
+                    self._page_error_listeners = {}
+                    self._frame_listeners = {}
+                    self._withheld_tabs = {}
                     self._browser = None
                     try:
                         await browser.close()
@@ -1593,6 +1756,18 @@ class PlaywrightBrowserSession:
                     raise
 
 
+async def _moved_through_history(page: _Page, traverse: Callable[[], Awaitable[object]]) -> bool:
+    """Run a `go_back`/`go_forward` traversal, and say whether it moved the page.
+
+    Playwright returns `None` both when there is no history entry and after a same-document traversal, such as a
+    `history.pushState` route or a `#hash` entry, since only a new document has a response. So a `None` result counts
+    as no move only when the URL didn't change either. `traverse` starts the traversal only once the URL before it
+    has been read.
+    """
+    before = page.url
+    return await traverse() is not None or page.url != before
+
+
 class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
     """Async Playwright-backed browser tools: navigate, interact, extract, screenshot, run JS, inspect.
 
@@ -1602,8 +1777,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
     `async with` when driving the toolset directly.
 
     Page text is extracted with Playwright itself (`inner_text`), across the main
-    frame and any child frames, and every textual result is truncated to
-    `max_content_tokens`; no HTML-to-Markdown dependency is pulled in. `screenshot`
+    frame and the child frames the session does not withhold, and every textual
+    result is truncated to `max_content_tokens`; no HTML-to-Markdown dependency is pulled in. `screenshot`
     returns a `ToolReturn` carrying `BinaryContent` so vision models see the image
     natively instead of a base64 string bloating the text context.
 
@@ -1640,22 +1815,24 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         self._action_timeout_ms = action_timeout_ms
         self._navigation_timeout_ms = navigation_timeout_ms
         self._operation_lock = anyio.Lock(fast_acquire=True)
-        self.add_function(self.navigate, name='navigate')
-        self.add_function(self.click, name='click')
-        self.add_function(self.type_text, name='type_text')
-        self.add_function(self.press_key, name='press_key')
-        self.add_function(self.select_option, name='select_option')
-        self.add_function(self.hover, name='hover')
+        # Page- and session-mutating tools are sequential so multiple calls in one
+        # model response run in emission order rather than racing for `_operation_lock`.
+        self.add_function(self.navigate, name='navigate', sequential=True)
+        self.add_function(self.click, name='click', sequential=True)
+        self.add_function(self.type_text, name='type_text', sequential=True)
+        self.add_function(self.press_key, name='press_key', sequential=True)
+        self.add_function(self.select_option, name='select_option', sequential=True)
+        self.add_function(self.hover, name='hover', sequential=True)
         self.add_function(self.screenshot, name='screenshot')
         self.add_function(self.get_text, name='get_text')
-        self.add_function(self.scroll, name='scroll')
-        self.add_function(self.go_back, name='go_back')
-        self.add_function(self.go_forward, name='go_forward')
-        self.add_function(self.execute_js, name='execute_js')
+        self.add_function(self.scroll, name='scroll', sequential=True)
+        self.add_function(self.go_back, name='go_back', sequential=True)
+        self.add_function(self.go_forward, name='go_forward', sequential=True)
+        self.add_function(self.execute_js, name='execute_js', sequential=True)
         self.add_function(self.wait_for, name='wait_for')
         self.add_function(self.snapshot, name='snapshot')
-        self.add_function(self.tabs, name='tabs')
-        self.add_function(self.handle_next_dialog, name='handle_next_dialog')
+        self.add_function(self.tabs, name='tabs', sequential=True)
+        self.add_function(self.handle_next_dialog, name='handle_next_dialog', sequential=True)
         self.add_function(self.console_messages, name='console_messages')
         self.add_function(self.network_requests, name='network_requests')
 
@@ -1668,17 +1845,21 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         gap for every tool that returns page text.
 
         Failures are skipped rather than raised: a frame can detach mid-read, and
-        a missing embed should not turn a successful action into an error.
+        a missing embed should not turn a successful action into an error. A frame
+        the session withholds is skipped too.
         """
         texts: list[str] = []
 
         async def sweep() -> None:
             for frame in page.frames[1:]:
+                if self._session.withholds_subframe(frame.url):
+                    continue
                 try:
                     text = await frame.inner_text('body', timeout=budget_ms)
                 except PlaywrightError:
                     continue
-                if text.strip():
+                # Checked again because the frame can navigate while it is read.
+                if text.strip() and not self._session.withholds_subframe(frame.url):
                     texts.append(f'[frame {_without_credentials(frame.url)}]\n{text}')
 
         try:
@@ -1698,6 +1879,23 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         text = await page.inner_text('body', timeout=timeout_ms)
         frames = await self._frame_text(page, self._frame_budget(timeout_ms))
         return self._truncate_output('\n\n'.join([text, *frames]))
+
+    def _selector_refusal(self, selector: str | None) -> str | None:
+        """Why the default CDP context refuses `selector`, or `None` when it accepts it.
+
+        There, the frames a tool reaches are the ones the session shows, and a bare `aria-ref=` handle
+        from `snapshot` is how a tool targets an element inside one. Engine names are matched in any
+        letter case and anywhere in the selector, nested ones included, so the refusal does not depend
+        on how a Playwright release parses them.
+        """
+        if self._session.cdp_context != 'default' or selector is None:
+            return None
+        lowered = selector.lower()
+        if _FRAME_SWITCH_ENGINE in lowered:
+            return _FRAME_SWITCH_REFUSAL
+        if _ARIA_REF_ENGINE in lowered and _BARE_ARIA_REF.fullmatch(selector) is None:
+            return _ARIA_REF_REFUSAL
+        return None
 
     def _frame_budget(self, timeout_ms: int | None) -> int:
         """Return the deadline for the child-frame sweep.
@@ -2000,6 +2198,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after the click.
         """
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('click', timeout_ms, refusal)
         parts = selector.split(',', 1)
         coordinates: tuple[int, int] | None = None
         if len(parts) == 2:
@@ -2044,6 +2244,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after typing.
         """
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('type_text', timeout_ms, refusal)
 
         async def _type_text(page: _Page, deadlines: _Deadlines) -> str:
             if sequential:
@@ -2075,6 +2277,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after the key press.
         """
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('press_key', timeout_ms, refusal)
 
         async def _press_key(page: _Page, deadlines: _Deadlines) -> str:
             if selector is None:
@@ -2106,6 +2310,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after the selection.
         """
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('select_option', timeout_ms, refusal)
 
         async def _select_option(page: _Page, deadlines: _Deadlines) -> str:
             selected = await page.select_option(selector, values, timeout=deadlines.action)
@@ -2128,6 +2334,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         Returns:
             The page's visible text after hovering.
         """
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('hover', timeout_ms, refusal)
 
         async def _hover(page: _Page, deadlines: _Deadlines) -> str:
             await page.hover(selector, timeout=deadlines.action)
@@ -2175,6 +2383,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             The element's text, or the full page's visible text when no selector
             is given.
         """
+        if refusal := self._selector_refusal(selector):
+            return await self._refuse('get_text', timeout_ms, refusal)
 
         async def _get_text(page: _Page, deadlines: _Deadlines) -> str:
             if not selector:
@@ -2262,7 +2472,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
 
         async def _go_back(page: _Page, deadlines: _Deadlines) -> str:
-            if await page.go_back(timeout=deadlines.navigation) is None:
+            if not await _moved_through_history(page, lambda: page.go_back(timeout=deadlines.navigation)):
                 return self._truncate_output('No previous page in browser history.')
             if (blocked := await self._settle(page, 'go_back', deadlines)) is not None:
                 return blocked
@@ -2284,7 +2494,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         """
 
         async def _go_forward(page: _Page, deadlines: _Deadlines) -> str:
-            if await page.go_forward(timeout=deadlines.navigation) is None:
+            if not await _moved_through_history(page, lambda: page.go_forward(timeout=deadlines.navigation)):
                 return self._truncate_output('No next page in browser history.')
             if (blocked := await self._settle(page, 'go_forward', deadlines)) is not None:
                 return blocked
@@ -2375,6 +2585,8 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             escaped = text.replace('\\', '\\\\').replace('"', '\\"')
             query = f':text("{escaped}")'
         elif selector is not None:
+            if refusal := self._selector_refusal(selector):
+                return await self._refuse('wait_for', timeout_ms, refusal)
             query = selector
         else:
             return await self._refuse('wait_for', timeout_ms, invalid)
@@ -2391,7 +2603,7 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         return await self._in_operation('wait_for', timeout_ms, _wait_for)
 
     async def _wait_in_any_frame(self, page: _Page, query: str, timeout_ms: int, *, gone: bool) -> None:
-        """Wait until `query` matches in the main page or in any child frame, or matches nowhere.
+        """Wait until `query` matches in the main page or a child frame the session shows, or matches nowhere.
 
         `page.wait_for_selector` matches the main frame only, so content arriving
         inside an embed would never satisfy a wait even though the model can see
@@ -2405,9 +2617,12 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         contained the element reports it hidden immediately, and a race would
         settle on that frame before the one that does contain it has let go.
         """
-        state: _WaitState = 'hidden' if gone else 'visible'
+        state: _VisibilityState = 'hidden' if gone else 'visible'
         waits = [page.wait_for_selector(query, timeout=timeout_ms, state=state)]
-        waits.extend(frame.wait_for_selector(query, timeout=timeout_ms, state=state) for frame in page.frames[1:])
+        if self._session.cdp_context == 'default':
+            waits.extend(self._wait_in_child_frame(frame, query, timeout_ms, state) for frame in page.frames[1:])
+        else:
+            waits.extend(frame.wait_for_selector(query, timeout=timeout_ms, state=state) for frame in page.frames[1:])
         tasks = [asyncio.ensure_future(wait) for wait in waits]
         if gone:
             try:
@@ -2429,6 +2644,25 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
             for task in tasks:
                 task.cancel()
         raise failure
+
+    async def _wait_in_child_frame(self, frame: _Frame, query: str, timeout_ms: int, state: _VisibilityState) -> None:
+        """Wait for `query` in `frame` for as long as the session does not withhold the frame.
+
+        A withheld frame holds no match: a wait for one to appear fails, and a wait for one
+        to go is done. The frame can navigate during the wait, so its URL is checked throughout.
+        """
+        wait = asyncio.ensure_future(frame.wait_for_selector(query, timeout=timeout_ms, state=state))
+        try:
+            while not self._session.withholds_subframe(frame.url):
+                if wait.done():
+                    wait.result()
+                    return
+                await asyncio.wait([wait], timeout=_WAIT_FRAME_CHECK_MS / 1000)
+        finally:
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+        if state == 'visible':
+            raise PlaywrightTimeoutError(f'Timeout {timeout_ms}ms exceeded.')
 
     @staticmethod
     def _finished_waits_failure(done: Iterable[asyncio.Task[object]], failure: BaseException) -> BaseException | None:
@@ -2559,8 +2793,10 @@ class PlaywrightBrowserToolset(FunctionToolset[AgentDepsT]):
         branch of a `confirm`, and an empty `prompt` -- so this is how the
         accepting branch of a delete confirmation or a prompt is reached.
 
-        The decision covers one dialog. Anything the page opens after that is
-        dismissed again unless this is called once more.
+        The decision covers one `alert`, `confirm` or `prompt` dialog. Anything
+        the page opens after that is dismissed again unless this is called once
+        more. A `beforeunload` dialog is accepted automatically so navigation
+        proceeds, and does not consume the armed decision.
 
         Args:
             accept: Take the OK branch when `True`, the Cancel branch when `False`.
