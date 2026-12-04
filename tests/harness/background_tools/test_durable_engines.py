@@ -31,7 +31,7 @@ from pydantic_ai_harness import BackgroundTools
 from tests.capability_cases import (
     ENGINE_SUPPORT_MODULES,
     PENDING_ENGINES,
-    SCENARIOS as ALL_SCENARIOS,
+    SCENARIOS,
     UNTESTED_ISSUE,
     Engine,
     Scenario,
@@ -319,12 +319,14 @@ def _check_sync(
         trial.observed = run(trial.agent)
 
 
-SCENARIOS: tuple[Scenario, ...] = tuple(
-    scenario for scenario in ALL_SCENARIOS if scenario.startswith('BackgroundTools.')
+BACKGROUND_TOOLS_SCENARIOS: tuple[Scenario, ...] = tuple(
+    scenario for scenario in SCENARIOS if scenario.startswith('BackgroundTools.')
 )
 """This module's scenarios; the D1 suites run the others."""
 
-parametrize_scenarios = pytest.mark.parametrize('scenario', SCENARIOS, ids=lambda scenario: scenario.split('.')[1])
+parametrize_scenarios = pytest.mark.parametrize(
+    'scenario', BACKGROUND_TOOLS_SCENARIOS, ids=lambda scenario: scenario.split('.')[1]
+)
 
 
 def test_an_unlisted_cell_skips_under_a_pending_engine(monkeypatch: pytest.MonkeyPatch) -> None:
