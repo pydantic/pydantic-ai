@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from pydantic_ai.providers import Provider
     from pydantic_ai.providers.anthropic import AsyncAnthropicClient
+    from pydantic_ai.providers.openai import OpenAIProvider
 
 
 _gateway_providers: weakref.WeakSet[Provider[Any]] = weakref.WeakSet()
@@ -180,10 +181,9 @@ def gateway_provider(
         return provider
 
     if canonical in ('openai', 'openai-chat', 'openai-responses'):
-        from .openai import OpenAIProvider
-
+        openai_provider_cls = _openai_provider_cls(upstream_provider)
         return _build_gateway_provider(
-            lambda client: OpenAIProvider(api_key=api_key, base_url=base_url, http_client=client),
+            lambda client: openai_provider_cls(api_key=api_key, base_url=base_url, http_client=client),
             api_key=api_key,
             base_url=base_url,
             http_client=http_client,
@@ -282,6 +282,17 @@ def _build_gateway_provider(
     _gateway_providers.add(provider)
     provider._model_id_namespace = f'gateway/{provider.name}'  # pyright: ignore[reportPrivateUsage]
     return provider
+
+
+def _openai_provider_cls(upstream_provider: str) -> type[OpenAIProvider]:
+    """The `OpenAIProvider` class for an OpenAI-API Gateway route: `doubleword` has its own model profiles."""
+    if upstream_provider.removeprefix('gateway/') == 'doubleword':
+        from ._gateway_doubleword import DoublewordGatewayProvider
+
+        return DoublewordGatewayProvider
+    from .openai import OpenAIProvider
+
+    return OpenAIProvider
 
 
 def is_gateway_provider(provider: Provider[Any]) -> bool:
