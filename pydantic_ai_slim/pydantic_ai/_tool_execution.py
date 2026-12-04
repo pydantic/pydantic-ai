@@ -32,6 +32,7 @@ from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import within_ceiling
 from ._tool_status import (
+    DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
     OUTPUT_EXECUTION_FAILED,
     OUTPUT_NOT_FINAL_RESULT,
@@ -1323,25 +1324,44 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             async for event in self._collect_deferred_calls():
                 yield event
 
-        if not self.final_result and self.deferred_calls:
-            async with aclosing(self._resolve_deferred_calls()) as events:
-                async for event in events:
-                    yield event
-        elif (
-            self.final_result
-            and isinstance(self.final_result.output, DeferredToolRequests)
-            and any(self.deferred_calls.values())
-        ):
-            # `run_stream()` ends on the calls deferred by their tool's kind before any tool runs. Calls a tool
-            # deferred while running (`CallDeferred`, `ApprovalRequired`) are still pending, so add them too, in
-            # tool-call order as `run()` reports them.
-            _with_deferred_tool_requests(
-                self.final_result.output,
-                _deferred_tool_requests(
-                    self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
-                ),
-                order=self.tool_calls,
+        if not self.final_result:
+            if self.deferred_calls:
+                async with aclosing(self._resolve_deferred_calls()) as events:
+                    async for event in events:
+                        yield event
+        elif isinstance(self.final_result.output, DeferredToolRequests):
+            if any(self.deferred_calls.values()):
+                # `run_stream()` ends on the calls deferred by their tool's kind before any tool runs. Calls a tool
+                # deferred while running (`CallDeferred`, `ApprovalRequired`) are still pending, so add them too, in
+                # tool-call order as `run()` reports them.
+                _with_deferred_tool_requests(
+                    self.final_result.output,
+                    _deferred_tool_requests(
+                        self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+                    ),
+                    order=self.tool_calls,
+                )
+        else:
+            for event in self._close_deferred_calls():
+                yield event
+
+    def _close_deferred_calls(self) -> Iterator[_messages.FunctionToolResultEvent]:
+        """Give a result to each call its tool deferred while running, since the run ended on a final result instead.
+
+        Every tool call needs a result in the history. Unlike a call skipped for the final result, these ran
+        and emitted their `FunctionToolCallEvent` then, so only the result event is emitted here.
+        """
+        deferred = [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
+        positions = {call.tool_call_id: index for index, call in enumerate(self.tool_calls)}
+        for call in sorted(deferred, key=lambda call: positions[call.tool_call_id]):
+            part = _messages.ToolReturnPart(
+                tool_name=call.tool_name,
+                content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
+                tool_call_id=call.tool_call_id,
+                ui_visibility=call.ui_visibility,
             )
+            self.output_parts.append(part)
+            yield _messages.FunctionToolResultEvent(part)
 
     async def _collect_deferred_calls(self) -> AsyncIterator[_messages.AgentStreamEvent]:
         """Stub deferred calls (a final result was reached) or validate-and-collect them for resolution."""

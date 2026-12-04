@@ -40,7 +40,7 @@ def main() -> None:
     from pydantic_ai_pax.ui.rendering.splash import Splash
 
     os.environ['PYDANTIC_AI_NO_BANNER'] = '1'
-    enabled = len(sys.argv) == 1 and not os.getenv('CLAI_NO_SPLASH')
+    enabled = len(sys.argv) == 1 and not (os.getenv('PAX_NO_SPLASH') or os.getenv('CLAI_NO_SPLASH'))
     database = config_dir() / 'config.db'
     if enabled and database.exists():
         try:

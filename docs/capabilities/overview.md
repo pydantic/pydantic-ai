@@ -190,6 +190,7 @@ Bounding what the agent may do, and keeping it on-instructions.
 | Capability | Package | What it does |
 |---|---|---|
 | [Capability Creation](https://pydantic.dev/docs/ai/harness/capability-creation/) | Harness | The agent writes, validates, and persists *new capabilities* during a run; the host loads them into a later run via `load_active(workspace)` and `capabilities=` |
+| [Dynamic Output](https://pydantic.dev/docs/ai/harness/dynamic-output/) | Harness | The agent authors, versions, and immediately activates its own Pydantic output model during a run via `author_output_schema` and `prepare_output_tools` |
 
 ### Execution runtime
 

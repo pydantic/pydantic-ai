@@ -1,6 +1,6 @@
 """Loading a folder's `.env`, once the folder is trusted.
 
-A `.env` holds your settings for a project, such as provider API keys, `CLAI_MODEL`, and endpoints. Pax loads the
+A `.env` holds your settings for a project, such as provider API keys, `PAX_MODEL`, and endpoints. Pax loads the
 nearest one from the folder it starts in, or a parent within the same repository, after you trust that folder, as `runtime/workspace_trust.py`
 decides: when it is already saved as trusted, or once you answer Yes at the trust prompt. A run nobody can be asked in,
 such as `pax -p`, loads it only for a folder saved as trusted.

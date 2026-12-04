@@ -30,7 +30,13 @@ from pydantic_ai_pax.ui.rendering.splash import Splash
 def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Restore variables added by dotenv, not just those set through monkeypatch."""
     monkeypatch.setattr(os, 'environ', os.environ.copy())
-    for name in ('CLAI_DOTENV_TEST', 'CLAI_DOTENV_PARENT_ONLY', 'CLAI_NO_SPLASH', 'PYTHON_DOTENV_DISABLED'):
+    for name in (
+        'CLAI_DOTENV_TEST',
+        'CLAI_DOTENV_PARENT_ONLY',
+        'PAX_NO_SPLASH',
+        'CLAI_NO_SPLASH',
+        'PYTHON_DOTENV_DISABLED',
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
 
@@ -55,22 +61,27 @@ def test_loads_nearest_dotenv(
 
 
 def test_a_dotenv_does_not_decide_the_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The splash is decided before anything loads, so a `.env`'s `CLAI_NO_SPLASH` is not read."""
-    (tmp_path / '.env').write_text('CLAI_NO_SPLASH=1\n')
+    """The splash is decided before anything loads, so a trusted folder's `.env`'s `PAX_NO_SPLASH` is not read."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    SettingsStore(config_dir() / 'config.db').set_workspace_trust(trust_scope(tmp_path).key, trusted=True)
+    (tmp_path / '.env').write_text('PAX_NO_SPLASH=1\n')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, 'argv', ['pax'])
-    seen: list[str | None] = []
-
-    def run(*, splash: Splash | None = None) -> None:
-        pass
+    at_splash: list[str | None] = []
+    after_load: list[str | None] = []
 
     def start(self: Splash) -> None:
-        seen.append(os.getenv('CLAI_NO_SPLASH'))
+        at_splash.append(os.getenv('PAX_NO_SPLASH'))
 
-    monkeypatch.setattr(cli, 'run', run)
+    def stop(args: object, store: object) -> bool:
+        after_load.append(os.getenv('PAX_NO_SPLASH'))
+        return True
+
+    monkeypatch.setattr(cli, '_ran_without_a_session', stop)
     monkeypatch.setattr(Splash, 'start', start)
     entry_point.main()
-    assert seen == [None]
+    assert at_splash == [None]
+    assert after_load == ['1']  # The trusted folder's `.env` did load, once the splash was decided.
 
 
 def test_dotenv_above_the_repository_is_not_loaded(
@@ -182,6 +193,9 @@ def test_untrusted_folder_dotenv_is_not_loaded(
     database = tmp_path / 'config.db'
     if decision is not None:
         SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    # A terminal to ask in: only the flag, not a missing tty, stops an undecided folder's notice from waiting for it.
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: True)
     assert launch(monkeypatch, folder, database, *argv) == [None]
     assert 'CLAI_DOTENV_TEST' not in os.environ
     assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err

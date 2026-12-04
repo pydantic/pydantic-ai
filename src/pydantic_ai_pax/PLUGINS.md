@@ -60,7 +60,7 @@ separately.
 /mcp auth NAME [logout]               sign in to an OAuth server in the browser, or sign out
 /mcp edit NAME                        the same form, prefilled
 /mcp remove NAME
-/mcp trust [status|accept|revoke]     load this repository's .clai/mcp_servers.json and .mcp.json
+/mcp trust [status|accept|revoke]     load this repository's .pax/mcp_servers.json and .mcp.json
 /mcp help
 ```
 
@@ -203,7 +203,7 @@ looking in the session's directory, then each parent up to the git root:
 
 | Path | Shape |
 | --- | --- |
-| `.clai/mcp_servers.json` | `{"servers": {...}}`, the same shape as your `mcp.json` |
+| `.pax/mcp_servers.json` | `{"servers": {...}}`, the same shape as your `mcp.json` (falls back to `.clai/mcp_servers.json`) |
 | `.mcp.json` | Claude Code's project scope: `{"mcpServers": {...}}` |
 
 A `.mcp.json` written for Claude Code loads as is in the common case:
@@ -228,13 +228,14 @@ stored in your `mcp.json`, keyed by each file's path and a SHA-256 of its
 contents: any change to a file unloads its servers until you accept again, and
 a repository cannot trust itself. A stdio server whose `command` is a relative
 path (such as `./scripts/mcp-server`) resolves against the folder holding
-`.mcp.json` or `.clai`, while its `cwd` stays relative to the session's folder;
-trust covers the project MCP file's bytes, not the programs it invokes. A
-symlinked project file or `.clai` folder is never trusted, so a repository
-cannot point at a file you trusted elsewhere. `/mcp stop` on a project server
-lasts for the session; edit the project file to change it permanently. When a
-name exists in more than one place, your own server wins, then plugin settings,
-then `.clai/mcp_servers.json`, then `.mcp.json`.
+`.mcp.json`, `.pax`, or `.clai`, while its `cwd` stays relative to the session's
+folder; trust covers the project MCP file's bytes, not the programs it invokes.
+A symlinked project file or `.pax`/`.clai` folder is never trusted, so a
+repository cannot point at a file you trusted elsewhere. `/mcp stop` on a
+project server lasts for the session; edit the project file to change it
+permanently. When a name exists in more than one place, your own server wins,
+then plugin settings, then `.pax/mcp_servers.json` (or `.clai/mcp_servers.json`
+fallback), then `.mcp.json`.
 
 ### Plugin settings and gaps
 
@@ -500,6 +501,21 @@ the next title. AoE renames the tmux session to match.
 All file and process work runs off the event loop, and failures are logged at debug
 level, never raised into a turn. `/plugins disable aoe` stops reporting.
 
+## Scheduled wake-ups
+
+The default-enabled `timers` plugin (`pydantic_ai_pax.builtin_plugins.timers`) binds harness
+`Timers` over a session-scoped `TimerRegistry` owner. The agent gets `schedule_timer`,
+`list_timers`, and `cancel_timer` for one-shot or recurring check-ins. In interactive sessions,
+timers survive between turns within the active conversation, the status row shows the pending timer
+count, `/timers [cancel <id|all>]` inspects or cancels them, and firing while idle calls `host.wake()`
+to start an automated turn with no synthetic user prompt. Switching conversations (`/clear`, `/new`,
+`/resume`) or deleting a conversation cancels its pending timers and queued wake-ups so no hidden
+timers keep running for off-screen conversations. Background `/fork` runs and delegated sub-agents
+use their own conversation IDs and receive no foreground timer tools. In headless `-p` runs or non-TTY line-mode sessions
+(`host.can_wake` is `False`), the plugin exposes no timer tools so prompts that cannot be woken never
+promise an automatic wake-up. Settings: `max_timers` (default `10`), `max_recurring_fires`
+(default `10`), `min_delay_seconds` (default `1.0`), and `max_delay_seconds` (default `86400.0`).
+
 ## Desktop notifications
 
 The default-enabled `notifications` plugin (`pydantic_ai_pax.builtin_plugins.notifications`)
@@ -575,7 +591,7 @@ Many per-project rules are one command: format a file after an edit, refuse
 edits under `migrations/`, run a linter when a turn ends, or ping the desktop.
 The default-enabled `hooks` plugin (`pydantic_ai_pax.builtin_plugins.hooks`) runs
 commands from a `hooks` table, with no Python plugin to write. A repository puts
-the table under the `hooks` key of its `.clai/settings.json`:
+the table under the `hooks` key of its `.pax/settings.json` (or `.clai/settings.json` fallback):
 
 ```json
 {
@@ -620,7 +636,7 @@ Each entry takes:
 
 Commands run one after another in the session's folder. A project's list
 command whose program is a relative path containing a `/`, such as
-`./scripts/guard-paths.sh`, is found from the project folder (the one holding `.clai`), whichever
+`./scripts/guard-paths.sh`, is found from the project folder (the one holding `.pax` or `.clai`), whichever
 subdirectory you start Pax in. Each command gets a JSON object on stdin:
 
 | Field | Events | Value |
@@ -1493,7 +1509,7 @@ and `turn_end` hooks receive empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
-[Settings that need a feature](#settings-that-need-a-feature-hostsettingsmodel-requires).
+[Settings that need a feature](#settings-that-need-a-feature-pluginrequires).
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
@@ -1524,13 +1540,13 @@ Three global user-only `/set` keys control autoload boundaries and user-global f
 | `repo_context.autoload_symlink_roots` | `[]` | JSON string list of authorized external instruction-symlink target directories |
 | `repo_context.global_file_paths` | `["~/.claude/CLAUDE.md", "~/.agents/AGENTS.md", "~/.codex/AGENTS.md"]` | JSON string list of user-global instruction files or directories loaded before repository instructions when `global_files` is `true`; use `[]` to turn them off |
 
-These keys are rejected in `.clai/settings.json` and plugin JSON. Changes apply
+These keys are rejected in `.pax/settings.json` and plugin JSON. Changes apply
 next run. See [Repository instructions](docs/reference.md#repository-instructions)
 for commands, path rules, and trust guidance, and
 [Repo Context](../../docs/harness/repo-context.md#shared-instruction-symlinks)
 for symlink loading and backend requirements.
 
-A repository can declare plugins too, in `.clai/settings.json`; they show as
+A repository can declare plugins too, in `.pax/settings.json`; they show as
 `(project)` and rank just above the built-ins. They start off, because a
 repository must not run code as you just because you opened it: Pax names the
 ones waiting at startup, and `/plugins enable NAME` approves one. See
@@ -1709,7 +1725,7 @@ Claude Code or Codex carries that agent's name (`source`), shown beside its titl
 
 Under `pax --web`, clicking a session opens it live (`POST /api/sessions/ID/open`, which calls
 `host.live.open`), even while other sessions run turns: it is resumed in a session of its own, in
-the directory it was saved in, with that directory's `.clai/settings.json` and its own instance of
+the directory it was saved in, with that directory's `.pax/settings.json` and its own instance of
 each session plugin, so the coding tools, `repo_context`, skills, and MCP project files refer to
 it. **New session** does the same in the folder the user picks (`POST /api/sessions/new`, which
 calls `host.live.new`), offering the sidebar's checkouts and every other worktree Git lists for
@@ -2144,7 +2160,9 @@ GitHub Enterprise Cloud.
 `GITHUB_TOKEN`, and their enterprise variants are removed from the environment
 `gh` sees. Without that, `gh` would hand back the variable's token instead of
 your login, and it refuses to sign in while one is set. If `gh` is not installed,
-the menu says so; install it from <https://cli.github.com> or use `/keys`.
+the menu says so; install it from <https://cli.github.com> or use `/keys`. On
+Windows, Pax looks for `gh.exe` only in absolute `PATH` directories other than its
+working directory.
 
 #### Using a token saved in `/keys`
 
@@ -3109,6 +3127,15 @@ named after something the user names, such as a skill, sets `overridable=True`:
 it gives way to any other command with its name, registered before or after it,
 and Pax prints one line saying which command is hidden.
 
+For a command with fixed single-word subcommands, `Command.subcommands(name, description, handlers, *, default=None, usage=None, ...)`
+builds the handler, Tab completion, and usage error from a mapping of subcommand
+names to zero-argument sync or async callables. Pass `default='status'` to run
+that subcommand on a bare `/NAME`, a callable to run it on bare `/NAME` (such as
+`self.configure`), or `None` to show the usage line. Other `Command` options such
+as `during_turn`, `args_during_turn`, `available`, `live`, `overridable`, and
+`menu` pass through as keyword arguments. Call `await command.run(args)` to invoke
+any `Command`'s handler uniformly whether it returns `str` or `Awaitable[str]`.
+
 A command whose bare form opens a menu can declare `menu=`, a zero-argument callable
 returning a `SettingsMenu` (see
 [Offer a settings menu](#offer-a-settings-menu-def-settings_menuself)) over what the
@@ -3153,7 +3180,7 @@ class Standup(Plugin):
 `submit_prompt` raises `RuntimeError` on a host built without a shell, such as
 in a test, unless you pass `submit_prompt=` to `PluginHost`.
 
-### Type at the prompt from elsewhere: `host.send_input`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
+### Type at the prompt from elsewhere: `host.send_input`, `host.wake`, `host.can_wake`, `host.interrupt`, `host.complete`, `host.command_menu`, `host.sessions`, `host.setting`, `host.default_model`, `host.default_model_name`, `host.plugins`, `host.tasks`
 
 A plugin that is another way to use Pax, such as a remote UI, drives the same
 prompt the keyboard does:
@@ -3175,6 +3202,13 @@ prompt the keyboard does:
   prompt to type at: one built without `send_input=`, or a Pax whose output is not a terminal,
   which reads its prompts line by line. A `PluginHost` you build yourself calls its `send_input=`
   callback with two arguments, the text and the images, `(text, images)`.
+- `self.host.wake()` wakes an idle interactive prompt to start an automated turn
+  (`agent.run(None, ...)`) with no user prompt, for a plugin whose capability delivers a
+  `DataCapabilityPart` asynchronously (such as a scheduled timer firing between turns). Unlike
+  `submit_prompt`, it adds no user prompt text to the conversation history. It returns `True` when
+  a wake was signalled, and `False` when the host cannot wake an idle prompt: a headless `-p` run,
+  a non-TTY line-mode prompt, or a `PluginHost` built without `wake=`. Check `self.host.can_wake`
+  before exposing tools or instructions that depend on waking an idle prompt.
 - `self.host.setting(KEY)` reads the effective value of a Pax setting, such as
   `run.code_mode`, as `/set KEY` shows it; change one as the user would, with
   `send_input('/set KEY VALUE')`. It raises `KeyError` for an unknown key, and on a host without
@@ -3410,7 +3444,9 @@ unchanged entry, or removes it if cleared; explicit Steer/send is a different ac
 
 Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
-through core's `RunContext.enqueue(priority='asap')`. Accepted steering messages
+through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
+steers the oldest queued follow-up while preserving the draft, and its hint
+appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
 without starting another turn, interrupting the current response, or cancelling
 tools. Each press sends one message. Slash commands, `!` shell
@@ -3530,22 +3566,32 @@ your plugin. A plugin with an agent dependency type names it second, as
 `self.settings` is what the plugin loaded with. To edit settings from inside the
 plugin, call `self.host.save_settings(model)` (see
 [settings menu](#offer-a-settings-menu-def-settings_menuself));
-`self.host.settings(Model)` returns them from then on. Read them per run (for
+`self.current_settings()` returns the latest validated settings from then on
+without repeating the settings model class (outside a `Plugin` method, such as
+in a `FieldSource`, call `host.settings(Model)`). Read them per run (for
 example in a capability function returned from `get_capabilities`) so an edit
 also reaches the next turn from a plugin command, without a reload.
 `google_workspace` is a worked example. Pax ignores unknown names in its own
 saved settings and preserves their values for other versions or branches. This
-does not relax validation of plugin declarations or `self.host.settings(Model)`.
+does not relax validation of plugin declarations, `self.current_settings()`, or
+`self.host.settings(Model)`.
 
-### Settings that need a feature: `host.settings(Model, requires=...)`
+### Settings that need a feature: `Plugin.requires`
 
 Every Pax on a machine shares one settings database, whatever code it runs: other
 worktrees, branches, and installs. When a setting's valid values or meaning depend
-on code that other builds may lack, tag it with the feature it needs:
+on code that other builds may lack, declare the feature tags on your `Plugin`
+subclass:
 
 ```python
-settings = host.settings(Options, requires={'mode': ['fancy-mode']})
+class Fancy(Plugin[Options]):
+    requires = {'mode': ['fancy-mode']}
 ```
+
+`Plugin.from_host` passes `cls.requires` to `host.settings(cls.settings_type, requires=...)`
+automatically, so subclasses do not need to override `from_host` just to tag
+settings. When tags depend on the saved values themselves (as in `MCPPlugin`),
+override `from_host` and call `host.settings(Options, requires=...)` directly.
 
 The contract:
 
@@ -3616,7 +3662,8 @@ than falling back to something else. To let the user choose a key, call `prompt_
 returns a `KeyReference` to a saved key, a masked new value for you to
 `save_key(name=..., value=...)`, or `None` when cancelled. Then call
 `self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.host.settings(Model)` returns the new
+declaration as `plugins add` would, and `self.current_settings()` (or
+`self.host.settings(Model)`) returns the new
 values from then on. From a settings menu, `choose_key` (below) asks through the
 menu's `Dialogs` and saves the new value for you.
 
@@ -3654,6 +3701,19 @@ A `SettingsMenu` (from `pydantic_ai_pax.plugins.menus`) has:
   value must stay hidden `secret=True`.
   `apply` and `reset` save the change with `self.host.save_settings(model)` as the
   user makes it and return a line to show.
+
+  For a Pydantic settings model, use `ModelFieldSource` (from `pydantic_ai_pax.plugins`
+  or `pydantic_ai_pax.plugins.menus`) instead of writing a `FieldSource` by hand:
+  `ModelFieldSource(self.host, MySettings, title='My Plugin', rows=...)` reads and
+  saves through `host.settings` and `host.save_settings`, formats `current`, validates
+  typed text in `problem`, coerces `bool` and JSON fields from the model's field types,
+  and implements `apply` and `reset`. In `current`, an unset (`None`) value shows the
+  row's `default` when the model field defaults to `None` and `(not set)` otherwise; a
+  non-`None` value on a `secret=True` row shows `(hidden)`; non-string values are
+  formatted as JSON (for example, `tags` shows as `["a", "b"]`). Pass `rows` as a
+  sequence or a zero-argument callable, or subclass `ModelFieldSource[MySettings]` and
+  override `rows`, `current`, `parse`, `updated`, `apply`, `reset`, or `save` for custom
+  rows.
 - `actions`, for rows that need more than one value typed or picked, such as
   choosing a `/keys` entry or signing in: the row's key maps to an async function
   that takes a `Dialogs`, asks through it, saves, and returns the lines to show.
@@ -3685,24 +3745,41 @@ A `FieldRow` with an action may set `button`, what the web UI's button for it sa
 `host.command_menu`'s actions, needs `view` and `text`'s `multiline` too.
 
 ```python
-from pydantic_ai_pax.plugins.menus import Dialogs, Option, SettingsMenu
+from functools import partial
+
+from anyio import to_thread
+
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
+
+_SOUND = FieldRow(key='sound', label='Sound', description='Alert sound.', default='bell')
+_ROWS = (
+    _SOUND,
+    FieldRow(
+        key='enabled',
+        label='Enabled',
+        description='Play sound on completion.',
+        default='true',
+        choices=('true', 'false'),
+        allow_custom=False,
+    ),
+)
 
 
 class Notify(Plugin[NotifySettings]):
     def settings_menu(self) -> SettingsMenu:
-        # `NotifySource` is your `FieldSource`: rows, current values, validation, apply, and reset.
-        return SettingsMenu(source=NotifySource(self.host), actions={'sound': self._pick_sound})
+        source = ModelFieldSource(self.host, NotifySettings, title='Notify', rows=_ROWS)
+        return SettingsMenu(source=source, actions={'sound': partial(self._pick_sound, source)})
 
-    async def _pick_sound(self, dialogs: Dialogs) -> list[str]:
+    async def _pick_sound(self, source: ModelFieldSource[NotifySettings], dialogs: Dialogs) -> list[str]:
+        current = await to_thread.run_sync(lambda: source.settings.sound)
         sound = await dialogs.choose(
             title='Notification sound',
             options=[Option(value='bell', label='Bell'), Option(value='chime', label='Chime')],
-            current=self.settings.sound,
+            current=current,
         )
         if sound is None:
             return []
-        self.host.save_settings(self.settings.model_copy(update={'sound': sound}))
-        return [f'Sound set to {sound}.']
+        return [await to_thread.run_sync(source.apply, _SOUND, sound)]
 ```
 
 When the saved settings changed, Pax loads the plugin again after the menu closes,
@@ -3741,6 +3818,28 @@ example. A `configure` menu of your own passes `TerminalDialogs()` from
 `pydantic_ai_pax.ui.menus.dialogs` and calls it through `plugin_keys.on_loop` from
 the menu's worker thread.
 
+When a plugin keeps its chosen key name in Pax's credential store rather than in
+plugin settings, `pydantic_ai_pax.plugins.keys.KeySlot(account, *, default_name, service, setup)`
+stores only the reference under `plugin-key-<account>`, separate from provider
+logins and built-in slots. Pick a lowercase `account` unique to your plugin
+(letters, digits, hyphens, and underscores, such as the plugin's own name) so two
+plugins do not share or clear one slot. `/keys` discovers every slot, refuses to
+rename a key it uses, and shows `setup` in save and rename errors:
+
+- `.load()` returns the saved `KeyReference | None`.
+- `.resolve()` returns the key's current value, failing closed with `UserError`
+  if the key was deleted from `/keys`.
+- `.save(ref)` saves a reference under the `/keys` lock.
+- `.clear()` forgets the slot reference without touching `/keys`.
+- `await .choose(dialogs, *, label=None, check=...)` runs `choose_key` (forwarding
+  optional `label` and `check`) and saves the picked reference.
+- `.note(unset=...)` returns a short status line for a settings menu `FieldRow`:
+  `unset` (default `''`) when no key is chosen, `''` when the key is present in
+  `/keys`, or a short note when the key is missing, invalid, or unreadable.
+
+Users can clear an orphaned slot left behind by a removed plugin with
+`/keys forget <account>`.
+
 ### Sign in only when the user asks: `plugins.sign_in`
 
 Pax waits for every plugin to load before the first prompt, and a prompt waits
@@ -3755,7 +3854,10 @@ menu or a command, and runs use only what is already stored.
   the one for an MCP server with OAuth (FastMCP's flow, with tokens in the keyring
   as `/mcp` keeps them). Its `client()` builds a run's connection, which uses and
   refreshes the stored tokens and raises `SignInRequiredError` instead of opening a
-  browser.
+  browser. `method.for_run(build)` returns a per-run capability function that returns
+  `None` while signed out and `build(method.client())` once signed in.
+- `await is_signed_in(method)` checks `method.signed_in()` off the event loop and
+  returns `bool` (`False` when unreadable).
 - `await sign_in_now(method, dialogs)` signs in behind a waiting screen that shows
   what `sign_in` passes to `show` (a link, a code). Esc cancels it. It returns the
   message to show: signed in, cancelled, or why it failed. Pass the `Dialogs` your
@@ -3767,11 +3869,17 @@ menu or a command, and runs use only what is already stored.
   user wait `SIGNING_IN` (`'a sign-in'`), so its `LiveSession.waiting_for` reads
   that value and the web UI and live registry show it as waiting.
 - `sign_in_command('NAME', method)` is `/NAME [login | logout | status]`.
-  `run_subcommand(method, args)` handles the same words inside a command that has
-  more of its own.
+  `sign_in_subcommands(method, *, dialogs=None)` returns that handler dict
+  (accepting a `SignInMethod` or a zero-argument callable returning one) for
+  merging into `Command.subcommands` when a command adds or overrides
+  subcommands of its own.
+- `await run_subcommand(method, args, dialogs=None)` is the arg-list form of the
+  same words (with `[]` mapping to `status`, and `None` for any other words) for
+  commands that parse `args` themselves alongside `SUBCOMMANDS`.
 - In `on_session_start`, `await warn_if_signed_out(method, host.console)` prints
-  how to sign in. Return a per-run capability factory that returns `None` while
-  `method.signed_in()` is false, so signing in applies to the next prompt.
+  how to sign in. Return `method.for_run(build)` (or a per-run capability factory
+  that returns `None` while `await is_signed_in(method)` is false) from
+  `get_capabilities`, so signing in applies to the next prompt.
 
 The built-in `day_ai` plugin is a short, complete example.
 
@@ -3858,13 +3966,17 @@ supplies `settings_database=`. Process-scoped plugins see the same path in every
 session; it does not follow `host.live.current()`.
 
 `host.workspace` is the directory the session works in: where its runs' file and
-shell tools work, and where its `AGENTS.md`, skills, `.clai/settings.json`, and MCP
+shell tools work, and where its `AGENTS.md`, skills, `.pax/settings.json`, and MCP
 project files are read. Never read `Path.cwd()` or call `os.chdir`: Pax does not
 change the process's working directory after startup, and under `pax --web` each
 session has its own directory. Resolve a relative path against `host.workspace`,
 and start a subprocess with `cwd=host.workspace`. A host built outside the shell,
 such as in a test, has the current directory, unless it was built with
 `workspace=`, a function returning another.
+
+`host.warn(message)` and `host.info(message)` print a themed warning or
+informational notice to `host.console` with Rich markup disabled, so untrusted
+text such as exception messages cannot inject markup tags.
 
 `host.status` is the footer's state: `context_tokens` and `context_window`
 render as compact used/max, such as `128k/1m`; `None` renders as `?`. Only set
@@ -4360,7 +4472,7 @@ What changes for a process-scoped plugin:
   `on_conversation_changed`, `on_command_end`, `on_task_progress`, and the rest reach it
   each time any session fires them. `self.host.live.current()` names that session.
 - **The host follows the session being handled.** `self.host.session_id`, `workspace`,
-  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `interrupt`, and
+  `tasks`, `plugins`, `setting`, `send_input`, `submit_prompt`, `wake`, `can_wake`, `interrupt`, and
   `ask_in_composer` act on
   `host.live.current()`: the session whose moment, command, or agent run is being
   handled. A task started meanwhile, such as a server started from a command, keeps
