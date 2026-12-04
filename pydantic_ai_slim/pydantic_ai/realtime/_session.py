@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import AsyncExitStack
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -2830,11 +2831,16 @@ class RealtimeSession:
         # span's OTel context, so the capability's tool span nests under the session span as a sibling
         # of the `chat` spans. The session-level `realtime` span and per-response `chat` spans below
         # stay hand-managed for now — they move onto exchange-level capability hooks when those land.
+        # Held from the moment the call may run until it settles, as in a standard run; taken only once the calls
+        # it waits for are done, so a call never holds a slot an earlier one needs.
+        capacity = AsyncExitStack()
+
         async def on_validate(args_valid: bool) -> None:
             self._queue_put(FunctionToolCallEvent(part=call_part, args_valid=args_valid))
             validation_done.set()
             for prerequisite in execution_prerequisites:
                 await prerequisite.wait()
+            await capacity.enter_async_context(tool_manager.acquire_tool_call_capacity(call_part.tool_name))
 
         async def on_inline_deferred(requests: DeferredToolRequests, results: DeferredToolResults) -> None:
             self._queue_put(DeferredToolResultsEvent(results))
@@ -2874,12 +2880,13 @@ class RealtimeSession:
                 # so re-reading the attribute there could run against a different run-step's manager.
                 tool_manager = self._tool_manager
 
-            tool_result = await tool_manager.handle_call(
-                call_part,
-                on_validate=on_validate,
-                on_deferred_requests=self._announce_deferred_requests,
-                on_inline_deferred=on_inline_deferred,
-            )
+            async with capacity:
+                tool_result = await tool_manager.handle_call(
+                    call_part,
+                    on_validate=on_validate,
+                    on_deferred_requests=self._announce_deferred_requests,
+                    on_inline_deferred=on_inline_deferred,
+                )
         except ToolRetryError as e:
             result_part = tool_bound_retry_part(e)
             user_content = None

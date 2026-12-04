@@ -1084,6 +1084,32 @@ Additional toolsets can be passed per run via `agent.run(toolsets=...)`, but onl
 
 Toolsets swapped in with [`agent.override(toolsets=...)`][pydantic_ai.agent.AbstractAgent.override] inside a workflow are held to the same rule, as they also arrive after the agent's activities were registered. A toolset added at runtime also cannot reuse the `id` of one the agent was constructed with, as the `id` is what identifies which registered toolset's activity a tool call is dispatched to.
 
+### Limiting Tool Concurrency
+
+Set `max_tool_concurrency` on [`Agent`][pydantic_ai.Agent] to bound the number of tool activities
+scheduled concurrently by each workflow:
+
+```python {title="temporal_tool_concurrency.py"}
+from pydantic_ai import Agent
+from pydantic_ai.durable_exec.temporal import TemporalDurability
+
+agent = Agent(
+    'openai:gpt-5',
+    name='bounded_agent',
+    max_tool_concurrency=8,
+    capabilities=[TemporalDurability()],
+)
+```
+
+Use an integer or [`ConcurrencyLimit`][pydantic_ai.ConcurrencyLimit], which creates a fresh limiter
+for every run and is safe for workflow replay. Do not pass a process-shared concurrency limiter
+unless its acquisition behavior is deterministic under Temporal workflow replay.
+
+Tool execution ordering remains controlled by
+[`Agent.parallel_tool_call_execution_mode()`][pydantic_ai.agent.AbstractAgent.parallel_tool_call_execution_mode].
+Temporal needs no durability-specific ordering setting: its default parallel completion order is
+recorded in workflow history and replays deterministically.
+
 ## Activity Configuration
 
 Temporal activity configuration, like timeouts and retry policies, can be customized by passing [`temporalio.workflow.ActivityConfig`](https://python.temporal.io/temporalio.workflow._activities.ActivityConfig.html) objects to the [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability] constructor:

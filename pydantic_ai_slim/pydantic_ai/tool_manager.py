@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -24,6 +24,7 @@ from ._output import (
 )
 from ._parts_manager import tool_def_ui_visibility
 from ._run_context import AgentDepsT, RunContext
+from .concurrency import AbstractConcurrencyLimiter, get_concurrency_context
 from .exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -450,6 +451,8 @@ class ToolManager(Generic[AgentDepsT]):
 
     `None` before the manager has been prepared for a run step.
     """
+    _tool_concurrency_limiter: AbstractConcurrencyLimiter | None = None
+    """Optional limiter shared by tool calls made by this agent."""
 
     @classmethod
     @contextmanager
@@ -523,6 +526,7 @@ class ToolManager(Generic[AgentDepsT]):
             # under-count the retries the next step's carry-over derives from them.
             failed_tools=self.failed_tools if same_step else set[str](),
             succeeded_tools=self.succeeded_tools if same_step else set[str](),
+            _tool_concurrency_limiter=self._tool_concurrency_limiter,
         )
         # Make the prepared ToolManager accessible from RunContext so that
         # wrapper toolsets (e.g. CodeModeToolset) can dispatch tool calls
@@ -555,6 +559,14 @@ class ToolManager(Generic[AgentDepsT]):
         run into serial execution.
         """
         return _parallel_execution_mode_ctx_var.get()
+
+    def acquire_tool_call_capacity(self, tool_name: str) -> AbstractAsyncContextManager[None]:
+        """Hold one of the run's `max_tool_concurrency` slots for a tool call while the returned context is open.
+
+        Every executor of the run's tool calls (the agent graph and a realtime session) enters it around each call.
+        The limiter sees the call as `tool:<tool_name>`. Without a limit, the context does nothing.
+        """
+        return get_concurrency_context(self._tool_concurrency_limiter, f'tool:{tool_name}')
 
     def is_sequential(self, call: ToolCallPart) -> bool:
         """Whether a tool call must run as a barrier (`sequential=True`), executing alone.

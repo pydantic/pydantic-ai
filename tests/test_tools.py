@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import linecache
@@ -13,6 +14,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Annotated, Any, Literal, cast
 
+import anyio
 import pydantic_core
 import pytest
 from griffe import Docstring
@@ -26,6 +28,8 @@ from pydantic_ai import (
     Agent,
     CapabilityLoadDeltaPart,
     CapabilityPart,
+    ConcurrencyLimit,
+    ConcurrencyLimiter,
     EndStrategy,
     ExternalToolset,
     FunctionToolset,
@@ -51,6 +55,7 @@ from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, Includ
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
+    ConcurrencyLimitExceeded,
     EnumDocstringsUnavailableWarning,
     ModelRetry,
     PydanticAIDeprecationWarning,
@@ -80,7 +85,176 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
+from ._timeouts import READINESS_WAIT_TIMEOUT
 from .conftest import IsDatetime, IsStr, iter_message_parts, legacy_retry_prompt_part, message, message_part
+
+
+@pytest.mark.parametrize(
+    ('execution_mode', 'max_concurrent', 'expected_peak'),
+    [
+        ('parallel', None, 6),
+        ('parallel', 2, 2),
+        ('parallel_ordered_events', 2, 2),
+        ('sequential', 2, 1),
+    ],
+)
+async def test_max_tool_concurrency(
+    execution_mode: Literal['parallel', 'sequential', 'parallel_ordered_events'],
+    max_concurrent: int | None,
+    expected_peak: int,
+) -> None:
+    """The numeric bound caps actual concurrent tool bodies and composes with execution modes.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work', {'value': value}) for value in range(6)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=max_concurrent)
+
+    @agent.tool_plain
+    async def work(value: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return value
+
+    with agent.parallel_tool_call_execution_mode(execution_mode):
+        await agent.run('run tools')
+
+    assert peak == expected_peak
+
+
+@pytest.mark.parametrize('shared', [False, True])
+async def test_max_tool_concurrency_across_runs(shared: bool) -> None:
+    """Config values are per-run while explicit limiter instances are shared.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+    attempts = 0
+    changed = asyncio.Condition()
+    release = asyncio.Event()
+
+    class CountingLimiter(ConcurrencyLimiter):
+        async def acquire(self, source: str) -> None:
+            nonlocal attempts
+            async with changed:
+                attempts += 1
+                changed.notify_all()
+            await super().acquire(source)
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('work') for _ in range(3)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    shared_limiter = CountingLimiter(2)
+    agent = Agent(FunctionModel(model), max_tool_concurrency=shared_limiter if shared else 2)
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal active, peak
+        async with changed:
+            active += 1
+            peak = max(peak, active)
+            changed.notify_all()
+        await release.wait()
+        active -= 1
+
+    runs = asyncio.gather(agent.run('first'), agent.run('second'))
+    # Hold every started call until the limits are saturated: with per-run limits both runs run two calls each; with
+    # the shared limiter all six calls have asked it for a slot and two got one, so none can start before release.
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with changed:
+            if shared:
+                await changed.wait_for(lambda: attempts == 6 and active == 2)
+            else:
+                await changed.wait_for(lambda: active == 4)
+    release.set()
+    await runs
+
+    assert peak == (2 if shared else 4)
+
+
+@pytest.mark.parametrize(('max_concurrent', 'expected_peak'), [(None, 2), (1, 1)])
+async def test_max_tool_concurrency_counts_output_tools(max_concurrent: int | None, expected_peak: int) -> None:
+    """With `end_strategy='exhaustive'`, an output tool runs alongside function tools and takes a slot like them.
+
+    Not a VCR test: the claim is about when tool bodies overlap in the event loop, which a recording can't schedule.
+    """
+    active = 0
+    peak = 0
+
+    async def occupy_slot() -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    async def finish(value: int) -> int:
+        await occupy_slot()
+        return value
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work'), ToolCallPart('finish', {'value': 1})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(finish, name='finish'),
+        end_strategy='exhaustive',
+        max_tool_concurrency=max_concurrent,
+    )
+
+    @agent.tool_plain
+    async def work() -> None:
+        await occupy_slot()
+
+    result = await agent.run('run tools')
+
+    assert result.output == 1
+    assert peak == expected_peak
+
+
+async def test_max_tool_concurrency_queue_limit_fails_the_run() -> None:
+    """A `ConcurrencyLimit` whose queue is full fails the run with `ConcurrencyLimitExceeded` from the tool call.
+
+    Not a VCR test: the queue fills only while running calls hold their slots, which a recording can't arrange.
+    """
+    hold = asyncio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('work') for _ in range(6)])
+
+    agent = Agent(FunctionModel(model), max_tool_concurrency=ConcurrencyLimit(2, max_queued=1))
+    started = 0
+
+    @agent.tool_plain
+    async def work() -> None:
+        nonlocal started
+        started += 1
+        await hold.wait()
+
+    with pytest.raises(ConcurrencyLimitExceeded):
+        await agent.run('run tools')
+    # The two running calls hold their slots and the third waits in the queue, so the fourth finds the queue full and
+    # fails the run before any slot frees up.
+    assert started == 2
+
+
+def test_max_tool_concurrency_requires_positive_limit() -> None:
+    """A zero limit is rejected when the agent is built. Not a VCR test: no request is made."""
+    with pytest.raises(UserError, match='max_running must be >= 1'):
+        Agent(TestModel(), max_tool_concurrency=0)
 
 
 def test_tool_no_ctx():

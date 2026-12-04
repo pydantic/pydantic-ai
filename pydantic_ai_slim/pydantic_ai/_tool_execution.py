@@ -1196,13 +1196,25 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         for index in segment:
             call = tool_calls[index]
             tasks_by_index[index] = asyncio.create_task(
-                self._call_tool(
+                self._call_tool_with_capacity(
+                    call.tool_name,
                     validated_calls.get(call.tool_call_id, call),
                     tool_call_result=tool_call_results.get(call.tool_call_id),
                 ),
                 name=call.tool_name,
             )
         return tasks_by_index
+
+    async def _call_tool_with_capacity(
+        self,
+        tool_name: str,
+        call: ValidatedToolCall[DepsT] | _messages.ToolCallPart,
+        *,
+        tool_call_result: DeferredToolResult | None,
+    ) -> _FunctionCallResult:
+        """Call a tool once the run's tool-concurrency limit has room for it."""
+        async with self.tool_manager.acquire_tool_call_capacity(tool_name):
+            return await self._call_tool(call, tool_call_result=tool_call_result)
 
     def _settle_call(
         self,
@@ -1751,15 +1763,16 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
     ) -> tuple[int, _ToolCallPayload[NodeRunEndT]]:
         """Run one output or function call, returning its deferral instead of raising it."""
         call = self.tool_calls[index]
-        if self.call_kinds[index] == 'output':
-            return index, await self._run_output_tool_call(call)
-        try:
-            return index, await self._call_tool(
-                validated_calls.get(call.tool_call_id, call),
-                tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
-            )
-        except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
-            return index, e
+        async with self.tool_manager.acquire_tool_call_capacity(call.tool_name):
+            if self.call_kinds[index] == 'output':
+                return index, await self._run_output_tool_call(call)
+            try:
+                return index, await self._call_tool(
+                    validated_calls.get(call.tool_call_id, call),
+                    tool_call_result=self.calls_to_run_results.get(call.tool_call_id),
+                )
+            except (exceptions.CallDeferred, exceptions.ApprovalRequired) as e:
+                return index, e
 
     def _settle_payload(
         self,
