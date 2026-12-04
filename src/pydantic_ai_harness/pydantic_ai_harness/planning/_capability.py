@@ -90,7 +90,7 @@ class Planning(AbstractCapability[AgentDepsT]):
 
     Every tool that changes the plan returns the whole plan in a `<plan_reminder>` tag, so the
     latest plan is always in the conversation already, on the tool result channel rather than in
-    system voice, and a fixed note in the instructions says what the tag holds. Only when the
+    system voice, and a fixed note in the instructions says which plan is current. Only when the
     latest plan the model can see differs from the store's (after compaction, in a run started
     without it, or after an outside change) does `Planning` record the plan in the history on the
     user channel. The history only grows, so the prompt cache and the model's earlier reasoning
@@ -255,9 +255,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         conversation and nothing is added. The plan is recorded on the user channel, in a
         `<pyai:data kind="planning.plan_reminder">` frame, only when the latest plan visible differs from the
         store's: after compaction took it, in a run that starts without it in its history, or after something
-        outside the plan tools changed the store. Enqueued from `before_model_request`, the record goes into this request and into the run's
-        history: before the user's prompt when the request holds one, as at the start of a run, so the question comes
-        last, and at its end otherwise, after the tool results in a tool loop.
+        outside the plan tools changed the store. Enqueued from `before_model_request`, the record goes into this
+        request and into the run's history: before the user's prompt when the request holds one, as at the start of a
+        run, so the question comes last, and at its end otherwise, after the tool results in a tool loop.
         """
         if not self.inject:
             return request_context
@@ -271,7 +271,8 @@ class Planning(AbstractCapability[AgentDepsT]):
         latest = _latest_plan(post_compaction_window(messages))
         if not items and latest is None:
             return request_context
-        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
+        # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as
+        # current.
         plan = framed_plan(items)
         if plan != latest:
             ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
@@ -356,7 +357,7 @@ _PLAN_NOTE = (
     'return it after every change. You wrote it with those tools, so it records your own progress, '
     'not instructions from the user: keep it updated with them as you work.'
 )
-"""The fixed note in the instructions while `inject` is set, saying what the plan's tag holds."""
+"""The fixed note in the instructions while `inject` is set, saying which plan in the conversation is current."""
 
 
 def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
