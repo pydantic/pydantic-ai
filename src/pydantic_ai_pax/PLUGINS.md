@@ -1493,7 +1493,7 @@ and `turn_end` hooks receive empty text. The editor preserves drafts and gives
 queued user input priority. Reports arriving during a run stay on its native queue.
 
 Saved settings that need features absent from this build use defaults; see
-[Settings that need a feature](#settings-that-need-a-feature-hostsettingsmodel-requires).
+[Settings that need a feature](#settings-that-need-a-feature-pluginrequires).
 
 `repo_context` wraps harness `RepoContext` with the launch directory as the
 workspace and its default filenames: one instruction file per directory,
@@ -3410,7 +3410,9 @@ unchanged entry, or removes it if cleared; explicit Steer/send is a different ac
 
 Alt+Enter (Option+Return with Mac labels; Ctrl+Enter on Windows) sends the typed
 draft, or with an empty draft the oldest queued follow-up, to the active run
-through core's `RunContext.enqueue(priority='asap')`. Accepted steering messages
+through core's `RunContext.enqueue(priority='asap')`. Ctrl+N in the terminal prompt
+steers the oldest queued follow-up while preserving the draft, and its hint
+appears only when queued input exists and the row has room. Accepted steering messages
 appear immediately in the transcript and are enqueued for the next model request,
 without starting another turn, interrupting the current response, or cancelling
 tools. Each press sends one message. Slash commands, `!` shell
@@ -3530,22 +3532,32 @@ your plugin. A plugin with an agent dependency type names it second, as
 `self.settings` is what the plugin loaded with. To edit settings from inside the
 plugin, call `self.host.save_settings(model)` (see
 [settings menu](#offer-a-settings-menu-def-settings_menuself));
-`self.host.settings(Model)` returns them from then on. Read them per run (for
+`self.current_settings()` returns the latest validated settings from then on
+without repeating the settings model class (outside a `Plugin` method, such as
+in a `FieldSource`, call `host.settings(Model)`). Read them per run (for
 example in a capability function returned from `get_capabilities`) so an edit
 also reaches the next turn from a plugin command, without a reload.
 `google_workspace` is a worked example. Pax ignores unknown names in its own
 saved settings and preserves their values for other versions or branches. This
-does not relax validation of plugin declarations or `self.host.settings(Model)`.
+does not relax validation of plugin declarations, `self.current_settings()`, or
+`self.host.settings(Model)`.
 
-### Settings that need a feature: `host.settings(Model, requires=...)`
+### Settings that need a feature: `Plugin.requires`
 
 Every Pax on a machine shares one settings database, whatever code it runs: other
 worktrees, branches, and installs. When a setting's valid values or meaning depend
-on code that other builds may lack, tag it with the feature it needs:
+on code that other builds may lack, declare the feature tags on your `Plugin`
+subclass:
 
 ```python
-settings = host.settings(Options, requires={'mode': ['fancy-mode']})
+class Fancy(Plugin[Options]):
+    requires = {'mode': ['fancy-mode']}
 ```
+
+`Plugin.from_host` passes `cls.requires` to `host.settings(cls.settings_type, requires=...)`
+automatically, so subclasses do not need to override `from_host` just to tag
+settings. When tags depend on the saved values themselves (as in `MCPPlugin`),
+override `from_host` and call `host.settings(Options, requires=...)` directly.
 
 The contract:
 
@@ -3616,7 +3628,8 @@ than falling back to something else. To let the user choose a key, call `prompt_
 returns a `KeyReference` to a saved key, a masked new value for you to
 `save_key(name=..., value=...)`, or `None` when cancelled. Then call
 `self.host.save_settings(settings)` with the new reference. It saves your plugin's
-declaration as `plugins add` would, and `self.host.settings(Model)` returns the new
+declaration as `plugins add` would, and `self.current_settings()` (or
+`self.host.settings(Model)`) returns the new
 values from then on. From a settings menu, `choose_key` (below) asks through the
 menu's `Dialogs` and saves the new value for you.
 

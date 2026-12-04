@@ -449,17 +449,17 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 
 ### Tag the setting
 
-A Plugin subclass declares tags where it reads its settings. Override from_host so
-requirements are recorded before the plugin is built. Keys are the saved names,
-aliases included:
+A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
+them to `host.settings(...)` automatically so requirements are recorded before the plugin
+is built. Keys are the saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
-    @classmethod
-    def from_host(cls, host):
-        settings = host.settings(Options, requires={'mode': ['fancy-mode']})
-        return cls(host, settings)
+    requires = {'mode': ['fancy-mode']}
 ```
+
+When tags depend on the saved settings themselves, override `from_host` and call
+`host.settings(Options, requires=...)` directly.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
