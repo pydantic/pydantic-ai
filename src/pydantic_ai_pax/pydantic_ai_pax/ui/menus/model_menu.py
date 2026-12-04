@@ -278,6 +278,7 @@ class ModelMenu:
             .initial_index(min(initial, max(len(self.models) - 1, 0)))
             .preview(self.details)
             .on_key(Key.TAB, self.settings_marker)
+            .on_key('ctrl-s', self.settings_marker)
             .footer_hint(_HINT)
             .key_source(menu_key)
             .build()

@@ -188,12 +188,13 @@ def test_provider_catalog_and_back_navigation(tmp_path: Path) -> None:
     assert run_model_flow(menu, Script(lists=[pick('openai-codex'), pick(0)], choices=[], texts=[]).runners) == []
 
 
+@pytest.mark.parametrize('shortcut', [Key.TAB, 'ctrl-s'])
 def test_settings_shortcut_does_not_consume_search(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], shortcut: str
 ) -> None:
     context, _ = make_context(tmp_path)
     menu = ModelMenu(context)
-    keys = iter(['s', Key.TAB])
+    keys = iter(['s', shortcut])
     monkeypatch.setattr('pydantic_ai_pax.ui.menus.model_menu.menu_key', lambda: next(keys))
     widget = menu.build()
     result = widget.run()
