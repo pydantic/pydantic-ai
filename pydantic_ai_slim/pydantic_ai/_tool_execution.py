@@ -948,10 +948,14 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         ) as events:
             async for event in events:
                 yield event
-        # Check the parts this batch just appended for retry-wins triggers, deriving each part's
+        self._record_retry_wins_from_parts(before)
+
+    def _record_retry_wins_from_parts(self, start: int) -> None:
+        """Mark retry-wins if any newly appended part is a retry from a tool call."""
+        # Check the parts just appended for retry-wins triggers, deriving each part's
         # tool kind from its `tool_name` (the parallel exhaustive path keys off `call_kinds` instead,
         # but both funnel through `_is_retry_wins_trigger`).
-        for part in self.output_parts[before:]:
+        for part in self.output_parts[start:]:
             # The outcome is checked here as well as inside the predicate so a batch of successful
             # returns doesn't pay a tool-def lookup each to be discarded.
             if isinstance(part, _messages.ToolReturnPart) and part.outcome == 'retried':
@@ -1284,15 +1288,20 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
     ) -> bool:
         """Whether a settled tool part triggers retry-wins.
 
-        A retry (a `ModelRetry` or arg-validation failure) from an actual function tool suppresses an
-        otherwise-valid output, so the model addresses the retry next round. Retries from
-        unknown/hallucinated tools don't — they aren't work that needs to complete before the output
-        is valid. This single predicate backs both the emission-order paths (graceful/early) and the
-        parallel exhaustive path so the rule lives in one place. The emission-order caller pre-filters
-        on `outcome == 'retried'` to skip a tool-def lookup per settled return, so widening the set of
-        outcomes that trigger retry-wins means widening that check too.
+        A retry (a `ModelRetry` or arg-validation failure) from an actual function, approval-required,
+        or external tool suppresses an otherwise-valid output, so the model addresses the retry next
+        round. Retries from unknown/hallucinated tools don't — they aren't work that needs to complete
+        before the output is valid. This single predicate backs both the emission-order paths
+        (graceful/early) and the parallel exhaustive path so the rule lives in one place. The
+        emission-order caller pre-filters on `outcome == 'retried'` to skip a tool-def lookup per
+        settled return, so widening the set of outcomes that trigger retry-wins means widening that
+        check too.
         """
-        if not (kind == 'function' and isinstance(part, _messages.ToolReturnPart) and part.outcome == 'retried'):
+        if not (
+            kind in ('function', 'unapproved', 'external')
+            and isinstance(part, _messages.ToolReturnPart)
+            and part.outcome == 'retried'
+        ):
             return False
         # A rejected `RunContext.submit_output` is a failed output, not a failed function call: like a
         # model's failed output tool call, it doesn't keep another output from being the final result.
@@ -1398,8 +1407,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     def _record_invalid_deferred_call(self, error: ToolRetryError | ToolFailedError) -> _messages.ToolReturnPart:
         """Record the retry or failure part of a deferred call whose arguments failed validation, and return it."""
+        before = len(self.output_parts)
         part = tool_bound_retry_part(error) if isinstance(error, ToolRetryError) else error.tool_failed
         self.output_parts.append(part)
+        self._record_retry_wins_from_parts(before)
         return part
 
     def _route_deferred_call(self, validated: ValidatedToolCall[DepsT]) -> None:
@@ -1553,6 +1564,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         new_deferred_calls: dict[_DeferredBucket, list[_messages.ToolCallPart]] = defaultdict(list)
         new_deferred_metadata: dict[str, dict[str, Any]] = {}
         new_deferred_validated_args: dict[str, dict[str, Any]] = {}
+        before = len(self.output_parts)
         async with aclosing(
             self._call_tools(
                 resolved_calls,
@@ -1565,6 +1577,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         ) as events:
             async for event in events:
                 yield event
+        self._record_retry_wins_from_parts(before)
 
         deferred_tool_requests = deferred_tool_requests.remaining(handler_results)
         if any(new_deferred_calls[bucket] for bucket in _DEFERRED_BUCKETS):

@@ -22,6 +22,8 @@ from pydantic_ai import (
     BinaryImage,
     CallToolsNode,
     DeferredToolRequests,
+    DeferredToolResults,
+    ExternalToolset,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -710,6 +712,274 @@ async def test_retry_from_a_sibling_suppresses_an_inline_approved_submission():
     result = await agent.run('go')
 
     assert result.output == Invoice(order_id='from_model', total=2)
+
+
+async def test_retry_from_inline_approved_sibling_suppresses_inline_approved_submission():
+    """A retry from an inline-approved sibling suppresses another inline-approved tool's submission."""
+    seen_requests: list[list[ModelMessage]] = []
+    submitted = False
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_requests.append(list(messages))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('flaky', {}, tool_call_id='call-flaky'),
+                    ToolCallPart('assemble', {}, tool_call_id='call-assemble'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('submit_invoice', {'order_id': 'from_model', 'total': 2})])
+
+    for end_strategy in ('graceful', 'exhaustive'):
+        seen_requests.clear()
+        submitted = False
+        agent = Agent(
+            FunctionModel(model),
+            output_type=ToolOutput(Invoice, name='submit_invoice'),
+            end_strategy=end_strategy,
+            capabilities=[
+                HandleDeferredToolCalls(handler=lambda ctx, requests: requests.build_results(approve_all=True))
+            ],
+        )
+
+        @agent.tool_plain(requires_approval=True)
+        def flaky() -> str:
+            raise ModelRetry('Try again.')
+
+        @agent.tool(requires_approval=True)
+        async def assemble(ctx: RunContext) -> str:
+            nonlocal submitted
+            submitted = True
+            await ctx.submit_output('submit_invoice', {'order_id': 'from_tool', 'total': 1})
+            return 'assembled'
+
+        result = await agent.run('go')
+
+        assert submitted
+        assert result.output == Invoice(order_id='from_model', total=2)
+        assert len(seen_requests) == 2
+        retry_request = seen_requests[1][-1]
+        assert isinstance(retry_request, ModelRequest)
+        returns = {part.tool_call_id: part for part in retry_request.parts if isinstance(part, ToolReturnPart)}
+        assert returns['call-flaky'].outcome == 'retried'
+        assert (
+            returns['call-assemble'].content
+            == 'Output not used as the final result - addressing tool retries from this round first.'
+        )
+
+
+async def test_retry_from_inline_external_sibling_suppresses_inline_approved_submission():
+    """An inline `ModelRetry` for an external tool suppresses an inline-approved sibling's submission."""
+    seen_requests: list[list[ModelMessage]] = []
+    submitted = False
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_requests.append(list(messages))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('ext_check', {}, tool_call_id='call-ext'),
+                    ToolCallPart('assemble', {}, tool_call_id='call-assemble'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('submit_invoice', {'order_id': 'from_model', 'total': 2})])
+
+    ext_toolset = ExternalToolset([ToolDefinition(name='ext_check', description='External check.')])
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(Invoice, name='submit_invoice'),
+        toolsets=[ext_toolset],
+        end_strategy='graceful',
+        capabilities=[
+            HandleDeferredToolCalls(
+                handler=lambda ctx, requests: DeferredToolResults(
+                    calls={'call-ext': ModelRetry('Retry external check.')},
+                    approvals={'call-assemble': True},
+                )
+            )
+        ],
+    )
+
+    @agent.tool(requires_approval=True)
+    async def assemble(ctx: RunContext) -> str:
+        nonlocal submitted
+        submitted = True
+        await ctx.submit_output('submit_invoice', {'order_id': 'from_tool', 'total': 1})
+        return 'assembled'
+
+    result = await agent.run('go')
+
+    assert submitted
+    assert result.output == Invoice(order_id='from_model', total=2)
+    assert len(seen_requests) == 2
+    retry_request = seen_requests[1][-1]
+    assert isinstance(retry_request, ModelRequest)
+    returns = {part.tool_call_id: part for part in retry_request.parts if isinstance(part, ToolReturnPart)}
+    assert returns['call-ext'].outcome == 'retried'
+    assert (
+        returns['call-assemble'].content
+        == 'Output not used as the final result - addressing tool retries from this round first.'
+    )
+
+
+async def test_validation_retry_from_deferred_sibling_suppresses_inline_approved_submission():
+    """An arg-validation retry on a deferred tool suppresses an inline-approved sibling's submission."""
+    seen_requests: list[list[ModelMessage]] = []
+    submitted = False
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_requests.append(list(messages))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('needs_int', {'n': 'not-an-int'}, tool_call_id='call-invalid'),
+                    ToolCallPart('assemble', {}, tool_call_id='call-assemble'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('submit_invoice', {'order_id': 'from_model', 'total': 2})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=ToolOutput(Invoice, name='submit_invoice'),
+        end_strategy='graceful',
+        capabilities=[HandleDeferredToolCalls(handler=lambda ctx, requests: requests.build_results(approve_all=True))],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def needs_int(n: int) -> str:
+        return str(n)  # pragma: no cover
+
+    @agent.tool(requires_approval=True)
+    async def assemble(ctx: RunContext) -> str:
+        nonlocal submitted
+        submitted = True
+        await ctx.submit_output('submit_invoice', {'order_id': 'from_tool', 'total': 1})
+        return 'assembled'
+
+    result = await agent.run('go')
+
+    assert submitted
+    assert result.output == Invoice(order_id='from_model', total=2)
+    assert len(seen_requests) == 2
+    retry_request = seen_requests[1][-1]
+    assert isinstance(retry_request, ModelRequest)
+    returns = {part.tool_call_id: part for part in retry_request.parts if isinstance(part, ToolReturnPart)}
+    assert returns['call-invalid'].outcome == 'retried'
+    assert (
+        returns['call-assemble'].content
+        == 'Output not used as the final result - addressing tool retries from this round first.'
+    )
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_retry_from_resumed_approved_sibling_suppresses_submission(end_strategy: EndStrategy):
+    """On deferred resume, a retry from an approval-required tool suppresses a sibling's submission."""
+    seen_requests: list[list[ModelMessage]] = []
+    submitted = False
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_requests.append(list(messages))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('flaky', {}, tool_call_id='call-flaky'),
+                    ToolCallPart('assemble', {}, tool_call_id='call-assemble'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('submit_invoice', {'order_id': 'from_model', 'total': 2})])
+
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[ToolOutput(Invoice, name='submit_invoice'), DeferredToolRequests],
+        end_strategy=end_strategy,
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def flaky() -> str:
+        raise ModelRetry('Try again.')
+
+    @agent.tool(requires_approval=True)
+    async def assemble(ctx: RunContext) -> str:
+        nonlocal submitted
+        submitted = True
+        await ctx.submit_output('submit_invoice', {'order_id': 'from_tool', 'total': 1})
+        return 'assembled'
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    resumed = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(approvals={'call-flaky': True, 'call-assemble': True}),
+    )
+
+    assert submitted
+    assert resumed.output == Invoice(order_id='from_model', total=2)
+    assert len(seen_requests) == 2
+    retry_request = seen_requests[1][-1]
+    assert isinstance(retry_request, ModelRequest)
+    returns = {part.tool_call_id: part for part in retry_request.parts if isinstance(part, ToolReturnPart)}
+    assert returns['call-flaky'].outcome == 'retried'
+    assert (
+        returns['call-assemble'].content
+        == 'Output not used as the final result - addressing tool retries from this round first.'
+    )
+
+
+@pytest.mark.parametrize('end_strategy', ['graceful', 'exhaustive'])
+async def test_retry_from_external_tool_suppresses_submission(end_strategy: EndStrategy):
+    """A `ModelRetry` returned for an external tool suppresses a sibling's submission on resume."""
+    seen_requests: list[list[ModelMessage]] = []
+    submitted = False
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen_requests.append(list(messages))
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('ext_check', {}, tool_call_id='call-ext'),
+                    ToolCallPart('assemble', {}, tool_call_id='call-assemble'),
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart('submit_invoice', {'order_id': 'from_model', 'total': 2})])
+
+    ext_toolset = ExternalToolset([ToolDefinition(name='ext_check', description='External check.')])
+    agent = Agent(
+        FunctionModel(model),
+        output_type=[ToolOutput(Invoice, name='submit_invoice'), DeferredToolRequests],
+        toolsets=[ext_toolset],
+        end_strategy=end_strategy,
+    )
+
+    @agent.tool(requires_approval=True)
+    async def assemble(ctx: RunContext) -> str:
+        nonlocal submitted
+        submitted = True
+        await ctx.submit_output('submit_invoice', {'order_id': 'from_tool', 'total': 1})
+        return 'assembled'
+
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+
+    resumed = await agent.run(
+        message_history=paused.all_messages(),
+        deferred_tool_results=DeferredToolResults(
+            calls={'call-ext': ModelRetry('Retry external check.')},
+            approvals={'call-assemble': True},
+        ),
+    )
+
+    assert submitted
+    assert resumed.output == Invoice(order_id='from_model', total=2)
+    assert len(seen_requests) == 2
+    retry_request = seen_requests[1][-1]
+    assert isinstance(retry_request, ModelRequest)
+    returns = {part.tool_call_id: part for part in retry_request.parts if isinstance(part, ToolReturnPart)}
+    assert returns['call-ext'].outcome == 'retried'
+    assert (
+        returns['call-assemble'].content
+        == 'Output not used as the final result - addressing tool retries from this round first.'
+    )
 
 
 @pytest.mark.parametrize('hook', ['before_tool_execute', 'after_tool_execute', 'wrap_tool_execute'])
