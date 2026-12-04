@@ -553,8 +553,11 @@ async def slow_research(query: str) -> str:
     return f'Findings for {query!r}'
 ```
 
-`BackgroundTools(tools={'background': True})` takes any `ToolSelector`: `'all'`, names, metadata
-dict, or `lambda ctx, td: ...`. `metadata={'background': 'optional'}` adds a `run_in_background`
+The default selects tools with `metadata={'background': True}`, or `long_running=True` in their
+`ToolAnnotations`; explicit `background` metadata wins over the annotation (`False` keeps a
+long-running tool in the foreground). `BackgroundTools(tools=...)` takes any `ToolSelector`
+instead: `'all'`, names, metadata dict, or `lambda ctx, td: ...`; it replaces the default, so the
+annotation only counts if it checks it. `metadata={'background': 'optional'}` adds a `run_in_background`
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
 

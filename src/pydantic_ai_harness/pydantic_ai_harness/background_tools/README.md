@@ -33,7 +33,7 @@ async def slow_research(query: str) -> str:
     return f'Research findings for {query!r}'
 ```
 
-By default, any tool with `metadata={'background': True}` runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
+By default, any tool with `metadata={'background': True}`, or `long_running=True` in its [behavior annotations](https://pydantic.dev/docs/ai/tools-toolsets/tools/#behavior-annotations), runs in the background. `BackgroundTools` tells the model how to continue while the tool runs.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
@@ -66,9 +66,11 @@ flowchart TB
 ```python
 from pydantic_ai_harness import BackgroundTools
 
-# By metadata key (default)
-BackgroundTools()                                 # tools with metadata={'background': True}
-BackgroundTools(tools={'background': True})       # explicit form
+# Default: metadata={'background': True}, or long_running=True
+BackgroundTools()
+
+# By metadata key
+BackgroundTools(tools={'background': True})       # metadata only; ignores long_running
 BackgroundTools(tools={'kind': 'research'})       # custom metadata key
 
 # By name
@@ -77,6 +79,27 @@ BackgroundTools(tools=['slow_research', 'deep_dig'])
 # By function
 BackgroundTools(tools=lambda ctx, td: td.name.startswith('research_'))
 ```
+
+### Long-running tools
+
+The default selector also picks up a tool you annotate with `long_running=True`, so a tool that states it's slow
+runs in the background without extra metadata:
+
+```python
+from pydantic_ai import Agent, ToolAnnotations
+from pydantic_ai_harness import BackgroundTools
+
+agent = Agent('openai:gpt-5.6-sol', capabilities=[BackgroundTools()])
+
+@agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+async def render_video(script: str) -> str:
+    return f'Rendered {script!r}'
+```
+
+A tool's `background` metadata wins over the annotation: `metadata={'background': False}` keeps a long-running
+tool in the foreground, and `metadata={'background': 'optional'}` lets the model decide. A tool with
+`long_running=False`, or no annotation, isn't affected. When you pass your own `tools=...` selector, it replaces
+the default, and the annotation only counts if your selector checks it.
 
 ### Letting the model decide
 

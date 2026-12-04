@@ -99,6 +99,18 @@ def _dispatched_by_tool(ctx: RunContext[Any]) -> bool:
     return dispatcher is not None and dispatcher.tool_call_id is not None
 
 
+def _marked_or_long_running(ctx: RunContext[Any], tool_def: ToolDefinition) -> bool:
+    """The default selector: `metadata={'background': True}`, or `long_running=True` when the metadata is unset.
+
+    A `background` metadata value of any kind is an explicit choice, so it wins over the annotation: `False` keeps a
+    long-running tool in the foreground, and `'optional'` leaves the choice to the model.
+    """
+    metadata = tool_def.metadata or {}
+    if 'background' in metadata:
+        return metadata['background'] is True
+    return tool_def.annotations is not None and tool_def.annotations.long_running is True
+
+
 def _with_run_in_background(tool_def: ToolDefinition) -> ToolDefinition:
     """Add the optional `run_in_background` argument to a tool's schema."""
     properties = tool_def.parameters_json_schema.get('properties', {})
@@ -215,7 +227,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     from pydantic_ai import Agent
     from pydantic_ai_harness import BackgroundTools
 
-    # Default: any tool with `metadata={'background': True}` runs in the background.
+    # Default: any tool with `metadata={'background': True}` or `long_running=True` runs in the background.
     agent = Agent('openai:gpt-5.6-sol', capabilities=[BackgroundTools()])
 
     @agent.tool_plain(metadata={'background': True})
@@ -224,8 +236,9 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         return f'Research findings for {query!r}'
     ```
 
-    Pass `tools=...` to select tools by name, metadata, or a function. Use
-    `metadata={'background': 'optional'}` to let the model decide for each call.
+    A tool annotated with `ToolAnnotations(long_running=True)` also runs in the background by default, unless
+    its `background` metadata says otherwise. Pass `tools=...` to select tools by name, metadata, or a function
+    instead. Use `metadata={'background': 'optional'}` to let the model decide for each call.
 
     Warning:
         Cancelling a run also cancels its background tools. Async tools must allow cancellation.
@@ -234,11 +247,15 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
     See the Background Tools guide for streaming, realtime, and durable execution.
     """
 
-    tools: ToolSelector[AgentDepsT] = field(default_factory=lambda: {'background': True})
+    tools: ToolSelector[AgentDepsT] = _marked_or_long_running
     """Which tools always run in the background, unless the run executes tools sequentially.
 
     Use `'all'`, a list of names, matching metadata, or a function that chooses each tool. The
-    default is `{'background': True}`.
+    default selects tools with `metadata={'background': True}`, or `long_running=True` in their
+    [`annotations`][pydantic_ai.tools.ToolDefinition.annotations]. Explicit `background` metadata
+    wins over the annotation, so `metadata={'background': False}` keeps a long-running tool in the
+    foreground. A selector you pass replaces the default, and only consults the annotation if it
+    does so itself.
 
     A tool marked with `metadata={'background': 'optional'}` lets the model decide for each call
     unless this selector chooses it. Sequential tools, realtime sessions, and calls that code mode's
