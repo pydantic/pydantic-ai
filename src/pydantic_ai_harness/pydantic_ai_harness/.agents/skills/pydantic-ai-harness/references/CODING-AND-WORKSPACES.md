@@ -120,7 +120,7 @@ files as the agent reads, inlining up to 32,000 characters of them per conversat
 `agent_folders=None`, `task_control=None` (a `TaskControl`
 is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
 are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
-`strict=False`.
+`strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
@@ -156,9 +156,23 @@ are passed on the `SubAgents` instance instead when supplying one), `caching=Tru
   `strict=None` leaves it to the provider. Tools bound next to Coder keep their own `strict`, but on
   Gemini a `strict=False` tool keeps the whole request on `AUTO`. See
   <https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode>.
+- **`DetectLoops` and `WrapUpAtLimits` are on by default**: `Coder` bundles
+  `DetectLoops(repeated_call_threshold=None)` (`action='nudge'`; `repeated_call_threshold` is off so
+  edit-then-rerun test cycles don't false-positive while `repeated_result` still catches stalled calls)
+  and `WrapUpAtLimits()`, so a stalled call or repeating response gets a nudge to change approach and
+  the last request a usage limit or `timeout=` allows gives a final answer instead of raising
+  `UsageLimitExceeded` (a `delegate_task` child shares the parent's budget, so reaching a limit inside a
+  delegation still raises on the parent). Neither adds anything to a request until it acts.
+  `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)` leave one out; pass an instance
+  (`detect_loops=DetectLoops(action='error')`) to configure it (`DetectLoops` has no default `id`, so a second copy next
+  to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
+  the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. List your `ToolOutputLimits` **after** `Coder` so it sees raw returns;
-  listed before, it sees Coder's 64,000-char result. For `shell`, bands must sit under ~16,000 chars.
+  clash), each at its own trigger. When binding a capability that spends from the run's usage before a request (such
+  as `SummarizingCompaction`) after `Coder`, list `WrapUpAtLimits()` after it (with `Coder(wrap_up_at_limits=False)` or
+  combined) so it decides after that request is counted. List your
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
+  result. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:

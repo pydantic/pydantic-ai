@@ -18,6 +18,8 @@ AWS [recommends the `bedrock-runtime` endpoint for new applications](https://doc
 | [Converse](#bedrock-converse) | `bedrock:` | Anthropic, Amazon, Cohere, Meta, Mistral, selected OpenAI models, and [more][pydantic_ai.models.bedrock.BedrockModelName] | `bedrock` | [`BedrockConverseModel`][pydantic_ai.models.bedrock.BedrockConverseModel] |
 | [Mantle](#bedrock-mantle) | `bedrock-mantle:` | OpenAI GPT-5.x, GPT-6, and GPT-OSS | `bedrock-mantle` | [`BedrockMantleResponsesModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleResponsesModel], [`BedrockMantleChatModel`][pydantic_ai.models.bedrock_mantle.BedrockMantleChatModel] |
 
+To choose between the models Bedrock serves, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?provider=aws). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## OpenAI model routes {#bedrock-openai-model-routes}
 
 GPT-OSS, GPT-5.6 Sol/Luna/Terra, GPT-6 Sol/Luna/Astra, GPT-6.1 Sol/Terra, and GPT-6.2 Sol/Astra are available through both routes. GPT-5.4, GPT-5.5, and GPT-5.6 Cyber are available only through Mantle.
@@ -513,7 +515,7 @@ model = BedrockConverseModel(
 agent = Agent(model)
 ```
 
-Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled. An attempt boto3 already started still runs to its end in boto3's thread.
+Once Pydantic AI gives up on a model request, because it was cancelled or its [`request_timeout`](../timeouts.md#model-request-deadlines) passed, boto3 starts no further retry of it. The same holds for a token count that was cancelled, and for a [`BedrockEmbeddingModel`][pydantic_ai.embeddings.bedrock.BedrockEmbeddingModel] request that was cancelled, for example by an `asyncio.timeout` or `anyio.fail_after` deadline. An attempt boto3 already started still runs to its end in boto3's thread.
 
 #### Retry Modes
 
@@ -525,6 +527,25 @@ For more details on boto3 retry configuration, see the [AWS boto3 documentation]
 
 !!! note
     Unlike other providers that use httpx for HTTP requests, Bedrock uses boto3's native retry mechanisms. The retry strategies described in [Transport retries](../retries.md#transport-retries) do not apply to Bedrock.
+
+### Concurrent requests
+
+boto3 is synchronous, so `BedrockConverseModel` makes each Bedrock call, and reads each event of a streamed response, in a worker thread through [`anyio.to_thread.run_sync`][anyio.to_thread.run_sync]. These threads come from AnyIO's default thread limiter, which allows 40 at a time per event loop and is shared with everything else on that loop that runs sync code in AnyIO's worker threads, such as sync tools and other sync functions the agent runs for you, and Starlette's and FastAPI's sync endpoints. [`BedrockEmbeddingModel`](../embeddings.md#concurrency-settings) makes each of its requests in one of these threads too. A [thread executor](../tools-advanced.md#thread-executor-for-long-running-servers) moves the agent's sync functions off the limiter, but not Bedrock's own calls. A non-streamed request holds its thread until the response arrives, and a streamed one holds a thread while it waits for each event, which is most of its life.
+
+Once all 40 are taken, a request waits for a free thread, both to be sent and to read each event of its stream. The wait counts toward [`request_timeout`](../timeouts.md#model-request-deadlines) and [`first_event_timeout`](../timeouts.md#waiting-for-the-first-event), so a healthy request can fail with [`ModelRequestTimeout`][pydantic_ai.exceptions.ModelRequestTimeout], and a [`FallbackModel`](overview.md#fallback-model) falls back on it. Raising `max_pool_connections` in the boto3 client's `Config` doesn't help: the requests are waiting for a thread, not a connection.
+
+To allow more requests at once, raise the limit at startup, from inside the event loop:
+
+```python {title="bedrock_thread_limit.py"}
+import anyio.to_thread
+
+
+async def main():
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 100  # (1)!
+    ...
+```
+
+1. Each event loop has its own default limiter, so set it in the loop your agents run in, such as at the top of `main()` or in your server's lifespan handler, before the requests start. The limit is the number of worker threads that can run at once, so size it for the Bedrock requests and sync functions you expect in flight together.
 
 ## Bedrock Mantle
 
@@ -542,7 +563,7 @@ It requires the `bedrock-mantle` optional group:
 pip/uv-add "pydantic-ai-slim[bedrock-mantle]"
 ```
 
-The [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] authenticates with the same AWS credentials as the [Converse route](#environment-variables) — a bearer token via `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys / profile via SigV4 — and derives its endpoint from `region_name` (or the `AWS_DEFAULT_REGION` / `AWS_REGION` environment variables).
+The [`BedrockMantleProvider`][pydantic_ai.providers.bedrock_mantle.BedrockMantleProvider] authenticates with the same AWS credentials as the [Converse route](#environment-variables) — a bearer token via `AWS_BEARER_TOKEN_BEDROCK`, or AWS access keys / profile via SigV4 — and derives its endpoint from `region_name` (or the `AWS_DEFAULT_REGION` / `AWS_REGION` environment variables). With SigV4, a failed refresh of temporary credentials raises a [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError], as on the [Converse route](#configuration). Missing credentials, and an AWS SSO profile whose login is missing or expired, raise the OpenAI SDK's `OpenAIError` instead.
 
 The model name determines the endpoint family:
 
