@@ -18,6 +18,7 @@ from pydantic_ai._deferred_capabilities import (
 from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMessageQueue
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
+from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
@@ -25,7 +26,6 @@ from pydantic_ai.messages import (
     InstructionId,
     InstructionPart,
     ModelResponse,
-    ToolAvailabilityDeltaPart,
     ToolReturn,
 )
 from pydantic_ai.tools import ToolDefinition
@@ -323,14 +323,13 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
         raise UserError(_part_of_unloaded_group_message(ctx, capability_id))
 
     # Recorded without a `load_capability` call, which the request may have no tool for: a
-    # `CapabilityLoadDeltaPart` naming the capability, then the same `ToolAvailabilityDeltaPart` a
-    # model's load leaves after its return, revealing its tools. The request it's recorded on then states the
-    # capability's instructions, as after a model's load.
+    # `CapabilityLoadDeltaPart` naming the capability. Its toolsets aren't listed until it's active, so the run
+    # adds the `ToolAvailabilityDeltaPart` revealing its tools where the load is applied, as a model's load leaves
+    # one after its return. The request it's recorded on then states the capability's instructions, as after a
+    # model's load.
     records: list[CapabilityLoadRecord] = [
         CapabilityLoadDeltaPart(loaded=[capability_id], tool_call_id=ctx.tool_call_id)
     ]
-    if tools := capability_tool_names(ctx.tools, capability_id):
-        records.append(ToolAvailabilityDeltaPart(tools_added=tools, tool_call_id=ctx.tool_call_id))
     # Delivered with the request being prepared (from `before_model_request`) or the next one; if a tool call's step
     # ends the run instead (a tool call needs approval or is deferred, or output is produced), the load is dropped
     # rather than forcing a request. `False` if an earlier or parallel call already queued it.

@@ -7,8 +7,9 @@ from typing import Any, Self
 
 import pytest
 
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, RunContext, ToolReturn
 from pydantic_ai.capabilities import Capability, Hooks, Toolset
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -20,6 +21,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, FunctionToolset
 
 from ._inline_snapshot import snapshot
@@ -347,3 +349,45 @@ def _open_then_lookup(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
     if any(tool.name == 'lookup' for tool in info.function_tools):
         return ModelResponse(parts=[ToolCallPart('lookup', {'order_id': 'A1'})])
     return ModelResponse(parts=[ToolCallPart('open_case', {})])
+
+
+async def _claim_billing(ctx: RunContext[Any], tool_def: ToolDefinition) -> ToolDefinition:
+    """Claims `billing` for a tool listed outside the capability, so it's listed while `billing` is unloaded."""
+    return replace(tool_def, capability_id='billing', defer_loading=True)
+
+
+async def test_a_tool_claiming_an_unloaded_capability_stays_gated_by_it() -> None:
+    """A tool listed outside the capability that claims it can be neither called nor revealed before the load."""
+    refusals: list[str] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [
+            part
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for part in m.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if not returns:
+            return ModelResponse(parts=[ToolCallPart('refund', {})])
+        refusals.append(str(returns[-1].content))
+        return ModelResponse(parts=[ToolCallPart('reveal_refund', {})])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_billing(_Probe())])
+
+    @agent.tool_plain(prepare=_claim_billing)
+    def refund() -> str:  # pragma: no cover - refused before the capability loads
+        return 'refunded'
+
+    @agent.tool_plain
+    def reveal_refund() -> ToolReturn[str]:
+        return ToolReturn(return_value='revealed', tools=['refund'])
+
+    with pytest.raises(UserError, match=r"cannot reveal 'refund': it belongs to capability 'billing'"):
+        await agent.run('hi')
+
+    assert refusals == snapshot(
+        [
+            "Tool 'refund' is not available yet: it belongs to capability 'billing'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
+        ]
+    )

@@ -10,6 +10,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -36,7 +37,6 @@ from pydantic_ai import (
     ModelConnectionError,
     ModelHTTPError,
     ModelMessage,
-    ModelMessagesTypeAdapter,
     ModelOverloadedError,
     ModelRequest,
     ModelResponse,
@@ -2472,6 +2472,99 @@ async def test_anthropic_keeps_top_p_set_together_with_temperature_where_accepte
     assert get_mock_chat_completion_kwargs(mock_client)[0]['extra_body'] == {'temperature': 0.5, 'top_p': 0.9}
 
 
+@pytest.mark.parametrize(
+    'thinking',
+    [
+        pytest.param({'type': 'enabled', 'budget_tokens': 2048}, id='enabled'),
+        pytest.param({'type': 'adaptive'}, id='adaptive'),
+    ],
+)
+async def test_anthropic_extra_body_thinking_drops_the_sampling_settings_it_rejects(
+    allow_model_requests: None, thinking: dict[str, object]
+):
+    """Thinking turned on through `extra_body` drops the sampling settings Claude rejects with it, as `thinking=True` does.
+
+    The SDK merges `extra_body` into the request body, so its `thinking` turns thinking on all the same.
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run(
+        'What is 2+2?',
+        model_settings=ModelSettings(temperature=0.5, top_p=0.9, top_k=40, extra_body={'thinking': thinking}),
+    )
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert not {'temperature', 'top_p', 'top_k'} & kwargs.keys()
+    assert kwargs['extra_body'] == {'thinking': thinking}
+
+
+async def test_anthropic_extra_body_thinking_disabled_keeps_the_sampling_settings(allow_model_requests: None):
+    """Thinking disabled through `extra_body` wins over `thinking=True` on the wire, so nothing is dropped for it.
+
+    A mock, since the claim is which of two disagreeing thinking settings the drop follows, and the API accepts
+    the request with or without `temperature` here, so a recording can't tell the two apart.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run(
+        'What is 2+2?',
+        model_settings=ModelSettings(thinking=True, temperature=0.5, extra_body={'thinking': {'type': 'disabled'}}),
+    )
+
+    assert get_mock_chat_completion_kwargs(mock_client)[0]['extra_body'] == {
+        'temperature': 0.5,
+        'thinking': {'type': 'disabled'},
+    }
+
+
+async def test_anthropic_thinking_drops_the_extra_body_sampling_settings_it_rejects(allow_model_requests: None):
+    """With thinking, a `temperature` set in `extra_body` is dropped from it, as a top-level one is.
+
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-sonnet-4-6', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(thinking=True, extra_body={'temperature': 0.5}))
+
+    assert 'temperature' not in get_mock_chat_completion_kwargs(mock_client)[0]['extra_body']
+
+
+@pytest.mark.parametrize(
+    'extra_body',
+    [
+        pytest.param({'top_p': 0.9}, id='dict'),
+        pytest.param(MappingProxyType({'top_p': 0.9}), id='mapping'),
+    ],
+)
+async def test_anthropic_drops_extra_body_top_p_set_together_with_temperature(
+    allow_model_requests: None, extra_body: Mapping[str, object]
+):
+    """Claude Haiku 4.5 takes `temperature` or `top_p`, not both, so `top_p` is dropped from `extra_body` too.
+
+    A mock, since this only checks which settings the drop keeps, which the SDK call shows.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='4', type='text')], BetaUsage(input_tokens=5, output_tokens=1))
+    )
+    agent = Agent(AnthropicModel('claude-haiku-4-5', provider=AnthropicProvider(anthropic_client=mock_client)))
+
+    await agent.run('What is 2+2?', model_settings=ModelSettings(temperature=0.5, extra_body=extra_body))
+
+    kwargs = get_mock_chat_completion_kwargs(mock_client)[0]
+    assert 'top_p' not in kwargs
+    assert kwargs['extra_body'] == {'temperature': 0.5}
+
+
 async def test_anthropic_betas_setting(allow_model_requests: None):
     """Verify anthropic_betas setting adds betas to the API request."""
     c = completion_message(
@@ -4299,12 +4392,12 @@ async def test_image_url_input_invalid_mime_type(allow_model_requests: None, ant
 
 
 async def test_image_url_force_download() -> None:
-    """Test that force_download=True calls download_item for ImageUrl."""
+    """Test that force_download=True calls _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'\x89PNG\r\n\x1a\n fake image data',
             'content_type': 'image/png',
@@ -4334,12 +4427,12 @@ async def test_image_url_force_download() -> None:
 
 
 async def test_image_url_no_force_download() -> None:
-    """Test that force_download=False does not call download_item for ImageUrl."""
+    """Test that force_download=False does not call _download_item for ImageUrl."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         messages = [
             ModelRequest(
                 parts=[
@@ -4363,12 +4456,12 @@ async def test_image_url_no_force_download() -> None:
 
 
 async def test_document_url_pdf_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (PDF)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (PDF)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': b'%PDF-1.4 fake pdf data',
             'content_type': 'application/pdf',
@@ -4398,12 +4491,12 @@ async def test_document_url_pdf_force_download() -> None:
 
 
 async def test_document_url_text_force_download() -> None:
-    """Test that force_download=True calls download_item for DocumentUrl (text/plain)."""
+    """Test that force_download=True calls _download_item for DocumentUrl (text/plain)."""
     from unittest.mock import AsyncMock, patch
 
     m = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test-key'))
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {
             'data': 'Sample text content',
             'content_type': 'text/plain',
@@ -4823,7 +4916,7 @@ async def test_anthropic_citations_tool_return_documents(allow_model_requests: N
         ),
     ]
 
-    with patch('pydantic_ai.models.anthropic.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': b'%PDF-1.4 policy', 'content_type': 'application/pdf'}
         await Agent(model, model_settings=ModelSettings(citations=citations)).run(message_history=history)
 
@@ -15432,263 +15525,16 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     assert called_revealed_tool
 
 
-_DEFERRED_TOOLS_PLACEHOLDER: dict[str, Any] = {
-    'name': 'pydantic_ai_deferred_tools',
-    'description': 'Placeholder that lets deferred tools be added later; never callable.',
-    'input_schema': {'type': 'object', 'properties': {}},
-    'defer_loading': True,
-}
-
-
-def _refunds_capability() -> Capability[None]:
-    refunds = Capability[None](id='refunds', description='Refund policy tools.', defer_loading=True)
-
-    @refunds.tool_plain
-    def lookup_refund_policy(order_id: str) -> str:  # pragma: no cover
-        return f'{order_id}: refund allowed'
-
-    return refunds
-
-
-def _load_refunds_then_answer() -> list[BetaMessage]:
-    return [
-        completion_message(
-            [BetaToolUseBlock(id='load-1', input={'id': 'refunds'}, name='load_capability', type='tool_use')],
-            BetaUsage(input_tokens=5, output_tokens=10),
-        ),
-        completion_message([BetaTextBlock(text='Done.', type='text')], BetaUsage(input_tokens=5, output_tokens=10)),
-    ]
-
-
-async def test_anthropic_deferred_capability_run_declares_a_placeholder_deferred_tool_on_every_request(
-    allow_model_requests: None,
-):
-    """A run with a deferred capability declares the placeholder from its first request, before any load.
-
-    The first deferred declaration adds a one-time preamble to the prompt on some models, so it has to be in the
-    prefix before the first real deferred tool is revealed, not on the request where that happens. The placeholder is
-    wire-only: the run's tools and history never hold it. Not a VCR test: it asserts the exact request body, which a
-    cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(_load_refunds_then_answer())
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-    agent: Agent[None, str] = Agent(model, deps_type=type(None), capabilities=[_refunds_capability()])
-
-    result = await agent.run('Hello')
-
-    requests = get_mock_chat_completion_kwargs(mock_client)
-    assert len(requests) == 2
-    # The capability's toolset waits for the load, so its tool joins `tools` after the placeholder, which is there
-    # from the first request.
-    first_request, request_after_load = requests
-    assert [tool['name'] for tool in first_request['tools']] == ['load_capability', 'pydantic_ai_deferred_tools']
-    assert [tool['name'] for tool in request_after_load['tools']] == [
-        'load_capability',
-        'pydantic_ai_deferred_tools',
-        'lookup_refund_policy',
-    ]
-    for request in requests:
-        assert request['tools'][1] == _DEFERRED_TOOLS_PLACEHOLDER
-    assert 'pydantic_ai_deferred_tools' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
-
-
-async def test_anthropic_placeholder_deferred_tool_is_declared_alike_in_a_later_run(allow_model_requests: None):
-    """A later run over a history that loaded the capability declares the same `tools` as the first run did after the load.
-
-    Not a VCR test: it asserts the request's `tools`, which a cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(
-        [
-            *_load_refunds_then_answer(),
-            completion_message(
-                [BetaTextBlock(text='Again.', type='text')], BetaUsage(input_tokens=5, output_tokens=10)
-            ),
-        ]
-    )
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-    agent: Agent[None, str] = Agent(model, deps_type=type(None), capabilities=[_refunds_capability()])
-
-    first = await agent.run('Hello')
-    await agent.run('Again', message_history=first.all_messages())
-
-    _, request_after_load, later_request = get_mock_chat_completion_kwargs(mock_client)
-    assert later_request['tools'] == request_after_load['tools']
-
-
-async def test_anthropic_placeholder_deferred_tool_is_not_an_agent_tool(allow_model_requests: None):
-    """The placeholder is not in `ctx.tools`: the model can't call it, and tools can't see it.
-
-    Not a VCR test: it asserts `ctx.tools` and the request's `tools`, which a cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(
-        [
-            completion_message(
-                [BetaToolUseBlock(id='inspect-1', input={}, name='inspect_tools', type='tool_use')],
-                BetaUsage(input_tokens=5, output_tokens=10),
-            ),
-            completion_message([BetaTextBlock(text='Done.', type='text')], BetaUsage(input_tokens=5, output_tokens=10)),
-        ]
-    )
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-    agent: Agent[None, str] = Agent(model, deps_type=type(None), capabilities=[_refunds_capability()])
-    seen: list[str] = []
-
-    @agent.tool
-    def inspect_tools(ctx: RunContext[None]) -> str:
-        seen.extend(ctx.tools)
-        return 'ok'
-
-    await agent.run('Hello')
-
-    assert sorted(seen) == ['inspect_tools', 'load_capability']
-    assert any(
-        tool.get('name') == 'pydantic_ai_deferred_tools'
-        for tool in get_mock_chat_completion_kwargs(mock_client)[0]['tools']
-    )
-
-
-async def test_anthropic_placeholder_deferred_tool_is_left_out_without_a_deferred_capability(
-    allow_model_requests: None,
-):
-    """A run without a deferred capability may never reveal a deferred tool mid-run, so it declares no placeholder.
-
-    Not a VCR test: it asserts the request's `tools`, which a cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='Done.', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
-    )
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-    agent: Agent[None, str] = Agent(model, deps_type=type(None))
-
-    @agent.tool_plain
-    def lookup_refund_policy(order_id: str) -> str:  # pragma: no cover
-        return f'{order_id}: refund allowed'
-
-    await agent.run('Hello')
-
-    [request] = get_mock_chat_completion_kwargs(mock_client)
-    assert [tool['name'] for tool in request['tools']] == ['lookup_refund_policy']
-
-
-async def test_anthropic_placeholder_deferred_tool_is_left_out_with_native_tool_search(allow_model_requests: None):
-    """The tool-search corpus already declares deferred entries, so a native search surface gets no placeholder.
-
-    Not a VCR test: it asserts the request's `tools`, which a cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='Done.', type='text')], BetaUsage(input_tokens=5, output_tokens=10))
-    )
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-
-    def searchable_tool(query: str) -> str:  # pragma: no cover
-        return query
-
-    agent: Agent[None, str] = Agent(
-        model,
-        deps_type=type(None),
-        tools=[Tool(searchable_tool, defer_loading=True)],
-        capabilities=[_refunds_capability(), ToolSearch(strategy='regex')],
-    )
-
-    await agent.run('Hello')
-
-    [request] = get_mock_chat_completion_kwargs(mock_client)
-    assert any(tool.get('type') == 'tool_search_tool_regex_20251119' for tool in request['tools'])
-    assert not any(tool.get('name') == 'pydantic_ai_deferred_tools' for tool in request['tools'])
-
-
-@pytest.mark.parametrize('count_tokens', [False, True])
-async def test_anthropic_placeholder_deferred_tool_is_left_out_on_a_model_without_standalone_deferral(
-    allow_model_requests: None, count_tokens: bool
-):
-    """A model that can't take `defer_loading` withholds deferred tools instead, so it declares no placeholder.
-
-    Not a VCR test: it asserts the request's `tools`, which a cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='unused', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
-    )
-    model = AnthropicModel('claude-3-5-haiku-latest', provider=AnthropicProvider(anthropic_client=mock_client))
-    assert model.tool_deferral_mode is None
-    params = ModelRequestParameters(
-        function_tools=[
-            ToolDefinition(name='load_capability', parameters_json_schema={'type': 'object'}),
-            ToolDefinition(name='lookup_refund_policy', parameters_json_schema={'type': 'object'}, defer_loading=True),
-        ],
-        tool_visibility={'lookup_refund_policy': 'deferred'},
-        may_add_deferred_tools=True,
-    )
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hi')])]
-
-    if count_tokens:
-        await model.count_tokens(messages, None, params)
-    else:
-        await model.request(messages, None, params)
-
-    [request] = get_mock_chat_completion_kwargs(mock_client)
-    assert [tool['name'] for tool in request['tools']] == ['load_capability']
-
-
-async def test_anthropic_count_tokens_counts_the_placeholder_deferred_tool(allow_model_requests: None):
-    """The count sends the placeholder the request does, so the counted prompt matches the real one.
-
-    Not a VCR test: it asserts the request's `tools`, which a cassette matcher doesn't compare.
-    """
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='unused', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
-    )
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-    params = ModelRequestParameters(
-        function_tools=[ToolDefinition(name='load_capability', parameters_json_schema={'type': 'object'})],
-        may_add_deferred_tools=True,
-    )
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hi')])]
-
-    await model.count_tokens(messages, None, params)
-    await model.request(messages, None, params)
-
-    count, request = get_mock_chat_completion_kwargs(mock_client)
-    assert count['tools'] == request['tools']
-    assert count['tools'][-1] == _DEFERRED_TOOLS_PLACEHOLDER
-
-
-@pytest.mark.parametrize('count_tokens', [False, True])
-async def test_anthropic_placeholder_deferred_tool_does_not_satisfy_the_all_deferred_guard(
-    allow_model_requests: None, count_tokens: bool
-):
-    """The placeholder is deferred, so it is left out where every other entry is, and the guard still raises.
-
-    Unit test: `load_capability` is always visible in a run with a deferred capability, so a run can't reach this.
-    """
-    mock_client = MockAnthropic.create_mock(
-        completion_message([BetaTextBlock(text='unused', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
-    )
-    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
-    params = ModelRequestParameters(
-        function_tools=[
-            ToolDefinition(name='only_tool', parameters_json_schema={'type': 'object'}, defer_loading=True)
-        ],
-        tool_visibility={'only_tool': 'deferred'},
-        may_add_deferred_tools=True,
-    )
-    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hi')])]
-    with pytest.raises(UserError, match=r'Make at least one tool visible'):
-        if count_tokens:
-            await model.count_tokens(messages, None, params)
-        else:
-            await model.request(messages, None, params)
-    assert get_mock_chat_completion_kwargs(mock_client) == []
-
-
 @pytest.mark.vcr()
 async def test_anthropic_loading_a_deferred_capability_keeps_the_cached_prefix(
     allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
 ):
     """The request after a capability load reads the whole prefix the first request wrote.
 
-    The placeholder deferred tool is declared from the first request, so the deferred tool the load reveals (declared
-    when the capability's toolset is entered, at the load) isn't the first deferred declaration of the conversation. Without a declared deferred tool, the models that add
-    a deferred-tools preamble on one miss the whole cached prefix on the request after the load.
+    Cache-behavior check across a load: the capability's tool is already declared deferred from request 1 here, so
+    this passes with or without the placeholder. The placeholder is guarded by
+    `test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder`, where no tool is deferred
+    on the first request.
     """
     model = anthropic_model('claude-sonnet-5-5', capture=True)
     refunds = Capability[None](

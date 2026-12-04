@@ -70,7 +70,7 @@ from pydantic_ai.workspaces import (
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
-from pydantic_ai_harness import ArtifactScanner
+from pydantic_ai_harness import ArtifactScanner, HarnessDeprecationWarning
 from pydantic_ai_harness.artifact_scanning import ArtifactFinding, ArtifactScanResult
 from pydantic_ai_harness.compaction import SlidingWindowCompaction, SummarizingCompaction
 from pydantic_ai_harness.memory import (
@@ -95,7 +95,7 @@ from pydantic_ai_harness.system_reminders import LLMReminder, SystemReminders
 from tests._inline_snapshot import snapshot
 from tests.conftest import RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
-from tests.harness._recording_durability import RecordingDurability
+from tests.harness._recording_durability import FunctionToolsetRejectingDurability, RecordingDurability
 from tests.harness._rendering import sent_messages
 from tests.harness.conftest import IsPartialDict
 from tests.models.conftest import json_objects
@@ -107,12 +107,6 @@ with try_import() as provider_imports:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.openai import OpenAIProvider
-
-
-class FunctionToolsetRejectingDurability(RecordingDurability):
-    """Rejects executing function toolsets added per-run, as Temporal and Prefect do."""
-
-    engine_spec = replace(RecordingDurability.engine_spec, unsupported_runtime_toolset_kinds=frozenset({'function'}))
 
 
 class _SubclassedMemory(Memory[object]):
@@ -1053,6 +1047,57 @@ class TestReadDeleteMemory:
         assert await toolset.read_memory(_ctx(), 'topic') == 'body\n'
         with pytest.raises(ModelRetry, match='no memory file'):
             await toolset.read_memory(_ctx(), 'missing')
+
+    async def test_read_missing_main_notebook_returns_empty(self) -> None:
+        store = InMemoryMemoryStore()
+        toolset = MemoryToolset(Memory[None](store=store))
+        await toolset.write_memory(_ctx('write'), 'body', file='topic')
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+        assert await toolset.read_memory(_ctx(tracer=provider.get_tracer('memory-test')), 'MEMORY.md') == ''
+        assert await toolset.read_memory(_ctx(), 'MEMORY') == ''
+        assert await store.read('main/MEMORY.md', max_chars=1_000) is None
+
+        read_span = next(span for span in exporter.get_finished_spans() if span.name == 'memory.read')
+        assert read_span.attributes is not None
+        assert read_span.attributes['memory.outcome'] == 'ok'
+        assert read_span.attributes['memory.chars'] == 0
+
+        with pytest.raises(ModelRetry, match='no memory file'):
+            await toolset.read_memory(_ctx(), 'missing')
+
+        calls = 0
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    parts=[ToolCallPart('read_memory', {'file': 'MEMORY.md'}, tool_call_id='read-main')]
+                )
+            if calls == 2:
+                return ModelResponse(
+                    parts=[ToolCallPart('read_memory', {'file': 'missing.md'}, tool_call_id='read-missing')]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(model), capabilities=[Memory(store=store)]).run('check memory')
+        assert result.output == 'done'
+        returns = {
+            part.tool_call_id: part
+            for msg in result.all_messages()
+            if isinstance(msg, ModelRequest)
+            for part in msg.parts
+            if isinstance(part, ToolReturnPart)
+        }
+        assert returns['read-main'].outcome == 'success'
+        assert returns['read-main'].content == ''
+        assert returns['read-missing'].outcome == 'retried'
+        assert isinstance(returns['read-missing'].content, str)
+        assert 'no memory file' in returns['read-missing'].content
 
     async def test_oversized_external_file_is_bounded_and_not_tool_editable(self) -> None:
         store = DelegatingStore()
@@ -2776,25 +2821,17 @@ class TestConfigurationAndSpecs:
         with pytest.raises(ValueError, match='invalid memory path'):
             await agent.run('hi', deps=namespace)
 
-    def test_positional_field_order_is_stable(self) -> None:
-        """New fields must be keyword-only; inserting one would rebind callers' positional arguments."""
-        assert [f.name for f in fields(Memory) if f.init and not f.kw_only] == [
-            'store',
-            'store_resolver',
-            'agent_name',
-            'namespace',
-            'inject_memory',
-            'max_tokens',
-            'max_lines',
-            'max_memory_size',
-            'max_search_results',
-            'max_search_result_chars',
-            'max_search_files',
-            'guidance',
-            'injection_errors',
-        ]
-        capability = Memory[None](InMemoryMemoryStore(), None, 'main', 'tenant')
-        assert (capability.agent_name, capability.namespace) == ('main', 'tenant')
+    def test_only_the_store_is_positional(self) -> None:
+        """Every field but `store` is keyword-only, so adding one can't rebind a caller's positional argument."""
+        assert [f.name for f in fields(Memory) if f.init and not f.kw_only] == ['store']
+        store = InMemoryMemoryStore()
+        with pytest.warns(
+            HarnessDeprecationWarning,
+            match='Passing `store_resolver`, `agent_name`, `namespace` positionally to `Memory` is deprecated',
+        ):
+            capability = Memory[None](store, None, 'main', 'tenant')  # pyright: ignore[reportCallIssue]
+        assert capability.store is store
+        assert (capability.store_resolver, capability.agent_name, capability.namespace) == (None, 'main', 'tenant')
 
     async def test_spec_schema_and_custom_capability_loading(self) -> None:
         schema = AgentSpec.model_json_schema_with_capabilities([Memory])

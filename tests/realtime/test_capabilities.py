@@ -32,6 +32,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     Hooks,
     Instrumentation,
+    ModelInstructions,
     NativeTool,
     PrefixTools,
     ProcessEventStream,
@@ -2105,3 +2106,13 @@ async def test_a_session_cancelled_while_activating_deactivates_what_had_activat
 
     assert scope.cancelled_caught
     assert log == ['audit: activate', 'audit: deactivate']
+
+
+async def test_model_instructions_match_a_realtime_model() -> None:
+    """A realtime model has no `Model.profile`, but its name is matched like any other model's."""
+    agent = Agent(instructions='Be helpful.')
+    model = _RecordingModel()
+    await _drain(agent, model, capabilities=[ModelInstructions({'claude-*': 'Claude.', 'gpt-realtime*': 'Realtime.'})])
+    assert model.instructions is not None
+    assert 'Realtime.' in model.instructions
+    assert 'Claude.' not in model.instructions

@@ -415,11 +415,9 @@ async def test_is_tool_available_definition_survives_aggregator_fold() -> None:
             tools = await self.wrapped.get_tools(ctx)
             if 'lookup_refund' not in tools:  # the capability's toolset isn't listed until it's loaded
                 return tools
-            available = ctx.is_tool_available(tools['lookup_refund'].tool_def)
-            self.availability.append(available)
-            if available:
-                tools = {name: value for name, value in tools.items() if name != 'lookup_refund'}
-            return tools
+            # Listed only once loaded, so always available here: the fold drops it.
+            self.availability.append(ctx.is_tool_available(tools['lookup_refund'].tool_def))
+            return {name: value for name, value in tools.items() if name != 'lookup_refund'}
 
     folding_toolset: FoldingToolset | None = None
 

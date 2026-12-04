@@ -523,6 +523,9 @@ class MemoryToolset(FunctionToolset[AgentDepsT]):
             try:
                 memory_file = await store.read(f'{scope}/{name}', max_chars=self._capability.max_memory_size)
                 if memory_file is None:
+                    if name == MAIN_FILENAME:
+                        _set_span_result(span, 'ok', chars=0)
+                        return ''
                     _set_span_result(span, 'not_found')
                     raise ModelRetry(
                         f'There is no memory file named {name!r} -- use `search_memory` to find existing memory.'
