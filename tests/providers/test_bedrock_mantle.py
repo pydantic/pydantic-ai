@@ -252,6 +252,8 @@ def test_bedrock_converse_accepts_gpt_5_6_and_gpt_6_models() -> None:
             # Converse takes video only on Nova.
             'supports_video_input': False,
             'default_cache_retention': timedelta(minutes=30),
+            # Converse has no mid-conversation system role; GPT-6.1 Sol's `<system>` blocks are sealed.
+            **({'needs_sealed_system_blocks': True} if base_name == 'gpt-6.1-sol' else {}),
         }
         model = BedrockConverseModel(f'us.openai.{base_name}', provider=BedrockProvider(region_name='us-west-2'))
         assert {

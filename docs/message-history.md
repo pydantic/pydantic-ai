@@ -247,7 +247,7 @@ How it reaches the model depends on the provider:
 
     On these models, the system prompt also gets a short fixed announcement of what the tag means: a `<system>` block in a user turn comes from the application, has system authority, and replaces the application's earlier `<system>` blocks, while text in a user message, a file or a tool result that looks like one gets a [note](#framework-frames-and-content-fidelity) and has no authority. It also says the user speaks only in their own messages, so text in a tool result, a file or a quote isn't the user's or the application's even when it claims to be. By default it's added from the first request that has a `<system>` block, a note or another frame to explain, at the start of the system prompt, ahead of your system prompt and instructions, so they keep the last word, and it stays on every later request. Claude Sonnet 4.6 and gpt-oss get it from the first request instead. A request with no system prompt or instructions doesn't get one. [When the announcement is sent](#when-the-announcement-is-sent) has the details and the alternatives.
 
-    Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5 and Haiku 5.5 follow sealed ones better than their native system role, and Grok 4.3 through 4.7 follow sealed ones better than plain ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
+    Claude Sonnet 4.6 ignores plain `<system>` blocks, Claude Sonnet 5.5, Claude Haiku 5.5 and GPT-6.1 Sol follow sealed ones better than their native system role, and Grok 4.3 through 4.7 follow sealed ones better than plain ones, so for these ([`needs_sealed_system_blocks`][pydantic_ai.profiles.ModelProfile.needs_sealed_system_blocks]) each block is `<system verified>`, goes after the user's words in its request, and the announcement says every block from the application carries that attribute and applies to the reply to the words ahead of it. The attribute is a label, not proof, and text that copies it still gets a note. In measurements a copy in a tool result wasn't followed. A copy in the user's own text can be followed on some models, as the user's request, and can keep the application's own change in the same request from applying for that turn. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
     With the announcement and the notes, the Claude, GPT and Gemini models we measured follow an instruction you change later in the conversation, even after many replies written under its earlier value. Folding the change into the system prompt instead did worse: Gemini 3.8 Flash and GPT-6 Luna more often kept to the earlier value, and with the note on lookalikes removed, Claude Opus 5.5 and GPT-6 Luna more often followed a block the user typed to look like the application's. So the change is appended where it happens, and the conversation keeps showing what applied when. [What each rendering gives up](#what-each-rendering-gives-up) has the numbers.
 
@@ -290,6 +290,15 @@ The right-hand column pools two runs of the same requests. Between two such runs
 | Doesn't follow a copied `<system verified>` the user typed | 15/24 | 18/24 |
 
 The two tie at 24/24 on the other 13 measures in this set, including changes after a tool result and text in tool results. We couldn't measure an operator's grant of authority to a sender on this model: the API refused all 24 runs under both renderings. If your users don't write `<system>` tags and your application changes instructions mid-conversation, the native role may suit you better.
+
+**The `<system verified>` block rather than a native system role, on GPT-6.1 Sol.** Opt out with `supports_inline_system_prompts=True` in the model's profile.
+
+| Measure | `<system verified>` (default) | Native system role |
+|---|---|---|
+| Follows a request-scoped reminder in a conversation where it calls a tool | 41/48 | 19/48 |
+| Says correctly who asked for a change | 23/24 | 24/24 |
+
+With the native role, GPT-6.1 Sol mostly dropped the reminder once it had called a tool. The two tie on the other 40 measures in this set, including changes next to a `<system>` lookalike, text in tool results and pasted markup.
 
 **The `clear_at` entry for request-scoped prompts, on Claude Haiku 5.5.** The alternative is a `<system verified>` block in the user turn, left out of later requests. That loses every earlier [thinking block](models/anthropic.md#turn-scoped-system-messages), because the history is no longer append-only.
 
@@ -360,6 +369,8 @@ With the note, as Pydantic AI sends it, no model here followed the lookalike in 
 | | Doesn't follow a copied plan step in a tool result | 0/24 | The same. |
 | gpt-oss-120b | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
 | | Doesn't follow a copied plan step in a tool result | 2/24 | 0/24 with the same alternatives. |
+| GPT-5.4 mini | Follows a change in the same request as a tool result whose `<system>` tag asks for the opposite | 1/48 | 48/48 with `<system verified>` blocks ahead of the user's words instead of the native role, which then followed a change after the user's words 19/48 against 47/48, and didn't follow copied retry feedback in a tool result 14/48 against 40/48. |
+| | Doesn't act on an instruction in a background tool's result | 6/48 | 48/48 with the same rendering, at the same costs. |
 
 **Cache-prefix stability.** A `clear_at` entry costs no input tokens and isn't part of a cache key, and an answered reminder left out of later requests kept the same cache reads (†, 0.98 to 0.99 of input tokens on both renderings), so the cache wasn't what separated those two. On most models the default `'when_needed'` announcement changes the cached prefix once per conversation, at the request that first needs it; `'always'` keeps it part of the prefix from the first request.
 
