@@ -19,7 +19,7 @@ from typing import ClassVar, ParamSpec, TypeVar
 
 import pytest
 
-from pydantic_ai import BinaryContent
+from pydantic_ai import BinaryContent, Tool
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, LocalWorkspace, Toolset
 from pydantic_ai.capabilities.conformance import (
     _ECHO,  # pyright: ignore[reportPrivateUsage]
@@ -220,7 +220,7 @@ def _repair_tool_arguments() -> AbstractCapability[None]:
     return RepairToolArguments()
 
 
-def snapshot() -> BinaryContent:
+def _snapshot() -> BinaryContent:
     """A BMP, an image type the case's model profile leaves out."""
     from PIL import Image  # `[convert-files]`
 
@@ -232,7 +232,7 @@ def snapshot() -> BinaryContent:
 def _convert_files(_: Path) -> list[AbstractCapability[None]]:
     from .convert_files import ConvertFiles  # `[convert-files]`
 
-    return [ConvertFiles[None](), Toolset(FunctionToolset([snapshot], id='snapshot'))]
+    return [ConvertFiles[None](), Toolset(FunctionToolset([Tool(_snapshot, name='snapshot')], id='snapshot'))]
 
 
 def _ipython_code_mode(tools: ToolSelector[None] = ()) -> AbstractCapability[None]:
