@@ -65,6 +65,7 @@ from pydantic_ai_pax.plugins import (
     bare_screen,
     collect,
 )
+from pydantic_ai_pax.plugins.appended_instructions import AppendAnchor, AppendedInstructions
 from pydantic_ai_pax.plugins.compatibility import INCLUDED, Binds, included_by
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
@@ -256,6 +257,14 @@ class SessionPlugins(Generic[DepsT]):
         # The capability Pax built from a `module:Class` declaration's settings, by plugin.
         self._from_settings: dict[str, AbstractCapability[DepsT]] = {}
         self._guards: dict[str, PluginGuard[DepsT]] = {}
+        # Plugins loaded after the conversation began, whose instructions append to it rather than rewrite the
+        # prefix, with the wrapper built for each of their capabilities so a run's snapshot keeps its identity.
+        self._appending: set[str] = set()
+        self._wrapped: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
+        # The mode a plugin being loaded again keeps, so an unchanged reload leaves the prefix as it was.
+        self._carried: dict[str, bool] = {}
+        self._starting = False
+        self._anchor = AppendAnchor[DepsT]()
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
@@ -395,7 +404,42 @@ class SessionPlugins(Generic[DepsT]):
         those settings are wrong. Capabilities a plugin's `get_capabilities` returns, and any policy hook, stay
         unguarded, so whatever they raise still fails closed every turn.
         """
-        return [self._guarded(name, capability) for name, capability in self._active_capabilities()]
+        return [
+            self._anchor,
+            *(
+                self._appended(name, self._guarded(name, capability))
+                for name, capability in self._active_capabilities()
+            ),
+        ]
+
+    def _appended(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
+        """`capability` with its instructions appending, if `name` joined after the conversation began."""
+        if name not in self._appending or not isinstance(capability, AbstractCapability):
+            return capability
+        wrappers = self._wrapped.setdefault(name, {})
+        kept = wrappers.get(id(capability))
+        if kept is None:
+            # Only a capability with instructions is wrapped, so the others stay visible to policy checks.
+            wrapped = (
+                AppendedInstructions[DepsT](capability, key=f'plugin_{name}')
+                if capability._collect_instructions()  # pyright: ignore[reportPrivateUsage]
+                else capability
+            )
+            kept = wrappers[id(capability)] = (capability, wrapped)
+        return kept[1]
+
+    def _note_mode(self, name: str) -> None:
+        """Record how `name`'s instructions reach the conversation: appended once it has begun, else in the prompt."""
+        carried = self._carried.pop(name, None)
+        late = carried if carried is not None else not self._starting and self._conversation_begun()
+        if late:
+            self._appending.add(name)
+        else:
+            self._appending.discard(name)
+
+    def _conversation_begun(self) -> bool:
+        """Whether a request may already have gone out, so a change to the prefix would move the cached prompt."""
+        return self.in_turn or (self._conversation is not None and bool(self._conversation.messages))
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
@@ -463,7 +507,16 @@ class SessionPlugins(Generic[DepsT]):
         A declaration whose own module is not installed, such as a built-in saved by another Pax
         version, is skipped quietly: `/plugins list` still shows the failure. Loading it explicitly
         with `/plugins enable`, `add`, or `reload` still raises.
+
+        What loads here belongs to the prompt, also when a resumed conversation already has messages.
         """
+        self._starting = True
+        try:
+            await self._load_all(fresh=fresh)
+        finally:
+            self._starting = False
+
+    async def _load_all(self, *, fresh: bool) -> None:
         if self.enabled:
             await to_thread.run_sync(self._process.ensure_plugins_dir, self._console)
         self._process.join(self)
@@ -550,6 +603,7 @@ class SessionPlugins(Generic[DepsT]):
             self._register(loaded)
             entry.loaded = loaded
             self._loaded[name] = loaded
+            self._note_mode(name)
             if process:
                 self._process.register_shared(name, loaded=loaded)
             with handling(self.live_session):
@@ -648,6 +702,7 @@ class SessionPlugins(Generic[DepsT]):
         entry.loaded = loaded
         entry.error = None
         self._loaded[name] = loaded
+        self._note_mode(name)
         await self._unload_included(entry, loaded)
 
     def holds(self, name: str, loaded: LoadedPlugin[DepsT]) -> bool:
@@ -800,6 +855,8 @@ class SessionPlugins(Generic[DepsT]):
         self._suspended.pop(entry.name, None)
         self._from_settings.pop(entry.name, None)
         self._guards.pop(entry.name, None)
+        self._appending.discard(entry.name)
+        self._wrapped.pop(entry.name, None)
 
     async def restart(self, *, project: Sequence[PluginSettings]) -> None:
         """Load every session-scoped plugin again, with `project` as the project file's declarations.
@@ -866,12 +923,16 @@ class SessionPlugins(Generic[DepsT]):
             return
         try:
             if entry.loaded is not None and (again or not self.wanted(entry)):
+                if again:
+                    self._carried[name] = name in self._appending
                 await self.unload(name)
             now = next((entry for entry in self.entries() if entry.name == name), None)
             if now is not None and self.wanted(now) and now.loaded is None and now.included_in is None:
                 await self.load(name)
         except PluginError as exc:
             self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+        finally:
+            self._carried.pop(name, None)
         await self._load_released(entry)
 
     def _report(self, name: str, error: BaseException, event: type[HostEvent]) -> None:
@@ -989,10 +1050,13 @@ class SessionPlugins(Generic[DepsT]):
 
     async def _load_again(self, name: str, *, fresh: bool = False) -> None:
         """Unload and load again, then load what it no longer includes, also when loading fails."""
+        if self._entry(name).loaded is not None:
+            self._carried[name] = name in self._appending
         await self.unload(name)
         try:
             await self.load(name, fresh=fresh)
         finally:
+            self._carried.pop(name, None)
             # New settings may change what it includes, such as `coder` with `sub_agents` off.
             await self._load_released(self._entry(name))
 

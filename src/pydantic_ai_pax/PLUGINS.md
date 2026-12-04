@@ -1244,6 +1244,17 @@ file. Reloading a disabled plugin is rejected; enable it first. Drop-in entry
 modules are compiled from current source. Installed modules use `importlib.reload`,
 which can retain globals removed from source; initialize plugin state explicitly.
 
+A plugin's instructions reach the model according to when it loads. One loaded before a conversation's
+first request, at startup or by `/plugins enable` before you have sent anything, is part of the
+instructions every request carries. One that loads once the conversation has begun (`/plugins enable`,
+`/plugins reload`, or another live session's change that this session follows) is appended to the conversation
+instead, as a context block on the next prompt, so the instructions the model was already sent stay
+byte-identical and the provider's prompt cache holds. Disabling or removing such a plugin appends a note
+that its block is withdrawn. A plugin loaded before the conversation began keeps its text in the
+instructions, so unloading it, or reloading it with different instructions, changes them and the next
+request pays for it in the cache. A capability a plugin returns as a function keeps its instructions in the
+instructions in every case.
+
 `/reload` refreshes Pax code, not Harness or core. After changing those packages,
 restart with the same launch options and `--resume` to continue the saved session.
 Keep the worktree if asked to remove it. Exit removes a clean `--worktree` checkout with no
