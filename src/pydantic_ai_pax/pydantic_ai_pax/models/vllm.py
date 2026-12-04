@@ -86,15 +86,20 @@ class ServedModel(BaseModel):
     id: str = Field(min_length=1)
     max_model_len: int | None = None
     """The context length vLLM serves the model with; LoRA cards and other OpenAI-compatible servers omit it."""
+    context_length: int | None = None
+    """Fallback context length advertised by OpenAI-compatible gateways when `max_model_len` is missing."""
 
-    @field_validator('max_model_len', mode='wrap')
+    @field_validator('max_model_len', 'context_length', mode='wrap')
     @classmethod
     def optional_length(cls, value: object, handler: ValidatorFunctionWrapHandler) -> int | None:
-        """Drop a length that is not a whole number instead of rejecting the model list."""
+        """Drop a length that is not a positive whole number instead of rejecting the model list."""
+        if isinstance(value, bool):
+            return None
         try:
-            return handler(value)
+            length = handler(value)
         except ValidationError:
             return None
+        return length if length is not None and length > 0 else None
 
 
 class ModelList(BaseModel):
@@ -133,7 +138,10 @@ async def discover(
         raise UserError('The server returned an invalid model list.') from None
     if not served:
         raise UserError('The server returned no models.')
-    return {model.id: model.max_model_len for model in sorted(served, key=lambda model: model.id)}
+    return {
+        model.id: model.max_model_len if model.max_model_len is not None else model.context_length
+        for model in sorted(served, key=lambda model: model.id)
+    }
 
 
 def save_connection(connection: Connection, *, account: str = 'vllm') -> None:

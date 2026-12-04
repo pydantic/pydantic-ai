@@ -244,13 +244,67 @@ async def test_discovery_keeps_the_served_context_length() -> None:
         return httpx.Response(
             200,
             json={
-                'data': [{'id': 'base', 'max_model_len': 131072}, {'id': 'lora'}, {'id': 'odd', 'max_model_len': '32k'}]
+                'data': [
+                    {'id': 'base', 'max_model_len': 131072},
+                    {'id': 'both', 'max_model_len': 131072, 'context_length': 65536},
+                    {'id': 'fallback-only', 'context_length': 65536},
+                    {'id': 'fallback-on-bool', 'max_model_len': True, 'context_length': 65536},
+                    {'id': 'fallback-on-invalid', 'max_model_len': '32k', 'context_length': 65536},
+                    {'id': 'fallback-on-null', 'max_model_len': None, 'context_length': 65536},
+                    {'id': 'fallback-on-zero', 'max_model_len': 0, 'context_length': 65536},
+                    {'id': 'fallback-on-negative', 'max_model_len': -1, 'context_length': 65536},
+                    {'id': 'invalid-fallback', 'context_length': '64k'},
+                    {'id': 'lora'},
+                    {'id': 'odd', 'max_model_len': '32k'},
+                    {'id': 'zero-fallback', 'context_length': 0},
+                ]
             },
         )
 
     assert await vllm.discover(
         vllm.Connection(url='http://localhost:8000'), transport=httpx.MockTransport(response)
-    ) == {'base': 131072, 'lora': None, 'odd': None}
+    ) == {
+        'base': 131072,
+        'both': 131072,
+        'fallback-on-bool': 65536,
+        'fallback-on-invalid': 65536,
+        'fallback-on-negative': 65536,
+        'fallback-on-null': 65536,
+        'fallback-on-zero': 65536,
+        'fallback-only': 65536,
+        'invalid-fallback': None,
+        'lora': None,
+        'odd': None,
+        'zero-fallback': None,
+    }
+
+
+async def test_connect_saves_context_length_fallback_from_models_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When `/v1/models` returns `context_length` without `max_model_len`, `connect` saves it."""
+    context, _ = make_context(tmp_path)
+
+    async def prompt() -> vllm.Connection:
+        return vllm.Connection(url='http://localhost:8000')
+
+    def response(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={'data': [{'id': 'gateway/model', 'context_length': 65536}]})
+
+    real_discover = vllm.discover
+
+    async def discover_with_mock(connection: vllm.Connection) -> dict[str, int | None]:
+        return await real_discover(connection, transport=httpx.MockTransport(response))
+
+    def choose(names: list[str]) -> str:
+        return names[0]
+
+    monkeypatch.setattr(vllm, 'prompt_connection', prompt)
+    monkeypatch.setattr(vllm, 'discover', discover_with_mock)
+    monkeypatch.setattr(vllm, 'choose', choose)
+
+    assert await vllm.connect(context, []) == 'Saved model. Applied.'
+    assert context.store.model_settings('vllm:gateway/model').get('context_window') == 65536
 
 
 @pytest.mark.parametrize(
