@@ -131,6 +131,7 @@ from pydantic_ai.messages import (
     DataCapabilityPart,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
+    ModelRequestAttempt,
     OperatorSource,
     OperatorText,
     RunInstructionSource,
@@ -2817,6 +2818,60 @@ def test_cache_policy_keys_leave_out_a_responses_request_timing():
     ]
     key = cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': history}, flow_parameters={})
     assert key == snapshot('b738f0514ffcdc82afbe3d15062093a1')
+
+
+def test_cache_policy_keys_leave_out_a_failed_attempts_duration():
+    """A failed attempt's `duration` is measured again when a retried flow repeats it, so it stays out of the key.
+
+    Otherwise every task after a fallback would run again on a retry.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(attempt: ModelRequestAttempt) -> str | None:
+        response = ModelResponse(parts=[TextPart('Hello')], failed_attempts=[attempt])
+        return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': [response]}, flow_parameters={})
+
+    attempt = ModelRequestAttempt(
+        model_name='primary',
+        outcome='error',
+        error='ModelHTTPError: 503',
+        timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+        duration=timedelta(seconds=1.5),
+    )
+    assert key_for(replace(attempt, duration=timedelta(seconds=2.5))) == key_for(attempt)
+    assert key_for(replace(attempt, model_name='secondary')) != key_for(attempt)
+
+
+@dataclass(repr=False)
+class _ExternalReturnPart(ToolReturnPart):
+    """A tool part subclassed outside `pydantic_ai`, like Harness's `ReadFileReturnPart`, with a field of its own."""
+
+    run_id: str = ''
+
+
+def test_cache_policy_keys_leave_out_framework_fields_on_an_external_subclass():
+    """A per-run field a `pydantic_ai` class introduces is left out on a subclass defined elsewhere too.
+
+    The subclass's own fields stay in the key, even one named like a per-run framework field.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(part: _ExternalReturnPart) -> str | None:
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'value': [ModelRequest(parts=[part])]}, flow_parameters={}
+        )
+
+    part = _ExternalReturnPart(
+        tool_name='read_file',
+        content='Hello',
+        tool_call_id='call_1',
+        timestamp=datetime(2032, 1, 2, tzinfo=UTC),
+        run_id='a',
+    )
+    assert key_for(replace(part, timestamp=datetime(2032, 1, 3, tzinfo=UTC))) == key_for(part)
+    assert key_for(replace(part, run_id='b')) != key_for(part)
 
 
 def test_cache_policy_normalizes_only_framework_tool_call_ids():
