@@ -6097,18 +6097,27 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('on', ['class', 'instance'])
 def test_run_span_passes_an_override_the_whole_history(
-    capfire: CaptureLogfire, get_logfire_summary: Callable[[], LogfireSummary]
+    on: Literal['class', 'instance'],
+    capfire: CaptureLogfire,
+    get_logfire_summary: Callable[[], LogfireSummary],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An override of `messages_to_otel_messages` still converts the run's whole history in one call."""
 
-    class LastMessageSettings(InstrumentationSettings):
-        def messages_to_otel_messages(
-            self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
-        ) -> list[Any]:
-            return super().messages_to_otel_messages(messages[-1:], mcp_url_ids=mcp_url_ids)
+    def last_message(
+        self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+    ) -> list[Any]:
+        return InstrumentationSettings.messages_to_otel_messages(self, messages[-1:], mcp_url_ids=mcp_url_ids)
 
-    agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=LastMessageSettings())])
+    class LastMessageSettings(InstrumentationSettings):
+        messages_to_otel_messages = last_message
+
+    settings = LastMessageSettings() if on == 'class' else InstrumentationSettings()
+    if on == 'instance':
+        monkeypatch.setattr(settings, 'messages_to_otel_messages', last_message.__get__(settings))
+    agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=settings)])
     history = agent.run_sync('question 1').all_messages()
     capfire.exporter.clear()
 
