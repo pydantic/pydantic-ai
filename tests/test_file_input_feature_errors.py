@@ -34,12 +34,14 @@ from .conftest import try_import
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.cohere import CohereModel
+    from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
     from pydantic_ai.providers.cohere import CohereProvider
+    from pydantic_ai.providers.mistral import MistralProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai, cohere or anthropic not installed')
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='openai, cohere, mistral or anthropic not installed')
 
 
 def _answer_after(seen: list[ModelMessage]):
@@ -160,3 +162,11 @@ async def test_anthropic_file_input_feature(
     with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
         await Agent(model).run(['Describe', item])
     assert exc_info.value.feature == feature
+
+
+async def test_mistral_document_url_file_input_feature(allow_model_requests: None):
+    """Mistral takes only text-like and PDF documents, so a `.docx` reaches `.feature` through `agent.run`, before any request."""
+    model = MistralModel('mistral-large-latest', provider=MistralProvider(api_key='test'))
+    with pytest.raises(ModelFeatureUnsupportedError) as exc_info:
+        await Agent(model).run(['Describe', DocumentUrl(url='https://example.com/report.docx')])
+    assert exc_info.value.feature == 'document_input'
