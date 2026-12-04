@@ -42,7 +42,8 @@ from pydantic_ai._spec import (
     has_generated_dataclass_init,
 )
 from pydantic_ai._utils import get_function_type_hints, is_str_dict
-from pydantic_ai.agent._spec_providers import SPEC_PROVIDER_DEFS, SPEC_PROVIDERS, SpecProvider
+from pydantic_ai.agent._spec_provider_types import SpecProvider
+from pydantic_ai.agent._spec_providers import SPEC_PROVIDER_DEFS, SPEC_PROVIDERS
 from pydantic_ai.agent.abstract import AgentRetries
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.providers import Provider
@@ -797,7 +798,7 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
     custom_registry = _get_custom_provider_registry(custom_provider_types)
     target: Callable[..., Provider[Any]]
     if name in custom_registry:
-        target = custom_registry[name].from_spec
+        target = _provider_spec_factory(custom_registry[name])
         params = _provider_spec_params(_provider_spec_target(custom_registry[name]))
     elif name.startswith('gateway/'):
         target = functools.partial(_gateway_provider_from_spec, name.removeprefix('gateway/'))
@@ -811,7 +812,7 @@ def _load_provider(spec: ProviderSpec, custom_provider_types: Sequence[type[Prov
                 f' Valid choices: {valid_names}, or `gateway/<upstream provider>`.'
             )
         provider_class = _builtin_provider_class(spec_provider)
-        target = provider_class.from_spec
+        target = _provider_spec_factory(provider_class)
         params = _provider_spec_params(_provider_spec_target(provider_class))
 
     kwargs = {
@@ -925,9 +926,23 @@ def _provider_client_types(provider_class: type[Provider[Any]]) -> tuple[type[An
 
 
 def _provider_spec_target(provider_class: type[Provider[Any]]) -> Callable[..., Any]:
-    """The function whose parameters are a provider's spec arguments: `from_spec` if it's overridden, `__init__` otherwise."""
-    if provider_class.from_spec.__func__ is Provider.from_spec.__func__:
-        return provider_class.__init__
+    """The function whose parameters are a provider's spec arguments: `from_spec` or `__init__`.
+
+    It's whichever of the two the class, or else its nearest superclass, defines, so a subclass that only redefines
+    `__init__` doesn't take the spec arguments of a `from_spec` it inherits, like `OpenAICompatibleProvider`'s.
+    """
+    defining = next(
+        cls for cls in provider_class.__mro__ if cls is Provider or {'from_spec', '__init__'} & cls.__dict__.keys()
+    )
+    if defining is not Provider and 'from_spec' in defining.__dict__:
+        return provider_class.from_spec
+    return provider_class.__init__
+
+
+def _provider_spec_factory(provider_class: type[Provider[Any]]) -> Callable[..., Provider[Any]]:
+    """What creates a provider from its spec arguments: the class itself if they're those of `__init__`, else `from_spec`."""
+    if _provider_spec_target(provider_class) is provider_class.__init__:
+        return provider_class
     return provider_class.from_spec
 
 

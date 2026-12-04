@@ -1282,6 +1282,29 @@ def test_model_spec_json_schema_imports_no_provider() -> None:
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
+def test_custom_provider_redefining_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom provider that only redefines `__init__` takes its arguments, not those of a `from_spec` it inherits."""
+    # Unit (not VCR): this builds the schema and the model, which sends no request.
+    monkeypatch.setenv('MY_SERVICE_API_KEY', 'service-key')
+
+    class MyServiceProvider(OpenAICompatibleProvider):
+        def __init__(self, *, api_key: SecretStr | None = None) -> None:
+            super().__init__('my-service', base_url='https://my.example.com/v1', api_key=api_key)
+
+    schema = AgentSpec.model_json_schema_with_capabilities(custom_provider_types=[MyServiceProvider])
+    agent = Agent.from_spec(
+        _model_spec({'MyService': {'api_key': {'env': 'MY_SERVICE_API_KEY'}}}),
+        custom_provider_types=[MyServiceProvider],
+    )
+
+    assert list(schema['$defs']['MyServiceProviderSpec']['properties']) == ['api_key']
+    assert isinstance(agent.model, OpenAIChatModel)
+    provider = agent.model._provider  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(provider, MyServiceProvider)
+    assert provider.client.api_key == 'service-key'
+
+
+@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
 def test_custom_provider_without_arguments_json_schema() -> None:
     """A custom provider whose spec takes no arguments is listed by its name alone."""
     # Unit (not VCR): the schema is generated from the custom class, not from any API response.
