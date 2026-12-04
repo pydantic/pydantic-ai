@@ -45,10 +45,13 @@ async def test_an_agents_prompt_stays_the_agents_when_the_run_stops_before_the_m
         workspace=tmp_path,
     )
 
-    try:
-        await session.prompt('please run the tests', source='orchestrating agent')
-    except Exception:
-        pass
+    # The model is never asked: the hook's error escapes, and the guardrail's refusal is the run's whole output.
+    if stops == 'a hook raising':
+        with pytest.raises(RuntimeError, match='stopped early'):
+            await session.prompt('please run the tests', source='orchestrating agent')
+    else:
+        result = await session.prompt('please run the tests', source='orchestrating agent')
+        assert result.output == 'not that'
 
     parts = parts_of(session.messages)
     assert [part for part in parts if isinstance(part, UserPromptPart)] == []

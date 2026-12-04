@@ -250,6 +250,31 @@ def question_request(*, batch: bool = False) -> AskUserRequest:
     return AskUserRequest(id='request', questions=(question, second) if batch else (question,))
 
 
+async def test_an_agents_draft_never_answers_a_question() -> None:
+    async with editor() as (live, _, _):
+        live.questions.preference = lambda: 'answer'
+        responses: list[AskUserResponse] = []
+        answerer = TerminalAnswerer(full_screen=live.suspended, console=live.console, composer=composer(live))
+
+        async def ask() -> None:
+            responses.append(await answerer(question_request()))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert live.questions.menu is not None
+            live.buffer.insert('please run the tests')
+            live._draft_source = 'orchestrating agent'  # pyright: ignore[reportPrivateUsage]
+            live.accept()
+            # The agent's text is queued as the agent's own message, not taken as the user's answer.
+            assert responses == []
+            assert [(queued.text, queued.source) for queued in live.queued_prompts()] == [
+                ('please run the tests', 'orchestrating agent')
+            ]
+            live.questions.submit(None)
+        assert [response.cancelled for response in responses] == [True]
+
+
 async def test_question_arrival_keeps_composer_and_explicit_route_moves_draft_once() -> None:
     async with editor() as (live, pipe, _):
         live.buffer.insert('draft')

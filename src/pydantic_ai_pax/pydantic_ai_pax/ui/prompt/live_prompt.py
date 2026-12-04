@@ -849,6 +849,8 @@ class LivePrompt:
         if (
             not follow_up
             and self._editing is None
+            # An agent's message kept as a draft is never the user's answer to a question.
+            and self._draft_source is None
             and input_kind(self.buffer.text) == 'prompt'
             and self.questions.route(self.buffer)
         ):
