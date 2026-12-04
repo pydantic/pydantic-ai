@@ -150,6 +150,7 @@ from ..capability_cases import (
     Narrows,
     Rejected,
     Unbuildable,
+    echo,
     with_echo,
 )
 from ..function_model_prefix import COMPACTION_REWRITES_HISTORY
@@ -470,6 +471,14 @@ def _check_advisor(merged: Advisor[None]) -> None:
     assert merged.max_tokens == 4096
 
 
+def _background_echo(_: Path) -> list[AbstractCapability[None]]:
+    """`BackgroundTools` with its default selector, beside an `echo` tool marked to run in the background.
+
+    Selecting by metadata rather than by name keeps the tool selected under a prefix.
+    """
+    return [BackgroundTools(), Toolset(FunctionToolset([echo], id='echo', metadata={'background': True}))]
+
+
 def _check_background_tools(merged: BackgroundTools[None]) -> None:
     assert callable(merged.tools)
 
@@ -775,7 +784,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('compact_context', {}),),
             lambda _: CompactOnRequest(SlidingWindowCompaction(max_messages=1, keep_messages=2)),
-            # Temporal refuses its per-run toolset (a `broken` cell in `ENGINE_SUPPORT`, #14403), so it records nothing there.
+            # Temporal refuses its per-run toolset (a `broken` cell in its support table, #14403), so it records nothing there.
             durable_steps=DurableSteps(dbos=('capability__compact_on_request.compact',)),
             moves_cache_prefix=COMPACTION_REWRITES_HISTORY,
         ),
@@ -872,7 +881,8 @@ CASES: dict[str, CapabilityCase] = {
             'one background scheduler per agent; selectors combine without wrapping a tool twice',
             lambda: (BackgroundTools[None](tools=['first']), BackgroundTools[None](tools=['second'])),
             _check_background_tools,
-        )
+        ),
+        calls=Calls(ECHO, _background_echo, durable_steps=ECHO_STEPS, follow_ups=1),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
@@ -1440,7 +1450,7 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_pyai_docs', {'topic': 'hooks'}),),
             _pydantic_ai_docs,
-            # Temporal refuses the toolset its `for_run` copy builds (a `broken` cell in `ENGINE_SUPPORT`, #14403), so it
+            # Temporal refuses the toolset its `for_run` copy builds (a `broken` cell in its support table, #14403), so it
             # records nothing there.
             durable_steps=DurableSteps(dbos=_workspace_steps(2)),
         ),
@@ -1569,7 +1579,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
-            # Its browser agent's request, which `_durable_cases.UNPROMPTED_REQUEST` names.
+            # Its browser agent's request: `DurableEngineSuite` counts a capability's own run on the run's model as
+            # `model.unprompted_request`.
             durable_steps=DurableSteps(requests=('model.unprompted_request',)),
         ),
     ),
