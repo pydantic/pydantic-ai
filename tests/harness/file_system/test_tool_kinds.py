@@ -24,7 +24,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.file_system import (
+    COPY_FILE_KIND,
     CREATE_DIRECTORY_KIND,
+    DELETE_FILE_KIND,
     EDIT_FILE_KIND,
     FILE_INFO_KIND,
     FILE_SYSTEM_TOOL_NAMES,
@@ -32,10 +34,13 @@ from pydantic_ai_harness.file_system import (
     GREP_KIND,
     LIST_DIRECTORY_KIND,
     LIST_FILES_KIND,
+    MOVE_FILE_KIND,
     READ_FILE_KIND,
     SEARCH_FILES_KIND,
     WRITE_FILE_KIND,
+    CopyFileCallPart,
     CreateDirectoryCallPart,
+    DeleteFileCallPart,
     EditFileCallPart,
     FileInfoCallPart,
     FileSystem,
@@ -43,11 +48,13 @@ from pydantic_ai_harness.file_system import (
     GrepCallPart,
     ListDirectoryCallPart,
     ListFilesCallPart,
+    MoveFileCallPart,
     ReadFileCallPart,
     ReadFileReturnPart,
     SearchFilesCallPart,
     WriteFileCallPart,
 )
+from pydantic_ai_harness.file_system._tool_kinds import written_paths
 
 KINDS: dict[str, ToolKind] = {
     'read_file': READ_FILE_KIND,
@@ -60,6 +67,9 @@ KINDS: dict[str, ToolKind] = {
     'file_info': FILE_INFO_KIND,
     'list_files': LIST_FILES_KIND,
     'grep': GREP_KIND,
+    'delete_file': DELETE_FILE_KIND,
+    'move_file': MOVE_FILE_KIND,
+    'copy_file': COPY_FILE_KIND,
 }
 
 CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
@@ -76,6 +86,9 @@ CALLS: dict[str, tuple[type[ToolCallPart], dict[str, object]]] = {
     'file_info': (FileInfoCallPart, {'path': 'a.txt'}),
     'list_files': (ListFilesCallPart, {'glob': '*.py'}),
     'grep': (GrepCallPart, {'pattern': 'x', 'ignore_case': True, 'literal': False, 'context': 2}),
+    'delete_file': (DeleteFileCallPart, {'path': 'a.txt', 'expected_hash': 'abc'}),
+    'move_file': (MoveFileCallPart, {'source': 'a.txt', 'destination': 'b.txt', 'expected_hash': None}),
+    'copy_file': (CopyFileCallPart, {'source': 'a.txt', 'destination': 'b.txt'}),
 }
 
 
@@ -118,6 +131,21 @@ class TestFileSystemToolKinds:
         assert isinstance(loaded, ModelResponse)
         assert type(loaded.parts[0]) is part_type
         assert loaded.parts[0] == part
+
+    @pytest.mark.parametrize(
+        ('kind', 'args', 'paths'),
+        [
+            (WRITE_FILE_KIND.id, {'path': 'a.txt', 'content': 'x'}, ('a.txt',)),
+            (DELETE_FILE_KIND.id, {'path': 'a.txt'}, ('a.txt',)),
+            (MOVE_FILE_KIND.id, {'source': 'a.txt', 'destination': 'b.txt'}, ('a.txt', 'b.txt')),
+            (COPY_FILE_KIND.id, {'source': 'a.txt', 'destination': 'b.txt'}, ('b.txt',)),
+            (MOVE_FILE_KIND.id, {'source': 'a.txt'}, None),
+            (READ_FILE_KIND.id, {'path': 'a.txt'}, None),
+            (None, {'path': 'a.txt'}, None),
+        ],
+    )
+    def test_written_paths(self, kind: str | None, args: dict[str, object], paths: tuple[str, ...] | None) -> None:
+        assert written_paths(kind, args) == paths
 
     def test_call_part_without_its_required_args_stays_a_plain_call(self) -> None:
         part = ModelResponse(parts=[ToolCallPart('read_file', {'offset': 3}, tool_kind=READ_FILE_KIND.id)]).parts[0]

@@ -256,8 +256,11 @@ class TestRootAboveTheWorkingDirectory:
         ).run('Inspect tools', workspace=LocalWorkspaceBackend(tmp_path))
         assert model.last_model_request_parameters is not None
         for tool in model.last_model_request_parameters.function_tools:
-            description = tool.parameters_json_schema['properties']['path']['description']
-            assert 'relative to the working directory' in description
+            properties = tool.parameters_json_schema['properties']
+            # `move_file` and `copy_file` take two paths, `source` and `destination`; the other tools take `path`.
+            names = ['source', 'destination'] if 'source' in properties else ['path']
+            for name in names:
+                assert 'relative to the working directory' in properties[name]['description']
 
     async def test_relative_paths_resolve_from_the_working_directory(self, tmp_path: Path) -> None:
         project = tmp_path / 'project'

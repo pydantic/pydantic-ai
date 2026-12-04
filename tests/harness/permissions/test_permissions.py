@@ -29,7 +29,7 @@ from pydantic_ai.tools import DeferredToolResults, RunContext, ToolApproved
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.workspaces import CommandResult, Workspace, WorkspaceCommand, WorkspaceRef
 from pydantic_ai_harness.code_mode import CodeMode
-from pydantic_ai_harness.file_system import WRITE_FILE_KIND, FileSystem
+from pydantic_ai_harness.file_system import DEFAULT_TOOL_NAMES, FILE_MANAGEMENT_TOOL_NAMES, WRITE_FILE_KIND, FileSystem
 from pydantic_ai_harness.permissions import (
     DEFAULT_ASK_COMMANDS,
     PermissionDecision,
@@ -174,6 +174,35 @@ class TestPermissions:
             ('command', 'echo hi'),
         ]
         assert 'Read-only mode' in person.asked[0].reason
+
+    async def test_read_only_asks_before_deleting_moving_and_copying(self, tmp_path: Path) -> None:
+        """A move removes its source too, so it is asked about by both paths."""
+        (tmp_path / 'a.txt').write_text('a')
+        person = _Person(*[PermissionDecision(approved=False)] * 3)
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('delete_file', {'path': 'a.txt'}),
+                ('move_file', {'source': 'a.txt', 'destination': 'b.txt'}),
+                ('copy_file', {'source': 'a.txt', 'destination': 'c.txt'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go')
+
+        assert [(request.action, request.subject) for request in person.asked] == [
+            ('write', 'a.txt'),
+            ('write', 'a.txt -> b.txt'),
+            ('write', 'c.txt'),
+        ]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ['a.txt']
 
     async def test_remember_skips_asking_again_in_the_conversation_only(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
