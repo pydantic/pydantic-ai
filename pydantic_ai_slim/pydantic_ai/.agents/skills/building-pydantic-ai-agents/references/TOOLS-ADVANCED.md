@@ -55,6 +55,8 @@ When the approver answers minutes or days later (a background job, a queue worke
 ```python
 from collections.abc import Mapping
 
+from myapp.approvals import claim_paused, notify_approver, save_paused  # your storage and notifications
+
 from pydantic_ai import Agent, ConversationTypeAdapter, DeferredToolRequests, ToolDenied
 
 agent = Agent('openai:gpt-5.2', output_type=[str, DeferredToolRequests])
