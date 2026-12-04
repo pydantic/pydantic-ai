@@ -16,6 +16,14 @@ inputs:
     description: Suffix for the cache key.
     required: false
     default: ""
+  save-cache:
+    description: >-
+      Whether to save the uv cache. By default only a run on `main` saves: a merge group restores
+      only `main`'s caches, and the repository's cache storage cannot hold each pull request's own
+      copies as well (https://github.com/pydantic/pydantic-ai/issues/15958). Pass `false` in a job
+      that restores another job's cache.
+    required: false
+    default: ${{ github.ref == 'refs/heads/main' }}
 
 runs:
   using: composite
@@ -35,6 +43,7 @@ runs:
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}
+        save-cache: ${{ inputs.save-cache }}
         download-from-astral-mirror: false
 
     - if: steps.first-attempt.outcome == 'failure'
@@ -43,4 +52,5 @@ runs:
         python-version: ${{ inputs.python-version }}
         enable-cache: ${{ inputs.enable-cache }}
         cache-suffix: ${{ inputs.cache-suffix }}
+        save-cache: ${{ inputs.save-cache }}
         download-from-astral-mirror: false
