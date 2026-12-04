@@ -524,6 +524,27 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
 
+### Vidai Control Room {#vidai}
+
+[Vidai Control Room](https://vidaicontrol.com/platform/) is a governance gateway that an organization runs inside its own network. It serves an OpenAI-compatible Chat Completions API at `https://<your-gateway>/v1`, routes each call to OpenAI, Anthropic, Gemini and other models, and applies the organization's budgets, personal-data masking and model rules on the way. Pass your Vidai key as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'vidai',
+    base_url='https://<your-gateway>/v1',
+    api_key='your-vidai-key',
+)
+model = OpenAIChatModel('claude-sonnet-4.5', provider=provider)
+agent = Agent(model)
+...
+```
+
+The gateway's address is on its **Keys** page, under **Connect your app**. Vidai's [Pydantic AI guide](https://docs.vidaicontrol.com/integrations/agents/pydantic-ai/) also covers its Anthropic and Gemini formats.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
