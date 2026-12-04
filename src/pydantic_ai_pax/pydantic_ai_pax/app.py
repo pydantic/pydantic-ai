@@ -24,6 +24,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables, untrusted_notice
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -361,6 +362,8 @@ async def _decide_trust(
     target, detail = await to_thread.run_sync(
         lambda: (display_path(trust.scope.key), prompt_detail(trust, Path(shell.session.workspace)))
     )
+    if (dotenv := await to_thread.run_sync(pending_variables)) is not None:
+        detail = f'{detail}\n{dotenv}'
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
@@ -368,6 +371,8 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
+        if (notice := await to_thread.run_sync(lambda: untrusted_notice(asked=True))) is not None:
+            console.print(notice, style=theme.color(theme.INFO), markup=False)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -375,7 +380,11 @@ async def _decide_trust(
         )
         return
     await shell.process.decide_trust(trust, trusted=trusted)
-    if not trusted:
+    if trusted:
+        await to_thread.run_sync(load_project_dotenv)
+    else:
+        if (notice := await to_thread.run_sync(lambda: untrusted_notice(asked=True))) is not None:
+            console.print(notice, style=theme.color(theme.INFO), markup=False)
         held = '' if trust.scope.remembered else ' for this session'
         console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
 
