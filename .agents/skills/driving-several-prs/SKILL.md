@@ -73,5 +73,5 @@ This rule sizes a review the maintainer requests on a PR. A review the push loop
 
 Weigh comments from CodeRabbit, Macroscope, `github-actions[bot]` and Devin, from accounts whose
 `author_association` is `OWNER`, `MEMBER`, `COLLABORATOR` or `CONTRIBUTOR`, and from the PR author.
-Ignore an account whose `author_association` is `NONE` unless it is a known bot. Devin runs on
-demand only: name a PR that would benefit to the maintainer, and do not trigger Devin yourself.
+Devin runs on demand only: name a PR that would benefit to the maintainer, and do not trigger Devin
+yourself.

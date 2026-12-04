@@ -13,9 +13,8 @@ Examples: backtick-wrap a string to match the neighboring helper; add the parame
 reviewer named; dismiss a bot comment that a repo grep proves wrong; skip pure-taste polish.
 
 Classify every finding as do, defer or skip by its net value (benefit minus cost and risk), not by
-the effort it takes. A defer needs a tracking issue (`file-followup-issue`). A finding in a
-review's warning bucket is not optional by that fact. A hard-rule violation, such as `Any` or
-`cast`, is never polish.
+the effort it takes. A defer needs a tracking issue (`file-followup-issue`). An unnecessary `Any` or
+`cast` is never polish.
 
 A new abstraction or public API needs evidence that more than one provider or surface needs it.
 Sibling consistency ("the other model class has one") is a shape, not evidence. With the evidence,
@@ -68,8 +67,9 @@ its own root cause. A flake that fails the PR's CI follows step 2 of `pushing-co
 
   Write the failing test first, then the fix. Confirm the fix with a fresh session that did not
   write it.
-- Split every other reproduced finding out of the PR: validate it in a fresh session, then open a
-  new PR or skip it. A finding that does not reproduce is a skip, with no tracking issue.
+- Split every other reproduced finding out of the PR: validate it in a fresh session, then file it
+  with `file-followup-issue` or skip it. A finding that does not reproduce is a skip, with no tracking
+  issue.
 - Group new work by topic: one user scenario, one subsystem, or one instruction area, such as a
   reviewer's prompt, its scripts and the repo rule it enforces. Default to fewer PRs. Split new work
   only when a part needs its own decision, its own reviewer, or its own merge timing. A flake fix

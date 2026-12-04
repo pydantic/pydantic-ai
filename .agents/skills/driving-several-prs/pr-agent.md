@@ -31,8 +31,8 @@ channel.
 - Do the task the manager gives: a review, a fix, an implementation or a recording. Commit and push
   verified work through `pushing-commits-to-the-repo` without asking.
 - Read the merge bar from main's copy of that skill, not your branch's: main's workflows enforce
-  main's bar. Run
-  `git fetch upstream main && git show upstream/main:.agents/skills/pushing-commits-to-the-repo/SKILL.md`.
+  main's bar. Run `git fetch upstream main || git fetch origin main`, then
+  `git show FETCH_HEAD:.agents/skills/pushing-commits-to-the-repo/SKILL.md`.
 - Make every title, body and label edit before you report the PR mergeable. A body edit re-runs the
   PR gates.
 - While https://github.com/pydantic/pydantic-ai/issues/13322 is open, resolving the last review
