@@ -1802,10 +1802,24 @@ async def test_azure_responses_stable_instructions_as_input(allow_model_requests
     await _support_agent(model).run('Where is order 1234?', deps='open')
 
     request = get_mock_responses_kwargs(mock_client)[0]
-    assert request.get('instructions') == 'Today is 2026-08-18.'
-    assert request['input'][0] == {'role': 'system', 'content': 'Support policies.'}
-    assert 'Queue: open.' in request['input'][1]['content']
-    assert request['input'][-1] == {'role': 'user', 'content': 'Where is order 1234?'}
+    assert {'instructions': request.get('instructions'), 'input': request['input']} == snapshot(
+        {
+            'instructions': 'Today is 2026-08-18.',
+            'input': [
+                {'role': 'system', 'content': 'Support policies.'},
+                {
+                    'role': 'system',
+                    'content': """\
+<pyai:context id="agent:queue">
+Queue: open.
+</pyai:context>
+A later <pyai:context> element with the same id replaces the earlier one and stays in effect until replaced again.\
+""",
+                },
+                {'role': 'user', 'content': 'Where is order 1234?'},
+            ],
+        }
+    )
 
 
 async def _run_rewrite_change(model: Model, stable: str = 'Support policies.') -> list[AgentRunResult[str]]:
