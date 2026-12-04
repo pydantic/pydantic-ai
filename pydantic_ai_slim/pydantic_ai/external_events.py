@@ -45,6 +45,7 @@ from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
 from pydantic_ai.durable_exec._capability_operation import dispatches_as_durable_operation
 from pydantic_ai.durable_exec._operation_backend import durable_unit_scope, in_durable_unit
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.in_flight import durable_wait_scope
 
 __all__ = (
     'ExternalEventError',
@@ -334,7 +335,6 @@ async def wait_for_external_event(
         wait_ask = _OperationAsk(inline=ask_with_token, dispatch=dispatch)
     if durable_waiter is None:
         return await waiter.wait(name, ask=wait_ask, timeout=timeout)
-    from .in_flight import durable_wait_scope
 
     # A durable wait applies the `on_end` of the run's in-flight work: see `InFlightOnEnd`.
     async with durable_wait_scope():

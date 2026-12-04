@@ -36,6 +36,7 @@ from .exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from .in_flight import external_waits_apply_on_end
 from .messages import (
     _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ToolCallPart,
@@ -1612,7 +1613,6 @@ class ToolManager(Generic[AgentDepsT]):
         """
         if self.root_capability is None or self.ctx is None:
             return None
-        from .in_flight import external_waits_apply_on_end
 
         # A handler that waits for an external event in a durable run applies the run's in-flight work's `on_end`.
         # Read via `__dict__`, like `RunContext.in_flight`: the registry never crosses a durable boundary.
