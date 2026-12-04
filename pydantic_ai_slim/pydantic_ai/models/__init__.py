@@ -71,7 +71,9 @@ from .._capability_parts import (
 from .._file_input import (
     KNOWN_DOCUMENT_MEDIA_TYPES,
     FileInputKind,
+    InlinesTextFile,
     SendableFile,
+    text_file_content,
     unsupported_file_input,
     unsupported_file_note,
 )
@@ -139,6 +141,7 @@ from ..messages import (
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
+    DocumentUrl,
     FilePart,
     FileUrl,
     FinalResultEvent,
@@ -1644,6 +1647,13 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             return canonical_system
         return None if canonical_system == self.system else canonical_system
 
+    @property
+    def _pricing_provider_stamp(self) -> str | None:
+        """The `pricing_provider` to set on a response this model creates: its provider's, when that isn't `system`."""
+        provider = self.provider
+        pricing_provider = provider._pricing_provider if provider is not None else None  # pyright: ignore[reportPrivateUsage]
+        return None if pricing_provider == self.system else pricing_provider
+
     _honors_compaction_boundaries: ClassVar[bool] = False
     """Whether the adapter drops the history before a compaction part it sends, with `_trim_before_compaction`."""
 
@@ -2129,10 +2139,20 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             has_function_tools=bool(model_request_parameters.function_tools),
         )
 
+    def _inlines_text_file(self, item: BinaryContent | DocumentUrl) -> bool:
+        """Whether this adapter's message mapping inlines file `item` as text, with `_format_inlined_text_file`.
+
+        That frame writes the file's identifier and media type into the text, so `prepare_messages` checks them for
+        lookalikes along with the file's text, and a lookalike in either gets the note one in the text gets. It's asked
+        about bytes of any media type, and about a document URL whose media type is known.
+        """
+        return False
+
     def _format_inlined_text_file(self, text: str, *, media_type: str, identifier: str) -> str:
         """Frame a text file for a message-mapping step that inlines it into a text prompt.
 
-        It's downloaded or decoded in that step, so `prepare_messages` can't have seen its text.
+        It's downloaded or decoded in that step, so `prepare_messages` can't have seen its text. An adapter that calls
+        this overrides `_inlines_text_file`.
         """
         formatted = _utils.format_inlined_text_file(text, media_type=media_type, identifier=identifier)
         if self.profile.get('may_tokenize_special_tokens_in_content', False):
@@ -2573,7 +2593,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # With a system role, a tool's note goes right after the tool results even where the API takes it ahead of
         # them: a genuine change in the same turn was followed more reliably with the note after them.
         precede_tool_results = self._lookalike_notes_precede_tool_results and not inline_system
-        expanded = _with_capability_parts_rendered(authored, request)
+        expanded = _with_capability_parts_rendered(authored, request, inlines_text_file=self._inlines_text_file)
         # A tool or file note names the application's own mid-conversation system message in the same request, unless
         # the user's text there has a lookalike too, which "the other <system> block" would no longer pick out.
         # A capability part is never among the standing prompt the first request opens with, so neither is what it
@@ -2638,7 +2658,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         own worded "following", and one in the result's own text keeps `preceding`.
         """
         if relocated and isinstance(part, ToolReturnPart):
-            in_text, in_files = _tool_result_lookalike_tags(part)
+            in_text, in_files = _tool_result_lookalike_tags(part, inlines_text_file=self._inlines_text_file)
             located = [(tags, preceding) for tags in (in_text,) if tags] + [
                 (tags, False) for tags in (in_files,) if tags
             ]
@@ -3301,6 +3321,8 @@ class StreamedResponse(ABC):
     provider_details: dict[str, Any] | None = field(default=None, init=False)
     canonical_system: str | None = field(default=None, init=False)
     """See [`ModelResponse.canonical_system`][pydantic_ai.messages.ModelResponse.canonical_system]. Set by the model that opened the stream."""
+    pricing_provider: str | None = field(default=None, init=False)
+    """See [`ModelResponse.pricing_provider`][pydantic_ai.messages.ModelResponse.pricing_provider]. Set by the model that opened the stream."""
     finish_reason: FinishReason | None = field(default=None, init=False)
     state: ModelResponseState = field(default='complete', init=False)
     """Lifecycle state of the response."""
@@ -3569,6 +3591,7 @@ class StreamedResponse(ABC):
             provider_name=self.provider_name,
             provider_url=self.provider_url,
             canonical_system=self.canonical_system,
+            pricing_provider=self.pricing_provider,
             provider_response_id=self.provider_response_id,
             provider_details=self.provider_details,
             finish_reason=self.finish_reason,
@@ -3754,6 +3777,7 @@ class CompletedStreamedResponse(StreamedResponse):
         self.response = response
         self.state = response.state
         self.canonical_system = response.canonical_system
+        self.pricing_provider = response.pricing_provider
         self._replay_events = replay_events
 
     def __aiter__(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -4179,7 +4203,7 @@ def infer_model(  # noqa: C901
 
         return XaiModel(model_name, provider=provider)
     else:
-        raise UserError(f'Unknown model: {model}')  # pragma: no cover
+        raise UserError(f'Unknown model: {model}')
 
 
 def _infer_google_model(
@@ -4309,7 +4333,8 @@ async def download_item(
     - Private/internal IP addresses are blocked by default
     - Cloud metadata endpoints (169.254.169.254) are always blocked
     - Hostnames are resolved before requests to prevent DNS rebinding
-    - Response bodies are limited to 50 MiB, and the files one model request downloads to 500 MiB in total
+    - Response bodies are limited to 50 MiB, and the files downloaded for one model or image generation request, or
+      for one realtime session's seeded history or tool result, to 500 MiB in total
 
     Set `item.force_download='allow-local'` to allow private IP addresses.
 
@@ -4368,6 +4393,40 @@ async def download_item(
         return DownloadedItem[str](data=data.decode('utf-8'), data_type=data_type)
     else:
         return DownloadedItem[bytes](data=data, data_type=data_type)
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['bytes'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[bytes]: ...
+
+
+@overload
+async def _download_item(
+    item: FileUrl,
+    data_format: Literal['base64', 'base64_uri', 'text'],
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str]: ...
+
+
+async def _download_item(  # pyright: ignore[reportUnusedFunction]
+    item: FileUrl,
+    data_format: Literal['bytes', 'base64', 'base64_uri', 'text'] = 'bytes',
+    type_format: Literal['mime', 'extension'] = 'mime',
+) -> DownloadedItem[str] | DownloadedItem[bytes]:
+    """`download_item` for the library's own callers, which must run inside a per-request download budget.
+
+    Raises a `RuntimeError` when none is open, so a caller that forgot to open one fails in its own tests instead of
+    downloading the per-file limit once per URL. Open one with `_open_request_download_budget()`.
+    """
+    if _request_download_budget.get() is None:
+        raise RuntimeError(
+            'File URLs must be downloaded within a per-request download budget; '
+            'open one with `_open_request_download_budget()`.'
+        )
+    return await download_item(item, data_format, type_format)
 
 
 @cache
@@ -5372,7 +5431,7 @@ _LookalikeSources: TypeAlias = list[tuple[LookalikeSource, list[str]]]
 
 
 def _with_capability_parts_rendered(
-    authored: ModelRequest, request: ModelRequest
+    authored: ModelRequest, request: ModelRequest, *, inlines_text_file: InlinesTextFile
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """Each of `request`'s parts with its authored form and its lookalikes, and every capability part rendered in place.
 
@@ -5382,17 +5441,17 @@ def _with_capability_parts_rendered(
     expanded: list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]] = []
     for original, part in zip(authored.parts, request.parts):
         if isinstance(part, CapabilityPart):
-            expanded.extend(_rendered_capability_part(part))
+            expanded.extend(_rendered_capability_part(part, inlines_text_file=inlines_text_file))
         else:
-            expanded.append((original, _lookalike_sources(original), part))
+            expanded.append((original, _lookalike_sources(original, inlines_text_file=inlines_text_file), part))
     return expanded
 
 
 def _rendered_capability_part(
-    part: CapabilityPart,
+    part: CapabilityPart, *, inlines_text_file: InlinesTextFile
 ) -> list[tuple[ModelRequestPart, _LookalikeSources, ModelRequestPart]]:
     """The parts `part` renders as, each with its lookalikes, the way `_with_capability_parts_rendered` lists them."""
-    rendering = render_capability_part(part)
+    rendering = render_capability_part(part, inlines_text_file=inlines_text_file)
     if rendering.body is None:
         return [(new, [], new) for new in rendering.parts]
     request_scoped = is_downgraded_request_scoped(part)
@@ -5412,48 +5471,55 @@ def _rendered_capability_part(
     return rendered
 
 
-def _lookalike_sources(part: ModelRequestPart) -> list[tuple[LookalikeSource, list[str]]]:
+def _lookalike_sources(
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile
+) -> list[tuple[LookalikeSource, list[str]]]:
     """Who wrote the text in `part` that resembles a framework frame, with the system-voice tags and data frames it opens.
 
     A user prompt's text and its text files are checked separately, so each gets a note naming its author. A tool
     result is checked whole, its text files included. Retry feedback is checked for the text it quotes, and a
     compaction summary for the summarizer's text, not for the frame core puts around either. Text files are read as
-    UTF-8; other files have no text to check.
+    UTF-8; other files have no text to check. A text file the adapter inlines (`inlines_text_file`) is checked as the
+    frame it inlines it in (`text_file_content`).
     """
     # TODO(v3): remove `RetryPromptPart`
     if isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
         part = _translate_legacy_retry_part(part)
     found: dict[LookalikeSource, list[str]] = {}
-    for source, text in _lookalike_texts(part):
+    for source, text in _lookalike_texts(part, inlines_text_file=inlines_text_file):
         if text is not None and (tags := lookalike_tags(text)):
             known = found.setdefault(source, [])
             known.extend(tag for tag in tags if tag not in known)
     return list(found.items())
 
 
-def _tool_result_lookalike_tags(part: ToolReturnPart) -> tuple[list[str], list[str]]:
+def _tool_result_lookalike_tags(
+    part: ToolReturnPart, *, inlines_text_file: InlinesTextFile
+) -> tuple[list[str], list[str]]:
     """The system-voice tags and data frames lookalikes open in tool result `part`: in its own text, and in its text files."""
     in_text: list[str] = []
     in_files: list[str] = []
     for item in part.content_items(mode='str', wrap_if_error=False):
-        file_text = _text_file_content(item)
+        file_text = text_file_content(item, inlines_text_file=inlines_text_file)
         found, text = (in_text, _text_of(item)) if file_text is None else (in_files, file_text)
         if text is not None:
             found.extend(tag for tag in lookalike_tags(text) if tag not in found)
     return in_text, in_files
 
 
-def _lookalike_texts(part: ModelRequestPart) -> Iterator[tuple[LookalikeSource, str | None]]:
+def _lookalike_texts(
+    part: ModelRequestPart, *, inlines_text_file: InlinesTextFile
+) -> Iterator[tuple[LookalikeSource, str | None]]:
     """The texts in `part` to check for lookalike frames, each with its author, in the order their notes go."""
     if isinstance(part, UserPromptPart):
         items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
         for item in items:
             yield 'user', _text_of(item)
         for item in items:
-            yield 'file', _text_file_content(item)
+            yield 'file', text_file_content(item, inlines_text_file=inlines_text_file)
     elif isinstance(part, ToolReturnPart):
         for item in part.content_items(mode='str', wrap_if_error=False):
-            text = _text_file_content(item)
+            text = text_file_content(item, inlines_text_file=inlines_text_file)
             yield 'tool', _text_of(item) if text is None else text
     elif isinstance(part, RetryFeedbackPart):
         yield 'retry', _retry_feedback_text(part)
@@ -5466,12 +5532,6 @@ def _text_of(item: object) -> str | None:
         return item
     if isinstance(item, TextContent):
         return item.content
-    return None
-
-
-def _text_file_content(item: object) -> str | None:
-    if isinstance(item, BinaryContent) and _utils.is_text_like_media_type(item.media_type):
-        return item.data.decode(errors='replace')
     return None
 
 
@@ -5546,7 +5606,7 @@ def _without_unsupported_files(part: ToolReturnPart, profile: ModelProfile) -> T
     new_items = [_note_if_unsupported(item, profile) for item in items]
     if all(new is old for new, old in zip(new_items, items)):
         return part
-    return replace(part, content=new_items if isinstance(part.content, list) else new_items[0])
+    return replace(part, content=new_items if isinstance(part.content, (list, tuple)) else new_items[0])
 
 
 def _narrowed_media_types(listed: frozenset[str] | None, adapter_media_types: frozenset[str]) -> frozenset[str]:

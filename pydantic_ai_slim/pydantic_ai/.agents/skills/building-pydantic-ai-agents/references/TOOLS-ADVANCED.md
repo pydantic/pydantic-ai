@@ -44,9 +44,60 @@ Two key rules:
 - `DeferredToolRequests` must be in the output type
 - for conditional approval, raise `ApprovalRequired(...)` instead of marking the whole tool `requires_approval=True` — from the tool function, or from its `args_validator=` so invalid arguments are rejected before a human is asked (see below)
 
+Keep the approval act out of the model's reach, and put the check on the tool:
+
+- Approving is your application's act, never a tool the model can call. Don't give the model an `approve_request(request_id, reviewed_by)` tool: the model would be approving itself under a name it chose. Resolve the deferral outside the model: in the `DeferredToolResults` your code passes back, or in a `HandleDeferredToolCalls` handler. Take the reviewer's identity from the authenticated session your application holds (record it in `DeferredToolResults.answered_by`, or read it from `ctx.deps`), not from a model-supplied argument.
+- Put the approval on the tool itself (`requires_approval=True`, `ApprovalRequired`, or an approval-requiring toolset or capability that wraps every path to it), so there is one check on every door. A check in one agent's prompt or tool list can be routed around: a peer agent or delegate with broader tools can be asked to do what the first agent was denied.
+
 To get an answer inside the run instead of ending it, add `HandleDeferredToolCalls(handler)` from `pydantic_ai.capabilities` (it adds no tool; it resolves the deferred calls other tools raise). A `handler(ctx, requests)` answers in place with `DeferredToolResults` or returns `None` to decline (next handler, else `DeferredToolRequests` output); it is not journaled, so under a durable engine it reruns on replay. A handler with a third required positional parameter, `handler(ctx, requests, token)` with `timeout=`/`name=` allowed only on this form, gets a resume token (sync or async; sync runs in a worker thread), which either returns `DeferredToolResults` to answer in place (policy, bot, terminal prompt; journaled under a durable engine so replay reuses it) or delivers the token to the approver (Slack message, email link, DB row) and returns `None`, and then waits until separate code resolves the token with the JSON form of `DeferredToolResults` (`{"approvals": {"<tool_call_id>": true}, "answered_by": {"<tool_call_id>": "alice"}}`). `requests.kind(tool_call_id)` is `'approval'`, `'question'` (from `CallDeferred(kind='question')`, e.g. harness `AskUser`) or `'external'`. Without a durable engine the wait is in process: resolve with `pydantic_ai.external_events.resolve_external_event(token, decision)` (or `fail_external_event(token, reason)`) from anywhere in the same process, e.g. an approval endpoint; it dies with the process. On AWS Lambda durable functions (harness `AWSLambdaDurability`) the token is a callback ID, the wait is journaled and suspends the execution, and the approver calls `send_durable_execution_callback_success`. On Temporal (`TemporalDurability`) the token is `<workflow ID>:<event key>`, with an `id` (`HandleDeferredToolCalls(handler, id='approvals')`, stable since the history records it) the handler runs in the capability's own activity on the worker's agent with the worker-side context a tool gets (`ctx.messages`/`ctx.prompt` absent), without one in a local activity from the workflow's agent; either way the result is recorded in the history, the workflow waits on a condition (a `timeout` is a workflow timer), and the approver calls `await pydantic_ai.durable_exec.temporal.resolve_external_event(client, token, decision)` (or `fail_external_event(client, token, reason)`), which signals the workflow; the workflow declares no signal. Without an `id`, import the agent's module in the workflow module under `workflow.unsafe.imports_passed_through()`, or the handler is the sandbox's re-imported copy with its own clients. On other durable engines (DBOS, Prefect) the engine refuses the wait with `UserError`: an unrecorded wait would ask again on replay, could get a different answer and diverge from the journal, and is lost on restart. A timeout or failure denies pending approvals and fails pending external calls with a message, and the run continues. The token form orders itself innermost, so other deferred-call handlers (a token-less `HandleDeferredToolCalls`, harness `ApprovalReviewer`, harness `AskUser` for its own questions) run before it. `run_stream()` ends on a call to a `requires_approval`/external tool without running deferred handlers (#12686). Prefer it over a token-less handler that awaits a human in a durable run: such a handler isn't journaled (re-notifies on replay) and holds the execution while it waits. `RequestInput(ask, ...)` is the deprecated spelling of the token form.
 
 Deferred batches also surface in the event stream: `DeferredToolRequestsEvent` carries the `DeferredToolRequests` once per batch, before any `HandleDeferredToolCalls` handler runs; `DeferredToolResultsEvent` carries the `DeferredToolResults` when a handler resolves requests inline (not when results are provided to a new run via `deferred_tool_results`). A realtime session emits both the same way, with each deferred call as its own batch.
+
+## Approve in the Background (Pause, Notify, Resume)
+
+When the approver answers minutes or days later (a background job, a queue worker, a webhook), end the run instead of waiting in it. Keep `DeferredToolRequests` in `output_type`, and when a run ends with it, store `result.conversation`: it carries the pending requests, which can't be rebuilt from the messages (approval vs external, per-call metadata).
+
+```python
+from collections.abc import Mapping
+
+from myapp.approvals import claim_paused, notify_approver, save_paused, save_resumed
+
+from pydantic_ai import Agent, ConversationTypeAdapter, DeferredToolRequests, ToolDenied
+
+agent = Agent('openai:gpt-5.2', output_type=[str, DeferredToolRequests])
+
+
+async def start(prompt: str) -> None:
+    result = await agent.run(prompt)
+    if isinstance(result.output, DeferredToolRequests):
+        save_paused(result.conversation_id, ConversationTypeAdapter.dump_json(result.conversation))  # your storage, with a created-at time
+        # Slack, email, a review queue: show each call's `validated_args`, which is what the tool will receive
+        notify_approver(result.conversation_id, result.output)
+
+
+async def on_decision(conversation_id: str, decisions: Mapping[str, bool | ToolDenied], approver: str) -> None:  # tool_call_id -> decision
+    # Atomically claim the paused record (conditional delete or status update, or a lock held for the whole run),
+    # so a second delivery of the same decision finds nothing and stops here.
+    paused = claim_paused(conversation_id)  # your storage; returns None if already claimed
+    if paused is None:
+        return
+    conversation = ConversationTypeAdapter.validate_json(paused)
+    assert conversation.deferred_tool_requests is not None
+    results = conversation.deferred_tool_requests.build_results(
+        approvals=decisions, answered_by=dict.fromkeys(decisions, approver)
+    )
+    result = await agent.run(conversation=conversation, deferred_tool_results=results)
+    # Persist result.conversation (or store a new paused record if it paused again), or release the claim on failure.
+    save_resumed(conversation_id, result)
+```
+
+- Resume with the same agent (same tools) and `conversation=`; no new prompt is needed. `build_results` raises `ValueError` for a tool call ID that isn't pending in the snapshot it was given, which catches unknown IDs but not a decision that was already applied: claiming the paused record before the run is what makes a decision single-use. Deny with `ToolDenied('reason')` instead of `False` to tell the model why. The resumed run can pause again, so handle `DeferredToolRequests` there too.
+- Expiry is yours: the framework doesn't expire pending requests. Store a timestamp with the paused conversation, and when the approver is too late, drop it or resume with `ToolDenied('Approval expired')` so the model can tell the user. Re-check that the world hasn't changed before applying a late approval.
+- Several workers may resume the same conversation, and a `ConversationStore` `revision` check only rejects the second *save* after `agent.run()`, not the second execution of the approved tool. Claim the paused record atomically before resuming, as above, and make the tool itself idempotent (for example with a key built from `ctx.tool_call_id`) so a retry after a crash past the claim doesn't repeat its side effect. See [Input and History](./INPUT-AND-HISTORY.md).
+- Put a Harness [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) in front to have a second model approve the low-risk calls inline, so only the rest pause for a person.
+- Full example: [Pausing a conversation](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/#pausing-a-conversation). For a wait that must survive restarts inside one run, use the token form of `HandleDeferredToolCalls` above, with a durable engine.
+
+**Tool approval or a typed proposal?** Use deferred tools when the approver reviews a tool call: the same agent continues after the decision. When the approver reviews a business change (a refund, a plan, an edit to a record), have the agent return a typed `output_type` proposal instead and let your code apply it after approval: the approver sees a domain object rather than tool arguments, and nothing runs until your code applies it. Don't give the agent a tool for an action whose only job is to be approved.
 
 ## Make an Agent Resilient with Retries
 
@@ -81,20 +132,21 @@ Not every failure is a retry. Choose the exception by what you want the model to
 - Any other exception propagates and aborts the run.
 
 ```python
-from pathlib import Path
+from pydantic_ai import Agent, RunContext, ToolFailed
+from pydantic_ai.capabilities import LocalWorkspace
 
-from pydantic_ai import Agent, ToolFailed
-
-agent = Agent('openai:gpt-5.2')
+agent = Agent('openai:gpt-5.2', capabilities=[LocalWorkspace('.')])
 
 
-@agent.tool_plain
-def read_file(path: str) -> str:
-    file_path = Path(path)
-    if not file_path.is_file():
+@agent.tool
+async def read_file(ctx: RunContext[None], path: str) -> str:
+    try:
+        return await ctx.workspace.read_text(path)
+    except FileNotFoundError:
         raise ToolFailed(f'File not found: {path}')
-    return file_path.read_text()
 ```
+
+Tools that touch project files should use `ctx.workspace`, not `Path` or `open()`, so they follow the agent into sandboxes and remote workspaces and respect workspace authority (`ReadOnlyWorkspace`, trusted workspaces). See [WORKSPACES.md](WORKSPACES.md).
 
 The failure is recorded in message history as a `ToolReturnPart` with `outcome='failed'` — the other error outcome beside `'retried'` — and traced as an error in telemetry. Pydantic AI uses the provider's native error field where one exists; otherwise model-visible content is JSON-framed as `{"error": ...}` so the failure remains explicit.
 
@@ -141,6 +193,7 @@ Reach for these features when the user needs more than a simple function tool:
 - `ToolReturn` for rich return values, separate content/metadata, and `tools` names that reveal deferred tools
 - `prepare=` for dynamic tool definitions
 - `timeout=` for tool execution limits, or `Agent(tool_timeout=...)` for a default on every tool registered on the agent
+- `annotations=ToolAnnotations(read_only=..., destructive=..., idempotent=..., open_world=..., long_running=...)` to declare facts about the tool (mirroring MCP's `ToolAnnotations`, plus `long_running` for tools that typically take seconds or more, which MCP never sets) — never sent to the model; a capability may act on an annotation that's set, never on one left `None`, and nothing in Pydantic AI acts on them yet; placement and run policy stay in `durable`, `sequential`, `timeout`, `defer_loading` and `ui_visibility`. MCP tools carry the server's hints, so trust them only for trusted servers. Capabilities should read `ToolDefinition.annotations` instead of pattern-matching tool names
 - `sequential=True` to make a tool a barrier — it runs alone (tools emitted before it finish first, tools after it start once it finishes) while other tools parallelize around it; works on function tools and on output tools via `ToolOutput(sequential=True)`
 
 Example with `ToolReturn`:
