@@ -3600,6 +3600,7 @@ def test_deferred_tool_results_serializable():
                     'return_value': 1,
                     'content': 'The tool call was approved.',
                     'metadata': {'foo': 'bar'},
+                    'complete': None,
                     'tools': None,
                     'kind': 'tool-return',
                 },

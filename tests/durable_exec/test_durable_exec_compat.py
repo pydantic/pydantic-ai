@@ -1455,6 +1455,7 @@ async def test_valid_tool_return_content_payload_is_unchanged() -> None:
                 },
             ],
             'metadata': None,
+            'complete': None,
             'tools': None,
             'kind': 'tool-return',
         },
@@ -1612,6 +1613,7 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
                 {'value': {'kind': 'image-url', 'url': 'https://example.com/a.png'}, 'kind': 'raw_content_item'},
             ],
             'metadata': None,
+            'complete': None,
             'tools': None,
         },
         'kind': 'tool_return_with_raw_content',
@@ -1656,6 +1658,20 @@ async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value
     assert unwrap_recorded_tool_call_result(JSON_CODEC.load(CallToolResult, payload)) == ToolReturn(
         file_shaped, content=[file, cast(Any, {'x': 1})], metadata={'file': file_shaped}
     )
+
+
+async def test_tool_return_with_raw_content_keeps_complete() -> None:
+    """A partial result whose `content` holds raw items keeps `complete=False` through the journal, so the model still sees the note.
+
+    Not a VCR test: the recorded `CallToolResult` is internal to the durable journal and never reaches a
+    provider request, so no cassette could catch a change to it.
+    """
+    returned = ToolReturn('rows', content=[cast(Any, {'x': 1})], complete=False)
+
+    for codec in (JSON_CODEC, IDENTITY_CODEC):
+        payload = codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned)))
+        recorded = codec.load(CallToolResult, payload)
+        assert unwrap_recorded_tool_call_result(recorded) == returned
 
 
 async def _async_value(value: Any) -> Any:

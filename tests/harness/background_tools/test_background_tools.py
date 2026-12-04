@@ -455,6 +455,37 @@ ends with </tool_result\
             ]
         )
 
+    async def test_partial_result_keeps_the_incomplete_note(self) -> None:
+        """A background tool that returns partial data still has the incomplete-result note after its result."""
+        agent = Agent(_model_calling('rows'), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def rows() -> ToolReturn[str]:
+            return ToolReturn(return_value='row 1, row 2', complete=False)
+
+        result = await agent.run('go')
+
+        call = next(
+            part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)
+        )
+        follow_up = next(message for message in reversed(result.all_messages()) if isinstance(message, ModelRequest))
+        [part] = follow_up.parts
+        assert isinstance(part, BackgroundToolResultPart)
+        assert _sent(part, call.tool_call_id)[-1] == snapshot(
+            [
+                '<tool_result tool_name="rows" tool_call_id="<call_id>">\n',
+                """\
+row 1, row 2
+
+[This result is incomplete: it doesn't contain all the data the tool could return.]\
+""",
+                """\
+
+</tool_result>\
+""",
+            ]
+        )
+
     async def test_realtime_session_keeps_native_tool_path_and_instructions(self) -> None:
         image = BinaryContent(data=b'image bytes', media_type='image/png')
         connection = _BackgroundRealtimeConnection()

@@ -146,8 +146,46 @@ print(result.output)
 - **`tools`**: Names of tools marked with `defer_loading=True` that this call made available. Pydantic AI records them in a [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart] immediately after this call's [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart], in the same [`ModelRequest`][pydantic_ai.messages.ModelRequest]. The names remain revealed when history is resumed, while the current tool definitions still come from the agent.
 - **`content`**: Content sent as a **separate user message** after the tool result. Use this when you explicitly want content to appear outside the tool result, or when combining structured return values with rich content. It is sent as you wrote it — this is you adding user content deliberately, so it is not framed the way a file the model API couldn't take is (see [Where a returned file is sent](#tool-return-file-provenance)).
 - **`metadata`**: Optional metadata that your application can access but is not sent to the LLM. Useful for logging, debugging, or additional processing. Some other AI frameworks call this feature 'artifacts'.
+- **`complete`**: Whether `return_value` holds all the data the tool could return. See [Partial results](#partial-tool-results) below.
 
 This separation allows you to provide rich context to the model while maintaining clean, structured return values for your application logic. For multimodal content that should be sent natively in the tool result (when supported by the model), return it directly from the tool function or include it in `return_value` (see [Tool Output](#function-tool-output) above).
+
+#### Partial results {#partial-tool-results}
+
+When a tool knows it is returning only part of the data, such as a capped number of rows, one page of several, or what it had when it timed out, it can say so with `complete=False`:
+
+```python {title="partial_tool_return.py"}
+from pydantic_ai import Agent, ToolReturn, ToolReturnPart
+from pydantic_ai.models.test import TestModel
+
+agent = Agent(TestModel())
+
+ORDERS = [f'order-{i}' for i in range(250)]
+MAX_ROWS = 100
+
+
+@agent.tool_plain
+def list_orders() -> ToolReturn:
+    """List the customer's orders."""
+    return ToolReturn(return_value=ORDERS[:MAX_ROWS], complete=len(ORDERS) <= MAX_ROWS)
+
+
+result = agent.run_sync('How many orders are there?')
+[tool_return] = [
+    part
+    for message in result.all_messages()
+    for part in message.parts
+    if isinstance(part, ToolReturnPart)
+]
+print(tool_return.complete)
+#> False
+```
+
+The model then sees a short fixed note after the result, `[This result is incomplete: it doesn't contain all the data the tool could return.]`, so it doesn't mistake the partial data for all of it. The note is the same on every provider and for every call, so it doesn't disturb prompt caching, and it isn't added to a failed result. The value is kept on the [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart.complete] in message history, where your own code can read it too.
+
+`complete` defaults to `None`, meaning the tool doesn't say, and `True` means the data is all there; neither adds anything to what the model sees. Set it only when the tool actually knows: nothing in Pydantic AI tries to detect a result that an API silently capped.
+
+[`ToolOutputLimits`](harness/tool-output-limits.md) sets `complete=False` when it truncates or summarizes a result that was too large.
 
 ## Custom Tool Schema
 

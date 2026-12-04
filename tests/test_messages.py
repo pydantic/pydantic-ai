@@ -1418,6 +1418,7 @@ def test_deferred_tool_events_serialization_roundtrip():
                         'return_value': {'result': 42},
                         'content': 'Done',
                         'metadata': {'foo': 'bar'},
+                        'complete': None,
                         'tools': None,
                         'kind': 'tool-return',
                         'content_file_digests': [],
@@ -3224,6 +3225,151 @@ def test_tool_return_part_response_methods_with_files():
     p_multi = ToolReturnPart(tool_name='t', content=['a', 'b', img], tool_call_id='c5')
     assert p_multi.model_response_str() == snapshot('["a","b"]')
     assert p_multi.model_response_object() == snapshot({'return_value': ['a', 'b']})
+
+
+INCOMPLETE_NOTE = "[This result is incomplete: it doesn't contain all the data the tool could return.]"
+
+
+@pytest.mark.parametrize('complete', [None, True])
+def test_tool_return_part_complete_unset_or_true_renders_as_before(complete: bool | None):
+    """A result not marked partial renders exactly as before `complete` existed.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
+    part = ToolReturnPart(tool_name='t', content={'rows': [1, 2]}, tool_call_id='c', complete=complete)
+    assert part.model_response_str() == snapshot('{"rows":[1,2]}')
+    assert part.model_response_object() == snapshot({'rows': [1, 2]})
+    assert part.content_items(mode='str') == snapshot(['{"rows":[1,2]}'])
+    assert part.model_response_str_and_user_content() == snapshot(('{"rows":[1,2]}', []))
+
+
+def test_tool_return_part_incomplete_note():
+    """A result the tool said is partial gets one fixed note in every rendering the providers use.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
+    part = ToolReturnPart(tool_name='t', content={'rows': [1, 2]}, tool_call_id='c', complete=False)
+    assert part.model_response_str() == snapshot(
+        """\
+{"rows":[1,2]}
+
+[This result is incomplete: it doesn't contain all the data the tool could return.]\
+"""
+    )
+    # Beside the result rather than in it, so it can't clash with the tool's own keys.
+    assert part.model_response_object() == snapshot(
+        {
+            'return_value': {'rows': [1, 2]},
+            'note': "[This result is incomplete: it doesn't contain all the data the tool could return.]",
+        }
+    )
+    assert part.content_items(mode='str') == snapshot(
+        ['{"rows":[1,2]}', "[This result is incomplete: it doesn't contain all the data the tool could return.]"]
+    )
+    assert part.content_items(mode='jsonable') == snapshot(
+        [{'rows': [1, 2]}, "[This result is incomplete: it doesn't contain all the data the tool could return.]"]
+    )
+    # `raw` is the data as the tool returned it.
+    assert part.content_items(mode='raw') == [{'rows': [1, 2]}]
+
+    empty = ToolReturnPart(tool_name='t', content=None, tool_call_id='c', complete=False)
+    assert empty.model_response_str() == INCOMPLETE_NOTE
+    assert empty.model_response_object() == {'note': INCOMPLETE_NOTE}
+
+    img = ImageUrl(url='https://example.com/img.png')
+    with_files = ToolReturnPart(tool_name='t', content=['rows', img], tool_call_id='c', complete=False)
+    text, user_content = with_files.model_response_str_and_user_content()
+    assert text == snapshot(
+        """\
+["rows","See file d5a901."]
+
+[This result is incomplete: it doesn't contain all the data the tool could return.]\
+"""
+    )
+    # The file still goes out beside the text; the note doesn't take its place.
+    assert user_content == [
+        '<pyai:tool_result tool_name="t" tool_call_id="c" file_id="d5a901">',
+        img,
+        '</pyai:tool_result>',
+    ]
+    file_only = ToolReturnPart(tool_name='t', content=img, tool_call_id='c', complete=False)
+    assert file_only.model_response_str_and_user_content()[0] == snapshot(
+        """\
+See file d5a901.
+
+[This result is incomplete: it doesn't contain all the data the tool could return.]\
+"""
+    )
+
+
+def test_tool_return_part_incomplete_error_gets_no_note():
+    """An errored result is about the failure, not the data, so `complete=False` adds nothing to it.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
+    part = ToolReturnPart(tool_name='t', content='Disk full', tool_call_id='c', outcome='failed', complete=False)
+    assert part.model_response_str() == snapshot('{"error":"Disk full"}')
+    assert part.model_response_str(wrap_if_error=False) == snapshot('Disk full')
+    assert part.model_response_object() == snapshot({'error': 'Disk full'})
+    assert part.content_items(mode='str') == snapshot(['{"error":"Disk full"}'])
+
+
+@pytest.mark.parametrize('outcome', ['denied', 'interrupted'])
+def test_tool_return_part_incomplete_without_a_result_gets_no_note(outcome: Literal['denied', 'interrupted']):
+    """A call that was denied or interrupted returned no data to be partial, so `complete=False` adds no note.
+
+    Not a VCR test: the note is added by the in-process `ToolReturnPart` rendering, which no provider payload changes.
+    """
+    part = ToolReturnPart(tool_name='t', content='Not run', tool_call_id='c', outcome=outcome, complete=False)
+    assert part.model_response_str() == snapshot('Not run')
+    assert part.model_response_object() == snapshot({'return_value': 'Not run'})
+
+
+def test_tool_return_part_complete_round_trips():
+    """`complete` survives a message-history dump and load.
+
+    Not a VCR test: it pins local serialization and makes no model request.
+    """
+    part = ToolReturnPart(tool_name='t', content='rows', tool_call_id='c', complete=False)
+    dumped = ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[part])])
+    [loaded] = ModelMessagesTypeAdapter.validate_json(dumped)
+    assert loaded.parts == [part]
+    # A history saved before the field existed loads as unknown.
+    [old] = ModelMessagesTypeAdapter.validate_json(dumped.replace(b'"complete":false,', b''))
+    assert isinstance(old.parts[0], ToolReturnPart) and old.parts[0].complete is None
+
+
+async def test_tool_return_complete_reaches_the_part_and_the_model():
+    """A tool's `ToolReturn(complete=False)` lands on its `ToolReturnPart` and the model is sent the note.
+
+    Not a VCR test: a `FunctionModel` shows the exact request the framework builds, which is what this pins.
+    """
+
+    def get_rows() -> ToolReturn:
+        return ToolReturn(return_value=['row 1', 'row 2'], complete=False)
+
+    seen: list[str] = []
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        tool_returns = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if not tool_returns:
+            return ModelResponse(parts=[ToolCallPart('get_rows', {})])
+        seen.append(tool_returns[0].model_response_str())
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_function), tools=[get_rows])
+    result = await agent.run('go')
+    [part] = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert part.complete is False
+    assert seen == snapshot(
+        [
+            """\
+["row 1","row 2"]
+
+[This result is incomplete: it doesn't contain all the data the tool could return.]\
+"""
+        ]
+    )
 
 
 def test_tool_return_part_model_response_str_and_user_content():

@@ -695,6 +695,7 @@ class TestToolResults:
                         'return_value': 'value',
                         'content': 'extra context',
                         'metadata': {'source': 'db'},
+                        'complete': None,
                         'tools': None,
                         'kind': 'tool-return',
                     },

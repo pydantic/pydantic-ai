@@ -566,5 +566,6 @@ def _request_part_without_media(part: ModelRequestPart) -> ModelRequestPart | No
         text = [item for item in part.content if isinstance(item, (str, TextContent))]
         return replace(part, content=text) if text else None
     if isinstance(part, ToolReturnPart) and part.files:
-        return replace(part, content=part.model_response_str(wrap_if_error=False))
+        # The text is the data alone: the part keeps `complete`, so its note is still added once when it's rendered.
+        return replace(part, content=replace(part, complete=None).model_response_str(wrap_if_error=False))
     return part

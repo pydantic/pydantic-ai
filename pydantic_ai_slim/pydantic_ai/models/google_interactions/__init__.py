@@ -797,9 +797,9 @@ class GoogleInteractionsModel(Model[Client]):
                 fallback_files.append(item)
         files: list[gi.ContentParam] = []
         if fallback_files:
-            text, user_content = replace(part, content=fallback_files).model_response_str_and_user_content(
-                wrap_if_error=False
-            )
+            text, user_content = replace(
+                part, content=fallback_files, complete=None
+            ).model_response_str_and_user_content(wrap_if_error=False)
             content.append({'type': 'text', 'text': text})
             files = await self._map_user_prompt(UserPromptPart(user_content), context)
         result: _FunctionResultStep = {

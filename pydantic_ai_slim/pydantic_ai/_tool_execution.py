@@ -191,6 +191,7 @@ def build_tool_return_part(
         metadata=tool_return.metadata,
         tool_kind=tool_kind,
         ui_visibility=call.ui_visibility,
+        complete=tool_return.complete,
     )
     return _messages.ToolReturnPart.narrow_type(return_part), tool_return.content or None, tools
 

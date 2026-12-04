@@ -48,6 +48,13 @@ model to rerun the original tool: a `[truncated: ...]` marker ends with
 `[summary of N chars of output; rerun the original tool for the full output]`. A capped query says
 where to continue ([Querying a spill](#querying-a-spill)).
 
+When `Truncate` or `Summarize`, or a `Spill` that falls back to one of them, reduces a result's
+return value, it also sets
+[`complete=False`](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#partial-tool-results) on the result, so the
+`ToolReturnPart` in history records that data was left out and the model sees the standard
+incomplete-result note after the marker. A spill that succeeds keeps all the data, so it leaves
+`complete` as the tool set it.
+
 ## Usage
 
 Construct an `Agent` with `ToolOutputLimits()` in its `capabilities`. With no arguments it

@@ -436,6 +436,7 @@ def _replace_binary_content(
                     'return_value': walk(value.return_value),
                     'content': walk(value.content),
                     'metadata': walk(redact_mcp_app_binary(value.metadata) if redact else value.metadata),
+                    'complete': value.complete,
                     # Tool names, so never binary.
                     'tools': value.tools,
                     'kind': value.kind,
