@@ -71,7 +71,6 @@ def first_prompt(messages: list[ModelMessage]) -> str:
     request = messages[0]
     assert isinstance(request, ModelRequest)
     prompt = sent_texts([request])[0]
-    assert isinstance(prompt, str)
     return prompt
 
 

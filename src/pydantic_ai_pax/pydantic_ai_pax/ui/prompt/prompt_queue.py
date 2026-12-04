@@ -52,12 +52,17 @@ def find_queued(entries: list[QueuedPrompt], input_id: str) -> QueuedPrompt:
     return found
 
 
+class PromptWakeup(Exception):
+    """An automated continuation is ready; the editor draft is not a submission."""
+
+
 class PromptInbox:
     """Input entered while no editor reads the session's keys, as in `pax --web`, read in order."""
 
     def __init__(self) -> None:
         self._entries: deque[QueuedPrompt] = deque()
         self._ready = asyncio.Event()
+        self._wake_pending = False
 
     @property
     def entries(self) -> list[QueuedPrompt]:
@@ -71,6 +76,17 @@ class PromptInbox:
     def remove(self, entry: QueuedPrompt) -> None:
         self._entries.remove(entry)
 
+    def wake(self) -> None:
+        """Wake an idle reader once for an automated turn, without queueing a prompt."""
+        self._wake_pending = True
+        self._ready.set()
+
+    def take_wake(self) -> bool:
+        """Consume a pending wake flag, as when an editor takes over reading for the session."""
+        pending = self._wake_pending
+        self._wake_pending = False
+        return pending
+
     def take(self) -> list[QueuedPrompt]:
         """Remove and return everything waiting, as when an editor starts reading for the session."""
         taken = list(self._entries)
@@ -78,8 +94,12 @@ class PromptInbox:
         return taken
 
     async def get(self) -> QueuedPrompt:
-        """The oldest entry, once there is one."""
+        """The oldest entry, once there is one; raises `PromptWakeup` when woken with no queued input."""
         while not self._entries:
+            if self._wake_pending:
+                self._wake_pending = False
+                self._ready.clear()
+                raise PromptWakeup
             self._ready.clear()
             await self._ready.wait()
         return self._entries.popleft()

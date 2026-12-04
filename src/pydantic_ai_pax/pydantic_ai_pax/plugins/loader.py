@@ -187,6 +187,8 @@ class SessionPlugins(Generic[DepsT]):
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
         send_agent_message: SendAgentMessage | None = None,
+        wake: Callable[[], bool] | None = None,
+        can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -213,8 +215,9 @@ class SessionPlugins(Generic[DepsT]):
         in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
-        `conversation`, `status`, `submit_prompt`, `send_input`, `send_agent_message`, `interrupt`, `sessions`, `setting`, `tasks`,
-        `workspace`, `default_model`, `default_model_name`, `composer`, and `commands` are handed to every host; see `PluginHost` for the defaults. `running`
+        `conversation`, `status`, `submit_prompt`, `send_input`, `send_agent_message`, `wake`, `can_wake`, `interrupt`, `sessions`,
+        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, and `commands`
+        are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
         """
@@ -235,6 +238,8 @@ class SessionPlugins(Generic[DepsT]):
         self._submit_prompt = submit_prompt
         self._send_input = send_input
         self._send_agent_message = send_agent_message
+        self._wake = wake
+        self._can_wake = can_wake
         self._interrupt = interrupt
         self._sessions = sessions
         self._setting = setting
@@ -270,6 +275,8 @@ class SessionPlugins(Generic[DepsT]):
             submit_prompt=submit_prompt,
             send_input=send_input,
             send_agent_message=send_agent_message,
+            wake=wake,
+            can_wake=can_wake,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -578,7 +585,7 @@ class SessionPlugins(Generic[DepsT]):
         ) -> AskUserResponse | None:
             return await here().ask_in_composer(request, approval=approval, preamble=preamble)
 
-        submit_prompt, send_input, setting = self._submit_prompt, self._send_input, self._setting
+        submit_prompt, send_input, wake, setting = self._submit_prompt, self._send_input, self._wake, self._setting
         send_agent_message = self._send_agent_message
         host = PluginHost[DepsT](
             name=entry.name,
@@ -598,6 +605,8 @@ class SessionPlugins(Generic[DepsT]):
             send_agent_message=(lambda text, source: here().send_agent_message(text, source=source))
             if process and send_agent_message
             else send_agent_message,
+            wake=(lambda: here().wake()) if process and wake else wake,
+            can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=self._commands,
             sessions=self._sessions,
@@ -1244,7 +1253,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
-    settings = loaded.plugin.host.settings(model) if loaded is not None and model is not NoSettings else None
+    settings = loaded.plugin.current_settings() if loaded is not None and model is not NoSettings else None
     return PluginInfo(
         name=entry.name,
         description=describe(entry.declaration.factory, entry.path),

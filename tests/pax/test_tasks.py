@@ -57,6 +57,7 @@ from pydantic_ai_harness.sub_agents import (
 )
 from pydantic_ai_pax.app import create_stock_agent
 from pydantic_ai_pax.builtin_plugins.web.protocol import history_items
+from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
@@ -125,7 +126,6 @@ async def test_stock_managed_specialists_and_general_purpose(tmp_path: Path, nam
         request = messages[0]
         assert isinstance(request, ModelRequest)
         prompt = sent_texts([request])[0]
-        assert isinstance(prompt, str)
         if len(messages) == 1:
             prompts.append(prompt)
             names = {tool.name for tool in info.function_tools}
@@ -1068,7 +1068,7 @@ async def test_a_custom_agent_with_task_control_shows_its_tasks_questions(tmp_pa
         plugins=(),
         usage_limits=None,
         console=Console(file=output, width=200),
-        settings=None,
+        settings=Settings(model=None, permissions='full'),
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=(),
         project=ProjectSettings(),

@@ -7,7 +7,7 @@ state for the pending message queue, not part of the wire-serializable message h
 from __future__ import annotations
 
 import threading
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -435,6 +435,7 @@ class PendingMessageQueue(list[PendingMessage]):
         self._capability_loads: list[CapabilityLoadRecord] = list(capability_loads)
         self._closed = False
         self._lock = threading.Lock()
+        self._on_append: list[Callable[[], None]] = []
         # The request content was last put into, as `(request it replaced first, current copy)`, and the last part
         # put next to each call's return and before the prompt in it, so a later delivery in the same step puts its
         # content after those.
@@ -454,6 +455,20 @@ class PendingMessageQueue(list[PendingMessage]):
             if self._closed:
                 raise UserError('`enqueue` is not available because the agent run has ended.')
             super().append(pending)
+            listeners = list(self._on_append)
+        for listener in listeners:
+            listener()
+
+    @contextmanager
+    def watch_append(self, callback: Callable[[], None]) -> Generator[None]:
+        """Call `callback` whenever a message is appended while this context is open."""
+        with self._lock:
+            self._on_append.append(callback)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._on_append.remove(callback)
 
     def append_in_call_order(self, pending: PendingMessage, call_order: tuple[int, int]) -> None:
         """Queue content a durable run queued for a tool call, in call order among the step's other calls' content.
