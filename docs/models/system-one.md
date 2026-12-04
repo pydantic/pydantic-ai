@@ -117,6 +117,12 @@ print(result.output)
 #> True
 ```
 
+### OpenRouter
+
+OpenRouter serves its decision models on this API. [`OpenRouterSystemOneProvider`][pydantic_ai.providers.system_one.OpenRouterSystemOneProvider] sets its URL, reads `OPENROUTER_API_KEY` and adds OpenRouter's app attribution headers, and `openrouter-decisions:<vendor>/<model>` selects it. See [OpenRouter](openrouter.md#decision-models).
+
+Where a server reports what a request cost, as `usage.cost` in its response, as OpenRouter does, that becomes the request's [`RequestUsage.cost`][pydantic_ai.usage.RequestUsage.cost], and its response `id` is recorded as `gen_ai.response.id`.
+
 ## Model settings
 
 `temperature`, `timeout`, `extra_headers` and `extra_body` are forwarded to the request, and the other generic settings, such as `top_p`, are ignored. Whether `temperature` has an effect depends on the model: where it does, it moves every probability a [threshold](decision.md#confidence-and-thresholds) reads. [`SystemOneModelSettings`][pydantic_ai.models.system_one.SystemOneModelSettings] adds the two thresholds every decision model has, `decision_boolean_threshold` and `decision_route_threshold`.

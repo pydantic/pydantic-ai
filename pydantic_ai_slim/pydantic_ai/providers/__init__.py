@@ -283,7 +283,7 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .deepseek import DeepSeekProvider
 
             return DeepSeekProvider
-        case 'openrouter' | 'openrouter-decisions':
+        case 'openrouter':
             from .openrouter import OpenRouterProvider
 
             return OpenRouterProvider
@@ -335,6 +335,10 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .system_one import SystemOneProvider
 
             return SystemOneProvider
+        case 'openrouter-decisions':
+            from .system_one import OpenRouterSystemOneProvider
+
+            return OpenRouterSystemOneProvider
         case 'cloudflare' | 'cloudflare-decisions':
             from .cloudflare import CloudflareProvider
 

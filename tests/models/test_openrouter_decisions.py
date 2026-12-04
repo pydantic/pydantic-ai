@@ -1,13 +1,13 @@
-"""Tests for `OpenRouterDecisionsModel`.
+"""Tests for `OpenRouterSystemOneProvider`, OpenRouter's decisions endpoint for `SystemOneModel`.
 
 The test marked `vcr` runs against a recording of OpenRouter's `/systemone` endpoint and asserts what the code sends
 with `request_capture`, which sees the request on replay too. The rest send no request, or mock the transport for a
-response OpenRouter can't be made to send on demand (a BYOK cost, an error status, a malformed body), and say so.
+response OpenRouter can't be made to send on demand (a BYOK cost), and say so. What `SystemOneModel` does with any
+server, such as errors and malformed answers, is tested in `test_system_one.py`.
 """
 
 from __future__ import annotations as _annotations
 
-import json
 from decimal import Decimal
 from typing import Literal
 
@@ -15,34 +15,20 @@ import httpx2
 import pytest
 from pydantic import BaseModel, Field
 
-from pydantic_ai import Agent, BinaryContent
-from pydantic_ai.exceptions import (
-    ModelHTTPError,
-    ModelNotFoundError,
-    ModelServerError,
-    UnexpectedModelBehavior,
-    UserError,
-)
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import infer_model, infer_model_profile
-from pydantic_ai.models.decision import DecisionModelSettings, DecisionRequest, NoulAnswer, NoulQuestion
+from pydantic_ai.models.decision import DecisionRequest, NoulAnswer, NoulQuestion
+from pydantic_ai.models.system_one import SystemOneModel
 from pydantic_ai.profiles.decision import decision_model_profile
 from pydantic_ai.providers import infer_provider_class
+from pydantic_ai.providers.system_one import OpenRouterSystemOneProvider
 from pydantic_ai.usage import RequestUsage
 
 from .._inline_snapshot import snapshot
-from ..conftest import RequestCapture, TestEnv, try_import
+from ..conftest import RequestCapture, TestEnv
 
-with try_import() as imports_successful:
-    from openai import AsyncOpenAI
-
-    from pydantic_ai.models.openrouter_decisions import OpenRouterDecisionsModel
-    from pydantic_ai.providers.openrouter import OpenRouterProvider
-    from pydantic_ai.providers.system_one import SystemOneProvider
-
-pytestmark = [
-    pytest.mark.skipif(not imports_successful(), reason='openai not installed'),
-    pytest.mark.usefixtures('allow_model_requests'),
-]
+pytestmark = pytest.mark.usefixtures('allow_model_requests')
 
 
 class Handling(BaseModel):
@@ -55,8 +41,8 @@ class Handling(BaseModel):
 @pytest.mark.vcr
 async def test_agent_run(request_capture: RequestCapture, openrouter_api_key: str):
     """A recorded run on Liquid's d1.2, with the cost OpenRouter reported as the request's cost."""
-    provider = OpenRouterProvider(api_key=openrouter_api_key, http_client=request_capture.client)
-    agent = Agent(OpenRouterDecisionsModel('liquid/d1.2', provider=provider), output_type=Handling)
+    provider = OpenRouterSystemOneProvider(api_key=openrouter_api_key, http_client=request_capture.client)
+    agent = Agent(SystemOneModel('liquid/d1.2', provider=provider), output_type=Handling)
     result = await agent.run('rm -rf /var/lib/postgresql/data')
 
     assert request_capture.bodies('/systemone') == snapshot(
@@ -109,22 +95,24 @@ def ok(**usage: object) -> httpx2.Response:
     )
 
 
-def mock_model(response: httpx2.Response, requests: list[httpx2.Request] | None = None) -> OpenRouterDecisionsModel:
+def mock_model(
+    response: httpx2.Response, requests: list[httpx2.Request] | None = None, **provider_args: str
+) -> SystemOneModel:
     def handler(request: httpx2.Request) -> httpx2.Response:
         if requests is not None:
             requests.append(request)
         return response
 
     http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    provider = OpenRouterProvider(api_key='test-key', http_client=http_client)
-    return OpenRouterDecisionsModel('liquid/d1.2', provider=provider)
+    provider = OpenRouterSystemOneProvider(api_key='test-key', http_client=http_client, **provider_args)
+    return SystemOneModel('liquid/d1.2', provider=provider)
 
 
 REQUEST = DecisionRequest(state='rm -rf /', questions={'risky': NoulQuestion(instructions='Is this risky?')})
 
 
 async def test_decide_reports_cost_and_generation_id():
-    """`decide` keeps OpenRouter's cost and generation ID; mocked to pin the body without a second recording."""
+    """`decide` keeps OpenRouter's cost and generation ID; mocked to pin the request without a second recording."""
     requests: list[httpx2.Request] = []
     model = mock_model(ok(cost=7.8e-07, is_byok=False, cost_details={'upstream_inference_cost': 7.8e-07}), requests)
     response = await model.decide(REQUEST, {})
@@ -155,115 +143,41 @@ async def test_no_reported_cost():
     assert response.provider_response_id == 'gen-dec-1'
 
 
-async def test_settings_are_forwarded():
-    """`temperature`, `extra_body`, `extra_headers` and `timeout` reach the request. Mocked to read the headers."""
+async def test_app_attribution(env: TestEnv):
+    """The attribution headers go on every request, under the request's own `extra_headers`. Mocked to read them."""
+    env.set('OPENROUTER_APP_TITLE', 'From env')
     requests: list[httpx2.Request] = []
-    model = mock_model(ok(), requests)
-    settings: DecisionModelSettings = {
-        'temperature': 0.5,
-        'extra_body': {'provider': {'order': ['liquid']}},
-        'extra_headers': {'X-Title': 'Decisions'},
-        'timeout': 12,
-    }
-    await model.decide(REQUEST, settings)
+    model = mock_model(ok(), requests, app_url='https://example.com')
+    await model.decide(REQUEST, {})
+    await model.decide(REQUEST, {'extra_headers': {'X-Title': 'Override'}})
 
-    (request,) = requests
-    assert json.loads(request.content) == snapshot(
-        {
-            'state': 'rm -rf /',
-            'model': 'liquid/d1.2',
-            'questions': {'risky': {'type': 'noul', 'instructions': 'Is this risky?'}},
-            'temperature': 0.5,
-            'provider': {'order': ['liquid']},
-        }
-    )
-    assert request.headers['x-title'] == 'Decisions'
-    assert request.headers['user-agent'].startswith('pydantic-ai/')
-    assert request.extensions['timeout'] == {'connect': 12, 'read': 12, 'write': 12, 'pool': 12}
+    first, second = requests
+    assert (first.headers['http-referer'], first.headers['x-title']) == ('https://example.com', 'From env')
+    assert (second.headers['http-referer'], second.headers['x-title']) == ('https://example.com', 'Override')
 
 
-async def test_unencodable_extra_body():
-    """An `extra_body` that won't encode as JSON is the caller's to fix, before any request is sent."""
-    with pytest.raises(UserError, match='Could not send this request to OpenRouter: Object of type object'):
-        await mock_model(ok()).decide(REQUEST, {'extra_body': {'x': object()}})
-
-
-async def test_images_are_refused():
-    """The endpoint takes no images, so `decide` refuses them before a request is sent."""
-    request = DecisionRequest(
-        state='screenshot',
-        questions={'risky': NoulQuestion(instructions='Is this risky?')},
-        images=(BinaryContent(b'\x89PNG', media_type='image/png'),),
-    )
-    with pytest.raises(UserError, match='OpenRouter Decisions does not support image input'):
-        await mock_model(ok()).decide(request, {})
-
-
-async def test_unknown_model():
-    """OpenRouter's 404 for a model with no endpoints, as `perplexity/pplx-decider-v1.3` answered on 4 December 2026.
-
-    Mocked: a recording of an error status adds nothing over its body.
-    """
-    response = httpx2.Response(
-        404, json={'error': {'message': 'No endpoints found for perplexity/pplx-decider-v1.3.', 'code': 404}}
-    )
-    with pytest.raises(ModelHTTPError) as exc_info:
-        await mock_model(response).decide(REQUEST, {})
-    assert isinstance(exc_info.value, ModelNotFoundError)
-    assert exc_info.value.status_code == 404
-
-
-async def test_server_error():
-    """A 5xx is a `ModelServerError`, so a `FallbackModel` can take over. Mocked: OpenRouter can't be made to fail."""
-    response = httpx2.Response(500, json={'error': {'message': 'Internal Server Error', 'code': 500}})
-    with pytest.raises(ModelServerError):
-        await mock_model(response).decide(REQUEST, {'max_retries': 0})
-
-
-@pytest.mark.parametrize(
-    'body',
-    [
-        {'model': 'liquid/d1.2', 'answers': {}},
-        {'model': 'liquid/d1.2', 'answers': {'risky': {'type': 'noul', 'noul': 2}}, 'usage': {}},
-    ],
-)
-async def test_invalid_response(body: object):
-    """A body that isn't a `/systemone` response is unexpected model behavior. Mocked: OpenRouter sends valid ones."""
-    with pytest.raises(UnexpectedModelBehavior, match='Invalid response from'):
-        await mock_model(httpx2.Response(200, json=body)).decide(REQUEST, {})
-
-
-async def test_answer_names_must_match():
-    """An answer to a question that wasn't asked is refused. Mocked: OpenRouter answers what it was asked."""
-    response = httpx2.Response(
-        200,
-        json={'model': 'liquid/d1.2', 'answers': {'other': {'type': 'noul', 'noul': 0.5}}, 'usage': {}},
-    )
-    with pytest.raises(UnexpectedModelBehavior, match='answer names do not match the questions'):
-        await mock_model(response).decide(REQUEST, {})
-
-
-def test_init():
-    model = OpenRouterDecisionsModel('liquid/d1.2', provider=OpenRouterProvider(api_key='test-key'))
-    assert (model.model_name, model.system, model.base_url) == snapshot(
-        ('liquid/d1.2', 'openrouter-decisions', 'https://openrouter.ai/api/v1')
-    )
-    assert isinstance(model.client, AsyncOpenAI)
-
-
-@pytest.mark.parametrize('provider', ['openrouter', 'openrouter-decisions'])
-def test_provider_by_name(env: TestEnv, provider: Literal['openrouter', 'openrouter-decisions']):
+def test_provider(env: TestEnv):
     env.set('OPENROUTER_API_KEY', 'test-key')
-    model = OpenRouterDecisionsModel('liquid/d1.2', provider=provider)
-    assert model.base_url == 'https://openrouter.ai/api/v1'
+    provider = OpenRouterSystemOneProvider()
+    assert (provider.name, provider.base_url, provider.api_key, provider.headers) == snapshot(
+        ('openrouter-decisions', 'https://openrouter.ai/api/v1', 'test-key', {})
+    )
+
+
+def test_provider_needs_a_key(env: TestEnv):
+    env.remove('OPENROUTER_API_KEY')
+    with pytest.raises(UserError, match='Set the `OPENROUTER_API_KEY` environment variable'):
+        OpenRouterSystemOneProvider()
 
 
 def test_infer_model(env: TestEnv):
     env.set('OPENROUTER_API_KEY', 'test-key')
     model = infer_model('openrouter-decisions:liquid/d1.2')
-    assert isinstance(model, OpenRouterDecisionsModel)
-    assert model.model_name == 'liquid/d1.2'
-    assert infer_provider_class('openrouter-decisions') is OpenRouterProvider
+    assert isinstance(model, SystemOneModel)
+    assert (model.model_name, model.system, model.base_url) == snapshot(
+        ('liquid/d1.2', 'openrouter-decisions', 'https://openrouter.ai/api/v1')
+    )
+    assert infer_provider_class('openrouter-decisions') is OpenRouterSystemOneProvider
 
 
 def test_no_gateway_route(env: TestEnv):
@@ -274,17 +188,10 @@ def test_no_gateway_route(env: TestEnv):
         infer_model('gateway/openrouter-decisions:liquid/d1.2')
 
 
-def test_infer_model_refuses_another_provider():
-    provider = SystemOneProvider(base_url='http://localhost:8700')
-    with pytest.raises(UserError, match='OpenRouter Decisions models require an `OpenRouterProvider`'):
-        infer_model('openrouter-decisions:liquid/d1.2', provider_factory=lambda _: provider)
-
-
-def test_profile_is_the_decision_endpoints_not_the_providers():
-    """`OpenRouterProvider` profiles a model ID as a chat model; the model and `infer_model_profile` don't use it."""
-    model = OpenRouterDecisionsModel('liquid/d1.2', provider=OpenRouterProvider(api_key='test-key'))
+def test_profile(env: TestEnv):
+    env.set('OPENROUTER_API_KEY', 'test-key')
+    model = infer_model('openrouter-decisions:liquid/d1.2')
     assert model.profile.get('supports_text_output') is False
-    assert model.profile.get('default_structured_output_mode') == 'tool'
     profile = infer_model_profile('openrouter-decisions:liquid/d1.2')
     assert {key: profile.get(key) for key in decision_model_profile('liquid/d1.2')} == decision_model_profile(
         'liquid/d1.2'
