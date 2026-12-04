@@ -181,6 +181,7 @@ from ..messages import (
     UserPromptPart,
     VideoUrl,
     _compaction_part_is_wire_boundary,  # pyright: ignore[reportPrivateUsage]
+    _is_compaction_marker,  # pyright: ignore[reportPrivateUsage]
     _is_request_scoped,  # pyright: ignore[reportPrivateUsage]
     _is_tool_result_part,  # pyright: ignore[reportPrivateUsage]
     _post_compaction_window_start,  # pyright: ignore[reportPrivateUsage]
@@ -2179,6 +2180,11 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         mid-conversation effort change and the profile sets `supports_mid_conversation_effort`; everywhere else it
         drops them, so the current effort goes out as the request-level setting.
 
+        Starts the history at the latest [`CompactionPart`][pydantic_ai.messages.CompactionPart] in a
+        `ModelRequest`, a summary every model can read, keeping the standing system prompt: compaction keeps the
+        messages a summary stands for in the history, as it was. A provider's compaction part is left to the adapters
+        that can send it.
+
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
 
@@ -2236,6 +2242,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 which differs only for a corpus mixing capability-gated and standalone deferred tools.
                 Framework callers pass it.
         """
+        # Every model starts at the latest summary: compaction keeps the history it stands for as it was.
+        messages = _trim_messages_before_summary(messages)
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
         if _has_instruction_state(messages):
@@ -4919,6 +4927,50 @@ def _trim_messages_before_compaction(
                 *tail,
             ]
     return messages
+
+
+def _trim_messages_before_summary(messages: list[ModelMessage]) -> list[ModelMessage]:
+    """Drop the history a summary stands for: before the latest request-side `CompactionPart`, for every model.
+
+    A compaction never deletes history: it inserts its part where the messages it kept start, as a marker. A summary
+    the application wrote, in a `ModelRequest`, can be read by any model, so every request starts there, with the
+    standing prompt and the latest instructions of what it stands for kept as `_trim_messages_before_compaction`
+    keeps them. A provider's compaction part, in a `ModelResponse`, is only a boundary for the adapters that can send
+    it, which trim there themselves; other models get the history before it, from the previous summary on.
+
+    The cut is at the summary itself, not the turn it's in: requests before it are what it summarized, like the result
+    of a tool call it also stands for, and a request the history merged it into keeps only the parts from it on. Only a
+    summary core inserted as a marker is cut at (see `_COMPACTION_MARKER_KEY`): one that replaced the history before
+    it, as a strategy compacting in its own hook writes it, is sent with what that strategy kept ahead of it, like the
+    first user message. Idempotent.
+    """
+    if (latest := _latest_summary(messages)) is None:
+        return messages
+    message_index, part_index = latest
+    message = messages[message_index]
+    assert isinstance(message, ModelRequest)
+    if not _is_compaction_marker(message):
+        return messages
+    # A summary merged into the history's first request keeps the standing prompt that request opens with.
+    standing = min(_standing_system_prompt_count(message), part_index) if message_index == 0 else 0
+    if message_index == 0 and standing == part_index:
+        return messages
+    summary = (
+        replace(message, parts=[*message.parts[:standing], *message.parts[part_index:]]) if part_index else message
+    )
+    return [*_standing_prompt_request(messages[:message_index]), summary, *messages[message_index + 1 :]]
+
+
+def _latest_summary(messages: Sequence[ModelMessage]) -> tuple[int, int] | None:
+    """Where the latest `CompactionPart` in a `ModelRequest` is, as a message index and a part index, if any."""
+    for message_index in range(len(messages) - 1, -1, -1):
+        message = messages[message_index]
+        if not isinstance(message, ModelRequest):
+            continue
+        for part_index in range(len(message.parts) - 1, -1, -1):
+            if isinstance(message.parts[part_index], CompactionPart):
+                return message_index, part_index
+    return None
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:

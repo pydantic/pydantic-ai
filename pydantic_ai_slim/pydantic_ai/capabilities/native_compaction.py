@@ -30,9 +30,10 @@ class NativeCompaction(AbstractCapability[Any]):
 
     The compaction request is sent with the conversation's own settings, tools and instructions, so it reads the
     prompt cache the conversation's last request wrote. It summarizes everything before the turn being answered:
-    the request, and the response whose tool calls it answers. The compacted history is the provider's
-    [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in, followed by
-    that turn.
+    the request, and the response whose tool calls it answers. The provider's
+    [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in, goes into the
+    history right before that turn, as a marker: the history keeps the messages it stands for, which a model from
+    another provider, that can't read the part, is sent instead.
 
     ```python
     from pydantic_ai import Agent

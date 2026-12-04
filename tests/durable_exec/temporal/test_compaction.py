@@ -165,8 +165,9 @@ async def test_native_compaction_part_crosses_an_activity_and_replays(client: Cl
     """`compact=True` with `NativeCompaction` makes the model's compaction an activity, and the run replays.
 
     The encrypted `CompactionPart` the compaction activity returns crosses the activity payload intact, is sent back
-    to the model in the next activity, and is kept in the history the workflow returns. Replaying the recorded history
-    reproduces the run: the part comes from the recorded activity result, not a new compaction call.
+    to the model in the next activity, and is kept in the history the workflow returns, as a marker after the history
+    it stands for, which a model that can't read it would be sent. Replaying the recorded history reproduces the run:
+    the part comes from the recorded activity result, not a new compaction call.
     """
     history: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hello')]),
@@ -196,8 +197,10 @@ async def test_native_compaction_part_crosses_an_activity_and_replays(client: Cl
         'agent__temporal_native_compaction__model_request',
     ]
     messages = ModelMessagesTypeAdapter.validate_json(messages_json)
-    [part] = [p for m in messages for p in m.parts if isinstance(p, CompactionPart)]
-    assert part == CompactionPart(id='cmp_1', provider_name='function', provider_details=_ENCRYPTED)
+    assert messages[:2] == history
+    holder = messages[2]
+    assert isinstance(holder, ModelResponse)
+    assert holder.parts == [CompactionPart(id='cmp_1', provider_name='function', provider_details=_ENCRYPTED)]
 
     await Replayer(workflows=[NativeCompactionWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(recorded)
 

@@ -1017,33 +1017,45 @@ class _AttemptCompaction:
     """The record the compaction's usage was committed with, at the provider boundary."""
 
     def commit(self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
-        """Replace the run's history with the compacted one, now that a response to it is kept."""
+        """Insert the compaction's marker into the run's history, now that a response to it is kept."""
         # A compaction that failed sent nothing compacted, so the request stays pending for the next request.
         if self.requested is not None and self.error is None:
             ctx.state.compaction_requests.settle(self.requested)
         if self.committed is None or self.record is None or self.record.replaced is None:
             return
         history = ctx.state.message_history
-        # The history the compaction replaced is the start of the run's: what hooks appended to it since, like an
-        # `after_model_request` hook's `ctx.messages.append(...)`, is kept after the compacted history.
+        # The history the compaction was made from is the start of the run's: what hooks appended to it since, like
+        # an `after_model_request` hook's `ctx.messages.append(...)`, is kept after the history with the marker.
         compacted = len(self.record.replaced)
-        removed = compacted - len(self.committed)
+        inserted = len(self.committed) - compacted
         # In place: `capture_run_messages` and every `RunContext` of the run hold this list.
         history[:] = [*self.committed, *history[compacted:]]
         # Located again where the part now is in the run's history, so the record can't disagree with it.
         position = _part_position(history, self.record.part)
         self.record.part_message_index, self.record.part_index = position
         ctx.state.compactions.append(self.record)
-        if ctx.deps.resumed_request_index is not None:
-            # As after the before-chain: the request a run resumes from history is the last one, which compaction keeps.
-            shifted = ctx.deps.resumed_request_index - removed
-            ctx.deps.resumed_request_index = shifted if shifted >= 0 else None
-        ctx.deps.new_message_index = _first_new_message_index(
+        if ctx.deps.resumed_request_index is not None and ctx.deps.resumed_request_index >= position.message_index:
+            # As after the before-chain: the request a run resumes from history is the last one, which compaction keeps
+            # after its marker.
+            ctx.deps.resumed_request_index += inserted
+        new_message_index = _first_new_message_index(
             history,
             ctx.state.run_id,
             resumed_request=ctx.deps.resumed_request,
             resumed_request_index=ctx.deps.resumed_request_index,
         )
+        # A marker right ahead of the run's first message is new too, so a store that appends `new_messages()` gets
+        # it. One inserted among earlier messages, ahead of messages it kept from before the run, is only in the history.
+        marker = position.message_index
+        originals = {id(message) for message in self.record.replaced}
+        # A `compact_history` run reports its marker from its record instead, see `CompactionRunResult.new_messages`.
+        if (
+            not ctx.deps.compaction_only
+            and marker < new_message_index
+            and not any(id(message) in originals for message in history[marker:new_message_index])
+        ):
+            new_message_index = marker
+        ctx.deps.new_message_index = new_message_index
         # Tools are dispatched against what the history now shows as loaded and discovered, as the request saw it.
         _refresh_loaded_capability_ids(ctx)
         _refresh_discovered_tool_names(ctx)
@@ -1200,23 +1212,47 @@ def _part_position(messages: Sequence[_messages.ModelMessage], part: _messages.C
     raise AssertionError('The compacted history was checked to contain its `CompactionPart`.')  # pragma: no cover
 
 
-def _drop_added_request(
-    record: _messages.CompactionRecord, added: _messages.ModelRequest, removed_at: int | None
-) -> None:
+def _compaction_marker(
+    messages: Sequence[_messages.ModelMessage],
+    holder: int,
+    kept_from: int,
+    given: Sequence[_messages.ModelMessage],
+) -> list[_messages.ModelMessage]:
+    """The messages a compaction inserts into the history: the ones it wrote, from the one holding its part on.
+
+    What the compacted history has ahead of the part is the standing system prompt, which the history already opens
+    with. A summary written into the request that opens the compacted history is inserted without it. A message of
+    the `given` history written out after the part is in the history already, so it isn't inserted again.
+    """
+    given_ids = {id(message) for message in given}
+    marker = [
+        message
+        for index, message in enumerate(messages[holder:kept_from])
+        if index == 0 or id(message) not in given_ids
+    ]
+    first = marker[0]
+    if isinstance(first, _messages.ModelRequest):
+        if all(isinstance(message, _messages.ModelRequest) for message in messages[:holder]):
+            standing = _standing_prompt_count(messages[: holder + 1]) - _standing_prompt_count(messages[:holder])
+            first = dataclasses.replace(first, parts=first.parts[standing:])
+        # So every model is sent the history from the summary on, not the messages it stands for ahead of it.
+        marker[0] = _messages._as_compaction_marker(first)  # pyright: ignore[reportPrivateUsage]
+    return marker
+
+
+def _drop_added_request(record: _messages.CompactionRecord, added: _messages.ModelRequest, removed_at: int) -> None:
     """Describe a `compact_history` run's compaction without the request the run added to compact with.
 
-    That request was in the history the compaction replaced. `removed_at` is where the run removed it from the
-    compacted history, or `None` when the compaction summarized it away, so the compacted history never held it.
+    That request was in the history the compaction was made from, and stays in the history with its marker, until the
+    run removes it from `removed_at`.
     """
     # Set when the compaction was made; only a record loaded from a serialized result lacks it.
     assert record.replaced is not None
     replaced = [message for message in record.replaced if message is not added]
     record.messages_before -= len(record.replaced) - len(replaced)
     record.replaced = replaced
-    if removed_at is None:
-        return
     record.messages_after -= 1
-    # It's after the part, in the kept tail, unless a handler wrote it out ahead of the messages it kept.
+    # It's in the kept tail, unless the compaction summarized it, which leaves it ahead of the marker.
     record.kept_from -= removed_at < record.kept_from
     record.part_message_index -= removed_at < record.part_message_index
 
@@ -4912,8 +4948,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             bool(messages) and isinstance(last := messages[-1], _messages.ModelResponse) and last.state == 'suspended'
         )
         if not resuming:
-            # Normalize consecutive trailing requests for model adapters without changing stored history.
-            messages = _clean_message_history(list(messages), repair_last_response=True)
+            # Normalize consecutive trailing requests for model adapters without changing stored history. From the latest
+            # summary on, before the request it went in ahead of is merged into the ones it stands for.
+            messages = _clean_message_history(
+                models._trim_messages_before_summary(list(messages)),  # pyright: ignore[reportPrivateUsage]
+                repair_last_response=True,
+            )
             model_request_parameters = _with_outgoing_reveal_state(model_request_parameters, messages)
             request_context.model_request_parameters = model_request_parameters
             adapted = model.prepare_messages(messages, model_request_parameters)
@@ -5023,8 +5063,12 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             requests.drop_unserved(pending)
             return
         # Made from the persistent history as this request shows it, without what only this request adds, so nothing
-        # request-only reaches the history through the compaction. See `CompactionView`.
-        view = CompactionView.of(ctx.state.message_history, prepared.messages)
+        # request-only reaches the history through the compaction. See `CompactionView`. From the latest summary on,
+        # as every model is sent: the history before it is what it stands for.
+        view = CompactionView.of(
+            ctx.state.message_history,
+            models._trim_messages_before_summary(prepared.messages),  # pyright: ignore[reportPrivateUsage]
+        )
         history = view.history
         # Before the batch wrapper is applied, so a compaction call is never batched: a pending compaction is
         # nothing the history could hold. Under durable execution it's the model durability wrapped, which runs a
@@ -5063,11 +5107,14 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         if result is None:
             return
         kept_from = _check_compaction_result(result, view.messages)
-        committed, committed_kept_from = _keep_capability_loads(
-            run_context, history, view.committed(result.messages, kept_from), kept_from
-        )
-        sent, _ = _keep_capability_loads(run_context, view.view, view.sent(result.messages, kept_from), kept_from)
-        holder = next(message for message in result.messages if result.part in message.parts)
+        holder_index = _part_position(result.messages, result.part).message_index
+        holder = result.messages[holder_index]
+        # The history is never shortened: the compaction's part goes in as a marker where the messages it kept start,
+        # and each request is sent the history from the latest marker its model can use.
+        marker = _compaction_marker(result.messages, holder_index, kept_from, view.messages)
+        kept = len(result.messages) - kept_from
+        committed, committed_kept_from = _keep_capability_loads(run_context, history, *view.committed(marker, kept))
+        sent, _ = _keep_capability_loads(run_context, view.view, *view.sent(marker, kept))
         if isinstance(holder, _messages.ModelResponse) and all(
             isinstance(part, _messages.CompactionPart) for part in holder.parts
         ):
@@ -5705,16 +5752,16 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         history = ctx.state.message_history
         if (added := ctx.deps.added_compaction_request) is not None:
-            # By identity: a compaction keeps what it doesn't summarize as it was. It can have summarized the request
-            # away, when a hook queued a message after it, which is then the request being answered.
+            # By identity: a compaction keeps the history it was made from, so the request is there unless a history
+            # processor dropped it.
             removed_at = next((index for index, message in enumerate(history) if message is added), None)
-            if removed_at is not None:
+            if removed_at is not None:  # pragma: no branch
                 del history[removed_at]
                 ctx.state.appended_messages.replace(added, None)
                 ctx.deps.new_message_index = min(ctx.deps.new_message_index, len(history))
-            # The run ends right after its compaction step, so there's at most the one compaction it kept.
-            for record in ctx.state.compactions:
-                _drop_added_request(record, added, removed_at)
+                # The run ends right after its compaction step, so there's at most the one compaction it kept.
+                for record in ctx.state.compactions:
+                    _drop_added_request(record, added, removed_at)
         _drop_unanswered_request_scoped_prompts(ctx.state)
         self._result = SetFinalResult(result.FinalResult(cast(NodeRunEndT, None)))
         return self._result
