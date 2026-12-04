@@ -23,6 +23,7 @@ from pydantic_ai.messages import (
     RunInstructionSource,
     ToolsetInstructionSource,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.tools import RunContext, ToolDefinition
 
 if TYPE_CHECKING:
@@ -247,6 +248,9 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # Left out while unset, so keys stay what they were before the field was added; a set stamp stays in the key,
         # since the model task's cached response carries it.
         excluded_fields |= {'ui_visibility'}
+    elif isinstance(obj, ModelRequestParameters) and not obj._unforced_tool_choice:  # pyright: ignore[reportPrivateUsage]
+        # Left out while unset, as for `ui_visibility`: a run that unforced the tool choice sends a different request.
+        excluded_fields |= {'_unforced_tool_choice'}
     if isinstance(obj, ToolDefinition) and obj.annotations is None:
         # Left out while unset, so keys stay what they were before the field was added.
         excluded_fields |= {'annotations'}

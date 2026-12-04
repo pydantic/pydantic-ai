@@ -125,6 +125,15 @@ def openai_compatible_status(code: str | None, error_type: str | None) -> int | 
     return None
 
 
+def rejects_forced_tool_choice(status_code: int | None, message: object) -> bool:
+    """Whether an OpenAI-compatible 400 says it rejects the request's `tool_choice`, e.g. one that only accepts `"auto"`.
+
+    Providers word it differently, so this only reads that the message names `tool_choice`. The caller must know the
+    request sent a forced one, or the rejection could be of anything else about it.
+    """
+    return status_code == 400 and isinstance(message, str) and 'tool_choice' in message.lower()
+
+
 def openai_compatible_category(
     status_code: int | None, code: str | None, error_type: str | None, message: object
 ) -> HTTPErrorCategory | None:
