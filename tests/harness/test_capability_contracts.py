@@ -64,6 +64,7 @@ from ..capability_cases import (
     CapabilityCase,
     Collides,
     Combines,
+    Conjoins,
     Contract,
     Narrows,
     Policy,
@@ -606,7 +607,7 @@ def test_a_drifted_journal_breaks_the_durable_contracts() -> None:
 def _declares_default_id_under(policy: Policy) -> bool:
     """Whether a capability under `policy` declares a default `id`; a new policy fails here until it is classified."""
     match policy:
-        case Combines() | Narrows():
+        case Combines() | Conjoins() | Narrows():
             return True
         case Anonymous() | Collides() | Rejected():
             return False

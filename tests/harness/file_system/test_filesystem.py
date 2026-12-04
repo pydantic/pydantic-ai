@@ -11,7 +11,7 @@ import socket
 import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
 from pathlib import Path
@@ -24,6 +24,7 @@ from PIL import Image
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace, on_event
+from pydantic_ai.capabilities.abstract import leaf_capabilities
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -3389,3 +3390,132 @@ class TestReadFileInARun:
             'Shown downscaled from 1000x500 to 256x128 pixels.\n',
             image,
         ]
+
+
+# Two of it sharing an id combine when the `Agent` is built: every restriction either states applies.
+
+
+def _combined_leaves(*capabilities: AbstractCapability[None]) -> list[AbstractCapability[None]]:
+    """The leaves of an agent built with `capabilities`, which combines those sharing an id."""
+    return leaf_capabilities(Agent(TestModel(), deps_type=type(None), capabilities=list(capabilities)).root_capability)
+
+
+def _combined_file_system(*capabilities: AbstractCapability[None]) -> FileSystem[None]:
+    [merged] = [leaf for leaf in _combined_leaves(*capabilities) if isinstance(leaf, FileSystem)]
+    return merged
+
+
+def test_a_file_system_left_at_its_default_keeps_its_read_only_protection() -> None:
+    """Lists that add up count as each instance applies them, defaults included."""
+    merged = _combined_file_system(FileSystem(), FileSystem(read_only_patterns=['docs/**']))
+    assert {'**/.git', '**/.env', 'docs/**'} <= set(merged.read_only_patterns)
+
+
+def test_the_deprecated_read_only_name_is_stated_as_the_new_one() -> None:
+    """Patterns stated through `protected_patterns` stay on their own root, as `read_only_patterns` do."""
+    with pytest.warns(HarnessDeprecationWarning):
+        old = FileSystem[None](protected_patterns=['docs/**'], root_dir='..')
+    with pytest.raises(UserError, match='relative to their own `root_dir`'):
+        _combined_file_system(FileSystem(), old)
+
+
+def test_file_system_fields_conjoin() -> None:
+    merged = _combined_file_system(
+        FileSystem(
+            allowed_patterns=['src/**'],
+            denied_patterns=['a'],
+            read_only_patterns=['r1'],
+            max_read_lines=100,
+            max_read_chars=None,
+            max_image_side=512,
+            max_retries=3,
+            tools=['read_file', 'write_file'],
+        ),
+        FileSystem(
+            allowed_patterns=['src/**'],
+            denied_patterns=['b'],
+            read_only_patterns=['r2'],
+            max_search_results=10,
+            read_only=True,
+            content_hashes=False,
+            tools=['read_file', 'grep'],
+        ),
+    )
+    assert (list(merged.allowed_patterns), list(merged.denied_patterns), list(merged.read_only_patterns)) == (
+        ['src/**'],
+        ['a', 'b'],
+        ['r1', 'r2'],
+    )
+    assert (merged.max_read_lines, merged.max_read_chars, merged.max_image_side, merged.max_search_results) == (
+        100,
+        None,
+        512,
+        10,
+    )
+    assert (merged.read_only, merged.content_hashes, merged.max_retries, list(merged.tools)) == (
+        True,
+        False,
+        3,
+        ['read_file'],
+    )
+    plain = _combined_file_system(FileSystem(), FileSystem())
+    assert (list(plain.read_only_patterns), plain.tools, plain.max_list_results) == (
+        list(FileSystem().read_only_patterns),
+        FileSystem().tools,
+        1000,
+    )
+
+
+def test_file_system_limits_conjoin() -> None:
+    """The smaller limit wins, whichever instance states it; a stated `None` is unbounded."""
+    first = FileSystem(
+        max_read_lines=500, max_list_results=100, max_read_chars=None, max_image_side=512, max_media_bytes=1_000_000
+    )
+    second = FileSystem(max_read_lines=100, max_find_results=7, max_read_chars=10_000, max_media_bytes=5_000_000)
+    for pair in ((first, second), (second, first)):
+        merged = _combined_file_system(*pair)
+        assert (merged.max_read_lines, merged.max_list_results, merged.max_find_results) == (100, 100, 7)
+        assert (merged.max_read_chars, merged.max_image_side, merged.max_media_bytes) == (10_000, 512, 1_000_000)
+    # An instance that leaves a limit unstated does not bound it: a stated `None` stays unbounded.
+    assert _combined_file_system(FileSystem(max_read_chars=None), FileSystem()).max_read_chars is None
+
+
+def test_a_subclass_default_for_tools_survives_combining() -> None:
+    """Instances leaving `tools` unstated keep their class's own default, which a subclass may restrict."""
+
+    @dataclass
+    class ReadOnlyTools(FileSystem[None]):
+        tools: Sequence[str] = ('read_file',)
+
+    assert list(_combined_file_system(ReadOnlyTools(), ReadOnlyTools()).tools) == ['read_file']
+
+
+@pytest.mark.parametrize(
+    ('roots', 'innermost'),
+    [
+        ((None, '/'), None),
+        (('/', '.'), '.'),
+        (('../..', '..', None), None),
+        (('/', '/srv/app', '/srv/app/'), '/srv/app'),
+    ],
+)
+def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: str | None) -> None:
+    assert _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots)).root_dir == innermost
+
+
+@pytest.mark.parametrize(
+    ('first', 'second', 'match'),
+    [
+        (FileSystem(allowed_patterns=['src/**']), FileSystem(allowed_patterns=['docs/**']), 'holds one list'),
+        # Absolute roots compare only once the workspace resolves them, symlinks included.
+        (FileSystem(root_dir='/srv/outer'), FileSystem(root_dir='/srv/outer/parent'), 'only be compared'),
+        (FileSystem(), FileSystem(root_dir='/other'), 'only be compared'),
+        (FileSystem(root_dir='/srv'), FileSystem(root_dir='..'), 'only be compared'),
+        (FileSystem(root_dir='/', denied_patterns=['etc/**']), FileSystem(), 'relative to their own `root_dir`'),
+        (FileSystem(tools=['read_file']), FileSystem(tools=['write_file']), 'no entry is in all of them'),
+        (FileSystem(max_retries=1), FileSystem(max_retries=2), 'disagree on `max_retries`'),
+    ],
+)
+def test_file_systems_that_cannot_conjoin_raise(first: FileSystem[None], second: FileSystem[None], match: str) -> None:
+    with pytest.raises(UserError, match=match):
+        _combined_file_system(first, second)

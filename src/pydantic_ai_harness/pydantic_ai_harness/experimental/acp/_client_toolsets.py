@@ -152,6 +152,11 @@ def acp_filesystem(session: ACPSession) -> Toolset[None] | None:
 
     For an agent with non-`None` deps, wrap `ACPFileSystemToolset[YourDeps](...)` in `Toolset`,
     or pass the bare toolset in `toolsets`. This helper covers the common no-deps case.
+
+    A local `FileSystem()` fallback has the default `id`, so as a session capability it replaces a `FileSystem`
+    the agent was built with, including the one `Coder` adds. If that one has a configuration you need, give the
+    fallback the same configuration. This helper's tools have the local `FileSystem` tool names, so passing its
+    result beside an agent-level `FileSystem` makes the two collide rather than one standing in for the other.
     """
     capabilities = session.client_capabilities
     fs = capabilities.fs if capabilities is not None else None
@@ -266,6 +271,12 @@ def acp_terminal(session: ACPSession) -> Toolset[None] | None:
 
     For an agent with non-`None` deps, wrap `ACPTerminalToolset[YourDeps](...)` in `Toolset`,
     or pass the bare toolset in `toolsets`. This helper covers the common no-deps case.
+
+    A local `Shell()` fallback has the default `id`, so as a session capability it replaces a `Shell`
+    the agent was built with, including the one `Coder` adds. If that one has a configuration you need, give the
+    fallback the same configuration. This helper's tools have the local `Shell` tool names, so passing its
+    result beside an agent-level `Shell` that registers the same tools, like a plain `Shell()`, makes the two
+    collide rather than one standing in for the other.
     """
     capabilities = session.client_capabilities
     if capabilities is None or not capabilities.terminal:
