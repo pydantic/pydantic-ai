@@ -26,6 +26,7 @@ from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
+    RUN_STREAM_DEFERRED_HANDLERS_PATCH,
     BaseDurabilityCapability,
     capability_selects_child_workflow,
     conversation_id_from_run_id,
@@ -264,6 +265,16 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     async def durable_sleep(self, seconds: float) -> None:
         """Wait with `DBOS.sleep_async`, a recorded step, so recovery skips a completed wait."""
         await sleep_in_workflow(seconds)
+
+    async def _hands_streamed_deferred_calls_to_handlers(self, ctx: RunContext[AgentDepsT]) -> bool:
+        if not self.in_durable_context:
+            return True
+        try:
+            return await DBOS.patch_async(RUN_STREAM_DEFERRED_HANDLERS_PATCH)
+        except DBOSPatchNondeterminismError:
+            # Another step in the workflow started during the probe, which recorded nothing. Recovery's probe
+            # finds that step at this position, so it takes the same branch.
+            return False
 
     @property
     def in_durable_unit(self) -> bool:

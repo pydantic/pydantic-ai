@@ -352,6 +352,14 @@ The handler runs in a durable unit that a history recorded before the event exis
 with a patch primitive (Temporal, DBOS) dispatch the event only where it is set. The event is yielded either way.
 """
 
+RUN_STREAM_DEFERRED_HANDLERS_PATCH = 'pydantic_ai:run_stream_deferred_handlers'
+"""Patch ID marking durable histories in which `run_stream()` gives a deferred tool call it streamed to the handlers.
+
+A history recorded before ended the run on the call there, so its next recorded unit is the caller's, not the
+handler's, tool call's or next model request's. Engines with a patch primitive (Temporal, DBOS) take the new path
+only where it is set.
+"""
+
 _CONVERSATION_ID_NAMESPACE = uuid.UUID('b4a5470b-7dc5-4744-b6d4-27f7c81a3775')
 """Namespace for the UUID5 a durable run derives its default `conversation_id` from."""
 

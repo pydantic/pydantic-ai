@@ -223,6 +223,7 @@ from .preamble_text import (
     preamble_text_before_output_tool,
     run_and_stream,
 )
+from .streamed_deferred_call import run_stream_output, streamed_deferred_call_agent
 
 # `DBOSAgent` is deprecated in favor of `capabilities=[DBOSDurability(...)]`.
 # These tests exercise the wrapper-agent path on purpose; suppress the warning here
@@ -1153,6 +1154,129 @@ async def test_dbos_workflow_that_recorded_a_rejection_before_the_patch_recovers
     assert handled.count('model_response_rejected') == 1
     # Recovery replays the recorded steps, so neither workflow hands the handler anything again.
     assert [event.event_kind for event in _rejection_events] == handled
+
+
+_streamed_deferred_call_agent = streamed_deferred_call_agent('streamed_deferred_call_agent', DBOSDurability())
+
+
+@pytest.mark.parametrize('patch', ['patched', 'recorded before the patch', 'probe interrupted'])
+async def test_dbos_run_stream_gives_a_deferred_call_to_handlers_behind_a_patch(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patch: str
+) -> None:
+    """Only a workflow with the patch marker has `run_stream()` give a streamed deferred call to the handlers.
+
+    A workflow recorded before the patch ended the run on the call after the model request step, so recovering it
+    under this code must end there too. Faking `DBOS.patch_async` stands in for the code before the upgrade, which
+    never called it, and for a probe another step interrupted, which records nothing.
+
+    Not a VCR test: it pins the steps DBOS records; the model is a `FunctionModel`.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def interrupted(patch_name: str) -> bool:
+        raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+
+    if patch == 'recorded before the patch':
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    elif patch == 'probe interrupted':
+        monkeypatch.setattr(DBOS, 'patch_async', interrupted)
+
+    @DBOS.workflow()
+    async def run_stream_workflow() -> str:
+        return await run_stream_output(_streamed_deferred_call_agent)
+
+    with SetWorkflowID(workflow_id):
+        output = await run_stream_workflow()
+
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    if patch == 'patched':
+        assert output == 'done'
+        assert steps == snapshot(
+            [
+                'streamed_deferred_call_agent__model.request_stream',
+                'DBOS.patch-pydantic_ai:run_stream_deferred_handlers',
+                'streamed_deferred_call_agent__model.request_stream',
+            ]
+        )
+    else:
+        assert output == 'deferred'
+        assert steps == snapshot(['streamed_deferred_call_agent__model.request_stream'])
+
+
+async def test_dbos_run_stream_gives_a_deferred_call_to_handlers_outside_a_workflow(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """Outside a workflow nothing was recorded, so `run_stream()` gives the call to the handlers without a patch."""
+    assert await run_stream_output(_streamed_deferred_call_agent) == 'done'
+
+
+_streamed_deferred_call_crash_armed = threading.Event()
+
+
+@DBOS.step()
+async def _ask_for_approval(output: str) -> str:
+    return output
+
+
+@DBOS.workflow()
+async def _stream_deferred_call_then_crash_workflow() -> str:
+    output = await _ask_for_approval(await run_stream_output(_streamed_deferred_call_agent))
+    if _streamed_deferred_call_crash_armed.is_set():
+        _streamed_deferred_call_crash_armed.clear()
+        raise _ProcessCrash
+    return output
+
+
+async def test_dbos_workflow_that_ended_run_stream_on_a_deferred_call_before_the_patch_recovers(
+    allow_model_requests: None, dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A workflow whose `run_stream()` ended on a deferred call before the patch recovers on that path.
+
+    Its next step is the caller's, recorded where the patched code probes for the patch, so recovery's
+    `DBOS.patch_async` finds that step there and `run_stream()` ends on the call again, instead of starting the
+    handler's model request where the caller's step was recorded. A workflow started with the patch recovers
+    through its marker. Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it.
+
+    Not a VCR test: it pins the steps DBOS records and replays; the model is a `FunctionModel`.
+    """
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    async def start_and_crash() -> str:
+        workflow_id = f'streamed-deferred-call-recovery-{uuid.uuid4()}'
+        _streamed_deferred_call_crash_armed.set()
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await _stream_deferred_call_then_crash_workflow()
+        return workflow_id
+
+    async def recorded_steps(workflow_id: str) -> list[str]:
+        return [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+    unpatched_id = await start_and_crash()
+    monkeypatch.undo()
+    patched_id = await start_and_crash()
+
+    outputs = [
+        await (await DBOS.resume_workflow_async(workflow_id)).get_result() for workflow_id in (unpatched_id, patched_id)
+    ]
+
+    assert outputs == ['deferred', 'done']
+    assert await recorded_steps(unpatched_id) == snapshot(
+        ['streamed_deferred_call_agent__model.request_stream', '_ask_for_approval']
+    )
+    assert await recorded_steps(patched_id) == snapshot(
+        [
+            'streamed_deferred_call_agent__model.request_stream',
+            'DBOS.patch-pydantic_ai:run_stream_deferred_handlers',
+            'streamed_deferred_call_agent__model.request_stream',
+            '_ask_for_approval',
+        ]
+    )
 
 
 async def test_dbos_reports_a_rejection_that_ends_the_run_before_the_error(

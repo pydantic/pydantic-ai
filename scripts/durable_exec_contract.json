@@ -3029,6 +3029,19 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/prefect/_durability.py::PrefectDurability._get_default_run_id_for_inputs"
       ]
     },
+    "AbstractCapability._hands_streamed_deferred_calls_to_handlers": {
+      "engines": [
+        "dbos",
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/dbos/_durability.py::DBOSDurability._hands_streamed_deferred_calls_to_handlers",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._hands_streamed_deferred_calls_to_handlers"
+      ]
+    },
     "AbstractCapability._one_per_agent": {
       "engines": [
         "durable_exec"
