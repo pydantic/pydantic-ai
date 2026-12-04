@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import functools
-import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -29,6 +28,7 @@ from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import EnqueueGuard, RecordedSideEffects, UnitSideEffects, recording_unit_side_effects
+from pydantic_ai._function_schema import call_args_validator
 from pydantic_ai._run_context import ToolNamePath, with_tool_name_path, without_tool_name_path
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import (
@@ -48,7 +48,6 @@ from pydantic_ai.messages import (
     UserContent,
     _RecordsContentFiles,  # pyright: ignore[reportPrivateUsage]
 )
-from pydantic_ai.tool_manager import _args_validator_call_args  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.tools import (
     AgentDepsT,
     RunContext,
@@ -378,10 +377,7 @@ async def run_args_validator(tool: ToolsetTool[AgentDepsT], args: dict[str, Any]
             f'Tool {tool.tool_def.name!r} has no `args_validator`. '
             'The dynamic toolset function may have returned a different toolset than expected.'
         )
-    call_args, call_kwargs = _args_validator_call_args(args_validator_func, args, ctx)
-    result = args_validator_func(*call_args, **call_kwargs)
-    if inspect.isawaitable(result):
-        await result
+    await call_args_validator(args_validator_func, ctx, args)
 
 
 @dataclass(kw_only=True)

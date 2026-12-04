@@ -11,7 +11,9 @@ import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from typing import Annotated, Any, Literal, cast
+from unittest.mock import Mock
 
 import pydantic_core
 import pytest
@@ -47,7 +49,7 @@ from pydantic_ai import (
     UserError,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, IncludeToolReturnSchemas, PrepareTools
+from pydantic_ai.capabilities import Capability, HandleDeferredToolCalls, Hooks, IncludeToolReturnSchemas, PrepareTools
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -5232,46 +5234,207 @@ def test_args_validator_single_base_model_arg():
     assert isinstance(validator_calls[0], MyArgs)
 
 
-def test_args_validator_var_positional_tool_signature_matches():
+@pytest.mark.parametrize('is_async', [False, True])
+@pytest.mark.parametrize('nums_input', [[], [1, 2, 3]])
+def test_args_validator_var_positional_tool_signature_matches(is_async: bool, nums_input: list[int]):
     received_args: list[tuple[int, ...]] = []
+    after_hook_args: list[dict[str, Any]] = []
 
     def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
-            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [1, 2, 3]})])
+            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': nums_input})])
         return ModelResponse(parts=[TextPart('done')])
 
-    def validate(ctx: RunContext[object], *nums: int) -> None:
+    def sync_validate(ctx: RunContext[object], *nums: int) -> None:
         received_args.append(nums)
+
+    async def async_validate(ctx: RunContext[object], *nums: int) -> None:
+        received_args.append(nums)
+
+    hooks = Hooks()
+
+    @hooks.on.after_tool_execute
+    async def check_args(
+        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        after_hook_args.append(args)
+        return result
+
+    agent = Agent(FunctionModel(call_model), capabilities=[hooks])
+
+    @agent.tool(args_validator=async_validate if is_async else sync_validate)
+    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
+        return sum(nums)
+
+    result = agent.run_sync('sum the numbers')
+    assert result.output == 'done'
+    assert received_args == [tuple(nums_input)]
+    assert after_hook_args == [{'nums': nums_input}]
+
+
+@pytest.mark.parametrize(
+    ('tool_args', 'expected_validator', 'expected_total'),
+    [
+        ({'a': 10, 'nums': []}, (10, 5, ()), 15),
+        ({'a': 10, 'b': 20, 'nums': []}, (10, 20, ()), 30),
+        ({'a': 10, 'nums': [3, 4]}, (10, 5, (3, 4)), 22),
+        ({'a': 10, 'b': 20, 'nums': [3, 4]}, (10, 20, (3, 4)), 37),
+    ],
+)
+def test_args_validator_pos_or_kw_with_var_positional(
+    tool_args: dict[str, Any], expected_validator: tuple[int, int, tuple[int, ...]], expected_total: int
+):
+    received_args: list[tuple[int, int, tuple[int, ...]]] = []
+    tool_results: list[int] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('combine', tool_args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def validate(ctx: RunContext[object], a: int, b: int = 5, *nums: int) -> None:
+        received_args.append((a, b, nums))
 
     agent = Agent(FunctionModel(call_model))
 
     @agent.tool(args_validator=validate)
-    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
-        return sum(nums)
+    def combine(ctx: RunContext[object], a: int, b: int = 5, *nums: int) -> int:
+        total = a + b + sum(nums)
+        tool_results.append(total)
+        return total
 
-    agent.run_sync('sum the numbers')
-    assert received_args == [(1, 2, 3)]
+    agent.run_sync('combine')
+    assert received_args == [expected_validator]
+    assert tool_results == [expected_total]
 
 
-def test_args_validator_positional_only_tool_signature_matches():
+@pytest.mark.parametrize('is_async', [False, True])
+@pytest.mark.parametrize('takes_ctx', [True, False])
+def test_args_validator_positional_only_tool_signature_matches(is_async: bool, takes_ctx: bool):
     received_args: list[tuple[int, int]] = []
+    after_hook_args: list[dict[str, Any]] = []
 
     def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(parts=[ToolCallPart('divide', {'a': 6, 'b': 3})])
         return ModelResponse(parts=[TextPart('done')])
 
-    def validate(ctx: RunContext[object], a: int, b: int, /) -> None:
+    def sync_validate(ctx: RunContext[object], a: int, b: int, /) -> None:
+        received_args.append((a, b))
+
+    async def async_validate(ctx: RunContext[object], a: int, b: int, /) -> None:
+        received_args.append((a, b))
+
+    hooks = Hooks()
+
+    @hooks.on.after_tool_execute
+    async def check_args(
+        ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        after_hook_args.append(args)
+        return result
+
+    agent = Agent(FunctionModel(call_model), capabilities=[hooks])
+    validator = async_validate if is_async else sync_validate
+    if takes_ctx:
+
+        @agent.tool(name='divide', args_validator=validator)
+        def divide_ctx(ctx: RunContext[object], a: int, b: int, /) -> float:
+            return a / b
+
+    else:
+
+        @agent.tool_plain(name='divide', args_validator=validator)
+        def divide_plain(a: int, b: int, /) -> float:
+            return a / b
+
+    result = agent.run_sync('divide six by three')
+    assert result.output == 'done'
+    assert received_args == [(6, 3)]
+    assert after_hook_args == [{'a': 6, 'b': 3}]
+
+
+@pytest.mark.parametrize('tool_args,expected', [({'a': 6}, (6, 2)), ({'a': 6, 'b': 3}, (6, 3))])
+def test_args_validator_positional_only_optional_default(tool_args: dict[str, Any], expected: tuple[int, int]):
+    received_args: list[tuple[int, int]] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('divide', tool_args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def validate(ctx: RunContext[object], a: int, b: int = 2, /) -> None:
         received_args.append((a, b))
 
     agent = Agent(FunctionModel(call_model))
 
     @agent.tool(args_validator=validate)
-    def divide(ctx: RunContext[object], a: int, b: int, /) -> float:
+    def divide(ctx: RunContext[object], a: int, b: int = 2, /) -> float:
         return a / b
 
-    agent.run_sync('divide six by three')
-    assert received_args == [(6, 3)]
+    agent.run_sync('divide')
+    assert received_args == [expected]
+
+
+@pytest.mark.parametrize('nums_input', [[], [4, 5]])
+def test_args_validator_mixed_signature(nums_input: list[int]):
+    received: list[tuple[int, int, tuple[int, ...], int]] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('mixed', {'a': 1, 'b': 2, 'nums': nums_input, 'c': 20})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def validate(ctx: RunContext[object], a: int, /, b: int, *nums: int, c: int = 10) -> None:
+        received.append((a, b, nums, c))
+
+    agent = Agent(FunctionModel(call_model))
+
+    @agent.tool(args_validator=validate)
+    def mixed(ctx: RunContext[object], a: int, /, b: int, *nums: int, c: int = 10) -> int:
+        return a + b + sum(nums) + c
+
+    agent.run_sync('mixed')
+    assert received == [(1, 2, tuple(nums_input), 20)]
+
+
+def test_args_validator_single_base_model_positional_only_and_var_positional():
+    class Item(BaseModel):
+        value: int
+
+    pos_only_calls: list[Item] = []
+    var_pos_calls: list[tuple[Item, ...]] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('take_one', {'value': 7}),
+                    ToolCallPart('take_many', {'items': [{'value': 1}, {'value': 2}]}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    def validate_one(ctx: RunContext[object], item: Item, /) -> None:
+        pos_only_calls.append(item)
+
+    def validate_many(ctx: RunContext[object], *items: Item) -> None:
+        var_pos_calls.append(items)
+
+    agent = Agent(FunctionModel(call_model))
+
+    @agent.tool(args_validator=validate_one)
+    def take_one(ctx: RunContext[object], item: Item, /) -> int:
+        return item.value
+
+    @agent.tool(args_validator=validate_many)
+    def take_many(ctx: RunContext[object], *items: Item) -> int:
+        return sum(i.value for i in items)
+
+    result = agent.run_sync('run')
+    assert result.output == 'done'
+    assert pos_only_calls == [Item(value=7)]
+    assert var_pos_calls == [(Item(value=1), Item(value=2))]
 
 
 def test_args_validator_var_positional_failure_still_model_retry():
@@ -5301,6 +5464,288 @@ def test_args_validator_var_positional_failure_still_model_retry():
     assert result.output == 'done'
     assert validator_args == [(3, 4), (1, 2)]
     assert tool_args == [(1, 2)]
+
+
+def test_args_validator_var_positional_tool_failed():
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [3, 4]})])
+        return ModelResponse(parts=[TextPart('adapted')])
+
+    def validate(ctx: RunContext[object], *nums: int) -> None:
+        if sum(nums) > 5:
+            raise ToolFailed('sum exceeds limit')
+
+    agent = Agent(FunctionModel(call_model))
+
+    @agent.tool(args_validator=validate, retries=0)
+    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:  # pragma: no cover
+        return sum(nums)
+
+    result = agent.run_sync('sum')
+    assert result.output == 'adapted'
+    tool_returns = [p for m in result.all_messages() for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert len(tool_returns) == 1
+    assert tool_returns[0].outcome == 'failed'
+    assert tool_returns[0].content == 'sum exceeds limit'
+
+
+def test_args_validator_var_positional_approval_required_keeps_validated_args():
+    requests: list[DeferredToolRequests] = []
+    executed: list[tuple[int, ...]] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('sum_numbers', {'nums': [1, 2, 3]}, tool_call_id='call-1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def handle_deferred(ctx: RunContext[object], reqs: DeferredToolRequests) -> DeferredToolResults:
+        requests.append(reqs)
+        return reqs.build_results(approve_all=True)
+
+    def validate(ctx: RunContext[object], *nums: int) -> None:
+        if not ctx.tool_call_approved:
+            raise ApprovalRequired()
+
+    agent = Agent(FunctionModel(call_model), capabilities=[HandleDeferredToolCalls(handler=handle_deferred)])
+
+    @agent.tool(args_validator=validate)
+    def sum_numbers(ctx: RunContext[object], *nums: int) -> int:
+        executed.append(nums)
+        return sum(nums)
+
+    result = agent.run_sync('sum')
+    assert result.output == 'done'
+    assert executed == [(1, 2, 3)]
+    assert len(requests) == 1
+    assert requests[0].validated_args == {'call-1': {'nums': [1, 2, 3]}}
+
+
+@pytest.mark.parametrize(
+    ('param_type', 'arg_value', 'expected_kwargs'),
+    [
+        (int, 1, {'value': 1}),
+        (str, 'abc', {'args': 'abc'}),
+        (int, 42, {'args': 42}),
+    ],
+)
+def test_args_validator_generic_varargs_on_named_arg_tool(
+    param_type: type[Any], arg_value: Any, expected_kwargs: dict[str, Any]
+):
+    """A generic `def v(ctx, *args, **kwargs)` validator works on named-arg tools, even when a param is named `args`."""
+    received: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', expected_kwargs)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def validate(ctx: RunContext[object], *args: Any, **kwargs: Any) -> None:
+        received.append((args, kwargs))
+
+    agent = Agent(FunctionModel(call_model))
+    if 'args' in expected_kwargs:
+        if param_type is str:
+
+            @agent.tool(args_validator=validate)
+            def my_tool(ctx: RunContext[object], args: str) -> str:
+                return args
+
+        else:
+
+            @agent.tool(args_validator=validate)
+            def my_tool(ctx: RunContext[object], args: int) -> int:
+                return args
+
+    else:
+
+        @agent.tool(args_validator=validate)
+        def my_tool(ctx: RunContext[object], value: int) -> int:
+            return value
+
+    result = agent.run_sync('call my_tool')
+    assert result.output == 'done'
+    assert received == [((), expected_kwargs)]
+
+
+def test_args_validator_workaround_signatures_keep_working():
+    """Existing workaround validators (`nums: list[int]`, `a, b`, `**kwargs`) stay backward-compatible."""
+    calls: list[Any] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('sum_list_val', {'nums': [1, 2]}),
+                    ToolCallPart('sum_kwargs_val', {'nums': [3, 4]}),
+                    ToolCallPart('div_kw_val', {'a': 6, 'b': 3}),
+                    ToolCallPart('div_kwargs_val', {'a': 8, 'b': 2}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    def v_list(ctx: RunContext[object], nums: list[int]) -> None:
+        calls.append(('list', nums))
+
+    def v_kw(ctx: RunContext[object], a: int, b: int) -> None:
+        calls.append(('kw', a, b))
+
+    def v_kwargs(ctx: RunContext[object], **kwargs: Any) -> None:
+        calls.append(('kwargs', kwargs))
+
+    agent = Agent(FunctionModel(call_model))
+
+    @agent.tool(args_validator=v_list)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
+    def sum_list_val(ctx: RunContext[object], *nums: int) -> int:
+        return sum(nums)
+
+    @agent.tool(args_validator=v_kwargs)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
+    def sum_kwargs_val(ctx: RunContext[object], *nums: int) -> int:
+        return sum(nums)
+
+    @agent.tool(args_validator=v_kw)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
+    def div_kw_val(ctx: RunContext[object], a: int, b: int, /) -> float:
+        return a / b
+
+    @agent.tool(args_validator=v_kwargs)  # pyright: ignore[reportArgumentType]  # Intentional workaround-signature mismatch.
+    def div_kwargs_val(ctx: RunContext[object], a: int, b: int, /) -> float:
+        return a / b
+
+    agent.run_sync('run all')
+    assert calls == [
+        ('list', [1, 2]),
+        ('kwargs', {'nums': [3, 4]}),
+        ('kw', 6, 3),
+        ('kwargs', {'a': 8, 'b': 2}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ('sent_args', 'expected'),
+    [
+        ({'b': 5}, (1, 5)),
+        ({'a': 10}, (10, 2)),
+        ({}, (1, 2)),
+    ],
+)
+def test_args_validator_from_schema_omitted_positional_only_defaults(
+    sent_args: dict[str, Any], expected: tuple[int, int]
+):
+    received: list[tuple[int, int]] = []
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('my_tool', sent_args)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    def validate(ctx: RunContext[object], a: int = 1, b: int = 2, /) -> None:
+        received.append((a, b))
+
+    def my_tool(ctx: RunContext[object], **kwargs: Any) -> int:
+        return len(kwargs)
+
+    tool = Tool.from_schema(
+        my_tool,
+        name='my_tool',
+        description='Test',
+        json_schema={'type': 'object', 'properties': {'a': {'type': 'integer'}, 'b': {'type': 'integer'}}},
+        takes_ctx=True,
+        args_validator=validate,
+    )
+    agent = Agent(FunctionModel(call_model), tools=[tool])
+    agent.run_sync('run')
+    assert received == [expected]
+
+
+def test_args_validator_from_schema_missing_required_positional_only_raises_type_error():
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('my_tool', {'b': 5})])
+
+    def validate(ctx: RunContext[object], a: int, b: int = 2, /) -> None:  # pragma: no cover
+        pass
+
+    def my_tool(ctx: RunContext[object], **kwargs: Any) -> int:  # pragma: no cover
+        return 0
+
+    tool = Tool.from_schema(
+        my_tool,
+        name='my_tool',
+        description='Test',
+        json_schema={'type': 'object', 'properties': {'a': {'type': 'integer'}, 'b': {'type': 'integer'}}},
+        takes_ctx=True,
+        args_validator=validate,
+    )
+    agent = Agent(FunctionModel(call_model), tools=[tool])
+    with pytest.raises(TypeError):
+        agent.run_sync('run')
+
+
+def test_args_validator_callable_kinds():
+    """Bound methods, callable instances, `functools.partial`, `Mock()`, and `Mock(spec=...)` all work."""
+    calls: list[Any] = []
+
+    class ValidatorClass:
+        def validate_method(self, ctx: RunContext[object], a: int, /, *nums: int) -> None:
+            calls.append(('method', a, nums))
+
+        def __call__(self, ctx: RunContext[object], a: int, /, *nums: int) -> None:
+            calls.append(('callable_obj', a, nums))
+
+    def partial_target(tag: str, ctx: RunContext[object], a: int, /, *nums: int) -> None:
+        calls.append(('partial', tag, a, nums))
+
+    def spec_fn(ctx: RunContext[object], x: int) -> None:  # pragma: no cover
+        pass
+
+    validator_obj = ValidatorClass()
+    mock_plain = Mock(return_value=None)
+    mock_spec = Mock(spec=spec_fn, return_value=None)
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('t_method', {'a': 1, 'nums': [2, 3]}),
+                    ToolCallPart('t_callable', {'a': 4, 'nums': [5]}),
+                    ToolCallPart('t_partial', {'a': 6, 'nums': [7]}),
+                    ToolCallPart('t_mock', {'x': 8}),
+                    ToolCallPart('t_mock_spec', {'x': 9}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(call_model))
+
+    @agent.tool(args_validator=validator_obj.validate_method)
+    def t_method(ctx: RunContext[object], a: int, /, *nums: int) -> int:
+        return a + sum(nums)
+
+    @agent.tool(args_validator=validator_obj)
+    def t_callable(ctx: RunContext[object], a: int, /, *nums: int) -> int:
+        return a + sum(nums)
+
+    @agent.tool(args_validator=partial(partial_target, 'prefix'))
+    def t_partial(ctx: RunContext[object], a: int, /, *nums: int) -> int:
+        return a + sum(nums)
+
+    @agent.tool(args_validator=mock_plain)
+    def t_mock(ctx: RunContext[object], x: int) -> int:
+        return x
+
+    @agent.tool(args_validator=mock_spec)
+    def t_mock_spec(ctx: RunContext[object], x: int) -> int:
+        return x
+
+    agent.run_sync('run all')
+    assert calls == [
+        ('method', 1, (2, 3)),
+        ('callable_obj', 4, (5,)),
+        ('partial', 'prefix', 6, (7,)),
+    ]
+    assert mock_plain.call_count == 1
+    assert mock_plain.call_args.kwargs == {'x': 8}
+    assert mock_spec.call_count == 1
+    assert mock_spec.call_args.kwargs == {'x': 9}
 
 
 def test_single_base_model_arg_validator_accepts_wrapped_input():

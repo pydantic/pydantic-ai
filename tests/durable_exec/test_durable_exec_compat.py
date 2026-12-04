@@ -4,7 +4,7 @@ import ast
 import inspect
 import sys
 import textwrap
-from collections.abc import AsyncIterable, Awaitable, Callable
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
@@ -28,7 +28,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._tool_execution import _ToolCallProcessor  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._utils import get_union_args
-from pydantic_ai.capabilities import AbstractCapability, SetToolMetadata, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, Hooks, SetToolMetadata, durable_operation
 from pydantic_ai.durable_exec import (
     IDENTITY_CODEC,
     JSON_CODEC,
@@ -56,6 +56,7 @@ from pydantic_ai.durable_exec._capability_operation import (
 )
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
+    DurableFunctionToolset,
     ToolConfig,
     _ApprovalRequired,  # pyright: ignore[reportPrivateUsage]
     _CallDeferred,  # pyright: ignore[reportPrivateUsage]
@@ -147,11 +148,13 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import ToolsetTool
 from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -1345,28 +1348,102 @@ async def test_validation_error_crosses_call_tool_result_boundary() -> None:
         unwrap_tool_call_result(payload)
 
 
-async def test_args_validator_signature_matched_args_across_boundary() -> None:
-    received_args: list[tuple[int, tuple[int, ...]]] = []
+@pytest.mark.parametrize('is_async', [False, True])
+async def test_args_validator_signature_matched_args_across_boundary(is_async: bool) -> None:
+    received_args: list[Any] = []
+    after_hook_args: list[dict[str, Any]] = []
 
     def typed(ctx: RunContext[None], first: int, /, *rest: int) -> int:
         return first + sum(rest)
 
-    def validate(ctx: RunContext[None], first: int, /, *rest: int) -> None:
-        received_args.append((first, rest))
+    def pos_only(ctx: RunContext[None], a: int, b: int, /) -> int:
+        return a * b
 
-    toolset = FunctionToolset(tools=[Tool(typed, args_validator=validate)])
+    def sync_validate_typed(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received_args.append(('typed', first, rest))
+
+    async def async_validate_typed(ctx: RunContext[None], first: int, /, *rest: int) -> None:
+        received_args.append(('typed', first, rest))
+
+    def sync_validate_pos_only(ctx: RunContext[None], a: int, b: int, /) -> None:
+        received_args.append(('pos_only', a, b))
+
+    async def async_validate_pos_only(ctx: RunContext[None], a: int, b: int, /) -> None:
+        received_args.append(('pos_only', a, b))
+
+    toolset = FunctionToolset(
+        tools=[
+            Tool(typed, args_validator=async_validate_typed if is_async else sync_validate_typed),
+            Tool(pos_only, args_validator=async_validate_pos_only if is_async else sync_validate_pos_only),
+        ]
+    )
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    tool = (await toolset.get_tools(ctx))['typed']
-    args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'first': 1, 'rest': [2, 3]}))
+    tools = await toolset.get_tools(ctx)
 
-    await run_args_validator(tool, args, ctx)
+    typed_args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'first': 1, 'rest': [2, 3]}))
+    await run_args_validator(tools['typed'], typed_args, ctx)
+    assert await toolset.call_tool('typed', typed_args, ctx, tools['typed']) == 6
+    assert typed_args == {'first': 1, 'rest': [2, 3]}
 
-    # The durable-shaped payload also has to execute the real tool: `call_tool` re-splits the
-    # arguments by the tool's signature, as the in-process path does.
-    assert await toolset.call_tool('typed', args, ctx, tool) == 6
+    pos_only_args = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], {'a': 4, 'b': 5}))
+    await run_args_validator(tools['pos_only'], pos_only_args, ctx)
+    assert await toolset.call_tool('pos_only', pos_only_args, ctx, tools['pos_only']) == 20
+    assert pos_only_args == {'a': 4, 'b': 5}
 
-    assert received_args == [(1, (2, 3))]
-    assert args == {'first': 1, 'rest': [2, 3]}
+    assert received_args == [('typed', 1, (2, 3)), ('pos_only', 4, 5)]
+
+    # End-to-end through `DurableFunctionToolset`'s outer `(ctx, **args)` validator wrapper and
+    # inner `run_args_validator` across a JSON-serialized boundary.
+    received_args.clear()
+
+    async def validate_args_op(
+        name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any], config: Mapping[str, Any]
+    ) -> None:
+        payload = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], tool_args))
+        inner_tool = (await toolset.get_tools(ctx))[name]
+        await run_args_validator(inner_tool, payload, ctx)
+        assert payload == tool_args
+
+    async def call_tool_op(
+        name: str, tool_args: dict[str, Any], ctx: RunContext[Any], tool: ToolsetTool[Any], config: Mapping[str, Any]
+    ) -> Any:
+        payload = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], tool_args))
+        inner_tool = (await toolset.get_tools(ctx))[name]
+        return await toolset.call_tool(name, payload, ctx, inner_tool)
+
+    durable_toolset = DurableFunctionToolset(
+        toolset,
+        in_durable_context=lambda: True,
+        call_tool_operation=call_tool_op,
+        validate_args_operation=validate_args_op,
+        resolve_tool_config=lambda tool, name: {},
+        lifecycle='enter-never',
+    )
+
+    def call_model(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart('typed', {'first': 10, 'rest': [20, 30]}),
+                    ToolCallPart('pos_only', {'a': 6, 'b': 7}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart('done')])
+
+    hooks = Hooks[None]()
+
+    @hooks.on.after_tool_execute
+    async def record_after(
+        ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any], result: Any
+    ) -> Any:
+        after_hook_args.append(args)
+        return result
+
+    agent = Agent(FunctionModel(call_model), deps_type=type(None), toolsets=[durable_toolset], capabilities=[hooks])
+    result = await agent.run('run durable tools')
+    assert result.output == 'done'
+    assert received_args == [('typed', 10, (20, 30)), ('pos_only', 6, 7)]
+    assert after_hook_args == [{'first': 10, 'rest': [20, 30]}, {'a': 6, 'b': 7}]
 
 
 @pytest.mark.parametrize('exc_type', [RunCancelled, RunTimedOut])

@@ -399,6 +399,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::_validating_function_schema"
       ]
     },
+    "call_args_validator": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
+      ]
+    },
     "extract_return_schema_type": {
       "engines": [
         "durable_exec"
@@ -7831,17 +7842,6 @@
       ],
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/hatchet/_durability.py::HatchetDurability.wrap_run"
-      ]
-    },
-    "_args_validator_call_args": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_toolset.py::<module>"
       ]
     },
     "_parallel_execution_mode_ctx_var": {

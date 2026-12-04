@@ -245,6 +245,67 @@ class FunctionSchema:
         return args, args_dict
 
 
+async def call_args_validator(func: Callable[..., Any], ctx: RunContext[Any], args_dict: dict[str, Any]) -> None:
+    """Invoke a tool's `args_validator` using its Python call signature."""
+    args, kwargs = _args_validator_call_args(func, ctx, args_dict)
+    await await_maybe(func(*args, **kwargs))
+
+
+def _partition_validator_params(sig: Signature) -> tuple[list[Parameter], list[Parameter], Parameter | None]:
+    """Extract positional-only, preceding positional-or-keyword, and `*args` params after `ctx`."""
+    params = iter(sig.parameters.values())
+    next(params, None)  # Drop param 0 (`ctx`).
+    pos_only: list[Parameter] = []
+    pos_or_kw: list[Parameter] = []
+    for p in params:
+        if p.kind is Parameter.POSITIONAL_ONLY:
+            pos_only.append(p)
+        elif p.kind is Parameter.POSITIONAL_OR_KEYWORD:
+            pos_or_kw.append(p)
+        elif p.kind is Parameter.VAR_POSITIONAL:
+            return pos_only, pos_or_kw, p
+        else:
+            break
+    return pos_only, pos_or_kw, None
+
+
+def _args_validator_call_args(
+    func: Callable[..., Any], ctx: RunContext[Any], args_dict: dict[str, Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    """Split validated arguments using the validator's Python call signature."""
+    try:
+        sig = signature(func)
+    except (ValueError, TypeError):
+        return [ctx], args_dict
+
+    pos_only, pos_or_kw, var_pos = _partition_validator_params(sig)
+    var_pos_name = (
+        var_pos.name if var_pos is not None and isinstance(args_dict.get(var_pos.name), list | tuple) else None
+    )
+    if not pos_only and var_pos_name is None:
+        return [ctx], args_dict
+
+    # Copy before popping so `args_dict` stays intact for downstream hooks and deferrals.
+    kwargs = dict(args_dict)
+    var_pos_values: Sequence[Any] = kwargs.pop(var_pos_name) if var_pos_name is not None else ()
+
+    if var_pos_values:
+        positional_params = [*pos_only, *pos_or_kw]
+    else:
+        last_needed = max((i + 1 for i, p in enumerate(pos_only) if p.name in kwargs), default=0)
+        positional_params = pos_only[:last_needed]
+
+    pos_args: list[Any] = [ctx]
+    for p in positional_params:
+        value = kwargs.pop(p.name, p.default)
+        if value is Parameter.empty:
+            return pos_args, kwargs
+        pos_args.append(value)
+
+    pos_args.extend(var_pos_values)
+    return pos_args, kwargs
+
+
 def function_schema(
     function: Callable[..., Any],
     schema_generator: type[GenerateJsonSchema],

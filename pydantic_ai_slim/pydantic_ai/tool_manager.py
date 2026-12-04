@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +13,7 @@ from pydantic import ValidationError
 
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
+from ._function_schema import call_args_validator
 from ._output import (
     OutputSchema,
     OutputToolset,
@@ -65,34 +65,6 @@ InlineDeferredResultHandler = Callable[[DeferredToolRequests, DeferredToolResult
 
 ToolValidationHandler = Callable[[bool], Awaitable[None]]
 """Internal callback for observing a tool call's argument-validation result."""
-
-
-def _args_validator_call_args(
-    args_validator_func: Callable[..., Any], args_dict: dict[str, Any], ctx: RunContext[Any]
-) -> tuple[list[Any], dict[str, Any]]:
-    """Split validated arguments using the validator's Python call signature."""
-    parameters = list(inspect.signature(args_validator_func).parameters.values())[1:]
-    has_var_positional = any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters)
-    positional_fields = [
-        parameter.name
-        for parameter in parameters
-        if parameter.kind is inspect.Parameter.POSITIONAL_ONLY
-        or (has_var_positional and parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    var_positional_field = next(
-        (parameter.name for parameter in parameters if parameter.kind is inspect.Parameter.VAR_POSITIONAL), None
-    )
-
-    call_args: list[Any] = [ctx]
-    if positional_fields or var_positional_field:
-        # Match FunctionSchema._call_args without mutating the validated args later used by hooks.
-        args_dict = dict(args_dict)
-    for positional_field in positional_fields:
-        call_args.append(args_dict.pop(positional_field))
-    if var_positional_field:
-        call_args.extend(args_dict.pop(var_positional_field))
-
-    return call_args, args_dict
 
 
 def _check_tool_kinds(tools: Mapping[str, ToolsetTool[Any]]) -> None:
@@ -722,10 +694,7 @@ class ToolManager(Generic[AgentDepsT]):
 
         if tool.args_validator_func is not None:
             try:
-                call_args, call_kwargs = _args_validator_call_args(tool.args_validator_func, args_dict, ctx)
-                result = tool.args_validator_func(*call_args, **call_kwargs)
-                if inspect.isawaitable(result):
-                    await result
+                await call_args_validator(tool.args_validator_func, ctx, args_dict)
             except (CallDeferred, ApprovalRequired) as e:
                 # Control flow, not a validation error: the arguments are valid and the validator
                 # deliberately chose to request approval or defer. Carry the validated arguments

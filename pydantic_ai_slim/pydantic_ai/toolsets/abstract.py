@@ -73,7 +73,9 @@ class ToolsetTool(Generic[AgentDepsT]):
     args_validator_func: Callable[..., Any] | None = None
     """Custom args validator function that runs after schema validation but before tool execution.
 
-    Called on every tool call, receiving the schema-validated arguments as keyword args.
+    Called on every tool call, receiving `RunContext` followed by the schema-validated arguments
+    matched to the validator's signature (positional-only parameters, positional-or-keyword parameters
+    preceding `*args`, and expanded `*args` positionally; remaining arguments as keyword args).
     The function should have the same typed parameters as the tool function,
     with `RunContext` as the first argument.
     Raise [`ModelRetry`][pydantic_ai.exceptions.ModelRetry] to ask the model to correct the arguments and
