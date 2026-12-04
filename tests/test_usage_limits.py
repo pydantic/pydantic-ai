@@ -1259,7 +1259,11 @@ async def test_tool_calls_limit_counts_calls_approved_inline():
 async def test_tool_calls_limit_inline_approvals_within_limit(
     approve: bool, tool_calls_limit: int, expected_executed: int
 ):
-    """Approved calls that fit under the limit run and are counted once; denied calls aren't counted."""
+    """Approved calls that fit under the limit run and are counted once; denied calls aren't counted.
+
+    The limit check for deferred calls runs in the run loop before any request is sent, independent of any provider,
+    so a `FunctionModel` stands in for a recorded run.
+    """
     executed: list[str] = []
 
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
