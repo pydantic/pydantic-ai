@@ -46,7 +46,13 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
 
 from .conftest import try_import
-from .function_model_prefix import _Captured, _CapturingAnthropicClient  # pyright: ignore[reportPrivateUsage]
+from .function_model_prefix import (
+    INSTRUCTIONS_CHANGE_MID_RUN,
+    _Captured,  # pyright: ignore[reportPrivateUsage]
+    _CapturingAnthropicClient,  # pyright: ignore[reportPrivateUsage]
+)
+
+pytestmark = pytest.mark.moves_cache_prefix(reason=INSTRUCTIONS_CHANGE_MID_RUN)
 
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
