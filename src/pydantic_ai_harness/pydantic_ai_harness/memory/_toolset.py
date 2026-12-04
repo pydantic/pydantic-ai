@@ -59,7 +59,7 @@ _FILENAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
 _LINE_BREAK_RE = re.compile(r'\r\n|\r|\n')
 _NON_WHITESPACE_RE = re.compile(r'\S+')
 _TRAILING_HORIZ_RE = re.compile(r'[^\S\r\n]*')
-_TRAILING_BREAK_RE = re.compile(r'[^\S\r\n]*(?:\r\n|\r|\n)?')
+_TRAILING_BREAK_RE = re.compile(r'[^\S\r\n]*(?:\r\n|\r|\n)')
 _MAX_CAS_ATTEMPTS = 16
 _MAX_SEARCH_QUERY_CHARS = 1_000
 _MAX_SEARCH_TERMS = 32
@@ -243,7 +243,7 @@ def _apply_write(
 
 def _replace_normalized(existing: str, content: str, old_text: str) -> tuple[str | None, int]:
     """Match `old_text` after line-ending, then whitespace, normalization, keeping the file's line endings."""
-    line_ending = '\r\n' if '\r\n' in existing else '\n'
+    line_ending = '\r\n' if '\r\n' in existing else '\r' if '\r' in existing else '\n'
     replacement = _LINE_BREAK_RE.sub(line_ending, content)
     normalized_old = _LINE_BREAK_RE.sub(line_ending, old_text)
     if normalized_old != old_text and (occurrences := existing.count(normalized_old)) > 0:
@@ -281,35 +281,52 @@ def _find_whitespace_span(existing: str, old_text: str) -> tuple[tuple[int, int]
     first = padded.find(needle)
     if first == -1:
         return None, 0
-    count = 1
-    cursor = first + 1
-    while (nxt := padded.find(needle, cursor)) != -1:
-        count += 1
-        cursor = nxt + 1
-    if count > 1:
-        return None, count
+    if padded.find(needle, first + 1) != -1:
+        return None, max(2, padded.count(needle))
     norm_start = first if leading else first - 1
     norm_end = norm_start + len(core)
     start_idx = bisect_right(norm_starts, norm_start) - 1
     end_idx = bisect_right(norm_starts, norm_end - 1) - 1
     start = orig_starts[start_idx] + (norm_start - norm_starts[start_idx])
     end = orig_starts[end_idx] + (norm_end - norm_starts[end_idx])
-    return _expand_span(existing, start, end, leading, trailing), 1
-
-
-def _expand_span(existing: str, start: int, end: int, leading: str, trailing: str) -> tuple[int, int]:
-    """Extend a token-aligned span to cover leading or trailing whitespace requested by `old_text`."""
     if leading:
-        while start > 0 and existing[start - 1] not in '\r\n' and existing[start - 1].isspace():
-            start -= 1
-        if _LINE_BREAK_RE.search(leading):
-            start -= next((len(seq) for seq in ('\r\n', '\n', '\r') if existing.endswith(seq, 0, start)), 0)
+        start = _expand_leading(existing, start, leading)
     if trailing:
-        pattern = _TRAILING_BREAK_RE if _LINE_BREAK_RE.search(trailing) else _TRAILING_HORIZ_RE
-        match = pattern.match(existing, end)
+        end = _expand_trailing(existing, end, trailing)
+    return (start, end), 1
+
+
+def _skip_horiz_back(text: str, pos: int) -> int:
+    while pos > 0 and text[pos - 1] not in '\r\n' and text[pos - 1].isspace():
+        pos -= 1
+    return pos
+
+
+def _expand_leading(existing: str, start: int, leading: str) -> int:
+    if leading[-1] not in '\r\n':
+        start = _skip_horiz_back(existing, start)
+    for _ in _LINE_BREAK_RE.finditer(leading):
+        probe = _skip_horiz_back(existing, start)
+        if existing.endswith('\r\n', 0, probe):
+            start = probe - 2
+        elif probe > 0 and existing[probe - 1] in '\r\n':
+            start = probe - 1
+        else:
+            break
+    return start
+
+
+def _expand_trailing(existing: str, end: int, trailing: str) -> int:
+    for _ in _LINE_BREAK_RE.finditer(trailing):
+        match = _TRAILING_BREAK_RE.match(existing, end)
+        if match is None:
+            break
+        end = match.end()
+    if trailing[-1] not in '\r\n':
+        match = _TRAILING_HORIZ_RE.match(existing, end)
         assert match is not None
         end = match.end()
-    return start, end
+    return end
 
 
 _T = TypeVar('_T')
