@@ -739,6 +739,16 @@ class TestWriteMemory:
         with pytest.raises(ModelRetry, match='not a valid memory filename'):
             await toolset.write_memory(_ctx('invalid'), 'body', file='../secret')
 
+    async def test_space_filename_is_normalized_to_dashes(self) -> None:
+        capability = Memory[None]()
+        toolset = MemoryToolset(capability)
+        result = await toolset.write_memory(_ctx('spaced'), 'body', file='SITE VISIT.md')
+        assert result['file'] == 'SITE-VISIT.md'
+        assert await toolset.read_memory(_ctx('read-spaced'), 'SITE VISIT.md') == 'body\n'
+        memory_file = await capability.store.read('main/SITE-VISIT.md', max_chars=1_000)
+        assert memory_file is not None
+        assert memory_file.content == 'body\n'
+
     async def test_edit_errors_do_not_mutate(self) -> None:
         capability = Memory[None]()
         toolset = MemoryToolset(capability)
