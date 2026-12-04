@@ -13345,6 +13345,7 @@ async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bo
     active = 0
     peak = 0
     attempts = 0
+    finished = 0
     changed = asyncio.Condition()
     release = asyncio.Event()
 
@@ -13360,13 +13361,16 @@ async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bo
 
     @agent.tool_plain
     async def work() -> str:
-        nonlocal active, peak
+        nonlocal active, peak, finished
         async with changed:
             active += 1
             peak = max(peak, active)
             changed.notify_all()
         await release.wait()
-        active -= 1
+        async with changed:
+            active -= 1
+            finished += 1
+            changed.notify_all()
         return 'done'
 
     connection = BlockingRealtimeConnection(
@@ -13380,6 +13384,9 @@ async def test_agent_max_tool_concurrency_bounds_realtime_tool_calls(limited: bo
             async with changed:
                 await changed.wait_for(lambda: (attempts == 3 and active == 2) if limited else active == 3)
         release.set()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            async with changed:
+                await changed.wait_for(lambda: finished == 3)
         await session.close()
         events.cancel()
 
