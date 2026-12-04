@@ -2,16 +2,15 @@
 
 Temporal runs a function tool in an activity named after its toolset's `id`, so the tool's I/O is recorded by
 construction, and what can go wrong is around it: workflow code (hooks, instructions, workflow-side tools) that
-doesn't replay the way it ran. Every case's toolsets now carry an `id`, so an id-less toolset, which Temporal
-refuses when the agent is built, would fail the module-scoped fixture and so every case in this module, not just
-its own. Each case in
+doesn't replay the way it ran. A capability that declares `durable_unsupported_reason` for Temporal is verified
+to raise `UserError` at construction, which its `refused` cell in `ENGINE_SUPPORT` must name. Each case in
 `tests/capability_cases.py` and `tests/harness/capability_cases.py` with `calls` makes them in a workflow, one per
 response. A `Replayer` must replay the recorded history equal, without a request, and the activities the run
 scheduled must be the ones the case's `durable_steps.temporal` lists. `tests/harness/test_durable_tool_io.py` runs
 the same calls under DBOS.
 
-One dev server and one worker serve the module. The workflow runs unsandboxed: the cases' stand-ins (in-process MCP
-servers, counting clients, temporary directories) live in this process, and replaying is what checks determinism.
+One dev server and one worker serve the module. The workflow, `CaseWorkflow` in `tests/harness/_temporal_cases.py`,
+runs unsandboxed, for the reason that module gives.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import UserError
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.temporal_utils import temporal_dev_server_cache_dir
 
@@ -34,14 +33,12 @@ from ..capability_cases import DURABLE_TEMPORAL, SCENARIO_RUNS, Scenario
 from ._contracts import CASES, assert_cell_holds, contract_cases
 from ._durable_cases import (
     OBSERVED,
-    PROMPT,
     assert_scenario_cell,
     build_case,
     counting_requests,
     installed,
     journal_breaks,
     observe_run,
-    one_call_per_response,
     scenario_agent,
     scenario_breaks,
 )
@@ -50,32 +47,26 @@ pytest.importorskip('temporalio')
 
 from temporalio import workflow
 from temporalio.client import Client, WorkflowFailureError
-from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
-from temporalio.workflow import ActivityConfig
+from temporalio.worker import Replayer, Worker
 
-from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
+
+from ._temporal_cases import (
+    AGENTS,
+    RUNNER,
+    TASK_QUEUE,
+    CaseWorkflow,
+    ReplayedCaseWorkflow,
+    build_case_agent,
+    temporal_durability,
+)
 
 # No 3.14 skip, unlike the sandboxed Temporal suites: the sandbox is what fails there, and this module runs unsandboxed.
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
 
-TASK_QUEUE = 'capability-cases'
-# The worker and the `Replayer` run the workflow on the same runner, unsandboxed for the reason the module docstring
-# gives. It holds no state, so one instance serves both.
-_RUNNER = UnsandboxedWorkflowRunner()
-
-_AGENTS: dict[str, Agent[None, str]] = {}
-"""The agent that makes each case's calls, which the workflow runs by case name; `temporal` builds them."""
-
-
-@workflow.defn(failure_exception_types=[Exception])
-class CaseWorkflow:
-    """Runs the agent of the case it's given; failing on any exception, so a broken case fails fast."""
-
-    @workflow.run
-    async def run(self, name: str) -> str:
-        return (await _AGENTS[name].run(PROMPT)).output
+_BUILD_ERRORS: dict[str, str] = {}
+"""The refusal each case's agent raised when it was built, which the case's `refused` cell must name."""
 
 
 @workflow.defn(failure_exception_types=[Exception])
@@ -84,20 +75,12 @@ class ScenarioWorkflow:
 
     @workflow.run
     async def run(self, scenario: str) -> list[str]:
-        return await observe_run(_AGENTS[scenario])
+        return await observe_run(AGENTS[scenario])
 
 
 @dataclass
 class _Temporal:
     client: Client
-
-
-def _activity_config() -> ActivityConfig:
-    # One attempt, so a failing activity fails the workflow instead of retrying with backoff.
-    return ActivityConfig(
-        start_to_close_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-        retry_policy=RetryPolicy(maximum_attempts=1),
-    )
 
 
 @pytest.fixture(scope='module')
@@ -106,29 +89,28 @@ async def temporal(tmp_path_factory: pytest.TempPathFactory) -> AsyncIterator[_T
     for name, case in CASES.items():
         if not (DURABLE_TEMPORAL.applies(name, case) and installed(name)):
             continue
-        assert case.calls is not None
-        _AGENTS[name] = Agent(
-            one_call_per_response(case.calls.made, case.calls.model_profile),
-            name=f'{name}_agent',
-            deps_type=type(None),
-            capabilities=[
-                *build_case(name, tmp_path_factory.mktemp(name)),
-                TemporalDurability[None](activity_config=_activity_config()),
-            ],
-        )
+        capabilities = build_case(name, tmp_path_factory.mktemp(name))
+        durability = temporal_durability()
+        if any(cap.durable_unsupported_reason(durability.engine_spec) is not None for cap in capabilities):
+            with pytest.raises(UserError, match='does not support durable execution') as exc_info:
+                build_case_agent(name, capabilities, durability)
+            _BUILD_ERRORS[name] = str(exc_info.value)
+            continue
+        AGENTS[name] = build_case_agent(name, capabilities, durability)
     for scenario in SCENARIO_RUNS:
-        _AGENTS[scenario] = scenario_agent(scenario, TemporalDurability[None](activity_config=_activity_config()))
+        AGENTS[scenario] = scenario_agent(scenario, temporal_durability())
     async with await WorkflowEnvironment.start_local(download_dest_dir=temporal_dev_server_cache_dir()) as env:  # pyright: ignore[reportUnknownMemberType]
         client = await Client.connect(env.client.service_client.config.target_host, plugins=[PydanticAIPlugin()])
         async with Worker(
             client,
             task_queue=TASK_QUEUE,
             workflows=[CaseWorkflow, ScenarioWorkflow],
-            plugins=[AgentPlugin(agent) for agent in _AGENTS.values()],
-            workflow_runner=_RUNNER,
+            plugins=[AgentPlugin(agent) for agent in AGENTS.values()],
+            workflow_runner=RUNNER,
         ):
             yield _Temporal(client)
-    _AGENTS.clear()
+    AGENTS.clear()
+    _BUILD_ERRORS.clear()
 
 
 def _causes(error: BaseException) -> str:
@@ -143,6 +125,8 @@ def _causes(error: BaseException) -> str:
 
 async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], Counter[str]]) -> list[str]:
     """How the case of `name` breaks `DURABLE_TEMPORAL`."""
+    if name in _BUILD_ERRORS:
+        return [f'agent construction refused: {_BUILD_ERRORS[name]}']
     calls = CASES[name].calls
     assert calls is not None
     workflow_id = f'{name}-{uuid.uuid4()}'
@@ -161,9 +145,9 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
 
     before = count_requests()
     replayer = Replayer(
-        workflows=[CaseWorkflow],
-        plugins=[PydanticAIPlugin(), AgentPlugin(_AGENTS[name])],
-        workflow_runner=_RUNNER,
+        workflows=[ReplayedCaseWorkflow],
+        plugins=[PydanticAIPlugin(), AgentPlugin(AGENTS[name])],
+        workflow_runner=RUNNER,
     )
     replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
     failure = replay.replay_failure
@@ -177,7 +161,7 @@ async def _breaks(name: str, temporal: _Temporal, count_requests: Callable[[], C
     ]
     return breaks + journal_breaks(
         activities,
-        prefix=f'agent__{_AGENTS[name].name}__',
+        prefix=f'agent__{AGENTS[name].name}__',
         model_request='model_request',
         calls=len(calls.made),
         follow_ups=calls.follow_ups,
@@ -212,13 +196,13 @@ async def test_a_scenario_observes_the_same_on_temporal_replay(scenario: Scenari
         breaks = [f'the workflow fails: {_causes(error)}']
     else:
         history = await temporal.client.get_workflow_handle(workflow_id).fetch_history()
-        agent = _AGENTS[scenario]
+        agent = AGENTS[scenario]
         assert agent.name is not None
         OBSERVED.pop(agent.name, None)
         replayer = Replayer(
             workflows=[ScenarioWorkflow],
             plugins=[PydanticAIPlugin(), AgentPlugin(agent)],
-            workflow_runner=_RUNNER,
+            workflow_runner=RUNNER,
         )
         replay = await replayer.replay_workflow(history, raise_on_replay_failure=False)
         breaks = [] if replay.replay_failure is None else [f'the history does not replay: {replay.replay_failure!r}']

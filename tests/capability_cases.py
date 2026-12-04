@@ -973,6 +973,14 @@ ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
         }
         for name in ('CompactOnRequest', 'PydanticAIDocs')
     },
+    'Timers': {
+        engine: Support(
+            'refused',
+            'in-process timers cannot survive replay or worker restart',
+            raises=r'`Timers` does not support durable execution with',
+        )
+        for engine in ENGINES
+    },
 }
 """The cells of the engine x case table that differ from the default `engine_support` gives, by case name."""
 

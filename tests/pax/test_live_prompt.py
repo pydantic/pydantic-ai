@@ -276,6 +276,17 @@ async def test_working_rule_counts_the_turn_and_names_esc() -> None:
             live.console.width = 50
             rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
             assert rule == '─ Working ⠋ Enter to queue · Alt+Enter to steer ──'
+            # With room, a queued prompt adds Ctrl+N, the first hint to give way when the row is full.
+            live.console.width = 100
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            assert (
+                rule
+                == '─ Working ⠋ 1m 12s · Esc to interrupt · Enter to queue · Alt+Enter to steer · Ctrl+N to steer next ─'
+            )
+            live.console.width = 90
+            rule = next(Text.from_ansi(row).plain for row in live.frame() if 'Working' in row)
+            # One hint too many for the row: Ctrl+N gives way and the rest of the row is unchanged.
+            assert rule == '─ Working ⠋ 1m 12s · Esc to interrupt · Enter to queue · Alt+Enter to steer ──────────────'
             pipe.send_text('\x1b')
             await done.wait()
         assert not live.interrupts.exit_requested
