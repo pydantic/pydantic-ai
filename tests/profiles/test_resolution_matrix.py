@@ -3097,21 +3097,23 @@ def test_qwen3_8_has_no_native_mid_conversation_system_role_on_every_host():
         'cerebras': CerebrasProvider.model_profile('qwen-3.8-27b'),
         'alibaba': AlibabaProvider.model_profile('qwen3.8-27b'),
     }
-    assert {host: profile.get('supports_inline_system_prompts', False) for host, profile in profiles.items()} == {
-        host: False for host in profiles
-    }
-    assert not any(profile.get('needs_sealed_system_blocks', False) for profile in profiles.values())
+    assert all(profile is not None for profile in profiles.values())
+    assert {
+        host: profile.get('supports_inline_system_prompts', False) for host, profile in profiles.items() if profile
+    } == {host: False for host in profiles}
+    assert not any(profile.get('needs_sealed_system_blocks', False) for profile in profiles.values() if profile)
 
 
 @pytest.mark.skipif(not (groq_imports() and huggingface_imports()), reason='providers not installed')
 def test_other_qwen_models_keep_the_native_mid_conversation_system_role_on_groq_and_huggingface():
-    assert GroqProvider.model_profile('qwen/qwen3-32b').get('supports_inline_system_prompts') is True
-    assert GroqProvider.model_profile('qwen/qwen3.6-27b').get('supports_inline_system_prompts') is True
-    assert (
-        HuggingFaceProvider.model_profile('Qwen/Qwen3-Next-80B-A3B-Instruct').get('supports_inline_system_prompts')
-        is True
-    )
-    assert HuggingFaceProvider.model_profile('Qwen/Qwen3-8B').get('supports_inline_system_prompts') is True
+    for profile in (
+        GroqProvider.model_profile('qwen/qwen3-32b'),
+        GroqProvider.model_profile('qwen/qwen3.6-27b'),
+        HuggingFaceProvider.model_profile('Qwen/Qwen3-Next-80B-A3B-Instruct'),
+        HuggingFaceProvider.model_profile('Qwen/Qwen3-8B'),
+    ):
+        assert profile is not None
+        assert profile.get('supports_inline_system_prompts') is True
 
 
 @pytest.mark.skipif(not groq_imports(), reason='groq not installed')
