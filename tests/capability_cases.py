@@ -929,7 +929,7 @@ class Support:
     """How a durable engine runs something: a case's calls here, a workspace backend's calls in W1.
 
     - `supported`: a suite runs it under the engine and checks what the engine records.
-    - `limited`: the same, and `reason` names the limit, which the suite also asserts.
+    - `limited`: the same, and `reason` names the limit.
     - `refused`: the engine raises, matching the `raises` regex, and the suite checks it does.
     - `broken`: the engine runs it and gets it wrong. `issue` tracks the bug, and the suite checks it still
       reproduces, so the cell fails once the bug is fixed.
@@ -1007,9 +1007,6 @@ _FOREGROUND = (
     'the engine runs tool calls sequentially, so the tool runs in the foreground and returns its result inline'
 )
 _SEQUENTIAL_DEFAULT = f"{_FOREGROUND}; `parallel_execution_mode='sequential'` is the default"
-_NO_WAIT = (
-    'a mid-run approval wait raises `UserError` under the engine, so no background task can keep running across it'
-)
 _NO_DURABLE_WAIT = 'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`'
 _WAIT_REFUSED = 'does not support waiting for external events yet'
 _HATCHET_UNTESTED = Support('untested', 'no test runs the scenario under Hatchet yet', issue=UNTESTED_ENGINES_ISSUE)
@@ -1039,11 +1036,11 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
     },
     'BackgroundTools.survives_approval_wait': {
         'temporal': Support('supported'),
-        'dbos': Support('broken', _NO_WAIT, issue=14443),
+        'dbos': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED, issue=14443),
         'prefect': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'aws_lambda': Support('limited', f'{_FOREGROUND}, so no call is in flight across the wait'),
         'absurd': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
-        'pgtask': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
+        'pgtask': Support('limited', f'{_SEQUENTIAL_DEFAULT}, so no call is in flight across the wait'),
         'azure_durable_task': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'render': Support('refused', _NO_DURABLE_WAIT, raises=_WAIT_REFUSED),
         'hatchet': _HATCHET_UNTESTED,
@@ -1087,13 +1084,6 @@ SCENARIO_SUPPORT: Mapping[Scenario, Mapping[Engine, Support]] = {
   run them.
 
 These never feed D1's exemptions, which come from `ENGINE_SUPPORT` alone.
-"""
-
-BROKEN_SIGNATURES: Mapping[int, str] = {14443: _WAIT_REFUSED}
-"""How the bug behind each `broken` scenario cell's issue shows today, as a regex the observed outcome must match.
-
-`Support` only lets a `refused` cell name what the engine raises, so a broken cell's signature lives here: once the
-issue is fixed the outcome changes, and the cell fails.
 """
 
 

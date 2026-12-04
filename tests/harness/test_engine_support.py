@@ -15,20 +15,21 @@ from pathlib import Path
 
 import pytest
 
+from .. import capability_cases
 from .._inline_snapshot import snapshot
 from ..append_only import discover_capabilities
 from ..capability_cases import (
-    BROKEN_SIGNATURES,
     ENGINE_CAPABILITIES,
     ENGINE_SUPPORT,
     ENGINES,
     SCENARIO_RUNS,
     SCENARIO_SUPPORT,
     SCENARIOS,
+    Contract,
     Support,
     engine_support,
 )
-from ._contracts import CASES, PUBLIC
+from ._contracts import CASES, PUBLIC, assert_cell_holds
 from .capability_cases import HARNESS_CAPABILITY_PACKAGES
 
 DURABILITY_PACKAGES = ('pydantic_ai.durable_exec', *HARNESS_CAPABILITY_PACKAGES)
@@ -161,14 +162,14 @@ def test_the_d1_suites_run_every_run_context_scenario() -> None:
     assert run_context == set(SCENARIO_RUNS)
 
 
-def test_every_broken_scenario_cell_has_a_signature() -> None:
-    """Every `broken` cell's issue has a signature, and a signature no cell uses is stale: the keys stay in sync.
+def test_a_refused_cell_must_still_raise_what_it_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `refused` cell passes while the case's breaks show what it names, and fails once they don't.
 
-    The scenario's own tests match the signature against the observed outcome: the D1 suites
-    (`tests/harness/test_durable_tool_io.py` and `tests/harness/test_durable_temporal_replay.py`) for the `RunContext`
-    scenarios, and `tests/harness/background_tools/test_durable_engines.py` for the `BackgroundTools` ones.
-
-    It reads test tables, with no provider exchange to record, so it isn't a VCR test.
+    It checks the suites' own judgement on a stand-in cell, with no provider exchange to record, so it isn't a VCR test.
     """
-    broken = {cell.issue for cells in SCENARIO_SUPPORT.values() for cell in cells.values() if cell.level == 'broken'}
-    assert broken == set(BROKEN_SIGNATURES)
+    cell = Support('refused', 'no id', raises='needs an `id`', issue=1)
+    monkeypatch.setattr(capability_cases, 'ENGINE_SUPPORT', {'Planning': {'temporal': cell}})
+    contract = Contract('durable_temporal', applies=lambda _name, _case: True, exempt={'Planning': cell.exempt})
+    assert_cell_holds('temporal', contract, 'Planning', ['the workflow fails: UserError: toolsets needs an `id`'])
+    with pytest.raises(AssertionError, match='Planning no longer raises'):
+        assert_cell_holds('temporal', contract, 'Planning', ['the workflow fails: something else'])

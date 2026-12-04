@@ -79,7 +79,7 @@ The engine-side rules (what crosses a durable boundary, workspace routing, workf
   - `DURABLE_TEMPORAL`: `tests/harness/test_durable_temporal_replay.py` runs them in a Temporal workflow, on one dev server per module, and replays the recorded history with a `Replayer`, which must succeed without a request. An agent Temporal refuses breaks it, so a case Temporal refuses or gets wrong has a `refused` or `broken` cell, with its issue.
 - `ENGINE_SUPPORT` (in `tests/capability_cases.py`) is the engine x case table: what each engine in `ENGINES` does with each case's calls, as a `Support` cell. A cell it doesn't list is `supported` under the engines a suite runs every case under (`SUITE_ENGINES`: DBOS and Temporal) and `untested` under the others. `Support` is shared, so W1 can key the same type by workspace backend.
   - `supported`: the engine's suite runs the calls and checks what the engine records.
-  - `limited`: the same, and `reason` names the limit, which the suite must also assert.
+  - `limited`: the same, and `reason` names the limit.
   - `refused`: `raises` is a regex of what the engine raises, and the suite fails once the engine stops raising it.
   - `broken`: the engine runs the calls and gets them wrong. It carries the `issue` that tracks the bug, and the suite fails once the bug no longer reproduces.
   - `untested`: no suite runs the calls under the engine yet; it carries the `issue` that tracks adding one. `test_measured_cells_only_go_up` pins how many cells each engine measures, the ones that aren't `untested`: a PR may raise that count by testing a cell, never lower it. It pins the number of cases with calls too, so a new case that no suite measures changes a snapshot.
