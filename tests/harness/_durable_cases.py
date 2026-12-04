@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import re
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
@@ -290,14 +289,11 @@ def scenario_breaks(scenario: Scenario, first: Sequence[str], recovered: Sequenc
 
 
 def assert_scenario_cell(engine: Engine, scenario: Scenario, breaks: Sequence[str]) -> None:
-    """`breaks` must be what the scenario's `SCENARIO_SUPPORT` cell for `engine` says: none, or its refusal."""
+    """The scenario's `SCENARIO_SUPPORT` cell for `engine` is `supported`, and the run broke none of it.
+
+    The D1 suites check only a `supported` cell: a scenario DBOS or Temporal refuses or limits needs its own check
+    designed (what ran before a refusal, what the limit is) before they run it.
+    """
     cell = SCENARIO_SUPPORT[scenario][engine]
-    # A `limited` cell needs its limit checked, which no scenario does yet, so it fails below until one does.
-    if cell.level == 'supported':
-        assert not breaks, '; '.join(breaks)
-    # No D1 scenario is refused under DBOS or Temporal since #15404, but a later cell may be.
-    else:  # pragma: lax no cover
-        assert cell.level == 'refused' and cell.raises is not None, f'{scenario} is {cell.level} under {engine}'
-        assert any(re.search(cell.raises, line) for line in breaks), (
-            f'{scenario} no longer raises {cell.raises!r} under {engine}: update its cell ({breaks})'
-        )
+    assert cell.level == 'supported', f'{scenario} is {cell.level} under {engine}: design its check first'
+    assert not breaks, '; '.join(breaks)

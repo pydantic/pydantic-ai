@@ -203,18 +203,12 @@ _SCENARIO_WORKFLOWS = {scenario: _scenario_workflow(scenario) for scenario in SC
 async def test_a_scenario_observes_the_same_after_dbos_recovery(scenario: Scenario, dbos: DBOS) -> None:
     """The events and enqueued messages a run observes come back the same, each once, when recovery re-executes it."""
     workflow_id = str(uuid.uuid4())
-    try:
-        with SetWorkflowID(workflow_id):
-            first = await _SCENARIO_WORKFLOWS[scenario]()
-    # Only a scenario DBOS refuses gets here, and none does since #15404.
-    except UserError as error:  # pragma: lax no cover
-        breaks = [f'the engine refuses: {error}']
-    else:
-        steps = await dbos.list_workflow_steps_async(workflow_id)
-        handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
-        recovered = await handle.get_result(polling_interval_sec=0.01)
-        breaks = scenario_breaks(scenario, first, recovered)
-    assert_scenario_cell('dbos', scenario, breaks)
+    with SetWorkflowID(workflow_id):
+        first = await _SCENARIO_WORKFLOWS[scenario]()
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
+    recovered = await handle.get_result(polling_interval_sec=0.01)
+    assert_scenario_cell('dbos', scenario, scenario_breaks(scenario, first, recovered))
 
 
 _SHELL_DIRECTORY = Path(tempfile.mkdtemp(prefix='harness_durable_tool_io_shell_'))
