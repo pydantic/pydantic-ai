@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -104,6 +104,7 @@ with try_import() as imports_successful:
     from hatchet_sdk.contracts import workflows_pb2
     from hatchet_sdk.exceptions import IdempotencyCollisionError, NonDeterminismError, TaskRunError
     from hatchet_sdk.features.streams import StreamEvent
+    from hatchet_sdk.runnables.types import ValidTaskReturnType
     from hatchet_sdk.runnables.workflow import TaskRunRef
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -155,6 +156,15 @@ class Prompt(BaseModel):
     prompt: str
     trigger_id: str = Field(default_factory=lambda: uuid4().hex)
     """Different for every `Prompt` a test creates, and the same when the client sends one trigger again."""
+
+
+OutputT = TypeVar('OutputT', bound='ValidTaskReturnType')
+
+
+def _one_run_per_prompt() -> TTLBasedIdempotencyConfig:
+    """The idempotency key of a durable task whose test counts what its run did: see `_start`."""
+    # TTL, not status: the engine releases a status key when the run finishes, which can be before the second trigger.
+    return TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
 
 
 class RunOutput(BaseModel):
@@ -276,7 +286,7 @@ def _build_app(hatchet: Hatchet, workspace_dir: Path) -> tuple[App, list[Any]]:
         calls.tools.append(city)
         return f'sunny in {ctx.deps.city_prefix}{city}'
 
-    @hatchet.durable_task(name='pydantic_ai_test_weather', input_validator=Prompt)
+    @hatchet.durable_task(name='pydantic_ai_test_weather', input_validator=Prompt, idempotency=_one_run_per_prompt())
     async def run_weather(input: Prompt, ctx: DurableContext) -> RunOutput:
         result = await weather_agent.run(input.prompt, deps=Deps(city_prefix='downtown '), timeout=60)
         return RunOutput(output=result.output, run_id=result.run_id)
@@ -421,7 +431,11 @@ def _build_content_flag(hatchet: Hatchet, worker_content: bool) -> ContentFlagSc
                 span.set_attribute('content', CONTENT_SENTINEL)
         return 'read'
 
-    @hatchet.durable_task(name=f'pydantic_ai_test_content_flag_{worker_content}', input_validator=Prompt)
+    @hatchet.durable_task(
+        name=f'pydantic_ai_test_content_flag_{worker_content}',
+        input_validator=Prompt,
+        idempotency=_one_run_per_prompt(),
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         # The run's own spans go to a provider of their own: the test reads only what the tool task traces.
         settings = InstrumentationSettings(
@@ -444,7 +458,9 @@ def _build_unserializable(hatchet: Hatchet) -> Scenario:
         tool_calls.append('make_object')
         return object()
 
-    @hatchet.durable_task(name='pydantic_ai_test_unserializable', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_unserializable', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -509,7 +525,7 @@ def _build_retrying(hatchet: Hatchet) -> Scenario:
         capabilities=[RetryOnModelErrors(max_attempts=2, initial_delay=0), durability],
     )
 
-    @hatchet.durable_task(name='pydantic_ai_test_retrying', input_validator=Prompt)
+    @hatchet.durable_task(name='pydantic_ai_test_retrying', input_validator=Prompt, idempotency=_one_run_per_prompt())
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -547,7 +563,9 @@ def _build_unretryable(hatchet: Hatchet) -> Scenario:
         tool_calls.append(kind)
         raise UNRETRYABLE_ERRORS[kind]
 
-    @hatchet.durable_task(name='pydantic_ai_test_unretryable', input_validator=Prompt)
+    @hatchet.durable_task(
+        name='pydantic_ai_test_unretryable', input_validator=Prompt, idempotency=_one_run_per_prompt()
+    )
     async def run(input: Prompt, ctx: DurableContext) -> dict[str, Any]:
         try:
             await agent.run(input.prompt)
@@ -673,9 +691,7 @@ def _scenario(
     **run_kwargs: Any,
 ) -> Scenario:
     assert agent.name is not None
-    # One run per trigger, whatever the run's state when the client sends the trigger again: see `_trigger`.
-    idempotency = TTLBasedIdempotencyConfig(key_expression='input.trigger_id', ttl=timedelta(hours=1))
-    run = _durable_run(hatchet, agent.name, agent, idempotency=idempotency, **run_kwargs)
+    run = _durable_run(hatchet, agent.name, agent, idempotency=_one_run_per_prompt(), **run_kwargs)
     return Scenario(run=run, calls=[] if calls is None else calls, workflows=[run, *durability.workflows])
 
 
@@ -1191,7 +1207,7 @@ async def shared_event_loop(anyio_backend: str) -> AsyncIterator[None]:
 async def test_agent_run_in_durable_task(app: App):
     """Model requests and tool calls run as child tasks, with `deps` serialized into the tool's task."""
     app.calls.tools.clear()
-    output = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'))
+    output = await _result(app.run_weather, 'What is the weather?')
     assert output.output == 'Answer: sunny in downtown Paris'
     assert app.calls.tools == ['Paris']
 
@@ -1240,7 +1256,7 @@ async def test_replayed_durable_task_reuses_child_results(app: App):
 
     The run has a `timeout=`, so its deadline crosses into every child task's input, which Hatchet checks on replay.
     """
-    ref = await app.run_weather.aio_run(Prompt(prompt='What is the weather?'), wait_for_result=False)
+    ref = await _start(app.run_weather, 'What is the weather?')
     await _finished_in_olap(app.hatchet, ref.workflow_run_id)
     first = await ref.aio_result()
     requests, tools = app.calls.model_requests, list(app.calls.tools)
@@ -1406,7 +1422,7 @@ async def test_errors_a_retry_cannot_fix_are_not_retried(app: App, kind: str):
     """A usage limit or workspace error fails a task the same way on every attempt, so it isn't retried."""
     app.unretryable.calls.clear()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        await app.unretryable.run.aio_run(Prompt(prompt=kind))
+        await _result(app.unretryable.run, kind)
     assert app.unretryable.calls == [kind]
 
 
@@ -1414,7 +1430,7 @@ async def test_unserializable_tool_result_is_not_retried(app: App):
     """A tool result that can't be serialized fails the run with a `UserError`, without running the tool again."""
     app.unserializable.calls.clear()
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        output = await app.unserializable.run.aio_run(Prompt(prompt='hi'))
+        output = await _result(app.unserializable.run)
     assert 'failed to be serialized' in output['error']
     assert app.unserializable.calls == ['make_object']
 
@@ -1435,7 +1451,7 @@ async def test_stream_failing_after_output_does_not_fall_back(app: App):
 async def test_retry_on_model_errors_replaces_task_retries(app: App):
     """With `RetryOnModelErrors`, a failing model is retried as often as the capability says, not times the task's `retries`."""
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        assert await app.retrying.run.aio_run(Prompt(prompt='hi')) == {'type': 'ModelServerError'}
+        assert await _result(app.retrying.run) == {'type': 'ModelServerError'}
     assert app.retrying.calls == ['call', 'call']
 
 
@@ -1482,17 +1498,27 @@ def test_stream_agent_events_needs_event_stream(app: App):
         app.durability.stream_agent_events('run-id')
 
 
-async def _trigger(scenario: Scenario) -> TaskRunRef[Prompt, dict[str, Any]]:
-    """Forget what `scenario` saw and start one run of its durable task.
+async def _start(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> TaskRunRef[Prompt, OutputT]:
+    """Start one run of `run`, a durable task with the `_one_run_per_prompt` key.
 
     The client sends a trigger again when it can't read the engine's reply, although the engine may have started the
-    run. The engine rejects the second trigger and names that run, so only one run adds to `scenario.calls`.
+    run. The engine rejects the second trigger and names that run, so only one run records what it did.
     """
-    scenario.calls.clear()
     try:
-        return await scenario.run.aio_run(Prompt(prompt='hi'), wait_for_result=False)
+        return await run.aio_run(Prompt(prompt=prompt), wait_for_result=False)
     except IdempotencyCollisionError as collision:
-        return scenario.run.get_run_ref(collision.existing_run_external_id)
+        return run.get_run_ref(collision.existing_run_external_id)
+
+
+async def _result(run: Standalone[Prompt, OutputT], prompt: str = 'hi') -> OutputT:
+    ref = await _start(run, prompt)
+    return await ref.aio_result()
+
+
+async def _trigger(scenario: Scenario) -> TaskRunRef[Prompt, dict[str, Any]]:
+    """Forget what `scenario` saw and start one run of its durable task."""
+    scenario.calls.clear()
+    return await _start(scenario.run)
 
 
 async def _run(app: App, name: str) -> dict[str, Any]:
@@ -2040,7 +2066,7 @@ async def test_a_tool_task_records_content_only_if_the_run_and_worker_allow_it(
     scenario.exporter.clear()
     prompt = 'with content' if run_content else 'without content'
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-        assert await scenario.run.aio_run(Prompt(prompt=prompt)) == {'output': '{"read_flag":"read"}'}
+        assert await _result(scenario.run, prompt) == {'output': '{"read_flag":"read"}'}
     expected = run_content and worker_content
     assert scenario.flags == [expected]
     (span,) = [span for span in scenario.exporter.get_finished_spans() if span.name == 'read_flag']
