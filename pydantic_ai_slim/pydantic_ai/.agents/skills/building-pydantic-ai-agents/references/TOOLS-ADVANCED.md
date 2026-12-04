@@ -81,20 +81,21 @@ Not every failure is a retry. Choose the exception by what you want the model to
 - Any other exception propagates and aborts the run.
 
 ```python
-from pathlib import Path
+from pydantic_ai import Agent, RunContext, ToolFailed
+from pydantic_ai.capabilities import LocalWorkspace
 
-from pydantic_ai import Agent, ToolFailed
-
-agent = Agent('openai:gpt-5.2')
+agent = Agent('openai:gpt-5.2', capabilities=[LocalWorkspace('.')])
 
 
-@agent.tool_plain
-def read_file(path: str) -> str:
-    file_path = Path(path)
-    if not file_path.is_file():
+@agent.tool
+async def read_file(ctx: RunContext[None], path: str) -> str:
+    try:
+        return await ctx.workspace.read_text(path)
+    except FileNotFoundError:
         raise ToolFailed(f'File not found: {path}')
-    return file_path.read_text()
 ```
+
+Tools that touch project files should use `ctx.workspace`, not `Path` or `open()`, so they follow the agent into sandboxes and remote workspaces and respect workspace authority (`ReadOnlyWorkspace`, trusted workspaces). See [WORKSPACES.md](WORKSPACES.md).
 
 The failure is recorded in message history as a `ToolReturnPart` with `outcome='failed'` — the other error outcome beside `'retried'` — and traced as an error in telemetry. Pydantic AI uses the provider's native error field where one exists; otherwise model-visible content is JSON-framed as `{"error": ...}` so the failure remains explicit.
 
@@ -141,6 +142,7 @@ Reach for these features when the user needs more than a simple function tool:
 - `ToolReturn` for rich return values, separate content/metadata, and `tools` names that reveal deferred tools
 - `prepare=` for dynamic tool definitions
 - `timeout=` for tool execution limits, or `Agent(tool_timeout=...)` for a default on every tool registered on the agent
+- `annotations=ToolAnnotations(read_only=..., destructive=..., idempotent=..., open_world=..., long_running=...)` to declare facts about the tool (mirroring MCP's `ToolAnnotations`, plus `long_running` for tools that typically take seconds or more, which MCP never sets) — never sent to the model; a capability may act on an annotation that's set, never on one left `None`, and nothing in Pydantic AI acts on them yet; placement and run policy stay in `durable`, `sequential`, `timeout`, `defer_loading` and `ui_visibility`. MCP tools carry the server's hints, so trust them only for trusted servers. Capabilities should read `ToolDefinition.annotations` instead of pattern-matching tool names
 - `sequential=True` to make a tool a barrier — it runs alone (tools emitted before it finish first, tools after it start once it finishes) while other tools parallelize around it; works on function tools and on output tools via `ToolOutput(sequential=True)`
 
 Example with `ToolReturn`:

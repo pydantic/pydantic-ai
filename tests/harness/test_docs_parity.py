@@ -183,6 +183,7 @@ _CAPABILITY_PAGE_META = {
     'repo-context.md': ('repo_context', 'Repo Context'),
     'report-stale-files.md': ('report_stale_files', 'Report Stale Files'),
     'repair-tool-arguments.md': ('repair_tool_arguments', 'Repair Tool Arguments'),
+    'convert-files.md': ('convert_files', 'Convert Files'),
     'render-workflows.md': ('render', 'Render Workflows'),
     'researcher.md': ('researcher', 'Researcher'),
     'pydantic-ai-docs.md': ('pydantic_ai_docs', 'Pydantic AI Docs'),

@@ -560,17 +560,21 @@ compacted to `target_tokens` (or `target_fraction`), by default half the trigger
    and with one it is summarized while it fits `summary_input_tokens` and kept verbatim otherwise.
 
 The `summarizer` is a `SummarizingCompaction` used for its model, prompts and settings; its trigger
-and `keep_*` fields are ignored, so it needs no trigger. With its
-`incremental=True` (the default) the earlier summary is updated; with `incremental=False` it is
-re-summarized with the steps. `receipts=True` adds a [receipt](#compaction-receipts) when steps were
-summarized or dropped.
+and `keep_*` fields are ignored, so it needs no trigger. When the `summarizer` has `model=None`, its
+summary call inherits the same allowlisted data-handling settings from the request being compacted
+as `SummarizingCompaction`. With its `incremental=True` (the default) the earlier summary is
+updated; with `incremental=False` it is re-summarized with the steps. `receipts=True` adds a
+[receipt](#compaction-receipts) when steps were summarized or dropped.
 
 Up to `judge_concurrency` (default 8) judge requests run at once. Judgements are remembered on the
-instance by task and step content, so a later compaction with the same task judges only new steps. A
-compaction's judge requests count as one request against a `UsageLimits` request limit, checked
-before any is sent; their tokens are added to run usage and checked against token and cost limits on
-return. A long history's first compaction sends many judge requests, so with a slow judge model it
-can take minutes.
+instance by task and step content, so a later compaction with the same task judges only new steps.
+`judge_capabilities` attaches capabilities to the internal judge agent (like `SummarizingCompaction`'s
+`summarization_capabilities`); the outer agent's capabilities do not run on judge requests, and because
+the judge agent is built once at construction, changing `judge_capabilities` afterward has no effect
+(`with_focus` rebuilds it). A compaction's judge requests count as one request against a `UsageLimits`
+request limit, checked before any is sent; their tokens are added to run usage and checked against
+token and cost limits on return. A long history's first compaction sends many judge requests, so with a
+slow judge model it can take minutes.
 
 A judge error propagates, like a summary error on an explicit call. Wrap the strategy in
 `FallbackCompaction` to fall back to one that makes no model requests:
@@ -895,9 +899,27 @@ summary run exhausts its usage limits, add `UsageLimitExceeded` to `FallbackComp
 `fallback_on`, preferably with a fallback that makes no model requests. This does not increase the
 parent run's limits.
 
-`model_settings` merges over the summary model's defaults without mutating the model or the
-dictionary. `summarization_capabilities` attaches capabilities to the summary agent; the outer
-agent's capabilities do not run on the summary call.
+With `model=None`, the summary request inherits allowlisted data-handling settings from the request
+being compacted, scoped to the originating model so a summary fallback capability such as
+`ModelFallback` does not receive them:
+
+- **Storage and retention:** `openai_store`, `openai_prompt_cache_retention`, `xai_store_messages`,
+  `openrouter_provider`
+- **Identifiers and metadata:** `openai_user`, `openai_safety_identifier`, `openai_moderation`,
+  `xai_user`, `anthropic_metadata`, `google_labels`, `bedrock_request_metadata`
+- **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
+  `bedrock_inference_profile`, `google_safety_settings`, `google_model_armor_config`,
+  `google_interactions_safety_settings`
+- **Request headers:** `extra_headers`
+
+Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
+preserved as `'none'`. Output-shaping, timeout, retry, reasoning, enabled tool, `extra_body`, and
+server-side conversation settings are not inherited, and a summarizer with its own `model` inherits
+nothing.
+
+`model_settings` merges over the inherited settings and the summary model's defaults without
+mutating the model or the dictionary. `summarization_capabilities` attaches capabilities to the
+summary agent; the outer agent's capabilities do not run on the summary call.
 
 The summary request is non-streaming unless `event_stream_handler` is set. Pass a handler to watch
 the summary being written, or `drain_summary_events` to stream without handling events, for a
@@ -957,16 +979,19 @@ returns, the tool name. Retry feedback (the correction a rejected tool call or o
 summary records the correction, not the rejected call, as what happened; feedback answering no tool
 call is shown as the model saw it. Text resembling the transcript's tags or a Pydantic AI framing
 tag (`<system>`, `<pyai:context>`, `<pyai:tool_result>` and the rest), in any case or spacing, is escaped, so
-a tool return can't leave its message or end the transcript early. After escaping, each tool return
-and retry feedback is capped at `tool_return_max_chars` (default 500) characters with the same
-truncation marker as kept user turns; raise it, or set `None` to render them whole, when the
-summarizer's window can absorb them.
+a tool return can't leave its message or end the transcript early. Each tool return and retry
+feedback is rendered whole by default: a fact that only a tool result carries reaches the summary
+only if the summarizer sees it, and with `model=None` the summarized messages were already part of a
+request that model accepted. Set `tool_return_max_chars` to cap each one, after escaping, at that
+many characters with the same truncation marker as kept user turns: for example, to bound summarizer
+input size and cost, reduce [chunking](#a-history-larger-than-the-summarizers-window) on a
+smaller-window `model`, or protect a summarizer whose context window is unknown.
 
 Content a harness capability added on the user channel, with a `TextContent.metadata` `origin`
 starting with `pydantic-ai-harness.`, is not a user message: today a `BackgroundTools` result,
 `TrajectoryJudge` feedback, or a `Memory` snapshot (including one an older release marked with a
-plain string). It renders as a `<harness_data origin="...">` element, capped like a tool return, not
-as `role="user"`. When the transcript holds such content, and only then, the summary request also
+plain string). It renders as a `<harness_data origin="...">` element, subject to
+`tool_return_max_chars` like a tool return, not as `role="user"`. When the transcript holds such content, and only then, the summary request also
 tells the summarizer not to treat it as the user's requests or standing constraints. `max_tokens`
 and `keep_tokens` decide when compaction runs and what is retained; they do not cap the
 summary-request payload.
@@ -1006,7 +1031,7 @@ still one request.
   the window, at most 8,192 tokens.
 - Requests are measured with the `tokenizer`, or the text estimate, as the triggers are.
 - A message (or a tool call with its returns) too large for a request alone has its tool output and
-  harness data cut further, with the truncation marker, until it fits. It is never dropped.
+  harness data cut, with the truncation marker, until it fits. It is never dropped.
 - When the prompt template, `instructions` and summary so far don't fit on their own, the request
   goes out whole, for the provider to decide.
 - A summary is written in at most 32 requests. A history that needs more fails with
@@ -1330,6 +1355,6 @@ what compaction keeps or drops.
 
 These strategies compress or drop context *inside* the window. Moving large tool outputs *out* of
 it, to a file the agent (or a subagent) can query on demand, is the job of a separate capability,
-tool output limits. `SummarizingCompaction`'s `tool_return_max_chars` only tunes how much of each
-return the summarizer reads (`None` renders returns whole); prefer tool output limits when a payload
-must stay queryable in full.
+tool output limits. `SummarizingCompaction`'s summarizer reads tool returns whole unless
+`tool_return_max_chars` caps them, but the summary it writes is still lossy; prefer tool output
+limits when a payload must stay queryable in full.
