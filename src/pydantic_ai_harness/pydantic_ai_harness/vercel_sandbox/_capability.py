@@ -150,7 +150,7 @@ class VercelSandbox(AbstractCapability[AgentDepsT]):
         return VercelSandboxBackend(client=self.client, ref=ref, working_dir=self.working_dir, env=self.env)
 
     async def destroy(self, ref: WorkspaceRef) -> None:
-        """Destroy a sandbox by name, whatever state it is in; its snapshots are kept until they expire.
+        """Destroy a sandbox by name, whatever state it is in, with the snapshots no other sandbox uses.
 
         A sandbox that no longer exists is already gone, so destroying it returns quietly.
         """

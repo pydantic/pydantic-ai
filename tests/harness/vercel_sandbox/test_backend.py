@@ -348,6 +348,8 @@ class TestDestroy:
         host.add()
         await VercelSandbox().destroy(_ref('existing'))
         assert host.destroyed == ['existing']
+        # Vercel bills a destroyed sandbox's snapshots as storage until they expire.
+        assert host.orphan_snapshot_deletes == [True]
         assert [client.closed for client in host.clients] == [True]
 
     async def test_destroying_a_missing_sandbox_returns_quietly(self, host: FakeVercel) -> None:

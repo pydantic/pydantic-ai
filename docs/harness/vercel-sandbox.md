@@ -167,7 +167,7 @@ async def destroy_sandbox(ref: WorkspaceRef) -> None:
     await VercelSandbox().destroy(ref)
 ```
 
-`destroy(ref)` destroys the sandbox whatever state it is in, keeping its snapshots until they expire; a sandbox that no longer exists returns quietly. Use `backend(ref)` to construct a lazy backend for an existing sandbox.
+`destroy(ref)` destroys the sandbox whatever state it is in, and deletes the snapshots no other sandbox uses, since Vercel bills them as storage. That includes snapshots you took through `get_sandbox()`; to keep those, destroy the sandbox with the SDK's own `Sandbox.destroy()`. A sandbox that no longer exists returns quietly. Use `backend(ref)` to construct a lazy backend for an existing sandbox.
 
 A failed run returns no result, so there is no ref to store. To destroy its sandbox, clean up in an `on_run_error` hook; `after_run` doesn't run when a run fails:
 

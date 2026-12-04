@@ -156,11 +156,12 @@ class FakeSandbox:
             return FakeCompleted(process.returncode)
         return FakeCompleted(process.returncode, b''.join(captured['stdout']), b''.join(captured['stderr']))
 
-    async def destroy(self) -> None:
+    async def destroy(self, *, delete_orphan_snapshots: bool = False) -> None:
         self.owner.check_call()
         self.end(SandboxStatus.STOPPED)
         del self.owner.sandboxes[self.name]
         self.owner.destroyed.append(self.name)
+        self.owner.orphan_snapshot_deletes.append(delete_orphan_snapshots)
 
     def end(self, status: SandboxStatus) -> None:
         """End the session as Vercel does when it stops or destroys the sandbox: its commands are killed."""
@@ -271,6 +272,8 @@ class FakeVercel:
         # Set once a create has been called.
         self.create_called = asyncio.Event()
         self.destroyed: list[str] = []
+        # Per destroy, whether it also deleted the snapshots no other sandbox uses.
+        self.orphan_snapshot_deletes: list[bool] = []
         # While set, a create waits for it before answering.
         self.create_gate: asyncio.Event | None = None
         # Creates that make the sandbox, then lose the reply.

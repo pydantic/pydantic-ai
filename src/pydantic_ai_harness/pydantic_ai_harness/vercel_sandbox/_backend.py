@@ -229,7 +229,7 @@ async def _mapped_errors(
 
 
 async def destroy_sandbox(client: SandboxClient | None, name: str) -> None:
-    """Destroy a sandbox by name, whatever state it is in, keeping its snapshots until they expire.
+    """Destroy a sandbox by name, whatever state it is in, with the snapshots no other sandbox uses.
 
     A sandbox that no longer exists returns quietly; rejected credentials raise
     `WorkspaceUnavailableError`, like any other operation. Without `client`, one is opened from the
@@ -249,7 +249,7 @@ async def destroy_sandbox(client: SandboxClient | None, name: str) -> None:
         with anyio.fail_after(_LIFECYCLE_TIMEOUT):
             try:
                 sandbox = await client.get_sandbox(name=name)
-                await sandbox.destroy()
+                await sandbox.destroy(delete_orphan_snapshots=True)
             except vercel_sandbox.SandboxError as error:
                 if _status(error) == 404:
                     return
