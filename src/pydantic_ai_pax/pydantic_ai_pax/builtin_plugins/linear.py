@@ -18,21 +18,19 @@ from functools import partial
 from typing import Generic, Literal
 
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.linear import Linear
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, forget_connection, load_keys, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference, SavedKey, load_keys
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import sign_in_command, sign_in_now, warn_if_signed_out
-from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_command, sign_in_now, warn_if_signed_out
 
 KEY_NAME = 'LINEAR_API_KEY'
 """The `/keys` label a new Linear key is saved under, and the one used until the menu picks another."""
@@ -71,14 +69,21 @@ class LinearSettings(BaseModel):
     include_instructions: bool = Field(default=True, description="Pass the server's own instructions to the agent.")
 
 
-class _Connection(BaseModel):
-    """The saved choice: a key name, in the shape `api_keys.key_users` reads."""
-
-    token: KeyReference
+_KEY_SLOT = builtin_key_slot(
+    ACCOUNT, default_name=KEY_NAME, service='Linear', setup=f'Choose again with {_RECONFIGURE}.'
+)
 
 
 class LinearPlugin(Plugin[LinearSettings, DepsT]):
     """`Linear` and its settings menu; a missing key is reported on load and fails each run until one is chosen."""
+
+    def __init__(self, host: PluginHost[DepsT], settings: LinearSettings) -> None:
+        super().__init__(host, settings)
+        self._oauth_for_run = sign_in(settings.read_only).for_run(
+            lambda client: Linear[DepsT](
+                defer_loading=True, client=client, include_instructions=self.settings.include_instructions
+            )
+        )
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
         settings = self.settings
@@ -104,14 +109,7 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
 
     async def for_run(self, ctx: RunContext[DepsT]) -> Linear[DepsT] | None:
         """The browser sign-in's `Linear`, or nothing until one is stored. Checked per run, so no reload is needed."""
-        method = sign_in(self.settings.read_only)
-        if not await to_thread.run_sync(method.signed_in, abandon_on_cancel=True):
-            return None
-        # A new client per run: FastMCP keeps tokens in memory once connected, so `/linear logout` would
-        # otherwise leave this session signed in.
-        return Linear[DepsT](
-            defer_loading=True, client=method.client(), include_instructions=self.settings.include_instructions
-        )
+        return await self._oauth_for_run(ctx)
 
     def settings_menu(self) -> SettingsMenu:
         source = _Settings(self.host)
@@ -131,7 +129,7 @@ class LinearPlugin(Plugin[LinearSettings, DepsT]):
         try:
             await to_thread.run_sync(lambda: saved_key()(None))
         except UserError as exc:
-            self.host.console.print(f'Linear: {exc}', style=theme.color(theme.WARNING), markup=False)
+            self.host.warn(f'Linear: {exc}')
 
 
 class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
@@ -203,7 +201,7 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
 
     def reset(self, row: FieldRow) -> str:
         if row.key == 'api_key':
-            forget_connection(account=ACCOUNT)
+            _KEY_SLOT.clear()
             return f'Linear uses {KEY_NAME} from /keys from the next run.'
         self.save(self.updated(row, row.default))
         return f'Linear {row.label}: {row.display(row.default)} (default).'
@@ -226,7 +224,7 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
         settings = await to_thread.run_sync(lambda: self.settings)
         if settings.auth == 'oauth':
             method = sign_in(settings.read_only)
-            if not await to_thread.run_sync(method.signed_in, abandon_on_cancel=True):
+            if not await is_signed_in(method):
                 messages.append(await sign_in_now(method, dialogs))
         return messages
 
@@ -240,13 +238,7 @@ class _Settings(ModelFieldSource[LinearSettings], Generic[DepsT]):
 
 def reference() -> KeyReference:
     """The key Linear uses: the one chosen in the settings menu, else `LINEAR_API_KEY`."""
-    raw = load_codex_credentials(account=ACCOUNT)
-    if raw is None:
-        return KeyReference(name=KEY_NAME)
-    try:
-        return _Connection.model_validate_json(raw).token
-    except ValidationError:
-        raise UserError(f'The saved Linear key choice is invalid. Choose again with {_RECONFIGURE}.') from None
+    return _KEY_SLOT.load() or KeyReference(name=KEY_NAME)
 
 
 def saved_key() -> SavedKey:
@@ -256,12 +248,10 @@ def saved_key() -> SavedKey:
 
 async def pick_key(dialogs: Dialogs) -> list[str]:
     """Pick a `/keys` entry or enter a new key masked; save the name, and the value only in `/keys`."""
-    key = await choose_key(name=KEY_NAME, label='Linear API key', dialogs=dialogs)
-    if key is None:
-        return ['Linear key unchanged.']
-    value = _Connection(token=key).model_dump_json()
     try:
-        await to_thread.run_sync(partial(save_key_connection, account=ACCOUNT, token=key, value=value))
+        key = await _KEY_SLOT.choose(dialogs, label='Linear API key')
     except UserError as exc:  # Deleted from `/keys` since it was picked.
         return [str(exc)]
+    if key is None:
+        return ['Linear key unchanged.']
     return [f'Linear uses {key.name} from /keys from the next run.']

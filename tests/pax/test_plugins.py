@@ -9,6 +9,7 @@ from typing import Generic, TypeVar
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, ValidationError
 from rich.console import Console, RenderableType
+from rich.text import Text
 
 from pydantic_ai import (
     Agent,
@@ -465,3 +466,16 @@ def test_settings_that_do_not_read_back_are_not_saved(settings: BaseModel) -> No
     with pytest.raises(ValueError, match='cannot be saved as plugin settings'):
         plugin.save_settings(settings)
     assert saved == []
+
+
+def test_host_warn_and_info_print_themed_text_with_markup_disabled() -> None:
+    output = io.StringIO()
+    console = Console(file=output, width=200, force_terminal=True, color_system='truecolor')
+    plugin = PluginHost[None](name='test', console=console, settings={})
+    plugin.warn('Problem with [red]untrusted[/red] input')
+    plugin.info('Notice about [bold]defaults[/bold]')
+    rendered = output.getvalue()
+    plain = Text.from_ansi(rendered).plain
+    assert 'Problem with [red]untrusted[/red] input' in plain
+    assert 'Notice about [bold]defaults[/bold]' in plain
+    assert '\x1b[' in rendered
