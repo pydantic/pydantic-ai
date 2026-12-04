@@ -125,6 +125,15 @@ without running it again.
 An async function tool with [`durable=False`](https://pydantic.dev/docs/ai/capabilities/durable_execution/overview/#running-a-tool-outside-the-durable-unit) gets no step:
 it runs in the task handler on every attempt, so keep it deterministic and free of I/O.
 
+A tool call, model request or other step that raises an error a retry can't fix, such as `UserError` or
+`UsageLimitExceeded` (any of `pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`), has
+that failure checkpointed: the task fails with the error, and each attempt of the retried task raises it
+again from the checkpoint instead of running the step. Absurd can't be told not to retry a task for one
+error, so the task still uses its remaining attempts. Only an error of one of those classes itself, which can be
+rebuilt from its message, is checkpointed, so workflow code that caught it the first time catches it again: a
+subclass such as `ContentFilterError`, and a `FallbackExceptionGroup`, `PydanticUserError` or
+`WorkspaceOutputLimitError`, are not, and the step runs again as before.
+
 These are not checkpointed and run again on replay:
 
 - a tool call that raises `ModelRetry`, `ToolFailed`, `CallDeferred`, or `ApprovalRequired`;

@@ -318,12 +318,15 @@ domain, so add `allowed_domains` to bound where such a request can go.
 `session_scope` controls how long a browser lives:
 
 - `'call'` (the default): every `browse_web` call gets a fresh session, killed
-  when the call ends when cleanup succeeds. No browser state carries over.
+  when the call ends when cleanup succeeds. No browser state carries over, and
+  batched calls run concurrently.
 - `'agent'`: one session is kept alive and reused across calls; tabs,
-  logins, and page state carry over, and calls are serialized on the shared
-  browser. Close it with `aclose()`, or use the capability as an async context
-  manager. Closing is final: a `browse_web` after `aclose()` raises rather than
-  starting a browser that nothing is left to close.
+  logins, and page state carry over, and `browse_web` is registered as a
+  [sequential tool](../tools-advanced.md#parallel-tool-calls-concurrency) so
+  calls run on the shared browser in the order the model emitted them. Close it
+  with `aclose()`, or use the capability as an async context manager. Closing is
+  final: a `browse_web` after `aclose()` raises rather than starting a browser
+  that nothing is left to close.
 
 ```python
 from pydantic_ai import Agent
@@ -349,6 +352,9 @@ activity, process, or replay boundary. If composing this capability with
 durable execution, use the default `'call'` scope so each tool invocation owns
 its browser, and validate that composition for the durability integration you
 use; the capability does not currently include durability integration tests.
+
+The `browse_web` toolset's `id` is the capability's `id`, or `'browser_use'` when that is unset. A durable
+engine such as Temporal names the toolset's activities after it.
 
 ## Instructions
 

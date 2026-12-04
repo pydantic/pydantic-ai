@@ -69,7 +69,10 @@ def test_command_boundaries(tmp_path: Path) -> None:
     for args in (['get', 'missing'], ['bad']):
         with pytest.raises(ValueError):
             config_command(store, args)
-    config_command(store, ['set', 'display.thinking', 'false'])
+    assert (
+        config_command(store, ['set', 'display.thinking', 'false'])
+        == 'Saved. Applies when you restart Pax or run /reload.'
+    )
     config_command(store, ['reset', 'display.thinking'])
     assert store.load().thinking
     assert plugins_command(store, []) == 'No plugins.'
@@ -212,7 +215,7 @@ def test_clai2_from_a_shell_cannot_widen_what_the_agent_may_do(
 ) -> None:
     """The agent can run `pax` from its shell, so a change that lets it do more needs a `/command` in a session."""
     store = SettingsStore(tmp_path / 'config.db')
-    store.set('run.permissions', 'auto')
+    store.set('run.permissions', 'read-only')
     store.save_plugin(PluginSettings(id='mine', factory='module:Factory', enabled=False))
     before = (store.overrides(), store.plugins())
     with pytest.raises(SystemExit) as error:

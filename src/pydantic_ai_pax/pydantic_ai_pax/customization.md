@@ -37,9 +37,9 @@ methods, each defaulting to nothing; Pax calls them once when the plugin loads.
   it is None while no task owner runs them, such as in a headless -p run.
 - Configure a plugin: declare a Pydantic settings model as the class's type
   parameter, `Plugin[MySettings]`, and read self.settings.
-- Offer a settings menu: return SettingsMenu(source=..., actions=...) from settings_menu();
-  an action asks through the Dialogs it gets (choose, text, confirm, wait). Override async
-  configure() only for a menu that cannot be declared; it opens in the terminal alone.
+- Offer a settings menu: return SettingsMenu(source=ModelFieldSource(self.host, MySettings,
+  title=..., rows=...), actions=...) from settings_menu() (subclass for custom rows); actions
+  ask via Dialogs (choose, text, confirm, wait). Override async configure() for terminal-only menus.
 - Use a custom model/provider: return ModelProvider(prefix=..., resolve=...,
   models=...) from get_model_providers, where resolve returns a Pydantic AI
   Model, or supply a Pydantic AI Agent to chat from a Python launcher.
@@ -317,14 +317,16 @@ for `config/` still provides the `pydantic_ai_pax.config` settings types.
 
 Use `/reload` after editing `pydantic_ai_pax` itself, not just a plugin. It uses
 `importlib.reload` and rebuilds the prompt loop, commands, and session without
-restarting Python. Conversation history, the agent and its dependencies, selected
-model, and active settings are kept. Enabled plugins unload and load again
-against the refreshed shell types; disabled and unapproved project plugins stay
-off. Plugin instances and their contributions are recreated, but installed module
-globals not overwritten by the new source can survive. Initialize mutable state
-in `__init__`. Failed imports or shell rebuilds restore previous module bindings
-and report the error; correct the source and retry. Import-time side effects
-cannot be undone.
+restarting Python. Conversation history, the agent and its dependencies, and the
+settings the session runs with, `/set` changes included, are kept. A setting saved
+since the session applied it, such as with `/config set`, applies as it would at a
+restart: a launch flag or the project file still wins. Enabled plugins unload and
+load again against the refreshed shell types; disabled and unapproved project
+plugins stay off. Plugin instances and their contributions are recreated, but
+installed module globals not overwritten by the new source can survive. Initialize
+mutable state in `__init__`. Failed imports or shell rebuilds restore previous
+module bindings and report the error; correct the source and retry. Import-time
+side effects cannot be undone.
 
 Reload ordering follows module-scope imports in the current source, including
 newly added dependencies between Pax modules and new local modules. Function-local
@@ -447,17 +449,17 @@ SUPPORTED_FEATURES: frozenset[str] = frozenset({'stock-bound-delegation'})
 
 ### Tag the setting
 
-A Plugin subclass declares tags where it reads its settings. Override from_host so
-requirements are recorded before the plugin is built. Keys are the saved names,
-aliases included:
+A Plugin subclass declares tags on the class with `requires`. `Plugin.from_host` passes
+them to `host.settings(...)` automatically so requirements are recorded before the plugin
+is built. Keys are the saved names, aliases included:
 
 ```python
 class Fancy(Plugin[Options]):
-    @classmethod
-    def from_host(cls, host):
-        settings = host.settings(Options, requires={'mode': ['fancy-mode']})
-        return cls(host, settings)
+    requires = {'mode': ['fancy-mode']}
 ```
+
+When tags depend on the saved settings themselves, override `from_host` and call
+`host.settings(Options, requires=...)` directly.
 
 A capability class declared as module:Class has no Plugin subclass, so list its tags in
 CAPABILITY_REQUIREMENTS in config/features.py, keyed by the factory string.
