@@ -45,7 +45,7 @@ TABLES: dict[str, tuple[str, str]] = {
 }
 """Each engine's display name, and the module with its support table."""
 
-PENDING = frozenset({'aws_lambda', 'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'})
+PENDING = frozenset({'absurd', 'pgtask', 'azure_durable_task', 'render', 'hatchet'})
 """The engines that don't run the suite yet: a cell their table doesn't list is untested, not supported."""
 
 UNTESTED_ISSUE = 12291
