@@ -1,7 +1,9 @@
 """Helpers shared by Pydantic AI's own durable execution engines, in core and in `pydantic-ai-harness`.
 
 This module is private: its contents can change in any release, with no stability promise. Third-party engines
-build on the public `pydantic_ai.durable_exec` surface instead.
+build on the public `pydantic_ai.durable_exec` surface instead. The shared dispatch still runs
+`dump_function_call_args` for them too, whenever their `ParameterTransports` overrides `prepare_function_call`,
+so a change to what it dumps reaches third-party engines as well.
 """
 
 from __future__ import annotations
