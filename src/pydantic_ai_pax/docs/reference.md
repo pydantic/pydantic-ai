@@ -33,6 +33,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/keys` | Manage saved API keys |
 | `/input [test\|reset]` | Keyboard setup, safe key testing, send/steer/newline bindings and question routing |
 | `/permissions [full\|auto\|read-only]` | Show or set what runs without asking |
+| `/plan [on\|off\|status]` | Toggle plan mode (read-only tools and planning until you approve); `Shift+Tab` toggles it too |
 | `/project [approve NAME...\|all \| revoke NAME...\|all]` | Review what `.pax/settings.json` sets, and approve or revoke its keys for this repository |
 | `/trust [yes\|no]` | Show whether you trust this session's folder, or trust it or not; see [Folder trust](#folder-trust) |
 | `/set [KEY [VALUE]]` | Change a setting; no arguments opens the menu (alias `/settings`) |
@@ -250,6 +251,24 @@ least one more model request. A turn without edits is unaffected, and nothing is
 the setting is off. The instruction is appended to the history like any message, so the
 prompt cache before it is kept. The setting is tagged `coder-require-verification`, so an
 older Pax build ignores a saved value.
+
+### Prompt cache notices
+
+By default, the `coder` plugin binds harness
+[`WarnOnCacheBusts`](../../../docs/harness/warn-on-cache-busts.md) (`warn=False`) on the
+main agent and its sub-agents. When a request misses an established prompt-cache prefix
+within the provider's retention window (or on a provider with no published window), `coder`
+shows a muted fragment in the footer's `plugins` field (`cache miss 0/166k`,
+`cache drop 41k/166k`, or `sub-agent cache miss 0/166k`) until your next prompt and prints
+a muted single-line note in the transcript (`Prompt cache: request 2 reused 0 of ~166,000
+previously cached tokens ...`, naming the sub-agent when a delegated task missed). Cache
+expiries past the provider's retention window, provider-native compactions, and unreported
+usage stay silent.
+
+To turn notices off, set **Cache notices** to `false` in `/plugins configure coder`
+(`cache_notices`, tagged `coder-cache-notices` so older builds ignore a saved value). To
+hide only the footer indicator while keeping transcript notes, hide `plugins` in `/set`
+under `display.footer_fields`.
 
 ### Folder trust
 
@@ -2577,6 +2596,20 @@ the run finishes. A session with the terminal picker or the web UI's approval ca
 sub-agent, or a delegation to `self` from an agent you supply (`pax --agent`), which gets `/permissions`
 per run rather than bound to the agent. The model is told to do the work itself instead. Outside `full` the model also gets no
 [`computer`](#computer-use-computer-use) tool.
+
+### Plan mode
+
+`/plan` (or **Shift+Tab** when no completion menu is open) toggles plan mode for the current conversation; it is off by default and resets on
+`/clear`, `/new`, or `/resume`. While active, the status row shows `plan mode` in place of the permission mode,
+writes, shell commands, and non-read-only delegations are denied (and code mode downgrades `'read-write'` mounts to
+`'read-only'`, leaving `'overlay'` mounts writable), harness [`Planning`](../../../docs/harness/planning.md) is active
+with its plan panel drawn in the transcript, and the model works in read-only planning guidance until it calls
+`exit_plan_mode`.
+
+Approving `exit_plan_mode` turns plan mode off and lets the same run continue immediately under your normal
+`/permissions` mode; declining keeps plan mode on and sends any typed feedback back to the model to revise the plan.
+Plan mode is backed by harness [`PlanMode`](../../../docs/harness/plan-mode.md) and works both on Pax's stock agent
+and with `pax --agent`.
 
 ### A System One decision model
 

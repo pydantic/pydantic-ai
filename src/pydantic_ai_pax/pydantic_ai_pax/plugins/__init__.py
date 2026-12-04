@@ -140,6 +140,7 @@ __all__ = (
     'TaskCatalog',
     'TaskInfo',
     'TaskProgress',
+    'TaskRenderer',
     'Transcript',
     'TurnEnd',
     'TurnOutcome',
@@ -919,6 +920,8 @@ class TurnStart:
     """A prompt was submitted. Edit `text` or call `cancel()` before the agent sees it."""
 
     text: str
+    automated: bool = False
+    """Whether an internal wake-up started this turn (such as a task report) rather than a user prompt."""
     cancelled: bool = False
     cancel_reason: str | None = None
 
@@ -1091,6 +1094,8 @@ HostEvent = (
 )
 Renderer = Callable[[AgentStreamEvent], RenderableType | None]
 """Draws an event, or returns `None` to fall back to the default display; see `Plugin.render`."""
+TaskRenderer = Callable[[TaskProgress], RenderableType | None]
+"""Draws a delegated task's stream event in the transcript, or returns `None` to leave it out; see `Plugin.render_task`."""
 FullScreen = Callable[[], AbstractAsyncContextManager[None]]
 """Enter it to own the whole terminal for a widget while the agent runs; see `PluginHost.full_screen`."""
 
@@ -1585,6 +1590,10 @@ class Plugin(Generic[SettingsT, DepsT]):
         """Draw an event yourself; return `None` to fall back to the default display."""
         return None
 
+    def render_task(self, event: TaskProgress) -> RenderableType | None:
+        """Draw a delegated task's stream event in the transcript; return `None` to leave it out."""
+        return None
+
     def settings_menu(self) -> SettingsMenu | None:
         """This plugin's settings menu, declared rather than run, so any surface can show it; `None` for none.
 
@@ -1724,7 +1733,9 @@ class LoadedPlugin(Generic[DepsT]):
     def summary(self) -> str:
         """One line for the `/plugins` menu, naming only what the plugin contributes."""
         hook_count = sum(self.handles(event) for event in _HANDLERS)
-        has_render = type(self.plugin).render is not Plugin.render
+        has_render = (
+            type(self.plugin).render is not Plugin.render or type(self.plugin).render_task is not Plugin.render_task
+        )
         counts = (
             (len(list(self.commands)), 'command', 'commands'),
             (hook_count, 'hook', 'hooks'),

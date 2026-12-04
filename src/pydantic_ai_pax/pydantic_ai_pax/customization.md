@@ -346,7 +346,7 @@ The Pax moments are async methods returning None:
 | --- | --- | --- |
 | on_session_start | SessionStart(agent, conversation_chosen) | Initialize session resources |
 | on_session_end | SessionEnd(reason) | Clean up; reason is exit, eof, or error |
-| on_turn_start | TurnStart(text) | Rewrite event.text or event.cancel() |
+| on_turn_start | TurnStart(text, automated) | Rewrite event.text or event.cancel() |
 | on_turn_end | TurnEnd(text, outcome, result, error) | Observe completion or failure |
 | on_conversation_changed | ConversationChanged(conversation_id, title) | Follow /new, /clear, /resume, and retitles |
 | on_conversation_deleted | ConversationDeleted(conversation_id, reason) | Drop state (`deleted` or `reused`) |
@@ -544,10 +544,9 @@ class Writes(Plugin):
         return None
 ```
 
-Return a Rich renderable, or None to let the next renderer/default handle it.
-Pax flushes streaming text before printing it. First matching non-None renderer
-wins. Do not print from an event observer when a renderer can do the job.
-Use self.host.console for plugin-owned console output outside streaming handlers.
+Return a Rich renderable or None; Pax flushes streaming text first and the first
+non-None renderer wins. Override render_task(event: TaskProgress) for delegated
+task events. Do not print from observers; use self.host.console outside streams.
 Resolve pydantic_ai_pax.ui.rendering.theme roles ACCENT, INFO, WARNING, ERROR, MUTED, THINKING
 with theme.color(role) at render time, not hard-coded colours. Raw ANSI uses
 theme.sgr(role), which resolves the selected colours itself. Choices are default
