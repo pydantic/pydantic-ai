@@ -787,7 +787,9 @@ async def test_local_mcp_instruction_id_is_masked_without_tools(explicit_id: str
     )
     for span in (chat, run):
         assert span.attributes is not None
-        assert json.loads(cast(str, span.attributes['pydantic_ai.instructions'])) == [
+        instructions = span.attributes['pydantic_ai.instructions']
+        assert isinstance(instructions, str)
+        assert json.loads(instructions) == [
             {'source': {'kind': 'toolset', 'id': exported_id}, 'name': None, 'dynamic': False}
         ]
     if explicit_id is None:
