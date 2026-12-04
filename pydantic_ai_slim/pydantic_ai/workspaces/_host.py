@@ -7,7 +7,7 @@ import errno
 import os
 import shutil
 import stat as stat_module
-import uuid
+import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -597,22 +597,21 @@ def _refuse_non_regular_files(source: Path) -> None:
 def _replace_with_copy(source: Path, destination: Path) -> None:
     """Copy `source` beside `destination`, then `os.replace` it into place, so `destination` changes at once.
 
-    A symlink is copied as a symlink, at the top and inside a tree, and a symlink at `destination` is replaced
-    rather than written through.
+    The copy is made in a fresh `0700` directory, so no one else can open it before its mode is copied from
+    `source`. A symlink is copied as a symlink, at the top and inside a tree, and a symlink at `destination` is
+    replaced rather than written through.
     """
     _refuse_non_regular_files(source)
-    temporary = destination.with_name(f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
+    staging = Path(tempfile.mkdtemp(prefix='.pydantic-ai-', suffix='.tmp', dir=destination.parent))
     try:
+        temporary = staging / destination.name
         if source.is_symlink():
-            temporary.symlink_to(os.readlink(source))
+            # Windows makes a file symlink unless told otherwise, and the target may not exist from `destination`.
+            temporary.symlink_to(os.readlink(source), target_is_directory=source.is_dir())
         elif source.is_dir():
             shutil.copytree(source, temporary, symlinks=True)
         else:
             shutil.copy2(source, temporary)
         os.replace(temporary, destination)
-    except BaseException:
-        if temporary.is_dir() and not temporary.is_symlink():
-            shutil.rmtree(temporary, ignore_errors=True)
-        else:
-            temporary.unlink(missing_ok=True)
-        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)

@@ -603,6 +603,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         cwd: Path | None = None,
         max_retries: int | None = None,
         max_image_side: int | None = None,
+        max_media_bytes: int = MAX_MEDIA_BYTES,
         create_parents: bool = False,
     ) -> None:
         super().__init__(id=id, max_retries=max_retries)
@@ -635,6 +636,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         if max_image_side is not None:
             require_pillow()
         self._max_image_side = max_image_side
+        self._max_media_bytes = max_media_bytes
         self._create_parents = create_parents
         self._tools = tuple(tools)
         if unknown := sorted(set(self._tools) - set(FILE_SYSTEM_TOOL_NAMES)):
@@ -1022,7 +1024,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
     async def _read_binary(
         self, path: str, raw: bytes, media_type: str | None, content_hash: str
     ) -> str | list[str | BinaryContent]:
-        """A recognized file as file content when it fits `MAX_MEDIA_BYTES`, anything else described in text.
+        """A recognized file as file content when it fits `max_media_bytes`, anything else described in text.
 
         An image larger than `max_image_side` is downscaled first; the header still
         reports the size and hash of the file in the workspace.
@@ -1049,9 +1051,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 (width, height), (shown_width, shown_height) = downscaled.original, downscaled.shown
                 header += f'Shown downscaled from {width}x{height} to {shown_width}x{shown_height} pixels.\n'
                 raw = downscaled.data
-        if len(raw) <= MAX_MEDIA_BYTES:
+        if len(raw) <= self._max_media_bytes:
             return [header, BinaryContent(data=raw, media_type=media_type)]
-        return f'{header}Too large to view: the limit is {MAX_MEDIA_BYTES} bytes.\n'
+        return f'{header}Too large to view: the limit is {self._max_media_bytes} bytes.\n'
 
     def _path_label(self, path: str) -> str:
         if self._max_read_chars is not None and len(path) > self._max_read_chars // 4:

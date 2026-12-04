@@ -84,6 +84,8 @@ class Status:
     """Whether you trust the session's directory, painted after it; hidden for `None`, as for a host that decides."""
     permissions: Callable[[], PermissionMode | None] = lambda: None
     """The session's `/permissions` mode, read on each paint; hidden for `None`, as for a host without one."""
+    plan_mode: Callable[[], bool] = lambda: False
+    """Whether plan mode is active, painted in the permissions slot while on."""
     context_tokens: int | None = None
     context_estimated: bool = False
     """`context_tokens` is a character estimate, made before any response reported usage; painted with `~`."""
@@ -263,7 +265,7 @@ class Status:
             'live': [(theme.MUTED, self.live())],
             'queued': [(theme.MUTED, f'queued: {queued}' if queued else '')],
             'assistant_age': [(theme.MUTED, age)],
-            'permissions': _permission_fragments(self.permissions()),
+            'permissions': _permission_fragments(self.permissions(), plan_mode=self.plan_mode()),
         }, shorter
 
     def _plugin_fragments(self) -> list[tuple[str, str]]:
@@ -408,8 +410,10 @@ class StatusLine:
 _PERMISSION_LABELS: dict[PermissionMode, str] = {'full': 'full access', 'auto': 'auto mode', 'read-only': 'read-only'}
 
 
-def _permission_fragments(mode: PermissionMode | None) -> list[tuple[str, str]]:
-    """The mode's label; `full access`, which runs everything without asking, in the warning colour."""
+def _permission_fragments(mode: PermissionMode | None, *, plan_mode: bool = False) -> list[tuple[str, str]]:
+    """The mode's label; `plan mode` takes the slot in accent colour while active, and `full access` uses warning."""
+    if plan_mode:
+        return [(theme.ACCENT, 'plan mode')]
     if mode is None:
         return []
     return [(theme.WARNING if mode == 'full' else theme.MUTED, _PERMISSION_LABELS[mode])]

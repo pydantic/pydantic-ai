@@ -44,6 +44,7 @@ from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities import MCP, Capability
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior, UserError
 from pydantic_ai.messages import (
+    CachePoint,
     InstructionDeltaPart,
     InstructionId,
     InstructionPart,
@@ -139,6 +140,7 @@ with try_import() as imports_successful:
         load_mcp_toolsets,
     )
     from pydantic_ai.messages import TextContent
+    from pydantic_ai.tools import ToolAnnotations as PaiToolAnnotations
     from pydantic_ai.toolsets.prefixed import PrefixedToolset
 
     from .mcp_task_server import TASK_SERVER_UNAVAILABLE, TaskConfig, fastmcp_tasks
@@ -3040,6 +3042,42 @@ class TestSamplingMessageMapping:
             [ModelRequest(parts=[SpeechPart(speaker='user'), ToolAvailabilityDeltaPart(tools_added=['weather'])])]
         ) == ('', [])
 
+    # The in-process server's sampling request goes through the API that MCP SDK v2 deprecates.
+    @pytest.mark.filterwarnings('ignore:The sampling capability is deprecated')
+    async def test_cache_point_in_sampling_prompt_is_dropped(self):
+        """An agent on `MCPSamplingModel` takes a prompt with a `CachePoint`, which other models filter out too.
+
+        The client's sampling model gets the text around it on the user channel, in order.
+        """
+        received: list[ModelMessage] = []
+
+        def sample(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            received.extend(messages)
+            return ModelResponse(parts=[TextPart('sampled')])
+
+        server: FastMCP[None] = FastMCP('sampler')
+
+        @server.tool()
+        async def sample_with_cache_point(ctx: Context) -> str:
+            result = await Agent(MCPSamplingModel(ctx.session)).run(['before', CachePoint(), 'after'])
+            return result.output
+
+        # Only a legacy session lets the server send a request in the middle of a tool call.
+        toolset = MCPToolset(make_legacy_client(server), tool_error_behavior='error')
+        toolset.set_sampling_model(FunctionModel(sample))
+        async with toolset:
+            assert await toolset.direct_call_tool('sample_with_cache_point', {}) == 'sampled'
+
+        user_texts = [
+            content
+            for message in received
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+            for content in ([part.content] if isinstance(part.content, str) else part.content)
+        ]
+        assert user_texts == ['before', 'after']
+
     async def test_map_handles_image_audio_and_role_transitions(self):
         from pydantic_ai import _mcp as _mcp_helpers
 
@@ -4006,3 +4044,57 @@ class TestMCPToolsetBackgroundTasks:
 
         assert result == 'cached'
         direct_call_tool.assert_not_awaited()
+
+
+class TestMCPToolAnnotations:
+    """`MCPToolset` surfaces each tool's MCP `ToolAnnotations` behavior hints on
+    [`ToolDefinition.annotations`][pydantic_ai.tools.ToolDefinition.annotations] so downstream policy
+    capabilities can reason about tool behavior without pattern-matching tool names."""
+
+    @pytest.fixture
+    async def annotations_server(self) -> FastMCP[None]:
+        server: FastMCP[None] = FastMCP('annotations_server')
+
+        @server.tool(
+            annotations={
+                'readOnlyHint': True,
+                'destructiveHint': False,
+                'idempotentHint': True,
+                'openWorldHint': False,
+            }
+        )
+        async def annotated_tool() -> str:
+            """A tool that declares all four MCP behavior hints."""
+            return 'ok'  # pragma: no cover
+
+        @server.tool()
+        async def unannotated_tool() -> str:
+            """A tool with no annotations at all."""
+            return 'ok'  # pragma: no cover
+
+        return server
+
+    async def test_annotations_are_surfaced(
+        self, annotations_server: FastMCP[None], run_context: RunContext[None]
+    ) -> None:
+        """MCP `ToolAnnotations` map onto the snake-cased `ToolDefinition.annotations` hints."""
+        toolset = MCPToolset(annotations_server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        annotations = tools['annotated_tool'].tool_def.annotations
+        assert annotations == snapshot(
+            PaiToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+        )
+        # MCP has no long-running hint, so an MCP tool never sets it.
+        assert annotations is not None and annotations.long_running is None
+
+    async def test_unannotated_tool_has_no_annotations(
+        self, annotations_server: FastMCP[None], run_context: RunContext[None]
+    ) -> None:
+        """A tool the server declares without annotations keeps the all-`None` default (`annotations is None`)."""
+        toolset = MCPToolset(annotations_server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['unannotated_tool'].tool_def.annotations is None

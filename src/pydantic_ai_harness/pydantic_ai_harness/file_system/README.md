@@ -67,7 +67,7 @@ where it can't run commands, they walk its files instead, as `find_files` and
 
 | Tool | Purpose |
 |---|---|
-| `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. |
+| `read_file` | Read a text file with line numbers and a content hash. `offset` (the 1-indexed line to start from) and `limit` page through it, up to `max_read_lines` lines and `max_read_chars` characters per call, and the continuation hint names the next line to read. Images, PDFs, and videos up to `max_media_bytes` (5 MB by default) are returned as files (see [Security model](#security-model)); other binary files are described. A file over 64 MiB is described by its size, not read. |
 | `write_file` | Create or overwrite a file. Optional `expected_hash` rejects stale writes (optimistic concurrency). |
 | `edit_file` | Exact-string replacement: one `old_text`/`new_text` pair, or a `replacements` batch applied in order. Each `old_text` must match exactly once; a batch is checked in memory and written only if every replacement matches. Optional `expected_hash`. |
 | `list_directory` | List a directory's entries with type indicators and sizes. |
@@ -401,8 +401,10 @@ applies the same rule to absolute symlink targets.
   QuickTime, WebM, FLV, MPEG, WMV, 3GP) by its leading bytes rather than its
   extension. With `max_image_side` set (`Coder` sets 1024), a larger image is
   first downscaled to fit, which needs Pillow (the `coder` extra installs it);
-  the hash is still that of the file. A file of those kinds up to 5 MB is then
-  returned as `BinaryContent`, and one still over 5 MB is described instead. If
+  the hash is still that of the file. A file of those kinds up to
+  `max_media_bytes` (5 MB by default, the strictest mainstream per-image limit)
+  is then returned as `BinaryContent`, and one still over it is described
+  instead; raise it for a model that takes larger files, such as long videos. If
   the model can't take that kind of file, it gets a note naming the file
   instead, or a description from
   [`FileUnderstanding`](https://pydantic.dev/docs/ai/capabilities/file-understanding/)
@@ -510,6 +512,7 @@ FileSystem(
     max_read_lines=2000,           # most lines one read_file returns, and its default limit
     max_read_chars=50_000,         # cap on a whole read_file result, ending on a complete line
     max_image_side=None,           # downscale images read_file returns to this longest side (needs Pillow; Coder sets 1024)
+    max_media_bytes=5_000_000,     # largest image, PDF or video read_file returns as the file itself
     max_list_results=1000,         # cap for list_directory
     max_search_results=1000,       # cap for search_files and grep
     max_find_results=1000,         # cap for find_files and list_files
