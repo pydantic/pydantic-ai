@@ -30,7 +30,10 @@ from ..messages import (
     FinalResultEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
+    ModelResponse,
+    ModelResponseEndEvent,
     ModelResponseRejectedEvent,
+    ModelResponseStartEvent,
     ModelSettingsDeltaEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
@@ -70,6 +73,7 @@ from ._utils import (
     TOOL_INTERRUPTED_BY_ERROR,
     client_response_part,
     client_tool_return,
+    message_with_parts,
     return_ui_visibility,
     ui_visibility_of,
     warn_client_held_history_with_hidden_tools,
@@ -81,6 +85,9 @@ if TYPE_CHECKING:
 
 SSE_CONTENT_TYPE = 'text/event-stream'
 """Content type header value for Server-Sent Events (SSE)."""
+
+_REJECTED_TOOL_RETURN_CONTENT = 'The response was rejected, so the tool call was not executed.'
+"""The content of the synthetic result that answers a tool call of a rejected response."""
 
 
 class _PendingToolCall(NamedTuple):
@@ -227,6 +234,13 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         default_factory=list[TextPartDelta | ThinkingPartDelta | ToolCallPartDelta]
     )
     """Deltas used to bring `_open_part` up to date only if a synthetic end event is needed."""
+    _response_tool_calls: dict[str, str] = field(default_factory=dict[str, str], init=False)
+    """The tool calls the current model response streamed, by `tool_call_id`, with their tool names.
+
+    Answered by `_end_response` when a `ModelResponseEndEvent` says the response failed or was interrupted, and by
+    `_end_rejected_response` when the response is rejected, as the run never executes them. A call the run executes
+    is dropped from here when its `ToolCallEvent` arrives.
+    """
     _canonical_systems: dict[str, str | None] = field(default_factory=dict[str, str | None], init=False)
     """The `canonical_system` that applies to each provider's parts, from the last part event from that provider.
 
@@ -409,6 +423,9 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
     ) -> AsyncGenerator[EventT, None]:
         """Fire the turn hooks `event` implies, and record what the error path needs, before `handle_event` sees it."""
         match event:
+            case ModelResponseStartEvent() | ModelResponseEndEvent() | ModelResponseRejectedEvent():
+                async for e in self._before_response_event(event):
+                    yield e
             case PartStartEvent():
                 # A republished start (e.g. a retried durable activity) can arrive while the previous part is still open.
                 async for e in self._end_open_part():
@@ -427,28 +444,51 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 async for e in self._turn_to('request'):
                     yield e
             case AgentRunResultEvent():
-                result = cast(AgentRunResult[OutputDataT], event.result)
-                self._result = result
-
-                async for e in self._turn_to(None):
-                    yield e
-
-                async with aclosing(self._dispatch_on_complete(on_complete, result)) as complete_events:
-                    async for e in complete_events:
+                async with aclosing(self._finish_run(event, on_complete)) as finish_events:
+                    async for e in finish_events:
                         yield e
             case FinalResultEvent():
                 self._final_result_event = event
             case ToolResultEvent():
                 tool_call_id = event.part.tool_call_id
                 self._pending_tool_calls.pop(tool_call_id, None)
-            case ModelResponseRejectedEvent():
-                async for e in self._end_rejected_response():
-                    yield e
             case _:
                 pass
 
+    async def _before_response_event(
+        self, event: ModelResponseStartEvent | ModelResponseEndEvent | ModelResponseRejectedEvent
+    ) -> AsyncGenerator[EventT, None]:
+        """Fire the turn hooks of a response boundary or rejection, before `handle_event` sees it."""
+        match event:
+            case ModelResponseStartEvent():
+                async for e in self._start_response():
+                    yield e
+            case ModelResponseEndEvent():
+                async for e in self._end_response(event):
+                    yield e
+            # The cases cover the event union, so the match never falls through.
+            case ModelResponseRejectedEvent():  # pragma: no branch
+                async for e in self._end_rejected_response():
+                    yield e
+
+    async def _finish_run(
+        self, event: AgentRunResultEvent[Any], on_complete: OnCompleteFunc[EventT] | None
+    ) -> AsyncGenerator[EventT, None]:
+        result = cast(AgentRunResult[OutputDataT], event.result)
+        self._result = result
+
+        async for e in self._turn_to(None):
+            yield e
+
+        async with aclosing(self._dispatch_on_complete(on_complete, result)) as complete_events:
+            async for e in complete_events:
+                yield e
+
     def _record_tool_call(self, event: ToolCallEvent) -> None:
         tool_call_id = event.part.tool_call_id
+        # The run executes the call, so it gets a real result: a later rejected response mustn't answer it again, as
+        # it would in a stream without response boundaries, which never clears `_response_tool_calls`.
+        self._response_tool_calls.pop(tool_call_id, None)
         if ui_visibility_of(event.part, call_visibility=None, default=self.default_ui_visibility) == 'private':
             # The client was sent nothing for the call, so the error path has nothing to close.
             return
@@ -469,6 +509,61 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
             self._open_part = event.part
             self._open_part_index = event.index
             self._open_part_deltas.clear()
+        if isinstance(event.part, ToolCallPart):
+            self._response_tool_calls[event.part.tool_call_id] = event.part.tool_name
+
+    async def _start_response(self) -> AsyncGenerator[EventT, None]:
+        """Open a response turn for the model response a `ModelResponseStartEvent` starts.
+
+        Unlike `_turn_to`, this opens a new turn even when a response turn is already open, as each model
+        response is a turn of its own, like a response that replaces another one at the same request step.
+        """
+        async for e in self._end_open_part():
+            yield e
+        self._response_tool_calls.clear()
+        if self._turn == 'response':
+            async for e in self.after_response():
+                yield e
+            self._turn = None
+        async for e in self._turn_to('response'):
+            yield e
+
+    async def _end_response(self, event: ModelResponseEndEvent) -> AsyncGenerator[EventT, None]:
+        """Close what a model response that didn't complete left open, when its `ModelResponseEndEvent` arrives.
+
+        The open part is ended. A failed or interrupted response's tool calls are answered too, as the run won't
+        execute them: an `'interrupted'` result for an interrupted response, and a `'failed'` one for a failed
+        response, like the results the error path closes dispatched tool calls with. A superseded response's tool
+        calls are left alone: its successor streams the same attempt again.
+        """
+        if event.status == 'complete':
+            return
+        # Through `handle_event`, as the ends the model streams are, so what a protocol adds to those applies.
+        if (end := self._pop_open_part_end()) is not None:
+            async for e in self.handle_event(end):
+                yield e
+        if event.status == 'superseded':
+            return
+        async for e in self._answer_response_tool_calls(cancelled=event.status == 'interrupted'):
+            yield e
+
+    async def _answer_response_tool_calls(
+        self, *, cancelled: bool, content: str | None = None
+    ) -> AsyncGenerator[EventT, None]:
+        """Answer the tool calls of a response the run won't execute them from, with a synthetic result each."""
+        tool_calls, self._response_tool_calls = self._response_tool_calls, {}
+        for tool_call_id, tool_name in tool_calls.items():
+            kind: Literal['function', 'output'] = 'function'
+            if self._final_result_event is not None and self._final_result_event.tool_call_id == tool_call_id:
+                kind = 'output'
+                self._final_result_event = None
+            self._pending_tool_calls.pop(tool_call_id, None)
+            async for e in self._turn_to('request'):
+                yield e
+            async for e in self._interrupted_tool_result(
+                tool_call_id, kind, tool_name, cancelled=cancelled, content=content
+            ):
+                yield e
 
     async def _end_open_part(self) -> AsyncGenerator[EventT, None]:
         """End the message part tracked as open, if any, with a synthetic `PartEndEvent`.
@@ -532,16 +627,24 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         return part
 
     async def _interrupted_tool_result(
-        self, tool_call_id: str, kind: Literal['function', 'output'], tool_name: str, *, cancelled: bool
+        self,
+        tool_call_id: str,
+        kind: Literal['function', 'output'],
+        tool_name: str,
+        *,
+        cancelled: bool,
+        content: str | None = None,
     ) -> AsyncIterator[EventT]:
-        """Handle the synthetic result that closes a pending tool call the stream's error interrupted."""
+        """Handle the synthetic result that closes a pending tool call the run won't execute, with `content` if given."""
         # A cancelled run's pending calls were interrupted, not failed: `'interrupted'` keeps
         # the closeout honest on reload (a `'failed'` closeout would tell the model the tool
         # errored) and matches how cancellation records tool calls in message history.
+        if content is None:
+            content = INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else TOOL_INTERRUPTED_BY_ERROR
         error_part = ToolReturnPart(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
-            content=INTERRUPTED_TOOL_RETURN_CONTENT if cancelled else TOOL_INTERRUPTED_BY_ERROR,
+            content=content,
             tool_kind=_OUTPUT_TOOL_PART_KIND if kind == 'output' else None,
             outcome='interrupted' if cancelled else 'failed',
         )
@@ -620,13 +723,17 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         record_exception(get_current_span(), error, include_content=False, escaped=False)
 
     async def _end_rejected_response(self) -> AsyncIterator[EventT]:
-        """End the part a rejected response left open, as one cut short mid-part does, and forget its final result.
+        """End the part a rejected response left open, answer its tool calls, and forget its final result.
 
         The end goes through `handle_event`, as the ends the model streams do, so what a protocol adds to those applies.
+        The run won't execute the tool calls of a rejected response, so each gets a `'failed'` result, or a client
+        that runs its frontend tools would run them. A response cut short answered its calls at its end already.
         """
         if (end := self._pop_open_part_end()) is not None:
             async for e in self.handle_event(end):
                 yield e
+        async for e in self._answer_response_tool_calls(cancelled=False, content=_REJECTED_TOOL_RETURN_CONTENT):
+            yield e
         self._final_result_event = None
 
     def _pop_open_part_end(self) -> PartEndEvent | None:
@@ -678,6 +785,8 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
         - [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] -> `handle_output_tool_result`
         - [`DeferredToolRequestsEvent`][pydantic_ai.messages.DeferredToolRequestsEvent] -> `handle_deferred_tool_requests`
         - [`DeferredToolResultsEvent`][pydantic_ai.messages.DeferredToolResultsEvent] -> `handle_deferred_tool_results`
+        - [`ModelResponseStartEvent`][pydantic_ai.messages.ModelResponseStartEvent] -> `handle_model_response_start`
+        - [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEndEvent] -> `handle_model_response_end`
         - [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] -> `handle_model_response_rejected`
         - [`CustomEvent`][pydantic_ai.messages.CustomEvent] -> `handle_custom_event`
         - [`CapabilityEvent`][pydantic_ai.messages.CapabilityEvent] -> `handle_capability_event`
@@ -732,8 +841,20 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 if part is None:
                     return None
                 return event if part is event.part else replace(event, part=part)
+            case ModelResponseEndEvent(response=ModelResponse() as response):
+                return self._client_response_end(event, response)
             case _:
                 return event
+
+    def _client_response_end(self, event: ModelResponseEndEvent, response: ModelResponse) -> ModelResponseEndEvent:
+        """A `ModelResponseEndEvent` as the client is to be sent it, its response without the tool parts it isn't shown."""
+        parts = [
+            shown
+            for part in response.parts
+            if (shown := client_response_part(part, self._call_ui_visibilities, self.default_ui_visibility)) is not None
+        ]
+        shown_response = message_with_parts(response, parts) or replace(response, parts=[])
+        return event if shown_response is response else replace(event, response=shown_response)
 
     def _client_part_start(self, event: PartStartEvent) -> PartStartEvent | None:
         """A `PartStartEvent` as the client is to be sent it, recording whether the part's later events are hidden."""
@@ -812,6 +933,12 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
                 return self.handle_capability_event(event)
             case AgentRunResultEvent():
                 return self.handle_run_result(event)
+            case ModelResponseStartEvent():
+                # After the turn hooks it implies: see `_before_handle_event`.
+                return self.handle_model_response_start(event)
+            case ModelResponseEndEvent():
+                # After the closing of a response that didn't complete: see `_before_handle_event`.
+                return self.handle_model_response_end(event)
             case (
                 RealtimeTurnCompleteEvent()
                 | RealtimeInputSpeechStartEvent()
@@ -1283,6 +1410,32 @@ class UIEventStream(ABC, Generic[RunInputT, EventT, AgentDepsT, OutputDataT]):
 
         Args:
             event: The deferred tool results event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_model_response_start(self, event: ModelResponseStartEvent) -> AsyncIterator[EventT]:
+        """Handle a `ModelResponseStartEvent`, sent before the first event of each streamed model response.
+
+        It comes once the stream has opened the response's turn. By default no protocol events are emitted.
+        Override this to tell the frontend a new response starts, like one whose start
+        [`replaces`][pydantic_ai.messages.ModelResponseStartEvent.replaces] an earlier attempt.
+
+        Args:
+            event: The model response start event.
+        """
+        return
+        yield  # Make this an async generator
+
+    async def handle_model_response_end(self, event: ModelResponseEndEvent) -> AsyncIterator[EventT]:
+        """Handle a `ModelResponseEndEvent`, sent after the last event of each streamed model response.
+
+        It comes once the stream has closed what a response that didn't complete left open: its open part, and the
+        tool calls the run won't execute. By default no protocol events are emitted. Override this to tell the
+        frontend how the response ended, like a `'superseded'` one that a durable re-execution streams again.
+
+        Args:
+            event: The model response end event.
         """
         return
         yield  # Make this an async generator
