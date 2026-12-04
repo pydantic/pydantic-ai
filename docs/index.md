@@ -61,12 +61,13 @@ From simple typed data extraction to complex, long-running multi-agent collabora
 
     ```python {test="skip" lint="skip"}
     from pydantic_ai import Agent
-    from pydantic_ai.capabilities import WebSearch
+    from pydantic_ai.capabilities import LocalWorkspace, WebSearch
     from pydantic_ai_harness import Advisor, Coder
 
     agent = Agent(
         '{{ anthropic:xlarge }}',
         capabilities=[
+            LocalWorkspace('.'),  # or a sandbox: DockerContainer(), E2BSandbox(), ModalSandbox(), ...
             Coder(),  # files, shell, repo context, sub-agents, context management
             WebSearch(),  # look up docs and error messages on the web
             Advisor('{{ openai:medium }}'),  # a second opinion from another model when stuck
@@ -75,11 +76,16 @@ From simple typed data extraction to complex, long-running multi-agent collabora
     agent.to_cli_sync()
     ```
 
+    The agent needs a workspace: without one a run fails at its start. `LocalWorkspace` works in a directory on this
+    machine; swap it for any of the [supported workspaces](workspace.md#supported-workspaces), from a local Docker
+    container or micro-VM to a Modal, E2B, Daytona or Render sandbox, and the agent's commands run there instead.
+
     [`Coder`](https://pydantic.dev/docs/ai/harness/coder/) is a regular [combined capability](capabilities/custom.md#composition-and-middleware-semantics), not a black box: use it whole, or use the blocks it bundles directly; the two are equivalent:
 
     ```python {test="skip" lint="skip"}
     capabilities = [
-        FileSystem('.'), Shell(cwd='.'), RepoContext(), SubAgents(...),
+        LocalWorkspace('.'),
+        FileSystem(), Shell(), RepoContext(), SubAgents(...),
         ClearToolResults(), ToolOutputLimits(), RepairToolArguments(),
     ]
     ```

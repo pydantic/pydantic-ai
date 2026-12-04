@@ -62,6 +62,24 @@ def test_mirrored_examples_are_code_identical():
         )
 
 
+def test_front_page_coder_examples_name_a_workspace():
+    """A `Coder` example without a workspace is broken: the run fails at its start.
+
+    The front pages' agent example runs in CI, but it ends in `agent.to_cli_sync()`, which hits EOF
+    with no stdin and returns before any run happens, so a missing workspace never surfaces there.
+    The parity test above only checks the two surfaces agree, and they agreed while both were wrong.
+    """
+    for path in FRONT_PAGES:
+        for block in _python_blocks(path.read_text(encoding='utf-8')):
+            if 'Coder()' not in block and 'FileSystem()' not in block:
+                continue
+            assert 'Workspace(' in block, (
+                f'{path.relative_to(ROOT)} has a capabilities example with `Coder()` or its blocks but no '
+                "workspace. A run without one fails at its start, so add `LocalWorkspace('.')` (from "
+                '`pydantic_ai.capabilities`) to the list.'
+            )
+
+
 def test_front_pages_have_no_em_dashes():
     for path in FRONT_PAGES:
         assert '—' not in path.read_text(), f'em dash found in {path.relative_to(ROOT)}'
