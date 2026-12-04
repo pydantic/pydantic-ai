@@ -1579,8 +1579,8 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('browse_web', {'task': 'Find the price of the Pro plan.'}),),
             _browser_use,
-            # Its browser agent's request, which `DurableEngineSuite` counts as `model.unprompted_request`, a request
-            # with no user prompt.
+            # Its browser agent's request: `DurableEngineSuite` counts a capability's own run on the run's model as
+            # `model.unprompted_request`.
             durable_steps=DurableSteps(requests=('model.unprompted_request',)),
         ),
     ),
