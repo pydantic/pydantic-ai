@@ -36,22 +36,19 @@ pytest.importorskip('temporalio')
 
 from temporalio import workflow
 from temporalio.client import Client, WorkflowFailureError, WorkflowHistory
-from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer, UnsandboxedWorkflowRunner, Worker
-from temporalio.workflow import ActivityConfig
+from temporalio.worker import Replayer, Worker
 
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin, TemporalDurability
+
+from ._temporal_cases import RUNNER, temporal_durability
 
 # No 3.14 skip, unlike the sandboxed Temporal suites: the sandbox is what fails there, and this module runs unsandboxed.
 pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
 
 _AGENTS: dict[str, Agent[None, str]] = {}
 """The agents `TemporalEngine` runs, by name, which its workflow looks up."""
-# The worker and the `Replayer` run the workflow on the same runner, unsandboxed for the reason the module docstring
-# gives. It holds no state, so one instance serves both.
-_RUNNER = UnsandboxedWorkflowRunner()
 
 
 @workflow.defn(failure_exception_types=[Exception])
@@ -113,12 +110,7 @@ class TemporalEngine:
     """The agent and history of each run, by workflow id."""
 
     def durability(self) -> TemporalDurability[None]:
-        # One attempt, so a failing activity fails the workflow instead of retrying with backoff.
-        config = ActivityConfig(
-            start_to_close_timeout=timedelta(seconds=READINESS_WAIT_TIMEOUT),
-            retry_policy=RetryPolicy(maximum_attempts=1),
-        )
-        return TemporalDurability[None](activity_config=config)
+        return temporal_durability()
 
     async def run(self, agent: Agent[None, str], prompt: str) -> EngineRun:
         assert agent.name is not None
@@ -130,7 +122,7 @@ class TemporalEngine:
             task_queue=task_queue,
             workflows=[RunAgentWorkflow],
             plugins=[AgentPlugin(agent)],
-            workflow_runner=_RUNNER,
+            workflow_runner=RUNNER,
         ):
             try:
                 output: str | BaseException = await self.client.execute_workflow(
@@ -153,7 +145,7 @@ class TemporalEngine:
         replayer = Replayer(
             workflows=[RunAgentWorkflow],
             plugins=[PydanticAIPlugin(), AgentPlugin(record.agent)],
-            workflow_runner=_RUNNER,
+            workflow_runner=RUNNER,
         )
         replay = await replayer.replay_workflow(record.history, raise_on_replay_failure=False)
         # Only a broken cell fails so.
