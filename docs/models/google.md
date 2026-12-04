@@ -875,9 +875,10 @@ def save_doc(title: str, body: str) -> str:
 
 
 async def main():
-    async for event in agent.run_stream_events('Write a short doc about otters and save it.'):
-        if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ToolCallPartDelta):
-            print(event.delta.args_delta, end='')
+    async with agent.run_stream_events('Write a short doc about otters and save it.') as events:
+        async for event in events:
+            if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ToolCallPartDelta):
+                print(event.delta.args_delta, end='')
 ```
 
 Each tool call then starts with its name, and its arguments arrive as incremental [`ToolCallPartDelta`][pydantic_ai.messages.ToolCallPartDelta]s of JSON text, completed when the call ends. The same applies to `agent.run_stream()` and `agent.iter()`. The flag only affects streamed requests on Google Cloud: the Gemini API doesn't support the option, so `GoogleModel` leaves it out there, and non-streamed requests get complete arguments either way.

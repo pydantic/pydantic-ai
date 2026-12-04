@@ -349,22 +349,6 @@ async def test_google_model_iter_stream_function_call_arguments_close_completes_
     assert responses[0].tool_calls[0].args_as_dict() == expected
 
 
-@pytest.mark.parametrize(
-    ('json_path', 'segments', 'closes_array'),
-    [
-        pytest.param('$.meta.author', ['meta', 'author'], False, id='dotted'),
-        pytest.param('$.matrix[0][1]', ['matrix', 0, 1], False, id='indexes'),
-        pytest.param('$.tags[]', ['tags'], True, id='closes-array'),
-        pytest.param("$['key with.dots']", ['key with.dots'], False, id='single-quoted'),
-        pytest.param('$["a b"][2].c', ['a b', 2, 'c'], False, id='double-quoted'),
-        pytest.param(r"$['it\'s \u00e9\n']", ["it's \u00e9\n"], False, id='escapes'),
-    ],
-)
-def test_parse_google_json_path(json_path: str, segments: list[str | int], closes_array: bool):
-    """Unit (not VCR): pins each path form on its own. The streaming tests above cover the same forms end to end."""
-    assert _parse_google_json_path(json_path) == (segments, closes_array)
-
-
 @pytest.mark.parametrize('json_path', ['body', '$[x]', "$['unterminated", r"$['bad\q']", '$.a[*]'])
 def test_parse_google_json_path_rejects_unsupported_syntax(json_path: str):
     """Unit (not VCR): no provider response sends these paths, so a recording can't reach the error branches."""
@@ -375,15 +359,17 @@ def test_parse_google_json_path_rejects_unsupported_syntax(json_path: str):
 async def test_google_model_iter_stream_function_call_arguments_quoted_keys(
     allow_model_requests: None, vertex_model: GoogleModel
 ):
-    """Unit (not VCR, see the module docstring): quoted member names, including ones with quotes, stay one key in the streamed JSON."""
+    """Unit (not VCR, see the module docstring): quoted member names, including ones with quotes or escapes, stay one key in the streamed JSON."""
     chunks = [
         _OPENING_CHUNK,
         _fragment_chunk([{'json_path': "$['file.name']", 'string_value': 'a.txt', 'will_continue': False}]),
         _fragment_chunk([{'json_path': '$[\'safe":0,"injected\']', 'string_value': 'value', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': '$["a b"]', 'string_value': 'double', 'will_continue': False}]),
+        _fragment_chunk([{'json_path': r"$['it\'s \u00e9\n']", 'string_value': 'escaped', 'will_continue': False}]),
         _CLOSING_CHUNK,
     ]
     responses: list[ModelResponse] = []
     events = [event async for event in _stream_chunks(vertex_model, chunks, [], responses)]
-    expected = {'file.name': 'a.txt', 'safe":0,"injected': 'value'}
+    expected = {'file.name': 'a.txt', 'safe":0,"injected': 'value', 'a b': 'double', "it's \u00e9\n": 'escaped'}
     assert json.loads(_streamed_args(events)) == expected
     assert responses[0].tool_calls[0].args_as_dict() == expected
