@@ -466,8 +466,9 @@ Gotchas:
 - The agent needs a `name` (or `name=`), and every function, MCP, or dynamic toolset needs a unique
   `id`. Both are part of every step name, so renaming either makes in-flight tasks re-run those steps.
 - Tool return values are stored as JSON. A tool call that ends in `ModelRetry`, `ToolFailed`,
-  `CallDeferred`, or `ApprovalRequired` is checkpointed too, so a replay serves that outcome. Tools
-  from a `DynamicToolset` are not wrapped, so they re-run.
+  `CallDeferred`, or `ApprovalRequired` is checkpointed too, so a replay serves that outcome. Only a
+  call whose `ToolReturn.content` holds items that aren't `UserContent`, and tools from a
+  `DynamicToolset`, are not checkpointed and re-run.
 - Function, MCP, or dynamic toolsets passed with `run(toolsets=...)` inside a task raise `UserError`;
   `ExternalToolset` is fine.
 - Keep tool side effects idempotent: a crash after a tool runs but before its step is saved re-runs it.
