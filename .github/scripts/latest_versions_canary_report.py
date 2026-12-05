@@ -610,7 +610,9 @@ def main() -> int:
     parser.add_argument('--tested-at', type=dt.datetime.fromisoformat, required=True, help='tested commit time')
     args = parser.parse_args()
     result: str = args.result
-    if result not in ('success', 'failure'):
+    # A leg that hits `timeout-minutes` ends the canary job as `cancelled`. Cancelling the whole run never gets here:
+    # the report job's `!cancelled()` skips it.
+    if result == 'skipped':
         print(f'canary result {result!r}: nothing to report')
         return 0
     token = os.environ.get('GITHUB_TOKEN')
