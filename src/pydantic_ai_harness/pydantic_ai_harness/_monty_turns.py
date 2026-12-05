@@ -213,6 +213,8 @@ def settled_data(result: ExternalSettledResult) -> SettledData:
 # Scalars every tool-return serializer handles. Unlike CodeMode's `_SANDBOX_NATIVE_SCALARS` this
 # leaves out `Ellipsis`, which Monty holds but JSON has no form for.
 _MODEL_NATIVE_SCALARS = (str, bytes, bytearray, bool, int, float, type(None))
+# Leaves `model_safe_result` returns as they are, so they skip the call. Not `float`, which it checks for `nan`.
+_PLAIN_SCALAR_TYPES = frozenset({str, bool, int, type(None)})
 
 
 def model_safe_result(value: object) -> object:
@@ -227,19 +229,26 @@ def model_safe_result(value: object) -> object:
     """
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
-    if isinstance(value, _MODEL_NATIVE_SCALARS) or is_multi_modal_content(value):
+    if isinstance(value, _MODEL_NATIVE_SCALARS):
         return value
     if is_mapping(value):
         return _model_safe_mapping(value)
     if is_object_list_or_tuple(value):
-        items = [model_safe_result(item) for item in value]
+        items = [item if type(item) in _PLAIN_SCALAR_TYPES else model_safe_result(item) for item in value]
         return tuple(items) if isinstance(value, tuple) else items
-    return value if _serializes(value) else repr(value)
+    return value if is_multi_modal_content(value) or _serializes(value) else repr(value)
 
 
 def _model_safe_mapping(value: Mapping[object, object]) -> object:
     """`model_safe_result` for a mapping, rendering each key that has no JSON form as its `repr`."""
-    rendered = {key if _serializes({key: None}) else repr(key): model_safe_result(item) for key, item in value.items()}
+    # One check covers every key of the common mapping, so most keys skip their own serialization.
+    keys_serialize = _serializes(dict.fromkeys(value))
+    rendered = {
+        key if keys_serialize or _serializes({key: None}) else repr(key): (
+            item if type(item) in _PLAIN_SCALAR_TYPES else model_safe_result(item)
+        )
+        for key, item in value.items()
+    }
     # A rendered key can equal an existing one (`{int: 1, "<class 'int'>": 2}`), and
     # the dict would silently drop an entry; the whole mapping's `repr` loses nothing.
     return rendered if len(rendered) == len(value) else repr(value)
