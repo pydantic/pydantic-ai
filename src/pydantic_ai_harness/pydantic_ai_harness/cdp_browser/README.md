@@ -187,7 +187,7 @@ missing or nothing answers on its port. The shared Chrome keeps the launch optio
 taking the other runs' tabs with it.
 
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
-`headless` and `extra_args`, since
+`headless` and `extra_args`, whose launching process is still running, since
 the WebSocket proxy is the launching run's. The launch records them, with the Chrome's DevTools address, in
 `pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
 started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to, or
