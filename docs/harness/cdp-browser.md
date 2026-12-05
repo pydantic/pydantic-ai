@@ -183,8 +183,8 @@ missing or nothing answers on its port. The shared Chrome keeps the launch optio
 `chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
 taking the other runs' tabs with it.
 
-A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, since the WebSocket proxy
-is the launching run's. The launch records them, with the Chrome's DevTools address, in
+A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings and `chrome_sandbox`, since
+the WebSocket proxy is the launching run's. The launch records them, with the Chrome's DevTools address, in
 `pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
 started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to. A
 `policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with runs holding
@@ -348,7 +348,8 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   browser is tracked in [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
   included, and each answers dialogs on the others' tabs too. Give them the same egress settings.
-  A run that attached loses its tab when the run that launched Chrome ends.
+  A run that attached loses its tab when the run that launched Chrome ends. The download denial is the launching
+  run's setting, which Chrome keeps only while that run's connection is open.
 - Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
   commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
   each other's pages separate `user_data_dir`s, or none.
