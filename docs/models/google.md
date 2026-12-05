@@ -865,6 +865,38 @@ agent = Agent(
 
 Google sends no safety decisions on streamed requests, so streamed runs never pause for approval.
 
+## Streamed tool-call arguments (Google Cloud only)
+
+By default, Gemini sends each tool call with its complete arguments in one chunk, even on a streamed request. On Google Cloud, you can have the arguments stream in as the model generates them by setting `google_stream_function_call_arguments` in a [`GoogleModelProfile`][pydantic_ai.profiles.google.GoogleModelProfile]:
+
+```python {test="skip"}
+from pydantic_ai import Agent, PartDeltaEvent, ToolCallPartDelta
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.profiles.google import GoogleModelProfile
+from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+
+model = GoogleModel(
+    '{{ google:medium.name }}',
+    provider=GoogleCloudProvider(location='us-central1'),
+    profile=GoogleModelProfile(google_stream_function_call_arguments=True),
+)
+agent = Agent(model)
+
+
+@agent.tool_plain
+def save_doc(title: str, body: str) -> str:
+    return 'Saved.'
+
+
+async def main():
+    async with agent.run_stream_events('Write a short doc about otters and save it.') as events:
+        async for event in events:
+            if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ToolCallPartDelta):
+                print(event.delta.args_delta, end='')
+```
+
+Each tool call then starts with its name, and its arguments arrive as incremental [`ToolCallPartDelta`][pydantic_ai.messages.ToolCallPartDelta]s of JSON text, completed when the call ends. The same applies to `agent.run_stream()` and `agent.iter()`. The flag only affects streamed requests on Google Cloud: the Gemini API doesn't support the option, so `GoogleModel` leaves it out there, and non-streamed requests get complete arguments either way.
+
 ## Streaming cancellation
 
 !!! note "Transport cancellation"

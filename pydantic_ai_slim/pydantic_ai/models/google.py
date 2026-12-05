@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import base64
+import json
 import re
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Generator, Iterator, Mapping, Sequence
@@ -114,6 +115,7 @@ try:
         FileDataDict,
         FileSearchDict,
         FinishReason as GoogleFinishReason,
+        FunctionCall,
         FunctionCallDict,
         FunctionCallingConfigDict,
         FunctionCallingConfigMode,
@@ -138,6 +140,7 @@ try:
         ModelArmorConfigDict,
         Part,
         PartDict,
+        PartialArg,
         SafetySettingDict,
         Segment,
         ServiceTier as _GoogleSDKServiceTier,
@@ -804,6 +807,9 @@ class GoogleModel(Model[Client]):
         if not profile.get('google_supports_computer_use', False):
             native_tools = profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS) - {ComputerTool}
             profile = {**profile, 'supported_native_tools': native_tools}
+        if profile.get('google_stream_function_call_arguments') and not self._is_google_cloud:
+            # Vertex-only; the Gemini API rejects the option.
+            profile = {**profile, 'google_stream_function_call_arguments': False}
         if not self._is_google_cloud:
             profile = _google_common.with_gemini_api_thinking_levels(self._model_name, profile)
         # Google documents Gemini 3 Pro as unable to turn thinking off, and the Gemini API 400s
@@ -1114,6 +1120,7 @@ class GoogleModel(Model[Client]):
         self,
         model_request_parameters: ModelRequestParameters,
         model_settings: GoogleModelSettings,
+        stream: bool = False,
     ) -> tuple[list[ToolDict] | None, ToolConfigDict | None, ImageConfigDict | None]:
         """Determine which tools to send and the API tool config.
 
@@ -1136,7 +1143,7 @@ class GoogleModel(Model[Client]):
         # are function tools. Google's computer use tool counts as function tools for `ANY`.
         if tool_defs:
             tool_config['function_calling_config'] = self._function_calling_config(
-                tool_defs, tool_choice_mode, allowed_function_names
+                tool_defs, tool_choice_mode, allowed_function_names, stream
             )
         elif computer is not None and tool_choice_mode == 'required':
             tool_config['function_calling_config'] = {'mode': FunctionCallingConfigMode.ANY}
@@ -1176,6 +1183,7 @@ class GoogleModel(Model[Client]):
         tool_defs: dict[str, ToolDefinition],
         tool_choice_mode: ToolChoiceScalar,
         allowed_function_names: list[str],
+        stream: bool = False,
     ) -> FunctionCallingConfigDict:
         function_calling_config_modes: dict[ToolChoiceScalar, FunctionCallingConfigMode] = {
             'auto': FunctionCallingConfigMode.AUTO,
@@ -1195,6 +1203,9 @@ class GoogleModel(Model[Client]):
         ):
             mode = FunctionCallingConfigMode.VALIDATED
         function_calling_config: FunctionCallingConfigDict = {'mode': mode}
+        if stream and self.profile.get('google_stream_function_call_arguments', False):
+            # Vertex-only and streaming-only: emit function-call arguments as `partial_args` fragments.
+            function_calling_config['stream_function_call_arguments'] = True
         if allowed_function_names:
             function_calling_config['allowed_function_names'] = allowed_function_names
         return function_calling_config
@@ -1228,6 +1239,7 @@ class GoogleModel(Model[Client]):
             messages,
             model_settings,
             model_request_parameters,
+            stream,
         )
         func = self.client.aio.models.generate_content_stream if stream else self.client.aio.models.generate_content
         try:
@@ -1292,8 +1304,9 @@ class GoogleModel(Model[Client]):
         messages: list[ModelMessage],
         model_settings: GoogleModelSettings,
         model_request_parameters: ModelRequestParameters,
+        stream: bool = False,
     ) -> tuple[list[ContentUnionDict], GenerateContentConfigDict]:
-        tools, tool_config, image_config = self._get_tool_config(model_request_parameters, model_settings)
+        tools, tool_config, image_config = self._get_tool_config(model_request_parameters, model_settings, stream)
         if model_request_parameters.function_tools and not self.profile.get('supports_tools', True):
             raise UserError('Tools are not supported by this model.')
 
@@ -1768,6 +1781,207 @@ class _GoogleStreamTextRun:
 
 
 @dataclass
+class _GoogleStreamedFunctionCall:
+    """One streamed function call and its decoded Vertex `partial_args` fragments.
+
+    Each fragment carries a JSONPath (RFC 9535, e.g. `$.meta.author` or `$.tags[0]`) plus one typed value:
+    `string_value` slices of the decoded string, `number_value`, `bool_value` or `null_value`. Paths arrive
+    in order and each completes before the next; a bare `$.tags[]` path closes the array. Fragments are
+    decoded to incremental JSON text, and `close` yields the delimiters that complete it when the call ends.
+    """
+
+    vendor_part_id: UUID = field(default_factory=uuid4)
+
+    # Containers currently open in the emitted JSON text, plus per level whether an entry was already
+    # emitted (length always len(_open) + 1: level 0 is the root object).
+    _open: list[str | int] = field(default_factory=list[str | int], init=False)
+    # The closing delimiter (`}` or `]`) of each container in `_open`: an index segment can open an object
+    # (`$.items[0].name`) as well as an array (`$.matrix[0][0]`), so it isn't derivable from the segment itself.
+    _closers: list[str] = field(default_factory=list[str], init=False)
+    _need_comma: list[bool] = field(default_factory=lambda: [False], init=False)
+    _started: bool = field(default=False, init=False)
+    _open_string_path: tuple[str | int, ...] | None = field(default=None, init=False)
+
+    def add_partial_args(self, partial_args: list[PartialArg]) -> Iterator[str]:
+        """Decode one chunk's fragments, yielding the JSON text to append to the streamed arguments."""
+        for partial_arg in partial_args:
+            if partial_arg.json_path is None:  # pragma: no cover
+                continue
+            segments, closes_array = _parse_google_json_path(partial_arg.json_path)
+            if closes_array:
+                # A bare `$.tags[]` path closes the array at `$.tags`.
+                yield from self._close_array(segments)
+            else:
+                yield from self._emit_value(segments, partial_arg)
+
+    def close(self) -> Iterator[str]:
+        """Yield the JSON text that completes the streamed arguments when the call ends."""
+        if not self._started:
+            yield '{}'
+            return
+        if self._open_string_path is not None:
+            yield '"'
+        yield from reversed(self._closers)
+        yield '}'
+
+    def _close_array(self, prefix: list[str | int]) -> Iterator[str]:
+        if self._open[: len(prefix)] == prefix:
+            # The array is open because it received elements: close it and anything still open inside it.
+            yield from reversed(self._closers[len(prefix) - 1 :])
+            del self._open[len(prefix) - 1 :]
+            del self._closers[len(prefix) - 1 :]
+            del self._need_comma[len(prefix) :]
+        else:
+            # Empty array: emit it as the value at the path.
+            yield from self._emit_value(prefix, raw_json='[]')
+
+    def _emit_value(
+        self,
+        segments: list[str | int],
+        partial_arg: PartialArg | None = None,
+        *,
+        raw_json: str | None = None,
+    ) -> Iterator[str]:
+        if (
+            partial_arg is not None
+            and partial_arg.string_value is not None
+            and self._open_string_path == tuple(segments)
+        ):
+            # A continuation slice of the string opened at this path carries no JSON structure of
+            # its own: emit only its text, not the surrounding containers, commas, or keys.
+            yield self._fragment_value(segments, partial_arg)
+            return
+        if not self._started:
+            self._started = True
+            yield '{'
+        yield from self._open_containers(segments)
+        level = len(segments) - 1
+        if self._need_comma[level]:
+            yield ','
+        self._need_comma[level] = True
+        if isinstance(segments[level], str):
+            yield f'{json.dumps(segments[level])}:'
+        if raw_json is not None:
+            yield raw_json
+        else:
+            assert partial_arg is not None  # raw fragments always carry a typed value
+            yield self._fragment_value(segments, partial_arg)
+
+    def _open_containers(self, segments: list[str | int]) -> Iterator[str]:
+        """Yield the JSON text that closes the containers the path descends past and opens the ones it needs."""
+        # Containers stay open across fragments; close the ones the new path descends past.
+        depth = 0
+        while depth < len(self._open) and depth < len(segments) - 1 and self._open[depth] == segments[depth]:
+            depth += 1
+        yield from reversed(self._closers[depth:])
+        del self._open[depth:]
+        del self._closers[depth:]
+        del self._need_comma[depth + 1 :]
+        for level, seg in enumerate(segments[len(self._open) : -1], start=len(self._open)):
+            if self._need_comma[level]:
+                yield ','
+            self._need_comma[level] = True
+            opener = '{' if isinstance(segments[level + 1], str) else '['
+            yield (f'{json.dumps(seg)}:' if isinstance(seg, str) else '') + opener
+            self._open.append(seg)
+            self._closers.append('}' if opener == '{' else ']')
+            self._need_comma.append(False)
+
+    def _fragment_value(self, segments: list[str | int], partial_arg: PartialArg) -> str:
+        """The JSON text for one typed fragment."""
+        path_key = tuple(segments)
+        if partial_arg.string_value is not None:
+            continuing = self._open_string_path == path_key
+            escaped = json.dumps(partial_arg.string_value)[1:-1]
+            if continuing:
+                self._open_string_path = path_key if partial_arg.will_continue else None
+                return escaped if partial_arg.will_continue else f'{escaped}"'
+            if partial_arg.will_continue:
+                self._open_string_path = path_key
+                return f'"{escaped}'
+            return f'"{escaped}"'
+        if partial_arg.bool_value is not None:
+            return json.dumps(partial_arg.bool_value)
+        if partial_arg.null_value is not None:
+            return 'null'
+        if partial_arg.number_value is not None:
+            return _json_number(partial_arg.number_value)
+        # Defensive: the provider always sends exactly one typed value.
+        return 'null'  # pragma: no cover
+
+
+def _json_number(number: float) -> str:
+    """The JSON text for a streamed `number_value`.
+
+    Vertex sends every number as a float (`3.0` for an `integer` field), while complete `args` carry `3`:
+    integral values become ints so the args match whether or not the flag is on.
+    """
+    return json.dumps(int(number) if number.is_integer() else number)
+
+
+_JSON_PATH_ESCAPES = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '/': '/', '\\': '\\', "'": "'", '"': '"'}
+
+
+def _parse_google_json_path(json_path: str) -> tuple[list[str | int], bool]:
+    """Parse a Vertex `partial_args` JSONPath (RFC 9535) into its member names and array indexes.
+
+    Handles `$.meta.author`, `$.tags[0]`, `$['key with.dots']`, `$["key"]` and a bare `$.tags[]`, which closes the array.
+    """
+    if not json_path.startswith('$'):
+        raise _unsupported_json_path(json_path)
+    segments: list[str | int] = []
+    closes_array = False
+    i = 1
+    while i < len(json_path):
+        if json_path[i] == '.':
+            end = i + 1
+            while end < len(json_path) and json_path[end] not in '.[':
+                end += 1
+            segments.append(json_path[i + 1 : end])
+            i = end
+        elif json_path.startswith('[]', i):
+            closes_array = True
+            i += 2
+        elif json_path.startswith(("['", '["'), i):
+            name, i = _read_quoted_selector(json_path, i + 1)
+            segments.append(name)
+        elif json_path[i] == '[' and (end := json_path.find(']', i)) > i + 1 and json_path[i + 1 : end].isdigit():
+            segments.append(int(json_path[i + 1 : end]))
+            i = end + 1
+        else:
+            raise _unsupported_json_path(json_path)
+    return segments, closes_array
+
+
+def _read_quoted_selector(json_path: str, start: int) -> tuple[str, int]:
+    """Read the quoted member name at `start` (its opening quote), returning it and the index after its `]`."""
+    quote = json_path[start]
+    chars: list[str] = []
+    i = start + 1
+    while i < len(json_path) and json_path[i] != quote:
+        char = json_path[i]
+        if char == '\\':
+            escape = json_path[i + 1 : i + 2]
+            if escape == 'u' and len(hex_digits := json_path[i + 2 : i + 6]) == 4:
+                chars.append(chr(int(hex_digits, 16)))
+                i += 6
+                continue
+            if escape not in _JSON_PATH_ESCAPES:
+                raise _unsupported_json_path(json_path)
+            char = _JSON_PATH_ESCAPES[escape]
+            i += 1
+        chars.append(char)
+        i += 1
+    if not json_path.startswith(f'{quote}]', i):
+        raise _unsupported_json_path(json_path)
+    return ''.join(chars), i + 2
+
+
+def _unsupported_json_path(json_path: str) -> UnexpectedModelBehavior:
+    return UnexpectedModelBehavior(f'Unsupported JSONPath in streamed function call arguments: {json_path!r}')
+
+
+@dataclass
 class GeminiStreamedResponse(StreamedResponse):
     """Implementation of `StreamedResponse` for the Gemini model."""
 
@@ -1791,6 +2005,7 @@ class GeminiStreamedResponse(StreamedResponse):
     # Each run of text that becomes one `TextPart` is kept so the grounding citations can be placed on it.
     _text_runs: list[_GoogleStreamTextRun] = field(default_factory=list[_GoogleStreamTextRun], init=False)
     _continue_text_run: bool = field(default=False, init=False)
+    _streamed_call_state: _GoogleStreamedFunctionCall | None = field(default=None, init=False)
     # Returns to fill from the grounding metadata that arrives on the final chunk: empty file_search returns (see
     # `_fill_empty_file_search_return_content`) and the last web_search return so far (see
     # `_fill_web_search_return_sources`). Each is reserved by `_reserve_part`.
@@ -1947,14 +2162,7 @@ class GeminiStreamedResponse(StreamedResponse):
         elif part.function_call and (computer_call := _map_computer_call(part, self._computer, self.provider_name)):
             yield self._parts_manager.handle_part(vendor_part_id=uuid4(), part=computer_call)
         elif part.function_call:
-            yield from self._parts_manager.handle_tool_call_delta_events(
-                vendor_part_id=uuid4(),
-                tool_name=part.function_call.name,
-                args=part.function_call.args,
-                tool_call_id=part.function_call.id,
-                provider_name=self.provider_name if provider_details else None,
-                provider_details=provider_details,
-            )
+            yield from self._map_function_call(part.function_call, provider_details)
         elif part.inline_data is not None:
             yield from self._map_inline_data(part.inline_data, part.thought, provider_details)
         elif part.tool_call:
@@ -1974,6 +2182,56 @@ class GeminiStreamedResponse(StreamedResponse):
             pass
         else:
             assert part.function_response is not None, f'Unexpected part: {part}'
+
+    def _map_function_call(
+        self, function_call: FunctionCall, provider_details: dict[str, Any] | None
+    ) -> Iterator[ModelResponseStreamEvent]:
+        opens_streamed_call = (
+            function_call.name is not None
+            and function_call.will_continue
+            and function_call.args is None
+            and function_call.partial_args is None
+        )
+        ends_streamed_call = self._streamed_call_state is not None and (
+            opens_streamed_call or not (function_call.name or function_call.args or function_call.partial_args)
+        )
+        if self._streamed_call_state is not None and ends_streamed_call:
+            # Complete the streamed argument text as a final delta, so the call keeps the single
+            # `PartStartEvent` it opened with. An empty function-call part closes a streamed call;
+            # a new opening chunk closes the previous call defensively so two calls never share identity.
+            state = self._streamed_call_state
+            yield from self._parts_manager.handle_tool_call_delta_events(
+                vendor_part_id=state.vendor_part_id, args=''.join(state.close())
+            )
+            self._streamed_call_state = None
+        if opens_streamed_call:
+            # With `stream_function_call_arguments` on Vertex, the opening chunk carries only
+            # the tool name; argument chunks follow as `partial_args` fragments, and an empty
+            # function-call part closes the call.
+            assert function_call.name is not None  # an opening chunk always carries the tool name
+            state = self._streamed_call_state = _GoogleStreamedFunctionCall()
+            yield from self._parts_manager.handle_tool_call_delta_events(
+                vendor_part_id=state.vendor_part_id,
+                tool_name=function_call.name,
+                tool_call_id=function_call.id,
+                provider_name=self.provider_name if provider_details else None,
+                provider_details=provider_details,
+            )
+        elif function_call.partial_args and self._streamed_call_state is not None:
+            state = self._streamed_call_state
+            for args_delta in state.add_partial_args(function_call.partial_args):
+                yield from self._parts_manager.handle_tool_call_delta_events(
+                    vendor_part_id=state.vendor_part_id, args=args_delta
+                )
+        elif not ends_streamed_call:
+            yield from self._parts_manager.handle_tool_call_delta_events(
+                vendor_part_id=uuid4(),
+                tool_name=function_call.name,
+                args=function_call.args,
+                tool_call_id=function_call.id,
+                provider_name=self.provider_name if provider_details else None,
+                provider_details=provider_details,
+            )
 
     def _track_text_run(self, part: Part) -> None:
         # A new request's first text starts a new part, like any text after a non-text part.
