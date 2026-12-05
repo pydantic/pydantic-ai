@@ -123,6 +123,15 @@ async def folder_authority(directory: str | Path) -> Authority:
     return authority if str(resolved) == session_folder else 'operator'
 
 
+def run_folder_authority() -> Authority:
+    """The `authority` the running session gives its folder's files; `'operator'` outside a session's run.
+
+    For a workspace made from the session's folder, such as a `/sandbox` copy of it, which takes the folder's trust.
+    """
+    folder = _FOLDER_AUTHORITY.get()
+    return 'operator' if folder is None else folder[1]
+
+
 class SessionStepStore(SqliteStepStore):
     """Step records in `sessions.db`, where a write another process keeps locked out is skipped, not raised.
 
@@ -1387,6 +1396,13 @@ class Session(Generic[DepsT, OutputT]):
             yield
         finally:
             _FOLDER_AUTHORITY.reset(token)
+
+    @contextmanager
+    def shell_line_scope(self) -> Generator[None]:
+        """Give a `!` line's workspace, such as the sandbox's, the folder's trust, as a run's workspace gets it."""
+        with self._folder_authority():
+            _FOLDER_AUTHORITY.set((self.workspace, 'operator' if self.trust is None else self.trust.authority))
+            yield
 
     def _add_local_workspace(self, capabilities: list[AgentCapability[DepsT]]) -> bool:
         """Add Pax's `LocalWorkspace` to a run's `capabilities` unless a configured one supplies it; whether it did.

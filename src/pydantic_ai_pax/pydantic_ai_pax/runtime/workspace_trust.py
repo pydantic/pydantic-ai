@@ -13,8 +13,8 @@ home folder, or the filesystem root, it holds for the session only, so Pax asks 
 
 Harness `RepoContext` and `Skills` read `Workspace.authority`: an untrusted folder's instruction files and skills
 reach the model as the repository's, not in the instructions. TODO(#11839): disk sub-agents don't read it yet, so an
-untrusted folder's agents still load as before. TODO: a `/sandbox` conversation's workspace comes from the sandbox
-plugin, which doesn't take this decision yet.
+untrusted folder's agents still load as before. A `/sandbox` conversation's workspace takes the same decision, so the
+copy of the folder in the sandbox is trusted exactly when the folder is.
 """
 
 import contextlib

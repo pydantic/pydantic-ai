@@ -3644,6 +3644,11 @@ uncommitted files) into a new sandbox, saying which step it is on, and every com
 conversation runs there, `!` lines included. `/resume` and `/fork` reopen it, and `/sandbox delete` deletes it. `/sandbox` alone says where
 the conversation runs. To work on this machine again, run `/new`.
 
+The sandbox's files take the [folder trust](#folder-trust) of the folder you ran `/sandbox` from: in an
+untrusted folder, the copy's instruction files and skills reach the model as the repository's, not yours, and
+its agent folders are not loaded, as they would not be on this machine. Run `/trust` before `/sandbox` if the
+repository is yours.
+
 A sandbox stays until you run `/sandbox delete`, even when you leave its conversation. If Pax stops
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/sandbox delete` deletes
 it. A fork or copy of the conversation uses the same sandbox, and stops working once it is deleted.
