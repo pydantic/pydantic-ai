@@ -343,7 +343,8 @@ Each key in the returned dictionary becomes a separate result in the report. Val
 
 - Primitives (`bool`, `int`, `float`, `str`)
 - [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] (value with explanation)
-- Nested dicts of these types
+
+The dictionary must be flat: nested dictionaries are rejected and recorded as an [`EvaluatorFailure`][pydantic_evals.evaluators.EvaluatorFailure].
 
 The [`EvaluatorOutput`][pydantic_evals.evaluators.evaluator.EvaluatorOutput] type represents all legal values
 that can be returned by an evaluator, and can be used as the return type annotation for your custom `evaluate` method.
