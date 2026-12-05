@@ -2211,6 +2211,15 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
             inference_geo=OMIT if count_tokens else self._effective_inference_geo(model_settings, anthropic_profile),
         )
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        # A message thread is resolved from, and recorded with a digest of, the whole history.
+        merged = cast(AnthropicModelSettings, merge_model_settings(self.settings, model_settings) or {})
+        if merged.get('anthropic_previous_message_id') is not None:
+            return messages
+        return self._trim_plain_history_before_compaction(messages)
+
     def _stale_thinking_block_recovery_history(
         self, messages: list[ModelMessage]
     ) -> tuple[list[ModelMessage], ModelResponse | None]:

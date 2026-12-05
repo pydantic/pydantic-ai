@@ -53,6 +53,7 @@ from pydantic_ai import (
     RetryInfo,
     RunContext,
     RunUsage,
+    SystemPromptPart,
     TextPart,
     Tool,
     ToolAvailabilityDeltaPart,
@@ -8678,6 +8679,82 @@ async def test_dbos_durability_compaction_runs_model_calls_as_steps(dbos: DBOS) 
             'durability_compaction__model.request_stream',
         ]
     )
+
+
+async def test_dbos_server_compaction_drops_earlier_history_from_the_model_step(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """The model step is given the history from a server-side `CompactionPart` on, and sends the same request.
+
+    Only the adapter dropped the history before the part, inside the step, so the step was given all of it. The run's
+    own messages keep it, and a run outside DBOS sends the same request with the whole history.
+    """
+    pytest.importorskip('openai')
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+    from openai.types.responses.response_output_message import Content
+
+    from pydantic_ai.models.openai import OpenAIResponsesModel
+
+    from ..models.mock_openai import MockOpenAIResponses, get_mock_responses_kwargs, response_message
+
+    output = ResponseOutputMessage(
+        id='msg_1',
+        content=cast(list[Content], [ResponseOutputText(text='done', type='output_text', annotations=[])]),
+        role='assistant',
+        status='completed',
+        type='message',
+    )
+    client = MockOpenAIResponses.create_mock([response_message([output]), response_message([output])])
+    given: list[list[ModelMessage]] = []
+
+    class RecordingModel(OpenAIResponsesModel):
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> ModelResponse:
+            given.append(messages)
+            return await super().request(messages, model_settings, model_request_parameters)
+
+    agent = Agent(
+        RecordingModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)),
+        name='dbos_server_compaction',
+        capabilities=[DBOSDurability()],
+    )
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart('Read the log.')]),
+        ModelResponse(parts=[ToolCallPart('read_log', {}, tool_call_id='call_1')], provider_name='openai'),
+        ModelRequest(parts=[ToolReturnPart('read_log', 'x' * 50_000, tool_call_id='call_1')]),
+        ModelResponse(
+            parts=[
+                CompactionPart(
+                    id='cmp_1', provider_name='openai', provider_details={'encrypted_content': 'gAAAAB-enc'}
+                ),
+                TextPart('The log is fine.'),
+            ],
+            provider_name='openai',
+        ),
+    ]
+
+    @DBOS.workflow()
+    async def run_durable_agent() -> list[ModelMessage]:
+        return (await agent.run('And now?', message_history=history)).all_messages()
+
+    with SetWorkflowID(str(uuid.uuid4())):
+        messages = await run_durable_agent()
+    assert messages[: len(history)] == history
+    [step_messages] = given
+    # The standing prompt, then everything from the compaction part on: no tool call or 50 KB result.
+    assert [type(message) for message in step_messages] == [ModelRequest, ModelResponse, ModelRequest]
+    assert step_messages[0].parts == [history[0].parts[0]]
+    assert step_messages[1].parts == history[3].parts
+
+    # Outside DBOS, the model is given the whole history, and sends the same request.
+    await agent.run('And now?', message_history=history)
+    assert len(given[1]) == len(history) + 1
+    durable_request, plain_request = get_mock_responses_kwargs(client)
+    assert durable_request == plain_request
 
 
 async def test_dbos_run_compact_runs_the_compaction_as_a_step(dbos: DBOS) -> None:

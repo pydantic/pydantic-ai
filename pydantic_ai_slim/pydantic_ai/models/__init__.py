@@ -1713,6 +1713,40 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             else standing_prompt_retained,
         )
 
+    def _durable_unit_messages(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None
+    ) -> list[ModelMessage]:
+        """The messages a durable model unit is given for a request with `messages`.
+
+        A compaction the provider does on its side leaves the history before its `CompactionPart` in the run's
+        messages, and only the adapter's `_trim_before_compaction` drops it, while building the request inside the
+        unit. The engine records the unit's input, which would otherwise carry, and keep growing with, history the
+        unit then throws away.
+
+        `messages` itself by default. An adapter that trims before compaction parts overrides this to return
+        `_trim_plain_history_before_compaction`, unless `model_settings` ask for something that reads the history
+        before the boundary, so the request it builds from the result is the one it builds from `messages`.
+        """
+        return messages
+
+    def _trim_plain_history_before_compaction(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """`messages` without the history before the latest compaction boundary, if that history is plain conversation.
+
+        The boundary is the one `_trim_before_compaction` finds, and the standing prompt's system parts are kept
+        whether or not the adapter's compaction item retains them, so the adapter's own trim, being idempotent, gives
+        the same messages from the result as from `messages`. What an adapter reads from the history besides the
+        messages it maps is in what `_is_plain_history_before` refuses, so `messages` is returned whole when the
+        history before the boundary holds any of it.
+        """
+        boundary = _latest_compaction_boundary(
+            messages,
+            self.accepts_stateless_artifacts,
+            requires_encrypted_content=self.compaction_requires_encrypted_content,
+        )
+        if boundary is None or not _is_plain_history_before(messages, *boundary):
+            return messages
+        return self._trim_before_compaction(messages, standing_prompt_retained=False)
+
     @abstractmethod
     async def request(
         self,
@@ -4946,25 +4980,83 @@ def _trim_messages_before_compaction(
     `tool_result` whose `tool_use` was trimmed away — validation runs even on ignored content.
     Idempotent: re-applying to an already-trimmed list is a no-op.
     """
+    boundary = _latest_compaction_boundary(messages, accepts, requires_encrypted_content=requires_encrypted_content)
+    if boundary is None:
+        return messages
+    message_index, part_index = boundary
+    message = messages[message_index]
+    assert isinstance(message, ModelResponse)
+    part = message.parts[part_index]
+    assert isinstance(part, CompactionPart)
+    tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
+    retained = standing_prompt_retained and bool(
+        part.provider_details and part.provider_details.get(STANDING_PROMPT_PLANTED_KEY)
+    )
+    return [
+        *_standing_prompt_request(messages[:message_index], include_system_parts=not retained),
+        *tail,
+    ]
+
+
+def _latest_compaction_boundary(
+    messages: Sequence[ModelMessage],
+    accepts: _StatelessArtifactPredicate,
+    *,
+    requires_encrypted_content: bool = False,
+) -> tuple[int, int] | None:
+    """The message and part index of the latest compaction part that is a wire boundary, see `_trim_messages_before_compaction`."""
     for message_index in range(len(messages) - 1, -1, -1):
         message = messages[message_index]
         if not isinstance(message, ModelResponse):
             continue
         for part_index in range(len(message.parts) - 1, -1, -1):
             part = message.parts[part_index]
-            if not isinstance(part, CompactionPart) or not _compaction_part_is_wire_boundary(
+            if isinstance(part, CompactionPart) and _compaction_part_is_wire_boundary(
                 message, part, accepts, requires_encrypted_content=requires_encrypted_content
             ):
-                continue
-            tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
-            retained = standing_prompt_retained and bool(
-                part.provider_details and part.provider_details.get(STANDING_PROMPT_PLANTED_KEY)
-            )
-            return [
-                *_standing_prompt_request(messages[:message_index], include_system_parts=not retained),
-                *tail,
-            ]
-    return messages
+                return message_index, part_index
+    return None
+
+
+def _is_plain_history_before(messages: Sequence[ModelMessage], message_index: int, part_index: int) -> bool:
+    """Whether everything before part `part_index` of message `message_index` is plain conversation.
+
+    That's text, thinking, function tool calls with their results and retries, and conversation-scoped system prompts
+    that aren't dynamic or context elements, in finished responses. An adapter reads anything else from the whole
+    history while building a request, not only from the messages it maps: files (which turn on betas), tool search,
+    settings and instruction changes, native tool parts, an unfinished response or a code execution container a
+    later request reuses. The standing prompt's system parts are kept by the trim, so they're plain whatever they are.
+    """
+    prefix = messages[:message_index]
+    first_request = next((message for message in prefix if isinstance(message, ModelRequest)), None)
+    for message in prefix:
+        if isinstance(message, ModelRequest):
+            standing = _standing_system_prompt_count(message) if message is first_request else 0
+            if not all(_is_plain_request_part(part) for part in message.parts[standing:]):
+                return False
+        elif message.state != 'complete' or (message.provider_details or {}).get('container_id') is not None:
+            return False
+        elif not all(_is_plain_response_part(part) for part in message.parts):
+            return False
+    boundary = messages[message_index]
+    assert isinstance(boundary, ModelResponse)
+    return all(_is_plain_response_part(part) for part in boundary.parts[:part_index])
+
+
+def _is_plain_request_part(part: ModelRequestPart) -> bool:
+    if isinstance(part, SystemPromptPart):
+        return part.scope == 'conversation' and part.dynamic_ref is None and part.context_id is None
+    if isinstance(part, UserPromptPart):
+        return isinstance(part.content, str) or all(isinstance(item, str | TextContent) for item in part.content)
+    # Exact types: tool search returns subclass `ToolReturnPart`.
+    if type(part) is ToolReturnPart:
+        metadata = part.metadata
+        return not part.files and not (isinstance(metadata, Mapping) and 'discovered_tools' in metadata)
+    return isinstance(part, RetryFeedbackPart | RetryPromptPart)  # pyright: ignore[reportDeprecated]
+
+
+def _is_plain_response_part(part: ModelResponsePart) -> bool:
+    return isinstance(part, TextPart | ThinkingPart) or type(part) is ToolCallPart
 
 
 def _standing_prompt_request(prefix: list[ModelMessage], *, include_system_parts: bool = True) -> list[ModelRequest]:
