@@ -18,6 +18,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
 from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
+from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
 from pydantic_ai_pax.builtin_plugins import cdp_browser as cdp_browser_module
@@ -445,6 +446,39 @@ async def test_permissions_hold_browser_cdp_outside_full(
     else:
         assert returned.outcome == 'denied'
         assert fake_chrome.launches == []
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize('narrowed_by', ['plan_mode', 'run_permissions'])
+async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
+    fake_chrome: FakeChrome, narrowed_by: str
+) -> None:
+    """With `full` saved, `browser_cdp` is still held while plan mode is on or the run's `Permissions` mode is narrower."""
+    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode='full'))
+    run_mode: PermissionMode = 'full' if narrowed_by == 'plan_mode' else 'read-only'
+    plan_mode = [PlanMode[None](planning=False)] if narrowed_by == 'plan_mode' else []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        if not any(isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp' for part in messages[-1].parts):
+            return ModelResponse(parts=[ToolCallPart('browser_cdp', {'method': 'Page.reload'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    result = await Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, *session_permissions(lambda: run_mode), *plan_mode],
+    ).run('reload page')
+    assert result.output == 'done'
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+    ]
+    assert returned.outcome == 'denied'
+    assert fake_chrome.launches == []
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
