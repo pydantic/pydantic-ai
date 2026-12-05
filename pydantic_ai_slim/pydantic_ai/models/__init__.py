@@ -80,6 +80,7 @@ from .._file_input import (
 from .._framing import (
     CONVERSATION_SUMMARY_TAG,
     LookalikeSource,
+    escape_sealed_copies,
     frame,
     in_second_model_prompt,
     lookalike_frame_note,
@@ -2622,6 +2623,8 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 continue
             if _is_user_channel_frame(original, part):
                 framed.append(part)
+            else:
+                part = self._with_sealed_copies_escaped(part, sources)
             after = self._lookalike_notes_follow_item(parts, first_request=first_request)
             notes = self._item_lookalike_notes(
                 request,
@@ -2742,6 +2745,34 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     def _moves_tool_files(self, part: ModelRequestPart) -> bool:
         """Whether this adapter moves the files of tool result `part` onto the user channel, as a frame."""
         return self._relocates_tool_files and isinstance(part, ToolReturnPart) and bool(part.files)
+
+    def _with_sealed_copies_escaped(self, part: ModelRequestPart, sources: _LookalikeSources) -> ModelRequestPart:
+        """A user prompt `part` with the sealing tags of a copy of a sealed block escaped, on a model that seals its blocks.
+
+        The note for the copy is unchanged (`lookalike_frame_note`); a model followed the copy next to it, and far
+        less with its tags escaped. Anything but the user's own prompt text goes out as it is.
+        """
+        if not (
+            self._seals_system_blocks
+            and type(part) is UserPromptPart
+            and any(source == 'user' for source, _ in sources)
+        ):
+            return part
+        content: str | list[UserContent]
+        if isinstance(part.content, str):
+            content = escape_sealed_copies(part.content)
+        else:
+            content = []
+            for item in part.content:
+                match item:
+                    case TextContent():
+                        content.append(replace(item, content=escape_sealed_copies(item.content)))
+                    case str():
+                        content.append(escape_sealed_copies(item))
+                    case _:
+                        content.append(item)
+        # The stored part and anything it holds but text are left as they are; the part itself when nothing changes.
+        return part if content == part.content else replace(part, content=content)
 
     def _lookalike_notes_follow_item(self, parts: list[ModelRequestPart], *, first_request: bool) -> bool:
         """Whether the notes for the next item of a request, after `parts`, go after it rather than ahead of it.
