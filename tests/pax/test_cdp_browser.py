@@ -29,7 +29,7 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
-from pydantic_ai_pax.runtime.permissions import approval_handler, session_permissions, unattended_only
+from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
 from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
 
@@ -498,6 +498,7 @@ async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
         if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
     ]
     assert returned.outcome == 'denied'
+    assert returned.content == TOOL_UNANSWERED
     assert fake_chrome.launches == []
 
 

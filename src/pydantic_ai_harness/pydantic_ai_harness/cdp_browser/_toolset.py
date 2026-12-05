@@ -153,7 +153,8 @@ def screenshot_return(result: dict[str, object], params: dict[str, object]) -> T
 class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
     """A toolset with `browser_cdp`, which sends CDP commands to a Chrome tab, and `browser_drive` when `driver` is set.
 
-    Each run gets its own throwaway Chrome, launched when the run starts and closed when it ends. Every request
+    Each run gets its own throwaway Chrome, launched when the run starts (or, for a deferred `CDPBrowser`, on the
+    first tool call) and closed when it ends. Every request
     any of its targets makes is paused until `policy` allows or refuses it.
     """
 
