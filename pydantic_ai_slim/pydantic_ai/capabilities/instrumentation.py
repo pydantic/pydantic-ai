@@ -23,10 +23,12 @@ from pydantic_ai._instrumentation import (
     InstrumentationNames,
     MessageJsonCache,
     get_agent_run_baggage_attributes,
+    get_instruction_parts,
     get_instructions,
     has_stale_message_json,
     mcp_telemetry_history_ids,
     mcp_telemetry_url_ids,
+    mcp_telemetry_url_toolset_ids,
     model_request_telemetry_url_ids,
     model_response_span_capture,
     open_model_request_span,
@@ -411,7 +413,6 @@ class Instrumentation(AbstractCapability[Any]):
         """
         settings = self.settings
 
-        last_instructions = get_instructions(message_history, self._last_model_request_parameters)
         mcp_url_ids = (
             frozenset(model_request_telemetry_url_ids(self._last_model_request_parameters))
             if self._last_model_request_parameters is not None
@@ -421,11 +422,24 @@ class Instrumentation(AbstractCapability[Any]):
                 )
             )
         )
+        last_parameters = self._last_model_request_parameters
+        instruction_parts = get_instruction_parts(
+            message_history,
+            last_parameters,
+            url_ids=set(mcp_url_ids),
+            toolset_ids=(
+                last_parameters._telemetry_mcp_url_toolset_ids  # pyright: ignore[reportPrivateUsage]
+                if last_parameters is not None
+                else mcp_telemetry_url_toolset_ids(ctx.tool_manager.toolset)
+                if ctx.tool_manager is not None
+                else None
+            ),
+        )
         history_ids = mcp_telemetry_history_ids(message_history, mcp_url_ids)
         otel_messages = settings.messages_to_otel_messages(list(message_history), mcp_url_ids=history_ids)
         attrs: dict[str, Any] = {
             'pydantic_ai.all_messages': safe_to_json(otel_messages).decode(),
-            **settings.system_instructions_attributes(last_instructions),
+            **settings.system_instructions_attributes(instruction_parts),
         }
 
         if new_messages is None:

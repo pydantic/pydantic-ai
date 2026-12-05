@@ -703,6 +703,7 @@ def test_instructions_with_structured_output(
                 )
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Here are some instructions"}]',
+            'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -710,6 +711,7 @@ def test_instructions_with_structured_output(
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -795,12 +797,14 @@ def test_instructions_with_structured_output_exclude_content(get_logfire_summary
                     ]
                 )
             ),
+            'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
                         'type': 'object',
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -1263,12 +1267,14 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                     ]
                 )
             ),
+            'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
                         'type': 'object',
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -1350,6 +1356,7 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
             'gen_ai.agent.name': 'my_agent',
             'gen_ai.agent.call.id': IsStr(),
             'gen_ai.input.messages': IsJson(snapshot([{'role': 'user', 'parts': [{'type': 'text'}]}])),
+            'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
             'gen_ai.output.messages': IsJson(
                 snapshot(
                     [
@@ -1373,6 +1380,7 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                         'properties': {
                             'gen_ai.input.messages': {'type': 'array'},
                             'gen_ai.output.messages': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'model_request_parameters': {'type': 'object'},
                         },
                     }
@@ -3177,6 +3185,7 @@ def test_static_function_instructions_in_agent_run_span(
                 )
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Here are some instructions"}]',
+            'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3184,6 +3193,7 @@ def test_static_function_instructions_in_agent_run_span(
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -3371,6 +3381,7 @@ def test_dynamic_function_instructions_in_agent_run_span(
                 )
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"This is step 2"}]',
+            'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'pydantic_ai.variable_instructions': True,
             'logfire.json_schema': IsJson(
                 snapshot(
@@ -3379,6 +3390,7 @@ def test_dynamic_function_instructions_in_agent_run_span(
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'pydantic_ai.variable_instructions': {},
                             'final_result': {'type': 'object'},
                         },
@@ -3513,6 +3525,7 @@ def test_function_instructions_with_history_in_agent_run_span(
             ),
             'pydantic_ai.new_message_index': 2,
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
+            'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3521,6 +3534,7 @@ def test_function_instructions_with_history_in_agent_run_span(
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'pydantic_ai.new_message_index': {},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -3622,6 +3636,7 @@ async def test_run_stream(
                 )
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
+            'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3629,6 +3644,7 @@ async def test_run_stream(
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -3699,6 +3715,7 @@ def test_run_stream_sync(get_logfire_summary: Callable[[], LogfireSummary]) -> N
                 )
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
+            'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3706,6 +3723,7 @@ def test_run_stream_sync(get_logfire_summary: Callable[[], LogfireSummary]) -> N
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
+                            'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
                     }
