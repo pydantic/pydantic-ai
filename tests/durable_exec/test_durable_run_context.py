@@ -963,6 +963,7 @@ async def test_child_workflow_usage_delta_round_trips_through_the_recorded_resul
         tool_calls=2,
         input_tokens=3,
         cache_write_tokens=4,
+        cache_write_1h_tokens=11,
         cache_read_tokens=5,
         output_tokens=6,
         output_reasoning_tokens=7,
