@@ -295,9 +295,37 @@ jobs:
       # Its exit status tells the report whether a failed session finished or stopped short.
       - id: test
         run: |
+          # Diagnostic: each xdist worker records the tests it starts and finishes, so a hung session names them.
+          export DIAG_DIR="${RUNNER_TEMP}/diag"
+          mkdir -p "${DIAG_DIR}"
+          cat > "${DIAG_DIR}/canary_diag.py" <<'PY'
+          import os
+          from pathlib import Path
+
+
+          def _record(event: str, nodeid: str) -> None:
+              if worker := os.environ.get('PYTEST_XDIST_WORKER'):
+                  with (Path(os.environ['DIAG_DIR']) / f'{worker}.log').open('a') as f:
+                      f.write(f'{event} {nodeid}\n')
+
+
+          def pytest_runtest_logstart(nodeid: str) -> None:
+              _record('start', nodeid)
+
+
+          def pytest_runtest_logfinish(nodeid: str) -> None:
+              _record('finish', nodeid)
+          PY
           status=0
-          uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
+          PYTHONPATH="${DIAG_DIR}" timeout --signal=INT --kill-after=60 30m \
+            uv run --no-sync pytest -v -p canary_diag --durations=100 -n logical --dist=loadgroup \
             --junit-xml="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml" -o junit_family=xunit1 || status=$?
+          echo "pytest exit status: ${status}"
+          for log in "${DIAG_DIR}"/*.log; do
+            echo "== unfinished tests on $(basename "${log}" .log)"
+            awk '{ event = $1; sub(/^[a-z]+ /, ""); if (event == "start") open[$0] = 1; else delete open[$0] }
+              END { for (test in open) print test }' "${log}"
+          done
           echo "exit=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
         env:
