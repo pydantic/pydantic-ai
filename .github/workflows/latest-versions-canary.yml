@@ -392,7 +392,7 @@ jobs:
           fi
           status=0
           PYTHONPATH="${DIAG_DIR}" timeout --signal=INT --kill-after=60 30m \
-            uv run --no-sync pytest -v -p canary_diag --log-cli-level=WARNING --durations=100 -n logical --dist=loadgroup \
+            uv run --no-sync pytest -p canary_diag --durations=100 -n logical --dist=loadgroup \
             --junit-xml="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml" -o junit_family=xunit1 || status=$?
           shopt -s nullglob
           logs=("${DIAG_DIR}"/*.log)
