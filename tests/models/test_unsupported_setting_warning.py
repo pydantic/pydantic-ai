@@ -8,10 +8,12 @@ wire by `test_model_settings_support.py`.
 
 from __future__ import annotations
 
+import json
 import warnings
 from dataclasses import dataclass
-from typing import get_args, get_type_hints
+from typing import Any, get_args, get_type_hints
 
+import httpx2
 import pytest
 from pydantic import BaseModel
 
@@ -31,6 +33,7 @@ from ..conftest import try_import
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIChatModel
     from pydantic_ai.profiles.openai import OpenAIModelProfile
+    from pydantic_ai.providers.moonshotai import MoonshotAIProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
 with try_import() as mcp_available:
@@ -199,6 +202,76 @@ def test_openai_profile_adds_ignored_settings(profile_drops_it: bool):
         if profile_drops_it
         else []
     )
+
+
+_COMPLETION = {
+    'id': 'x',
+    'object': 'chat.completion',
+    'created': 0,
+    'model': 'kimi',
+    'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'hi'}}],
+    'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+}
+
+
+async def _moonshot_request(model_name: str, model_settings: ModelSettings) -> tuple[str, dict[str, Any]]:
+    """Send one request through `Agent` + `OpenAIChatModel` + `MoonshotAIProvider` on a mocked transport, and
+    return the output and the request body. Mocked, not VCR: there is no Moonshot API key to record with, as in
+    `tests/providers/test_moonshotai.py`."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(200, json=_COMPLETION)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        provider = MoonshotAIProvider(api_key='api-key', http_client=http_client)
+        agent = Agent(OpenAIChatModel(model_name, provider=provider))
+        result = await agent.run('hi', model_settings=model_settings)
+
+    return result.output, bodies[-1]
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_moonshot_k3_request_omits_fixed_sampling_params(allow_model_requests: None):
+    """Kimi K3 fixes `temperature` and `top_p` and rejects every other value (Moonshot's model parameter
+    reference), so the Moonshot provider's profile declares them unsupported and the request omits both.
+    The drop is silent: both are tuning knobs, not guarantees."""
+    settings: ModelSettings = {'temperature': 0.2, 'top_p': 0.9}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        output, body = await _moonshot_request('kimi-k3', settings)
+
+    assert output == 'hi'
+    assert 'temperature' not in body
+    assert 'top_p' not in body
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_moonshot_non_k3_model_still_sends_sampling_params(allow_model_requests: None):
+    """The declaration is K3-scoped: a non-K3 Moonshot model keeps receiving `temperature` and `top_p`."""
+    settings: ModelSettings = {'temperature': 0.2, 'top_p': 0.9}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        output, body = await _moonshot_request('kimi-k2.5', settings)
+
+    assert output == 'hi'
+    assert body['temperature'] == 0.2
+    assert body['top_p'] == 0.9
+
+
+@pytest.mark.skipif(not openai_available(), reason='openai not installed')
+async def test_moonshot_k3_drop_does_not_mutate_caller_settings(allow_model_requests: None):
+    """Dropping the fixed sampling params must not reach the caller's mapping, which may serve other models."""
+    settings: ModelSettings = {'temperature': 0.2, 'top_p': 0.9}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', UnsupportedSettingWarning)
+        await _moonshot_request('kimi-k3', settings)
+
+    assert settings == {'temperature': 0.2, 'top_p': 0.9}
 
 
 @pytest.mark.skipif(not mcp_available(), reason='mcp not installed')
