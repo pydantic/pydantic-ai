@@ -1183,3 +1183,85 @@ def test_apply_event_preserves_stream_part_indexes():
     assert replay_manager.get_parts() == snapshot(
         [TextPart(content='hello world'), TextPart(content='goodbye everyone')]
     )
+
+
+def test_tool_call_args_delta_with_unmapped_vendor_id_attaches_by_tool_call_id():
+    """Args deltas that arrive on a different vendor index must not be dropped.
+
+    Chat Completions providers normally keep one `index` per tool call, but a delta can carry
+    args for a call that was introduced under a different index (or by a second choice entry).
+    The manager has no part for that index, so without a `tool_call_id` fallback the delta becomes
+    an orphan `ToolCallPartDelta` that `get_parts()` excludes, and the call silently keeps `{}`.
+    No recorded stream re-indexes a call mid-stream (the shape is hardening, see #14620), so this
+    pins the manager's fallback directly rather than through a cassette.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+
+    event = manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    assert isinstance(event, PartStartEvent)
+    assert event.part == ToolCallPart(tool_name='get_weather', tool_call_id='call_1')
+    event = manager.handle_tool_call_delta(vendor_part_id=1, tool_name='get_time', args=None, tool_call_id='call_2')
+    assert isinstance(event, PartStartEvent)
+
+    events = [
+        manager.handle_tool_call_delta(vendor_part_id=7, args=args, tool_call_id='call_1')
+        for args in ('{"city":', '"Paris"}')
+    ]
+
+    # Both deltas land on `call_1` (part 0), not on the latest call, and the events point at that part.
+    assert events == snapshot(
+        [
+            PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"city":', tool_call_id='call_1')),
+            PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='"Paris"}', tool_call_id='call_1')),
+        ]
+    )
+    # A delta for the later call skips past `call_1` to its own part.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_2') == snapshot(
+        PartDeltaEvent(index=1, delta=ToolCallPartDelta(args_delta='{}', tool_call_id='call_2'))
+    )
+    # A delta that names a tool starts a new call even when its ID is known: it never falls back onto `call_1`.
+    event = manager.handle_tool_call_delta(
+        vendor_part_id=9, tool_name='get_time', args='{"x":1}', tool_call_id='call_1'
+    )
+    assert event == snapshot(
+        PartStartEvent(index=2, part=ToolCallPart(tool_name='get_time', args='{"x":1}', tool_call_id='call_1'))
+    )
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_1'),
+        ToolCallPart(tool_name='get_time', args='{}', tool_call_id='call_2'),
+        ToolCallPart(tool_name='get_time', args='{"x":1}', tool_call_id='call_1'),
+    ]
+
+
+def test_tool_call_args_delta_does_not_attach_to_a_replaced_call():
+    """A fallback delta whose call was since replaced at the same vendor index starts its own part.
+
+    Like the test above, no recorded stream re-indexes a call mid-stream, so this pins the fallback directly.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_part(vendor_part_id=0, tool_name='get_time', args=None, tool_call_id='call_2')
+
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{}', tool_call_id='call_1') is None
+    assert manager.get_parts() == [ToolCallPart(tool_name='get_time', tool_call_id='call_2')]
+    # The new (still nameless) part now owns `call_1`, so a later delta for it on yet another index lands there.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='{}', tool_call_id='call_1') is None
+    assert manager.get_part_by_vendor_id(8) is manager.get_part_by_vendor_id(7)
+
+
+def test_tool_call_args_delta_does_not_attach_by_a_call_id_a_delta_changed():
+    """After a delta changes a call's `tool_call_id`, the old ID no longer finds that call.
+
+    Not VCR-backed for the same reason as the tests above: no recorded stream re-indexes a call mid-stream.
+    """
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    manager.handle_tool_call_delta(vendor_part_id=0, tool_name='get_weather', args=None, tool_call_id='call_1')
+    manager.handle_tool_call_delta(vendor_part_id=0, args='{"city":"Paris"}', tool_call_id='call_2')
+
+    # A delta for the old ID on an unmapped index starts its own part rather than appending to `call_2`.
+    assert manager.handle_tool_call_delta(vendor_part_id=7, args='{"x":', tool_call_id='call_1') is None
+    assert manager.get_parts() == [
+        ToolCallPart(tool_name='get_weather', args='{"city":"Paris"}', tool_call_id='call_2')
+    ]
+    # The new ID still finds it.
+    assert manager.handle_tool_call_delta(vendor_part_id=8, args='', tool_call_id='call_2') is not None
