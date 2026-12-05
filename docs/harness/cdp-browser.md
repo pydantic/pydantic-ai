@@ -179,11 +179,12 @@ missing or nothing answers on its port. The shared Chrome keeps the launch optio
 `chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
 taking the other runs' tabs with it.
 
-A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox` and
-`headless`, since
+A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
+`headless` and `extra_args`, since
 the WebSocket proxy is the launching run's. The launch records them, with the Chrome's DevTools address, in
 `pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
-started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to. A
+started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to, or
+one under a directory another user can change. A
 `policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with runs holding
 the same policy object, in the same process. Each run on a kept profile drives a new tab of its own, never a tab
 the profile restored.

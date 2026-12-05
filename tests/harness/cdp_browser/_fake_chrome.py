@@ -133,6 +133,8 @@ class FakeChrome:
     """What the overlay answers to `at`: truthy when it shows the point and asks for the pause before the action."""
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
     """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
+    browser_pid: int | None = None
+    """The browser process id `SystemInfo.getProcessInfo` reports; `None` reports the launched process's."""
     port_file_at_launch: list[bool] = field(default_factory=list[bool])
     """Whether each launch found a `DevToolsActivePort` already in its profile."""
     opened_tabs: list[str] = field(default_factory=list[str])
@@ -325,6 +327,9 @@ class FakeChrome:
             )
             await answered.wait()
             await self._reply(message, {})
+        elif method == 'SystemInfo.getProcessInfo':
+            browser_pid = self.process.pid if self.browser_pid is None else self.browser_pid
+            await self._reply(message, {'processInfo': [{'type': 'browser', 'id': browser_pid, 'cpuTime': 0}]})
         elif method == 'Browser.close':
             if not self.ignore_close:
                 self.process.exit(0)

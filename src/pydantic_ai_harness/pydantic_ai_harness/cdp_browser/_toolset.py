@@ -310,7 +310,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     user_data_dir=self.user_data_dir,
                     # A window shares the desktop clipboard, so a headless run does not take one over either.
                     owner=json.dumps(
-                        {'egress': egress_owner(self.policy), 'sandbox': self.chrome_sandbox, 'headless': self.headless}
+                        {
+                            'egress': egress_owner(self.policy),
+                            'sandbox': self.chrome_sandbox,
+                            'headless': self.headless,
+                            # A flag such as `--disable-web-security` weakens the browser for every run in it.
+                            'extra_args': self.extra_args,
+                        }
                     ),
                 )
             )
