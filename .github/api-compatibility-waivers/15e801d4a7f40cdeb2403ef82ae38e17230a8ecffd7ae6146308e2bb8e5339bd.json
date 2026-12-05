@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "`MistralModel` now forwards the `extra_headers` setting, so it leaves `unsupported_settings`; requests that set it were sent without the headers and with a warning before.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15691"
-}
