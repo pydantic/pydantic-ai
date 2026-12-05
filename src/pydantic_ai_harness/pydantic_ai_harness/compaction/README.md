@@ -7,9 +7,11 @@ recomputed every turn.
 
 Across runs, the run's `result.conversation` keeps the whole history, including what a strategy
 dropped, so a `ConversationStore` stores every message. Carried into the next run, it is compacted
-again, which for `SummarizingCompaction` and `RelevanceCompaction` means another model call over the
-whole, growing history. To carry the compacted history instead, pass `result.all_messages()` as
-`message_history=`.
+again. `SummarizingCompaction` reads such a history from its newest summary on (see
+[A history from a conversation store](#a-history-from-a-conversation-store)), so it costs no more than
+passing `result.all_messages()` back as `message_history=`, which carries the compacted history
+itself. For the other strategies, including `RelevanceCompaction`, it means compacting the whole,
+growing history again, which for `RelevanceCompaction` is another model call.
 
 Every strategy keeps tool calls **paired** with their returns: core does not validate this, and a
 provider rejects an orphaned call or return. The zero-LLM strategies never call a model.
@@ -1016,6 +1018,31 @@ summarize and leaves the history unchanged without a summary call, even above th
 See the [token-retention
 guide](https://pydantic.dev/docs/ai/harness/compaction/#token-retention-after-automatic-compaction)
 for the automatic-compaction example, tokenizer accounting, and fallback/budget guidance.
+
+## A history from a conversation store
+
+A `ConversationStore` keeps every message a run was given or added, so a conversation loaded from one
+still holds the messages a summary replaced, with the summary stored after them. Compacting that
+history as it is would summarize all of them again on every run. Instead, each summary records, in its
+model-invisible metadata, a digest of each part of the history its compaction was given and how the
+history it left is made of those parts. When the parts before the newest summary, and right after it,
+are exactly that history, `SummarizingCompaction` reads the conversation as the history the compaction
+left followed by everything after it, which is the history a run given the previous run's
+`result.all_messages()` has. Its trigger measures that history, a summary reads only it, and it is what
+the model is sent; when it isn't compacted again, only the request is, so the run's history, and the
+store, keep every message. A store costs no more summary calls than passing `all_messages()` back,
+and each call reads the same messages.
+
+The parts can also be copies a store kept of messages the compaction rewrote, such as the standing
+system prompt, and what earlier compactions stored; anything else falls back to compacting the
+history as it is, so a message the summary didn't replace is never left out. So does a summary written
+before this release, without the record: the next summary has one. The record grows with the parts a
+summary covers since the summary before it, a 32-character digest each.
+
+The record is kept in the summary's reserved `__pydantic_ai__` metadata, which `sanitize_messages`
+and the UI adapters drop from client-supplied history, so only history your server kept is read from
+its summary. Even a record that matches is never read in a way that leaves out a system prompt,
+instruction or other part in your application's voice: such a history is compacted as it is.
 
 ## A history larger than the summarizer's window
 
