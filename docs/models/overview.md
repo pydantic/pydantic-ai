@@ -232,6 +232,8 @@ A subclass with dataclass equality, including one that inherits it, compares its
 
 The best place to start is to review the source code for existing implementations, e.g. [`OpenAIChatModel`](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/models/openai/_chat_model.py).
 
+`Agent` runs [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] before every request, so with the default model profile, a request your model receives holds only [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s, [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus a [`CompactionPart`][pydantic_ai.messages.CompactionPart] where a local compaction, such as Pydantic AI Harness's `SummarizingCompaction`, stored its summary. Map a request's parts through [`sendable_request_parts`][pydantic_ai.models.sendable_request_parts] to have that summary rendered as user text, the way the built-in models send it.
+
 For details on when we'll accept contributions adding new models to Pydantic AI, see the [contributing guidelines](../contributing.md#new-model-rules).
 
 ## HTTP Request Concurrency
