@@ -300,7 +300,8 @@ orchestrator = Agent(
   every delegate must be durable on that engine, and on Temporal registered with the worker (`AgentPlugin`).
   Combined with `include_self`, `inherit_tools`, `models`, `shared_capabilities`, `event_stream_handler`,
   `dynamic_agents`, `task_control`, or `max_calls`, a delegation raises `UserError`.
-  The delegate's usage isn't reliably counted in the parent's usage or bounded by its limits.
+  With `forward_usage=True`, the delegate's usage is added to the parent's when the child workflow returns;
+  inside the child, limits see the usage as of its start.
   Depth isn't carried across, so nested opt-ins reset `max_depth` per child workflow.
 - Under durable execution with `include_self=True`, `delegate_task` runs outside a durable unit on every
   engine: delegations to `self` record the child's requests as the parent's own units, and delegations to

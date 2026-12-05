@@ -22,11 +22,13 @@ from pydantic_ai.durable_exec._operation import (
     ParameterTransport,
     ParameterTransports,
     ToolsetCallToolId,
+    ToolsetCallToolParams,
     ToolsetGetInstructionsId,
     ToolsetGetToolsId,
     ToolsetValidateToolArgumentsId,
 )
 from pydantic_ai.durable_exec._operation_backend import BoundDurableOperation, RegisteredOperationBackend
+from pydantic_ai.durable_exec._toolset import CallToolResult, record_child_workflow_usage
 from pydantic_ai.durable_exec._utils import ResolvedOutputModeResult
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import ModelResponse
@@ -342,8 +344,10 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                         'Pydantic AI tool-call workflows must be started as child workflows.', non_retryable=True
                     )
                 semantic_params = transport.load(cast(WireT, (params, deps)), runtime=runtime)
+                call = cast(ToolsetCallToolParams, semantic_params)
                 try:
-                    return await operation.handler(semantic_params)
+                    result = cast(Awaitable[CallToolResult], operation.handler(semantic_params))
+                    return cast(ResultT, await record_child_workflow_usage(call.ctx, result))
                 except TemporalError:
                     raise
                 except Exception as e:

@@ -216,6 +216,7 @@ from ..rejected_response_utils import (
     announce_then_answer,
     reject_announcements,
 )
+from .child_usage_scenarios import PARALLEL_OUTCOME, ROLL_UP_CASES, run_lead, usage_agents
 from .decision_spans import ShipIt, ShipItDecisionModel, decide_span_lineage
 from .preamble_text import (
     RunAndStreamResult,
@@ -7981,7 +7982,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         else nullcontext(),
     ):
         await child_workflow_lead_workflow()
-    child_suffix = '-4' if positional_child_id else f'-{workflow_id}:1-2-0-research'
+    child_suffix = '-5' if positional_child_id else f'-{workflow_id}:1-2-0-research'
 
     # Recovery resumes every pending workflow, the child as well as its parent.
     workflows = await DBOS.list_workflows_async(workflow_id_prefix=workflow_id)
@@ -8011,6 +8012,7 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
     assert steps == {
         '': [
             'child_wf_lead.run_start_time',
+            'DBOS.patch-pydantic_ai:child_workflow_usage',
             'child_wf_lead__model.request',
             'child_wf_lead__model.request',
             child_name,
@@ -8019,6 +8021,149 @@ async def test_dbos_child_workflow_tool_survives_recovery(dbos: DBOS, positional
         ],
         child_suffix: ['child_wf_researcher__model.request'],
     }
+
+
+def _fail_attempt(failing_attempts: int) -> None:
+    if failing_attempts:
+        raise RuntimeError('The child failed after delegating.')
+
+
+usage_delegate_agent, usage_lead_agent = usage_agents(
+    delegate_name='child_usage_delegate',
+    lead_name='child_usage_lead',
+    durability=DBOSDurability[None],
+    child_workflow={'dbos': {'child_workflow': {}}},
+    fail_attempt=_fail_attempt,
+)
+
+_child_usage_crash_armed = threading.Event()
+
+
+@DBOS.workflow()
+async def child_usage_workflow(prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None) -> str:
+    outcome = await run_lead(usage_lead_agent, prompt, total_tokens_limit, cost_limit)
+    if _child_usage_crash_armed.is_set():
+        _child_usage_crash_armed.clear()
+        raise _ProcessCrash
+    return outcome
+
+
+@pytest.mark.parametrize(
+    ('prompt', 'total_tokens_limit', 'cost_limit', 'expected'),
+    [
+        *[('delegate once', tokens, cost, outcome) for tokens, cost, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, None, PARALLEL_OUTCOME),
+        (
+            'fail 1',
+            None,
+            None,
+            'RuntimeError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
+        ),
+    ],
+)
+async def test_dbos_child_workflow_usage_rolls_up_into_the_parent(
+    dbos: DBOS, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None, expected: str
+) -> None:
+    """The recovered parent adds the same usage from each child's recorded result, without running a child again."""
+    workflow_id = str(uuid.uuid4())
+    _child_usage_crash_armed.set()
+    with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+        await child_usage_workflow(prompt, total_tokens_limit, cost_limit)
+    children = [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')]
+    assert len(children) == (2 if prompt == 'delegate twice' else 1)
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == expected
+    assert [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')] == children
+    recovered_steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [(s['function_name'], s['child_workflow_id']) for s in recovered_steps] == [
+        (s['function_name'], s['child_workflow_id']) for s in steps
+    ]
+
+
+@pytest.mark.parametrize('probe', ['recorded before the patch', 'probe interrupted'])
+async def test_dbos_child_workflow_usage_is_not_rolled_up_without_the_patch(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, probe: str
+) -> None:
+    """A workflow recorded before the roll-up recovers without it, through the steps it recorded.
+
+    Faking `DBOS.patch_async` stands in for the code before the upgrade, which never called it, and for a probe
+    another step interrupted, which records nothing.
+    """
+    workflow_id = str(uuid.uuid4())
+
+    async def unpatched(patch_name: str) -> bool:
+        if probe == 'probe interrupted':
+            raise DBOSPatchNondeterminismError(workflow_id, patch_name, 'another step started during the probe')
+        return False
+
+    _child_usage_crash_armed.set()
+    with monkeypatch.context() as before:
+        before.setattr(DBOS, 'patch_async', unpatched)
+        with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
+            await child_usage_workflow('delegate once', None)
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+
+    handle = await DBOS.resume_workflow_async(workflow_id)
+    assert (
+        await handle.get_result() == 'usage.requests=2 usage.input_tokens=10 usage.output_tokens=2 usage.tool_calls=1'
+    )
+    assert [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)] == steps
+
+
+@pytest.mark.parametrize(
+    ('cancel', 'raised'), [(True, asyncio.CancelledError), (False, RuntimeError)], ids=['cancelled', 'probe failed']
+)
+async def test_dbos_run_that_ends_during_the_usage_patch_probe_drops_its_event_reservations(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, cancel: bool, raised: type[BaseException]
+) -> None:
+    """`DBOS.patch_async` is faked to hold the probe open until the run is cancelled, or to fail it."""
+    probing = asyncio.Event()
+    release = asyncio.Event()
+    probe_finished = asyncio.Event()
+
+    async def held_probe(patch_name: str) -> bool:
+        probing.set()
+        try:
+            await release.wait()
+            if cancel:
+                return False
+            raise RuntimeError('The probe failed.')
+        finally:
+            probe_finished.set()
+
+    async def handle_events(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    async def delegate() -> None:
+        pass  # pragma: no cover
+
+    agent = Agent(
+        TestModel(),
+        name=f'child_usage_ended_probe_{cancel}',
+        tools=[Tool(delegate, metadata={'dbos': {'child_workflow': {}}})],
+        capabilities=[DBOSDurability(event_stream_handler=handle_events)],
+    )
+    durability = DBOSDurability.from_agent(agent)
+    assert durability is not None
+
+    @DBOS.workflow(name=f'end_during_probe_{cancel}')
+    async def end_during_probe() -> int:
+        run = asyncio.create_task(agent.run('Go.'))
+        await probing.wait()
+        if cancel:
+            run.cancel()
+        else:
+            release.set()
+        with pytest.raises(raised):
+            await run
+        release.set()
+        await probe_finished.wait()
+        return len(durability._event_step_reservations)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(DBOS, 'patch_async', held_probe)
+    assert await end_during_probe() == 0
 
 
 async def test_dbos_child_workflow_via_set_tool_metadata(dbos: DBOS) -> None:

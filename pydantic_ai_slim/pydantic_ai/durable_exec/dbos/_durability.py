@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext
@@ -19,7 +20,7 @@ from dbos._error import (
 from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
-from pydantic_ai._utils import now_utc
+from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
@@ -38,6 +39,7 @@ from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableFunctionToolset,
     holds_tool_instance_defaults,
+    record_child_workflow_usage,
     record_tool_call_result,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
@@ -50,7 +52,11 @@ from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolsetTool
 
 from ._agent import DBOSParallelExecutionMode
-from ._function_toolset import ToolInstanceDefaultsGateToolset
+from ._function_toolset import (
+    ToolInstanceDefaultsGateToolset,
+    patch_child_workflow_usage,
+    rolls_up_child_workflow_usage,
+)
 from ._operation_backend import DBOSBoundOperation, DBOSOperationBackend, DBOSOperationConfig
 from ._operation_names import DBOSOperationNamer
 from ._spec import DBOS_ENGINE_SPEC
@@ -375,7 +381,11 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 tool_args,
                 tool.tool_def,
                 tool.original_name,
-                DurableRunContext.serialize_run_context(ctx),
+                # DBOS runs the child in this process with the objects passed to it, so a run that adds the
+                # child's recorded usage hands it a copy, or it would count that usage twice.
+                DurableRunContext.serialize_run_context(
+                    replace_no_init(ctx, usage=copy.copy(ctx.usage)) if rolls_up_child_workflow_usage() else ctx
+                ),
                 ctx.deps,
             )
             payload = await _call_child_workflow(
@@ -414,7 +424,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             provide_run_deadline(ctx.deadline) if ctx.deadline is not None else nullcontext(),
             self._tool_run_context_scope(ctx) as durable_ctx,
         ):
-            return await record_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
+            return await record_child_workflow_usage(
+                durable_ctx, record_tool_call_result(toolset.call_tool(tool_name, tool_args, durable_ctx, tool))
+            )
 
     def _toolset_base_config(self, kind: ToolsetKind) -> StepConfig:
         return self._mcp_step_config
@@ -462,6 +474,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 await event_operation.call_reserved(reservation, EventStreamHandlerParams(event, run_context=ctx))
                 return
         await super()._dispatch_event_stream_event(ctx, event)
+
+    def _rolls_up_child_workflow_usage(self) -> bool:
+        return rolls_up_child_workflow_usage()
 
     # --- Capability hooks ---
 
@@ -528,6 +543,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if reserve_events:
             self._event_step_reservations[key] = {}
         try:
+            if self._child_workflow_toolsets and self.in_durable_context:
+                await patch_child_workflow_usage()
             with agent.parallel_tool_call_execution_mode(mode):
                 return await super().wrap_run(ctx, handler=handler)
         finally:

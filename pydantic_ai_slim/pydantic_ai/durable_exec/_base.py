@@ -162,6 +162,7 @@ from ._toolset import (
     resolve_tool_durable_config,
     run_args_validator,
     tool_call_side_effects,
+    tool_call_usage_delta,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
     unwrap_tool_call_result,
@@ -346,6 +347,9 @@ class _RestrictedRunContext(Protocol):
 
 
 MODEL_RESPONSE_STREAM_EVENT_TYPES = get_union_args(ModelResponseStreamEvent)
+
+CHILD_WORKFLOW_USAGE_PATCH = 'pydantic_ai:child_workflow_usage'
+"""Patch marker ID of the executions in which a run adds its tool calls' child workflow usage to its own."""
 
 REJECTED_EVENT_DISPATCH_PATCH = 'pydantic_ai:rejected_event_dispatch'
 """Patch ID marking durable histories in which a `ModelResponseRejectedEvent` is handed to the `event_stream_handler`.
@@ -1628,13 +1632,29 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     async def _recorded_tool_result(
         self, payload: CallToolResult, ctx: RunContext[AgentDepsT], *, run_here: set[str]
     ) -> Any:
-        """Apply what a tool call's unit enqueued and emitted to the run, then unwrap its recorded result.
+        """Apply what a tool call's unit enqueued, emitted and used to the run, then unwrap its recorded result.
 
         `run_here` holds the unit body executions that ran in this process during the call, whose events
         already reached the run live.
         """
         await apply_unit_side_effects(ctx, tool_call_side_effects(payload), run_here=run_here)
+        if (usage_delta := tool_call_usage_delta(payload)) is not None and self._rolls_up_child_workflow_usage():
+            # Not `record_usage`: like an in-process delegate's usage, it counts towards the run's totals without
+            # being what this run's own span reports.
+            ctx.usage.incr(usage_delta)  # usage-attribution: ok
+            if ctx.usage_limits is not None:  # pragma: no branch
+                ctx.usage_limits.check_tokens(ctx.usage)
+                ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
         return self._unwrap_tool_result(payload)
+
+    def _rolls_up_child_workflow_usage(self) -> bool:
+        """Whether the run adds the usage a tool call's child workflow recorded to its own.
+
+        Engines with child workflows override this with their patch marker, so a history recorded before the
+        roll-up replays without it.
+        """
+        # Only the engines with child workflows record a usage delta, and they override this.
+        return False  # pragma: no cover
 
     @contextmanager
     def _tool_call_payload_errors(self, tool_name: str) -> Generator[None]:

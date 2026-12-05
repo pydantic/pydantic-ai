@@ -22,6 +22,7 @@ from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler
 from pydantic_ai.durable_exec._base import (
+    CHILD_WORKFLOW_USAGE_PATCH,
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
     REJECTED_EVENT_DISPATCH_PATCH,
     BaseDurabilityCapability,
@@ -651,6 +652,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
 
     def _counts_tokens_in_durable_unit(self) -> bool:
         return workflow.patched(_DURABLE_COUNT_TOKENS_PATCH)
+
+    def _rolls_up_child_workflow_usage(self) -> bool:
+        return workflow.patched(CHILD_WORKFLOW_USAGE_PATCH)
 
     def _record_wrapper_toolset_leaves_in_run(self) -> bool:
         return workflow.patched(_RECORD_WRAPPER_TOOLSET_LEAVES_PATCH)
