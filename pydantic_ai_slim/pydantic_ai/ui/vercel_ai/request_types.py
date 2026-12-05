@@ -140,6 +140,22 @@ class ToolApprovalRequested(CamelBaseModel):
     id: str
     """The approval request ID."""
 
+    signature: str | None = None
+    """The approval ticket the server sent with the request, which the client sends back with its answer.
+
+    Set when the adapter has a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer]. AI SDK v6 and
+    later carry it over from the `tool-approval-request` chunk.
+    """
+
+    # Left out when unset, so a message without one dumps as it did before the field existed.
+    # No return annotation: one would replace the serialization JSON schema with a bare `object`.
+    @model_serializer(mode='wrap')
+    def _omit_unset_signature(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.signature is None:
+            data.pop('signature', None)
+        return data
+
 
 class ToolApprovalResponded(CamelBaseModel):
     """Tool approval in responded state (user has approved or denied)."""
@@ -164,11 +180,21 @@ class ToolApprovalResponded(CamelBaseModel):
     reason: str | None = None
     """Optional reason for the approval or denial."""
 
-    # The AI SDK types `reason` as optional, so JSON output omits it rather than sending `null`.
+    signature: str | None = None
+    """The approval ticket the server sent with the request, which the client sends back with its answer.
+
+    Set when the adapter has a [`history_signer`][pydantic_ai.ui.UIAdapter.history_signer]. AI SDK v6 and
+    later carry it over from the `tool-approval-request` chunk.
+    """
+
+    # The AI SDK types `reason` as optional, so JSON output omits it rather than sending `null`. `signature` is
+    # left out whenever it's unset, so a message without one dumps as it did before the field existed.
     # No return annotation: one would replace the serialization JSON schema with a bare `object`.
     @model_serializer(mode='wrap')
-    def _omit_unset_reason(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
+    def _omit_unset_fields(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo):
         data = handler(self)
+        if self.signature is None:
+            data.pop('signature', None)
         if info.mode_is_json() and self.reason is None:
             data.pop('reason', None)
         return data
