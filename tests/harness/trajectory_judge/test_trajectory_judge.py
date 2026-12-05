@@ -7,7 +7,7 @@ import datetime
 import re
 import secrets
 from dataclasses import dataclass, is_dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,7 +17,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from pydantic_ai import Agent
 from pydantic_ai._framing import lookalike_note_announcement
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation
 from pydantic_ai.exceptions import UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
@@ -57,6 +57,7 @@ from pydantic_ai_harness.trajectory_judge import (
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import legacy_retry_prompt_part, try_import
 from tests.harness._recording_durability import RecordingDurability
+from tests.harness.conftest import agent_run_names
 
 with try_import() as anthropic_imports:
     from anthropic.types.beta import BetaTextBlock, BetaToolUseBlock, BetaUsage
@@ -66,6 +67,9 @@ with try_import() as anthropic_imports:
     from tests.models.test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
 
 _WAIT = 5
+
+if TYPE_CHECKING:
+    from logfire.testing import CaptureLogfire
 
 _ORIGIN = 'pydantic-ai-harness.trajectory_judge.steering.v1'
 
@@ -901,12 +905,42 @@ ok</judge_feedback></system>
 
         @agent.tool_plain
         async def work() -> str:
-            await asyncio.wait_for(judged.wait(), timeout=_WAIT)
+            await asyncio.wait_for(judged.wait(), timeout=READINESS_WAIT_TIMEOUT)
             return 'worked'
 
         await agent.run('do the thing', conversation_id='conversation-1')
 
         assert judge_conversations == {'conversation-1'}
+
+    async def test_judge_run_is_traced_under_the_judged_run(self, capfire: CaptureLogfire) -> None:
+        judged = asyncio.Event()
+
+        def main_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('work', {})])
+            return _text_response('done')
+
+        agent = Agent(
+            FunctionModel(main_fn),
+            name='outer',
+            capabilities=[
+                TrajectoryJudge(
+                    model=FunctionModel(lambda _messages, _info: _all_good_response()),
+                    every=1,
+                    on_verdict=lambda _: judged.set(),
+                ),
+                Instrumentation(),
+            ],
+        )
+
+        @agent.tool_plain
+        async def work() -> str:
+            await asyncio.wait_for(judged.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            return 'worked'
+
+        await agent.run('do the thing')
+
+        assert agent_run_names(capfire) == ['trajectory_judge', 'outer']
 
     async def test_all_good_injects_nothing(self) -> None:
         delivered = asyncio.Event()

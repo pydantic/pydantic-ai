@@ -12,7 +12,7 @@ from inline_snapshot import snapshot
 
 from pydantic_ai import AdvisorTool, Agent, RunContext, Tool
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, NativeTool, PrefixTools
+from pydantic_ai.capabilities import AbstractCapability, Instrumentation, ModelFallback, NativeTool, PrefixTools
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -252,6 +252,26 @@ class TestAdvisor:
         await agent.run('Plan the deployment.')
 
         assert 'advisor' in agent_run_names(capfire)
+
+    async def test_local_advisor_run_is_traced_under_the_executor_run(self, capfire: CaptureLogfire) -> None:
+        def advisor_model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('Use a staged rollout.')])
+
+        def executor(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            if not _has_tool_return(messages):
+                return ModelResponse(parts=[ToolCallPart('advisor', {'prompt': 'How?'}, tool_call_id='advisor-1')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        advisor = _ProviderFunctionModel('anthropic', advisor_model)
+        agent = Agent(
+            _ProviderFunctionModel('anthropic', executor, supports_advisor=True),
+            name='outer',
+            capabilities=[Advisor(advisor), Instrumentation()],
+        )
+
+        await agent.run('Plan the deployment.')
+
+        assert agent_run_names(capfire) == ['advisor', 'outer']
 
     async def test_unsupported_native_profile_exposes_local_tool(self) -> None:
         seen: list[ModelRequestParameters] = []
