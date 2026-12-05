@@ -8,9 +8,6 @@ import sys
 import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
-from pathlib import Path
-
-from dotenv import find_dotenv, load_dotenv
 
 TELEMETRY_LOGGERS = ('logfire', 'opentelemetry')
 """Loggers of the telemetry SDKs, whose export retries, timeouts, and batch failures run on background threads."""
@@ -35,17 +32,10 @@ def quiet_telemetry_logs() -> Generator[None]:
 
 
 def main() -> None:
-    """Load the project environment, then cover heavyweight imports with the splash."""
-    dotenv_path = '.env'
-    try:
-        dotenv_path = find_dotenv(usecwd=True)
-        # Named pipes must not block automatic startup.
-        if Path(dotenv_path).is_file():
-            load_dotenv(dotenv_path)
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f'Ignoring `.env` at {dotenv_path!r}: {exc}', file=sys.stderr)
+    """Cover heavyweight imports with the splash.
 
-    # Splash imports configuration, which must see the loaded environment.
+    A folder's `.env` is not loaded here: `cli.cli` loads it once the folder is trusted (`dotenv_loading.py`).
+    """
     from pydantic_ai_pax.paths import config_dir
     from pydantic_ai_pax.ui.rendering.splash import Splash
 

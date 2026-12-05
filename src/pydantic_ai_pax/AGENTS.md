@@ -250,10 +250,10 @@ Plugins load and unload while Pax runs. The rules that make that safe:
   can run `pax` from its shell. For the same reason `pax config` refuses a
   change `widens` (`refuse_widening`), and `pax plugins` only lists. Unapproved `instructions` go to the model as
   `ProjectInstructions` user-channel data, never as `Session.instructions`.
-  Default-on CLI `.env` loading is a deliberate exception to this repository-content
-  trust rule: it assumes trusted launch and parent directories, without plugin
-  approval. [Environment variables](docs/reference.md#environment-variables) documents the
-  scope and opt-out.
+  A folder's `.env` follows the same rule: `dotenv_loading.py` loads it only once the
+  folder is trusted (saved as trusted, or after Yes at the trust prompt), and never lets it set the
+  variables that locate Pax's own folders. [Environment variables](docs/reference.md#environment-variables)
+  documents the scope and opt-out.
 - **A load failure leaves the session as it was.** Import, construction, or
   `get_*` errors are reported and the plugin stays unloaded; nothing it declared
   is kept. When construction succeeded, `on_session_end` runs with

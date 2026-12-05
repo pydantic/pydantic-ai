@@ -251,6 +251,7 @@ def _launch(args: argparse.Namespace, parser: argparse.ArgumentParser, splash: S
     try:
         store = SettingsStore(args.database)
         store.path = store.path.resolve()
+        _load_trusted_dotenv(args, store)
         if _ran_without_a_session(args, store):
             return
         if args.command:
@@ -375,6 +376,27 @@ def _frozen_imports(*, enabled: bool) -> 'Generator[None]':
     finally:
         gc.freeze()
         gc.enable()
+
+
+def _load_trusted_dotenv(args: argparse.Namespace, store: 'SettingsStore') -> None:
+    """Load the launch folder's `.env` before anything reads the environment, but only for a folder you trust.
+
+    The terminal session asks about a folder you never decided about, and loads its `.env` on Yes; nowhere else is
+    anyone asked, so there the `.env` stays unloaded, with a notice.
+    """
+    from pydantic_ai_pax.dotenv_loading import load_project_dotenv, untrusted_notice
+    from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+
+    trust = WorkspaceTrust.saved(store, Path.cwd())
+    asked_later = (
+        not trust.decided
+        and not (args.prompt is not None or args.web or args.command)
+        and (sys.stdin.isatty() and sys.stdout.isatty())
+    )
+    if trust.trusted:
+        load_project_dotenv()
+    elif not asked_later and (notice := untrusted_notice()) is not None:
+        print(notice, file=sys.stderr)
 
 
 def _resolve_paths(args: argparse.Namespace) -> None:

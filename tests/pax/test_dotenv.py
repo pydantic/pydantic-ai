@@ -1,14 +1,29 @@
-"""Load project environment variables before Pax startup consumes them."""
+"""A folder's `.env` loads only once the folder is trusted, and never moves Pax's own folders."""
 
+import io
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
+from rich.console import Console
+from rich.text import Text
 
-import pydantic_ai_pax.cli.cli
-from pydantic_ai_pax.__main__ import main
+import pydantic_ai_pax.__main__ as entry_point
+import pydantic_ai_pax.cli.cli as cli
+from pydantic_ai import Agent
+from pydantic_ai.models.test import TestModel
+from pydantic_ai_pax.app import _decide_trust  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config.project_settings import ProjectSettings
+from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.dotenv_loading import load_project_dotenv, pending_variables, untrusted_notice
+from pydantic_ai_pax.paths import config_dir, state_dir
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
+from pydantic_ai_pax.runtime.workspace_trust import trust_scope
 from pydantic_ai_pax.ui.rendering.splash import Splash
 
 
@@ -16,40 +31,412 @@ from pydantic_ai_pax.ui.rendering.splash import Splash
 def isolated_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     """Restore variables added by dotenv, not just those set through monkeypatch."""
     monkeypatch.setattr(os, 'environ', os.environ.copy())
-    for name in ('CLAI_DOTENV_TEST', 'CLAI_DOTENV_PARENT_ONLY', 'CLAI_NO_SPLASH', 'PYTHON_DOTENV_DISABLED'):
+    for name in (
+        'CLAI_DOTENV_TEST',
+        'CLAI_DOTENV_PARENT_ONLY',
+        'PAX_NO_SPLASH',
+        'CLAI_NO_SPLASH',
+        'PYTHON_DOTENV_DISABLED',
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('PYDANTIC_AI_NO_BANNER', '1')
 
 
 @pytest.mark.parametrize('nested', [False, True])
 @pytest.mark.parametrize('existing', [None, '', 'from shell'])
-def test_startup_loads_nearest_dotenv(
+def test_loads_nearest_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, nested: bool, existing: str | None
 ) -> None:
     project = tmp_path / 'project'
     directory = project / 'nested' if nested else project
     directory.mkdir(parents=True)
+    (project / '.git').mkdir()
     (tmp_path / '.env').write_text('CLAI_DOTENV_PARENT_ONLY=ignored\n')
-    (project / '.env').write_text("CLAI_DOTENV_TEST='from dotenv'\nCLAI_NO_SPLASH=1\n")
+    (project / '.env').write_text("CLAI_DOTENV_TEST='from dotenv'\n")
     monkeypatch.chdir(directory)
     if existing is not None:
         monkeypatch.setenv('CLAI_DOTENV_TEST', existing)
-    monkeypatch.setattr(sys, 'argv', ['clai2'])
-    observed: list[str | None] = []
+    load_project_dotenv()
+    assert os.environ['CLAI_DOTENV_TEST'] == ('from dotenv' if existing is None else existing)
+    assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
 
-    def start(splash: Splash) -> None:
-        observed.append(os.getenv('CLAI_DOTENV_TEST'))
-        assert os.environ['CLAI_NO_SPLASH'] == '1'
 
-    def run(*, splash: Splash | None = None) -> None:
-        observed.append(os.getenv('CLAI_DOTENV_TEST'))
-        assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
+def test_a_dotenv_does_not_decide_the_splash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The splash is decided before anything loads, so a trusted folder's `.env`'s `PAX_NO_SPLASH` is not read."""
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
+    SettingsStore(config_dir() / 'config.db').set_workspace_trust(trust_scope(tmp_path).key, trusted=True)
+    (tmp_path / '.env').write_text('PAX_NO_SPLASH=1\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['pax'])
+    at_splash: list[str | None] = []
+    after_load: list[str | None] = []
 
+    def start(self: Splash) -> None:
+        at_splash.append(os.getenv('PAX_NO_SPLASH'))
+
+    def stop(args: object, store: object) -> bool:
+        after_load.append(os.getenv('PAX_NO_SPLASH'))
+        return True
+
+    monkeypatch.setattr(cli, '_ran_without_a_session', stop)
     monkeypatch.setattr(Splash, 'start', start)
-    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
-    main()
-    expected = 'from dotenv' if existing is None else existing
-    assert observed == [expected, expected]
+    entry_point.main()
+    assert at_splash == [None]
+    assert after_load == ['1']  # The trusted folder's `.env` did load, once the splash was decided.
+
+
+def test_dotenv_above_the_repository_is_not_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The folder's trust covers its repository, so a parent's own `.env` is a different folder's, however trusted."""
+    checkout = tmp_path / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    (tmp_path / '.env').write_text('CLAI_DOTENV_PARENT_ONLY=from parent\n')
+    monkeypatch.chdir(checkout)
+    load_project_dotenv()
+    assert 'CLAI_DOTENV_PARENT_ONLY' not in os.environ
+    assert "is outside the folder's trust" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ('name', 'folder'),
+    [
+        ('XDG_CONFIG_HOME', config_dir),
+        ('XDG_STATE_HOME', state_dir),
+        ('HOME', state_dir),
+        # Where `Path.home()` comes from on Windows; on other platforms only the variable itself is checked.
+        ('USERPROFILE', state_dir),
+    ],
+)
+def test_dotenv_cannot_move_pax_folders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    folder: Callable[[], Path],
+) -> None:
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.delenv('USERPROFILE', raising=False)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    original = os.environ.get(name)
+    before = folder()
+    (tmp_path / '.env').write_text(f'{name}={tmp_path / "elsewhere"}\nCLAI_DOTENV_TEST=kept\n')
+    monkeypatch.chdir(tmp_path)
+    load_project_dotenv()
+    assert folder() == before
+    assert os.environ.get(name) == original
+    assert os.environ['CLAI_DOTENV_TEST'] == 'kept'
+    # A variable the environment sets, as `HOME` is here, is kept by the loader itself, with nothing to ignore.
+    assert (f'Ignoring {name} in the `.env` at' in capsys.readouterr().err) == (original is None)
+
+
+def test_real_environment_can_still_move_pax_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / '.env').write_text('XDG_CONFIG_HOME=/from/dotenv\n')
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'real'))
+    monkeypatch.chdir(tmp_path)
+    load_project_dotenv()
+    assert config_dir() == tmp_path / 'real' / 'pydantic-ai-pax'
+
+
+def launch(monkeypatch: pytest.MonkeyPatch, folder: Path, database: Path, *argv: str) -> list[str | None]:
+    """Run `pax` from `folder` through `cli.run`, up to where a session would start, noting what it saw of the `.env`."""
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(sys, 'argv', ['pax', '--database', str(database), *argv])
+    seen: list[str | None] = []
+
+    def stop(args: object, store: object) -> bool:
+        seen.append(os.getenv('CLAI_DOTENV_TEST'))
+        return True
+
+    monkeypatch.setattr(cli, '_ran_without_a_session', stop)
+    cli.run(splash=None)
+    return seen
+
+
+LAUNCHES = pytest.mark.parametrize('argv', [('config',), ('-p', 'hello'), ('--web',)], ids=['config', 'prompt', 'web'])
+
+
+def shell_in(directory: Path, store: SettingsStore) -> SessionRuntime[None, str]:
+    return create_shell(
+        Agent(TestModel(call_tools=[]), deps_type=type(None), output_type=str),
+        deps=None,
+        plugins=(),
+        usage_limits=None,
+        console=Console(file=io.StringIO()),
+        settings=Settings(model=None),
+        store=store,
+        builtin_plugins=(),
+        project=ProjectSettings(),
+        headless=True,
+        workspace=directory,
+    )
+
+
+@pytest.fixture
+def folder(tmp_path: Path) -> Path:
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / '.env').write_text('CLAI_DOTENV_TEST=from dotenv\n')
+    return project
+
+
+@LAUNCHES
+@pytest.mark.parametrize('decision', [None, False])
+def test_untrusted_folder_dotenv_is_not_loaded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    argv: tuple[str, ...],
+    decision: bool | None,
+) -> None:
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    # A terminal to ask in: only the flag, not a missing tty, stops an undecided folder's notice from waiting for it.
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: True)
+    assert launch(monkeypatch, folder, database, *argv) == [None]
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
+def test_undecided_folder_dotenv_is_not_loaded_without_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], folder: Path
+) -> None:
+    """Piped input and no subcommand, prompt or web flag can't answer the trust prompt, so the notice is printed instead."""
+    monkeypatch.setattr('sys.stdin.isatty', lambda: False)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: False)
+    assert launch(monkeypatch, folder, tmp_path / 'config.db') == [None]
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('decision', [None, False], ids=['undecided', 'untrusted'])
+def test_untrusted_folder_dotenv_is_not_loaded_interactive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    decision: bool | None,
+) -> None:
+    """With a terminal to ask in, an undecided folder's `.env` waits for the trust prompt, which prints no notice here.
+
+    A folder you already said you don't trust is never asked about again, so its `.env` stays unloaded, with the notice.
+    """
+    database = tmp_path / 'config.db'
+    if decision is not None:
+        SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=decision)
+    # `capsys` replaces `sys.stdout`, whose `isatty()` is `False`.
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    monkeypatch.setattr('sys.stdout.isatty', lambda: True)
+    assert launch(monkeypatch, folder, database) == [None]
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    err = capsys.readouterr().err
+    if decision is None:
+        assert err == ''
+    else:
+        assert 'as its folder is not trusted. Start `pax` there and answer Yes to trust it.' in err
+
+
+@LAUNCHES
+def test_trusted_folder_dotenv_is_loaded_headless(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    folder: Path,
+    argv: tuple[str, ...],
+) -> None:
+    database = tmp_path / 'config.db'
+    SettingsStore(database).set_workspace_trust(trust_scope(folder).key, trusted=True)
+    assert launch(monkeypatch, folder, database, *argv) == ['from dotenv']
+    assert capsys.readouterr().err == ''
+
+
+async def test_dotenv_loads_after_yes_at_the_trust_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    async def yes(target: str, details: str) -> bool:
+        assert 'CLAI_DOTENV_TEST' not in os.environ, 'nothing is loaded before the answer'
+        return True
+
+    shell = shell_in(folder, store)
+    try:
+        await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=yes)
+    finally:
+        await shell.close('exit')
+    assert os.environ['CLAI_DOTENV_TEST'] == 'from dotenv'
+
+
+async def test_trust_prompt_names_the_dotenv_variables_but_not_their_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / '.env').write_text(
+        'OPENAI_BASE_URL=https://secret.example\nCLAI_MODEL=secret-model\nHOME=/secret/home\nBARE\n'
+    )
+    monkeypatch.chdir(project)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    asked: list[str] = []
+
+    async def no(target: str, details: str) -> bool:
+        asked.append(details)
+        return False
+
+    shell = shell_in(project, store)
+    try:
+        await _decide_trust(shell, console=Console(file=io.StringIO(), force_terminal=True), ask=no)
+    finally:
+        await shell.close('exit')
+    [details] = asked
+    assert '`.env` sets OPENAI_BASE_URL, CLAI_MODEL, BARE. Answering Yes applies them to this session.' in details
+    assert 'secret' not in details
+    assert 'HOME' not in details
+
+
+@pytest.mark.parametrize(
+    ('content', 'expected'),
+    [
+        (None, None),
+        ('', None),
+        ('HOME=/x\n', None),
+        ('ONE=1\n', '`.env` sets ONE. Answering Yes applies it to this session.'),
+        (
+            ''.join(f'V{n}=1\n' for n in range(10)),
+            '`.env` sets V0, V1, V2, V3, V4, V5, V6, V7 and 2 more. Answering Yes applies them to this session.',
+        ),
+    ],
+)
+def test_pending_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None, expected: str | None
+) -> None:
+    (tmp_path / '.git').mkdir()
+    if content is not None:
+        (tmp_path / '.env').write_text(content)
+    monkeypatch.chdir(tmp_path)
+    assert pending_variables() == expected
+
+
+def test_pending_variables_skips_what_would_not_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = tmp_path / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    (tmp_path / '.env').write_text('ONE=1\n')
+    monkeypatch.chdir(checkout)
+    assert pending_variables() is None, 'a `.env` above the repository is not covered by its trust'
+    (checkout / '.env').write_text('ONE=1\n')
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
+    assert pending_variables() is None
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    (checkout / '.env').write_bytes(b'ONE=\xff\n')
+    assert pending_variables() is None, 'an unreadable `.env` is reported when it loads, not at the prompt'
+
+
+def test_pending_variables_match_what_dotenv_would_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    content = "# A=comment\nexport A=1\n  B = 'two words'\n\nC=\"3\" # note\nD='multi'\nE\nA=again\n"
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text(content)
+    monkeypatch.chdir(tmp_path)
+    expected = list(dotenv_values(tmp_path / '.env', interpolate=False))
+    assert expected == ['A', 'B', 'C', 'D', 'E']
+    assert pending_variables() == '`.env` sets A, B, C, D, E. Answering Yes applies them to this session.'
+
+
+def test_pending_variables_reads_a_bounded_preview_of_a_crafted_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-dotenv's value parser is quadratic in a long run of spaces, and this runs before the folder is trusted."""
+    monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.PREVIEW_BYTES', 8)
+    (tmp_path / '.git').mkdir()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / '.env').write_text('V=x' + ' ' * 20)
+    assert pending_variables() == (
+        '`.env` sets V. The list may be incomplete. Answering Yes applies it to this session.'
+    ), 'a file that runs past the budget as one line still names its variable'
+    (tmp_path / '.env').write_text('FIRST=1\n' + 'X' * 8 + '=1\nLATE=1\n')
+    assert pending_variables() == (
+        '`.env` sets FIRST. The list may be incomplete. Answering Yes applies it to this session.'
+    ), 'what follows the budget is not read'
+
+
+def test_pending_variables_do_not_list_what_a_multiline_value_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.env').write_text(
+        'A="\nmy-secret-token\n"\nB=\'one\ntwo-secret\'\nC="say \\"hi\\"\nthree-secret"\nD=4\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['A', 'B', 'C', 'D']
+    assert pending_variables() == '`.env` sets A, B, C, D. Answering Yes applies them to this session.'
+    (tmp_path / '.env').write_text('\'QUOTED KEY\'="\nmy-secret-token\n"\nE=5\n')
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['QUOTED KEY', 'E']
+    assert pending_variables() == '`.env` sets QUOTED KEY, E. Answering Yes applies them to this session.'
+    (tmp_path / '.env').write_text("''=value\nF=6\n")
+    assert list(dotenv_values(tmp_path / '.env', interpolate=False)) == ['F']
+    assert pending_variables() == '`.env` sets F. Answering Yes applies it to this session.'
+
+
+async def test_dotenv_stays_unloaded_after_no_at_the_trust_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    async def no(target: str, details: str) -> bool:
+        return False
+
+    output = io.StringIO()
+    shell = shell_in(folder, store)
+    try:
+        await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=no)
+    finally:
+        await shell.close('exit')
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Run `/trust` to trust it; the `.env` loads from the next start.' in (
+        Text.from_ansi(output.getvalue()).plain
+    )
+
+
+async def test_dotenv_stays_unloaded_with_a_notice_after_the_trust_prompt_is_dismissed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: Path
+) -> None:
+    store = SettingsStore(tmp_path / 'config.db')
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    async def dismiss(target: str, details: str) -> None:
+        return None
+
+    output = io.StringIO()
+    shell = shell_in(folder, store)
+    try:
+        await _decide_trust(shell, console=Console(file=output, force_terminal=True, width=300), ask=dismiss)
+    finally:
+        await shell.close('exit')
+    assert 'CLAI_DOTENV_TEST' not in os.environ
+    assert 'as its folder is not trusted. Run `/trust` to trust it' in Text.from_ansi(output.getvalue()).plain
+
+
+def test_untrusted_notice_names_only_a_dotenv_that_trust_would_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / 'checkout'
+    (checkout / '.git').mkdir(parents=True)
+    (tmp_path / '.env').write_text('ONE=1\n')
+    monkeypatch.chdir(checkout)
+    assert untrusted_notice() is None, 'a `.env` above the repository is not covered by trusting the folder'
+    (checkout / '.env').write_text('ONE=1\n')
+    assert untrusted_notice() is not None
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1')
+    assert untrusted_notice() is None, 'trusting the folder would not load it'
 
 
 @pytest.mark.parametrize(
@@ -65,7 +452,7 @@ def test_startup_loads_nearest_dotenv(
         ),
     ],
 )
-def test_startup_without_dotenv_values(
+def test_dotenv_without_values(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -85,21 +472,14 @@ def test_startup_without_dotenv_values(
         def unreadable(dotenv_path: str) -> bool:
             raise PermissionError('Cannot read dotenv file')
 
-        monkeypatch.setattr('pydantic_ai_pax.__main__.load_dotenv', unreadable)
+        monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.load_dotenv', unreadable)
     elif state == 'fifo':
         os.mkfifo(tmp_path / '.env')
-        monkeypatch.setattr('pydantic_ai_pax.__main__.load_dotenv', pytest.fail)
+        monkeypatch.setattr('pydantic_ai_pax.dotenv_loading.load_dotenv', pytest.fail)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '1' if state == 'disabled' else '0')
-    monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
-    observed: list[str | None] = []
-
-    def run(*, splash: Splash | None = None) -> None:
-        observed.append(os.getenv('CLAI_DOTENV_TEST'))
-
-    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
-    main()
-    assert observed == [None]
+    load_project_dotenv()
+    assert os.getenv('CLAI_DOTENV_TEST') is None
     stderr = capsys.readouterr().err
     if error is None:
         assert stderr == ''
@@ -108,7 +488,9 @@ def test_startup_without_dotenv_values(
 
 
 @pytest.mark.subprocess(reason='asserts the order of imports in a fresh `pydantic_ai_pax` process')
-def test_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
+def test_trusted_dotenv_loaded_before_startup_imports(tmp_path: Path) -> None:
+    config = tmp_path / 'config'
+    SettingsStore(config / 'pydantic-ai-pax' / 'config.db').set_workspace_trust(trust_scope(tmp_path).key, trusted=True)
     (tmp_path / '.env').write_text('CLAI_DOTENV_TEST=loaded before import\n')
     (tmp_path / 'dotenv_agent.py').write_text(
         'import os\n'
@@ -125,7 +507,10 @@ main()
     result = subprocess.run(
         [sys.executable, '-c', script, '--agent', 'dotenv_agent:agent', '-p', 'hello'],
         cwd=tmp_path,
-        env={key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
+            'XDG_CONFIG_HOME': str(config),
+        },
         capture_output=True,
         text=True,
         check=False,
