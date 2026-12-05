@@ -501,7 +501,7 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
     store = SettingsStore(repository.parent / 'config.db')
     assert (
-        'Found here: CLAUDE.md, .agents/agents (agent folders still reach the model as yours either way, for now).'
+        'Found here: CLAUDE.md, .agents/agents (agent folders are not loaded until you trust the folder).'
         in describe(WorkspaceTrust.saved(store, repository), repository)
     )
 
