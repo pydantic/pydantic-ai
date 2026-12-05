@@ -428,6 +428,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
         snapshot = SpendSnapshot(
             model=response.model_name,
             usage=response.usage,
+            provider_name=response.provider_name,
             usd=usd,
             priced=priced,
             budgets=tuple(statuses),
@@ -438,6 +439,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
                 usage=snapshot.usage,
                 usd=snapshot.usd,
                 priced=snapshot.priced,
+                provider_name=snapshot.provider_name,
                 failed_attempt=failed_attempt,
                 budgets=tuple(
                     SpendBudgetStatus(
