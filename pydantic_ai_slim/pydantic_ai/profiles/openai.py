@@ -636,7 +636,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     lead the input when the chain starts or resends the history, and are left out while it continues: each response's
     history digest records them, so a request with different ones resends the history.
 
-    Set by `OpenAIProvider` for `gpt-6.2-sol` and `gpt-6.2-astra`, which put the top-level `instructions` after
+    Set by `OpenAIProvider` and `AzureProvider` for `gpt-6.2-sol` and `gpt-6.2-astra` (on Azure, matched against the
+    deployment name), which put the top-level `instructions` after
     `input` and bill them at the uncached rate on every request:
     https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works.
     """
