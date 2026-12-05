@@ -59,6 +59,15 @@ class TestWindowsCommands:
         assert result.exit_code == 1
         assert 'missing.txt' in result.stderr
 
+    async def test_windows_powershell_errors_are_text(self, tmp_path: Path) -> None:
+        """Windows PowerShell 5.1 errors reach `stderr` as their text, without CLIXML."""
+        backend = WindowsWorkspaceBackend(tmp_path, powershell='powershell.exe')
+        result = await backend.run("Write-Warning 'careful'\nWrite-Error 'a <b> & _x000A_ \U0001f600'", shell=True)
+        assert result.exit_code == 1
+        assert result.stdout.strip() == 'WARNING: careful'
+        assert ' : a <b> & _x000A_ \U0001f600\r\n' in result.stderr
+        assert 'CLIXML' not in result.stderr
+
     async def test_timeout_ends_the_whole_process_tree(self, tmp_path: Path) -> None:
         backend = WindowsWorkspaceBackend(tmp_path)
         workspace = Workspace(backend)
