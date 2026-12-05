@@ -35,10 +35,10 @@ RESERVED_EVENT_TAGS = frozenset({_UNKNOWN_TAG})
 
 _registry_version = 0
 
-_defining_modules: dict[str, ModuleType] = {}
-"""The modules that registered classes and their bases were defined in, by name: see `_canonicalizing_schema`."""
+_host_modules: dict[str, ModuleType] = {}
+"""The modules that classes registered on the host, and their bases, were defined in: see `_canonicalizing_schema`."""
 
-_EventClassT = TypeVar('_EventClassT')
+_EventClassT = TypeVar('_EventClassT', bound=type)
 _DefaultT = TypeVar('_DefaultT')
 
 
@@ -60,10 +60,11 @@ class EventRegistry(dict[str, _EventClassT], Generic[_EventClassT]):
 
     def __setitem__(self, tag: str, event_cls: _EventClassT) -> None:
         super().__setitem__(tag, event_cls)
-        if isinstance(event_cls, type):  # pragma: no branch  # every registry holds classes
+        # A class first registered inside a sandbox belongs to that sandbox's module, which mustn't outlive it here.
+        if not keeps_canonical_registration():
             for base in event_cls.__mro__:
                 if module := sys.modules.get(base.__module__):
-                    _defining_modules[base.__module__] = module
+                    _host_modules[base.__module__] = module
         _bump_registry_version()
 
     def __delitem__(self, tag: str) -> None:
@@ -430,24 +431,27 @@ def _canonicalizing_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: ty
     here — same module, same qualname, same fields — so serializing it as the registered one is
     exact, and it's what lets both sides use the class they imported.
 
-    That isolated side may also not have imported the class's module at all. Pydantic resolves postponed annotations
-    against `sys.modules`, so the module the class was defined in is put there while its schema is built.
+    That side may also not have imported the class's module at all. Pydantic resolves postponed annotations against
+    `sys.modules`, so the host's module is put there while the schema is built.
     """
 
     def serialize(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
         return serializer(_canonicalize(value, event_cls))
 
-    missing = {
-        base.__module__: _defining_modules[base.__module__]
-        for base in event_cls.__mro__
-        if base.__module__ not in sys.modules and base.__module__ in _defining_modules
-    }
+    missing: dict[str, ModuleType] = {}
+    if keeps_canonical_registration():
+        missing = {
+            base.__module__: _host_modules[base.__module__]
+            for base in event_cls.__mro__
+            if base.__module__ not in sys.modules and base.__module__ in _host_modules
+        }
     sys.modules.update(missing)
     try:
         schema = handler.generate_schema(event_cls)
     finally:
-        for name in missing:
-            del sys.modules[name]
+        for name, module in missing.items():
+            if sys.modules.get(name) is module:  # pragma: no branch  # unless something replaced it meanwhile
+                del sys.modules[name]
     return pydantic_core.core_schema.no_info_before_validator_function(
         lambda value: value,
         schema,
