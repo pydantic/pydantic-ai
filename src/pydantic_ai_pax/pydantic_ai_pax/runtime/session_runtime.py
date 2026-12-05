@@ -133,7 +133,7 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.speculation import Speculation
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.tasks import Tasks, question_row, resume_prompt
-from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, needs_folder_trust
 from pydantic_ai_pax.ui import telemetry
 from pydantic_ai_pax.ui.menus.dialogs import run_settings_menu
 from pydantic_ai_pax.ui.menus.fork import fork_conversation
@@ -283,9 +283,15 @@ def _attach_trust(
     status: Status,
     commands: Commands,
 ) -> None:
-    """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`."""
-    session.trust = process.trust_for(Path(session.workspace), initial=trust)
+    """Give `session` its folder's shared trust on `process`, with its footer indicator and `/trust`.
+
+    A session whose agent chose its own workspace folder (see `needs_folder_trust`) gets none: its workspace keeps
+    the authority the agent declared, nobody is asked, and nothing says the folder is untrusted.
+    """
     session.resolve_trust = process.resolve_trust
+    if not needs_folder_trust(agent_capabilities(session.agent) or (), Path(session.workspace)):
+        return
+    session.trust = process.trust_for(Path(session.workspace), initial=trust)
     status.trust = lambda: None if session.trust is None else session.trust.level
     commands.register(
         Command(
@@ -298,8 +304,8 @@ def _attach_trust(
 
 
 async def _trust_command(session: Session[DepsT, OutputT], process: ClaiProcess[DepsT], args: list[str]) -> str:
-    """`/trust` for `session`, whose folder `create_shell` always gave a trust decision; it reads the folder's names."""
-    assert session.trust is not None, 'create_shell sets the trust of every session it builds'
+    """`/trust` for `session`, which `_attach_trust` registers it on only when it gave the session a trust decision."""
+    assert session.trust is not None, '`/trust` exists only on sessions that have a trust decision'
     return await process.run_trust_command(session.trust, Path(session.workspace), args)
 
 

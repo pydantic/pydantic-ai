@@ -317,6 +317,18 @@ Where the decision is kept:
   sits inside a repository or worktree, so Pax asks again next time, and a decision there never
   covers the folders below.
 
+With your own agent (`pax -a`), Pax asks only when it picked the folder: when the agent
+brings no workspace, so Pax gives it one in the launch directory, or its `LocalWorkspace`
+works in the launch directory (`LocalWorkspace('.')`) and leaves its `authority` alone. A
+`LocalWorkspace` with any other root, such as `LocalWorkspace(ROOT)`, is a folder your
+agent's code chose, so Pax does not ask and shows no `trusted` or `untrusted` marker, and
+`/trust` does not exist for that session. The workspace keeps the `authority` it declares,
+`'operator'` by default, exactly as it does outside Pax, and your saved decision for the
+launch directory never lowers it. A `LocalWorkspace` on the launch directory with a lower
+`authority` also keeps its own. With several `LocalWorkspace`s, Pax asks if any of them
+needs it. To be asked about the folder again, use `LocalWorkspace('.')`; to lower what its
+files may say, set `authority=` on the `LocalWorkspace`.
+
 `pax -p`, `pax --web`, and sessions the web UI opens never ask: they use the decision you made
 before, and a folder you never decided about stays untrusted. `pax -p` says so on stderr and
 `pax --web` in its terminal. `/trust yes` in the web UI trusts the folder of that session. A
@@ -4421,6 +4433,11 @@ for isolation, add [`Permissions`](https://pydantic.dev/docs/ai/harness/permissi
 `shell` calls, or compose [`FileSystem`](https://pydantic.dev/docs/ai/harness/filesystem/)
 without [`Shell`](https://pydantic.dev/docs/ai/harness/shell/) to limit the agent to file
 tools scoped to `root`.
+
+Pax asks "Trust this folder?" for your own agent only when it chose the folder: the
+agent has no workspace, or its `LocalWorkspace` is the launch directory. A workspace whose
+root your agent's code names is yours, and keeps the authority it declares; see
+[Folder trust](#folder-trust).
 
 To pass deps or plugins, write a launcher that calls `chat` (see
 `customization.md`).
