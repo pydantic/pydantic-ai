@@ -167,6 +167,12 @@ class Join(Generic[StateT, DepsT, InputT, OutputT]):
     _initial_factory: Callable[[], OutputT]
     parent_fork_id: ForkID | None
     preferred_parent_fork: Literal['closest', 'farthest']
+    takes_ctx: bool | None
+    """Whether the reducer is called with a [`ReducerContext`][pydantic_graph.join.ReducerContext] first.
+
+    `None` infers it from the reducer's signature: exactly two parameters is a plain reducer, any other count a
+    context reducer.
+    """
 
     def __init__(
         self,
@@ -176,12 +182,14 @@ class Join(Generic[StateT, DepsT, InputT, OutputT]):
         initial_factory: Callable[[], OutputT],
         parent_fork_id: ForkID | None = None,
         preferred_parent_fork: Literal['farthest', 'closest'] = 'farthest',
+        takes_ctx: bool | None = None,
     ):
         self.id = id
         self._reducer = reducer
         self._initial_factory = initial_factory
         self.parent_fork_id = parent_fork_id
         self.preferred_parent_fork = preferred_parent_fork
+        self.takes_ctx = takes_ctx
 
     @property
     def reducer(self):
@@ -192,11 +200,12 @@ class Join(Generic[StateT, DepsT, InputT, OutputT]):
         return self._initial_factory
 
     def reduce(self, ctx: ReducerContext[StateT, DepsT], current: OutputT, inputs: InputT) -> OutputT:
-        n_parameters = len(inspect.signature(self.reducer).parameters)
-        if n_parameters == 2:
-            return cast(PlainReducerFunction[InputT, OutputT], self.reducer)(current, inputs)
-        else:
+        takes_ctx = self.takes_ctx
+        if takes_ctx is None:
+            takes_ctx = len(inspect.signature(self.reducer).parameters) != 2
+        if takes_ctx:
             return cast(ContextReducerFunction[StateT, DepsT, InputT, OutputT], self.reducer)(ctx, current, inputs)
+        return cast(PlainReducerFunction[InputT, OutputT], self.reducer)(current, inputs)
 
     @overload
     def as_node(self, inputs: None = None) -> JoinNode[StateT, DepsT]: ...
