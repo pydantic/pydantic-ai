@@ -44,7 +44,7 @@ from pydantic_ai._instrumentation import (
     mcp_telemetry_url_toolset_ids,
 )
 from pydantic_ai._spec import load_from_registry
-from pydantic_ai.capabilities._deferred_capability_loader import DeferredCapabilityLoader
+from pydantic_ai.capabilities._deferred_capability_loader import CapabilityLoader
 
 from .. import (
     _agent_graph,
@@ -4335,9 +4335,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # (cf. https://github.com/pydantic/pydantic-ai/issues/5047).
         if inject_deferred_loader and (
             any(capability.defer_loading is True for capability in capabilities.values())
-            and not has_capability_type([run_capability], DeferredCapabilityLoader)
+            and not has_capability_type([run_capability], CapabilityLoader)
         ):
-            run_capability = CombinedCapability([run_capability, DeferredCapabilityLoader()])
+            run_capability = CombinedCapability([run_capability, CapabilityLoader()])
             capabilities = _build_run_capabilities(run_capability)
 
         # Register the run's capabilities on the context so the `toolset.for_run(ctx)` each caller runs

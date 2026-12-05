@@ -6237,9 +6237,10 @@ def _legacy_fabricated_tool_search_reveals(
     All three confidence signals are required: a framework-prefixed id, direct adjacency to a
     `load_capability` return, and discoveries confined to that capability's current tools.
 
-    This is the one place core identifies its own tools by name rather than by `tool_kind`: these
-    exchanges come from history written by earlier versions, whose parts may lack a `tool_kind`
-    or have it stripped on loading, so the name is the only signal left.
+    The `search_tools` exchanges are identified by name rather than by `tool_kind`: they come from
+    history written by earlier versions, whose parts may lack a `tool_kind` or have it stripped on
+    loading, so the name is the only signal left. The load exchange is by `tool_kind`, as its tool
+    may be renamed.
     """
     capability_by_load_call_id = _load_capability_ids_by_call(messages)
     tools_by_capability: dict[str, set[str]] = {}
@@ -6271,7 +6272,7 @@ def _legacy_fabricated_tool_search_reveals(
         ):
             continue
         load_return = load_return_message.parts[-1]
-        if not isinstance(load_return, ToolReturnPart) or load_return.tool_name != 'load_capability':
+        if not isinstance(load_return, ToolReturnPart) or not _is_capability_load_part(load_return):
             continue
         capability_id = capability_by_load_call_id.get(load_return.tool_call_id)
         capability_tools = tools_by_capability.get(capability_id) if capability_id is not None else None
@@ -6287,13 +6288,21 @@ def _legacy_fabricated_tool_search_reveals(
     return recognized
 
 
+def _is_capability_load_part(part: ToolCallPart | ToolReturnPart) -> bool:
+    """Whether `part` belongs to a capability-load exchange: by its `tool_kind`, as the tool may be renamed.
+
+    History from before parts carried a `tool_kind` is recognized by the default name.
+    """
+    return part.tool_kind == 'capability-load' or (part.tool_kind is None and part.tool_name == 'load_capability')
+
+
 def _load_capability_ids_by_call(messages: list[ModelMessage]) -> dict[str, str]:
     capability_by_call_id: dict[str, str] = {}
     for message in messages:
         if not isinstance(message, ModelResponse):
             continue
         for part in message.parts:
-            if not isinstance(part, ToolCallPart) or part.tool_name != 'load_capability':
+            if not isinstance(part, ToolCallPart) or not _is_capability_load_part(part):
                 continue
             try:
                 args = part.args_as_dict(raise_if_invalid=True)

@@ -43,6 +43,7 @@ from pydantic_ai.capabilities import (
     BatchModelRequests,
     Caching,
     Capability,
+    CapabilityLoader,
     Citations,
     CompactionThreshold,
     FileUnderstanding,
@@ -154,6 +155,7 @@ def test_capability_types() -> None:
             'NativeTool': NativeTool,
             'BatchModelRequests': BatchModelRequests,
             'Caching': Caching,
+            'CapabilityLoader': CapabilityLoader,
             'Citations': Citations,
             'CompactionThreshold': CompactionThreshold,
             'RaiseContentFilterError': RaiseContentFilterError,
@@ -1575,6 +1577,16 @@ def test_model_json_schema_with_capabilities():
                     'title': 'CacheConfig',
                     'type': 'object',
                 },
+                'CapabilityNoun': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'singular': {'title': 'Singular', 'type': 'string'},
+                        'plural': {'title': 'Plural', 'type': 'string'},
+                    },
+                    'required': ['singular', 'plural'],
+                    'title': 'CapabilityNoun',
+                    'type': 'object',
+                },
                 'CodeExecutionTool': {
                     'properties': {
                         'kind': {'default': 'code_execution', 'title': 'Kind', 'type': 'string'},
@@ -2673,6 +2685,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_FileUnderstanding',
                     'type': 'object',
                 },
+                'spec_CapabilityLoader': {
+                    'additionalProperties': False,
+                    'properties': {'CapabilityLoader': {'$ref': '#/$defs/spec_params_CapabilityLoader'}},
+                    'required': ['CapabilityLoader'],
+                    'title': 'spec_CapabilityLoader',
+                    'type': 'object',
+                },
                 'spec_Caching': {
                     'additionalProperties': False,
                     'properties': {'Caching': {'$ref': '#/$defs/spec_params_Caching'}},
@@ -2875,6 +2894,18 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['fallback_subagent_model'],
                     'title': 'spec_params_FileUnderstanding',
+                    'type': 'object',
+                },
+                'spec_params_CapabilityLoader': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'tool_name': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Tool Name'},
+                        'noun': {'anyOf': [{'type': 'string'}, {'$ref': '#/$defs/CapabilityNoun'}], 'title': 'Noun'},
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                        'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
+                        'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
+                    },
+                    'title': 'spec_params_CapabilityLoader',
                     'type': 'object',
                 },
                 'spec_params_Caching': {
@@ -3365,6 +3396,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_BatchModelRequests'},
                                 {'const': 'Caching', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_Caching'},
+                                {'const': 'CapabilityLoader', 'type': 'string'},
+                                {'$ref': '#/$defs/spec_CapabilityLoader'},
                                 {'const': 'Citations', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_Citations'},
                                 {'const': 'CompactionThreshold', 'type': 'string'},
@@ -3656,6 +3689,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_BatchModelRequests'},
                             {'const': 'Caching', 'type': 'string'},
                             {'$ref': '#/$defs/spec_Caching'},
+                            {'const': 'CapabilityLoader', 'type': 'string'},
+                            {'$ref': '#/$defs/spec_CapabilityLoader'},
                             {'const': 'Citations', 'type': 'string'},
                             {'$ref': '#/$defs/spec_Citations'},
                             {'const': 'CompactionThreshold', 'type': 'string'},
