@@ -72,7 +72,7 @@ env:
 
 jobs:
   latest-versions:
-    name: resolve and test at latest versions (${{ matrix.python-version }})
+    name: resolve and test at latest versions (${{ matrix.python-version }}, ${{ matrix.variant }})
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     strategy:
@@ -81,7 +81,9 @@ jobs:
       matrix:
         # The endpoints of `ci.yml`'s own `test` matrix. Keep these in step with it: an
         # endpoint left behind here silently stops asking the question on that interpreter.
-        python-version: ['3.11', '3.15']
+        python-version: ['3.11']
+        # Diagnostic: an unpinned control, and one leg per suspect pinned back to what last finished.
+        variant: [control, hatchet-sdk-2.0.1, anthropic-2.16.0, transformers-5.13.1, no-datamodel-code-generator]
     env:
       CI: true
       # `BLOCKBUSTER_ENABLED` as on `ci.yml`'s all-extras shards, whose time budget can't absorb its
@@ -90,7 +92,7 @@ jobs:
       BLOCKBUSTER_ENABLED: false
       TEMPORAL_DEBUG: '1'
       # The leg's artifact name, and the directory its report is written under: see "Upload the report".
-      REPORT_NAME: latest-versions-canary-${{ matrix.python-version }}
+      REPORT_NAME: latest-versions-canary-${{ matrix.python-version }}-${{ matrix.variant }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,6 +193,20 @@ jobs:
       - name: Install
         id: install
         run: uv sync --all-extras --all-packages
+
+      - name: Pin the suspect back
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          case "${VARIANT}" in
+            control) ;;
+            hatchet-sdk-2.0.1) uv pip install --python .venv/bin/python 'hatchet-sdk==2.0.1' ;;
+            anthropic-2.16.0) uv pip install --python .venv/bin/python 'anthropic==2.16.0' ;;
+            transformers-5.13.1) uv pip install --python .venv/bin/python 'transformers==5.13.1' 'tokenizers==0.22.1' ;;
+            no-datamodel-code-generator) uv pip uninstall --python .venv/bin/python datamodel-code-generator typeguard inflect isort genson ;;
+            *) echo "unknown variant ${VARIANT}"; exit 1 ;;
+          esac
+          uv pip list --python .venv/bin/python | grep -E '^(hatchet-sdk|anthropic|transformers|tokenizers|datamodel-code-generator|typeguard|inflect|isort|genson|temporalio) '
 
       # So a red run's log answers "which upgrade did this" without a bisect. The package list
       # is read off the installed metadata for `pydantic-ai-slim`, base requirements and extras
@@ -295,9 +311,72 @@ jobs:
       # Its exit status tells the report whether a failed session finished or stopped short.
       - id: test
         run: |
+          # Diagnostic: each xdist worker records the tests it starts and finishes, so a hung session names
+          # them, and its `temporalio` warnings, which xdist would not stream.
+          export DIAG_DIR="${RUNNER_TEMP}/diag"
+          mkdir -p "${DIAG_DIR}"
+          cat > "${DIAG_DIR}/canary_diag.py" <<'PY'
+          import logging
+          import os
+          from pathlib import Path
+
+
+          def _path(suffix: str) -> Path | None:
+              if worker := os.environ.get('PYTEST_XDIST_WORKER'):
+                  return Path(os.environ['DIAG_DIR']) / f'{worker}.{suffix}'
+              return None
+
+
+          def pytest_configure() -> None:
+              if path := _path('warnings'):
+                  handler = logging.FileHandler(path)
+                  handler.setLevel(logging.WARNING)
+                  handler.setFormatter(logging.Formatter('%(asctime)s %(name)s %(levelname)s %(message)s'))
+                  logging.getLogger('temporalio').addHandler(handler)
+
+
+          def _record(event: str, nodeid: str) -> None:
+              if path := _path('log'):
+                  with path.open('a') as f:
+                      f.write(f'{event} {nodeid}\n')
+
+
+          def pytest_runtest_logstart(nodeid: str) -> None:
+              _record('start', nodeid)
+              if path := _path('warnings'):
+                  with path.open('a') as f:
+                      f.write(f'=== {nodeid}\n')
+
+
+          def pytest_runtest_logfinish(nodeid: str) -> None:
+              _record('finish', nodeid)
+          PY
+          mapfile -t files < <(grep -rlE 'start_local\(|temporal_env' tests --include='test_*.py' | sort)
+          echo "test files that use a Temporal server: ${#files[@]}"
           status=0
-          uv run --no-sync pytest --durations=100 -n logical --dist=loadgroup \
+          PYTHONPATH="${DIAG_DIR}" timeout --signal=INT --kill-after=60 15m \
+            uv run --no-sync pytest "${files[@]}" -v -p canary_diag --log-cli-level=WARNING --durations=100 -n logical --dist=loadgroup \
             --junit-xml="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml" -o junit_family=xunit1 || status=$?
+          shopt -s nullglob
+          logs=("${DIAG_DIR}"/*.log)
+          for log in "${logs[@]}"; do
+            worker=$(basename "${log}" .log)
+            open_tests=$(awk '{ event = $1; sub(/^[a-z]+ /, ""); if (event == "start") open[$0] = 1; else delete open[$0] }
+              END { for (test in open) print test }' "${log}")
+            if [ -n "${open_tests}" ] && [ -f "${DIAG_DIR}/${worker}.warnings" ]; then
+              echo "== temporalio warnings of the unfinished test on ${worker}"
+              # Everything logged since the last test started, first and last parts.
+              awk '/^=== / { n = 0; delete lines; } { lines[++n] = $0 }
+                END { for (i = 1; i <= n; i++) if (i <= 150 || i > n - 50) print lines[i] }' "${DIAG_DIR}/${worker}.warnings"
+            fi
+          done
+          echo "pytest exit status: ${status}"
+          echo "worker logs written: ${#logs[@]}"
+          for log in "${logs[@]}"; do
+            echo "== unfinished tests on $(basename "${log}" .log)"
+            awk '{ event = $1; sub(/^[a-z]+ /, ""); if (event == "start") open[$0] = 1; else delete open[$0] }
+              END { for (test in open) print test }' "${log}"
+          done
           echo "exit=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
         env:
