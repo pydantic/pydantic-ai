@@ -154,8 +154,7 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
   message conversions omit capability parts, so follow-ups stay in server-side history.
 - **Framing and return values:** Each follow-up wraps returned text, files, and
-  `ToolReturn.content` (adjacent text joined on separate lines) in
-  `<tool_result tool_name="..." tool_call_id="...">` tags, adding `outcome="failed"` for handled
+  `ToolReturn.content` (adjacent text joined on separate lines) in a `<pyai:data kind="background_tools.tool_result" tool_name="..." tool_call_id="...">` frame, adding `outcome="failed"` for handled
   failures, with a note that the tool wrote it (not the user or the application) so the model reads
   it as the tool's output for that pending call rather than something the user said. Text that looks
   like the frame's own tag or an application frame such as `<system>` is left in place with a note
