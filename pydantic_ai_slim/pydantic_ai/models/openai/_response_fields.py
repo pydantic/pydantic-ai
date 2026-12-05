@@ -109,6 +109,7 @@ def map_compaction_item(
     return CompactionPart(
         content=None,
         id=item.id,
+        encrypted_content=item.encrypted_content,
         provider_name=system,
         provider_details=provider_details,
     )

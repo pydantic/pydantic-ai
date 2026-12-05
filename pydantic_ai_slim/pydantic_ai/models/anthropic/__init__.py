@@ -904,12 +904,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
     # request size here — but it also keeps a `tool_result` whose `tool_use` was trimmed away from
     # 400ing, since validation runs even on ignored content.
     #
-    # Both declarations match the inherited defaults, restated because they're what makes this
-    # adapter's trim correct rather than an accident: the summary is plaintext message content, so
-    # there is no encrypted blob to require, and the standing prompt travels in the top-level
-    # `system` parameter, rebuilt from the opening `SystemPromptPart`s on every request, so the trim
-    # has to re-insert them.
-    compaction_requires_encrypted_content = False
+    # Matches the inherited default, restated because it's what makes this adapter's trim correct
+    # rather than an accident: the standing prompt travels in the top-level `system` parameter,
+    # rebuilt from the opening `SystemPromptPart`s on every request, so the trim has to re-insert them.
     compaction_retains_standing_prompt = False
     _honors_compaction_boundaries = True
     # The Messages API has no audio or video block, and its document block takes a PDF or plain text.
@@ -2698,8 +2695,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
                     items.append(
                         CompactionPart(
                             content=item.content,
+                            encrypted_content=item.encrypted_content,
                             provider_name=self.system,
-                            provider_details=compaction_provider_details(item.encrypted_content, item.signature),
+                            provider_details=compaction_provider_details(item.signature),
                         )
                     )
                 case _:
@@ -3726,10 +3724,9 @@ class AnthropicModel(Model[AsyncAnthropicClient]):
         # The same predicate `_trim_before_compaction` drops history before a compaction part by.
         if self.accepts_stateless_artifacts(message, part):  # pragma: no branch
             compaction_block = BetaCompactionBlockParam(content=part.content, type='compaction')
-            details = part.provider_details or {}
-            if (encrypted_content := details.get('encrypted_content')) is not None:
-                compaction_block['encrypted_content'] = encrypted_content
-            if (signature := details.get('signature')) is not None:
+            if part.encrypted_content is not None:
+                compaction_block['encrypted_content'] = part.encrypted_content
+            if (signature := (part.provider_details or {}).get('signature')) is not None:
                 compaction_block['signature'] = signature
             assistant_content_params.append(compaction_block)
 

@@ -967,26 +967,23 @@ class Model(AbstractModel, Generic[InterfaceClient]):
     """
     supported_tool_addition_modes: ClassVar[frozenset[ToolAdditionMode]] = frozenset()
     """`tool_addition_mode` values this adapter's renderer implements. See `supported_tool_deferral_modes`."""
+    # TODO(v3): remove, along with `OpenAIResponsesModel`'s declaration.
     compaction_requires_encrypted_content: ClassVar[bool] = False
-    """Whether this adapter's API only honors a [`CompactionPart`][pydantic_ai.messages.CompactionPart]
-    that carries encrypted content.
-
-    When set, a part without it isn't a wire boundary: the adapter would omit it, so letting it hide
-    the earlier history would send nothing in its place.
-
-    Declared by the adapter rather than the model profile: how an API carries compaction state is a
-    property of the API, not of the model behind it — the same model reached through OpenAI's Chat
-    Completions and Responses APIs answers differently, and eight providers route a profile of their
-    own through `OpenAIResponsesModel`. Independent of `compaction_retains_standing_prompt`, which
-    today's two adapters happen to answer the same way."""
+    """Deprecated, and no longer read: a [`CompactionPart`][pydantic_ai.messages.CompactionPart] is a wire
+    boundary whenever the adapter accepts it and it carries a payload, and an adapter that can't send the payload
+    an accepted part carries raises instead of skipping it."""
     compaction_retains_standing_prompt: ClassVar[bool] = False
     """Whether this adapter's compaction item keeps serving the leading system items of the window
     it replaced.
 
     When set, re-sending the standing prompt after the boundary would duplicate it. When not (the
     default), the standing prompt travels in a per-request channel rebuilt from those items, so the
-    trim has to re-insert them or it is silently dropped from every subsequent request. See
-    `compaction_requires_encrypted_content` for why this is declared here and not on the profile."""
+    trim has to re-insert them or it is silently dropped from every subsequent request.
+
+    Declared by the adapter rather than the model profile: how an API carries compaction state is a
+    property of the API, not of the model behind it — the same model reached through OpenAI's Chat
+    Completions and Responses APIs answers differently, and eight providers route a profile of their
+    own through `OpenAIResponsesModel`."""
     _unsupported_file_inputs: ClassVar[frozenset[FileInputKind]] = frozenset()
     """Kinds of file this adapter's message mapping cannot send, whatever the model.
 
@@ -1696,7 +1693,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """Drop history before the latest compaction boundary this adapter's API honors.
 
         Called only by adapters that render `CompactionPart`s on the wire, and the one place their
-        declared `compaction_*` facts are turned into trim behavior — so an adapter states what its
+        declared `compaction_retains_standing_prompt` is turned into trim behavior — so an adapter states what its
         API does rather than what to do about it. See `_trim_messages_before_compaction` for what
         the trim preserves.
 
@@ -1707,7 +1704,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         return _trim_messages_before_compaction(
             messages,
             self.accepts_stateless_artifacts,
-            requires_encrypted_content=self.compaction_requires_encrypted_content,
             standing_prompt_retained=self.compaction_retains_standing_prompt
             if standing_prompt_retained is None
             else standing_prompt_retained,
@@ -4905,7 +4901,6 @@ def _trim_messages_before_compaction(
     messages: list[ModelMessage],
     accepts: _StatelessArtifactPredicate,
     *,
-    requires_encrypted_content: bool = False,
     standing_prompt_retained: bool = False,
 ) -> list[ModelMessage]:
     """Drop history before the latest compaction part the request will send.
@@ -4915,14 +4910,14 @@ def _trim_messages_before_compaction(
     is a boundary exactly when the adapter sends it.
 
     Reached through [`Model._trim_before_compaction`][pydantic_ai.models.Model._trim_before_compaction],
-    which derives both flags from the adapter's declarations; adapters call that from their own
+    which derives `standing_prompt_retained` from the adapter's declaration; adapters call that from their own
     message-prep step, since where in a request build the trim belongs is provider mechanics.
     Anthropic ignores (and doesn't bill) pre-boundary blocks,
     so there the trim only saves request size; the OpenAI Responses API processes and bills
     replayed items that precede a compaction item (live-verified), so there it is what makes
-    compaction actually compact. `requires_encrypted_content` is this caller's own render condition,
-    passed to the shared wire-boundary predicate: a part the adapter would omit must not act as a
-    boundary either, or the history is dropped with nothing sent to stand in for it.
+    compaction actually compact. A boundary is what the shared `_compaction_part_is_wire_boundary`
+    says it is, the same predicate the adapters render by, so the history is never dropped with
+    nothing sent to stand in for it.
 
     The standing prompt survives via `_standing_prompt_request`; nothing else from the prefix does.
     `standing_prompt_retained` mirrors where the calling API carries the standing prompt: on
@@ -4952,9 +4947,7 @@ def _trim_messages_before_compaction(
             continue
         for part_index in range(len(message.parts) - 1, -1, -1):
             part = message.parts[part_index]
-            if not isinstance(part, CompactionPart) or not _compaction_part_is_wire_boundary(
-                message, part, accepts, requires_encrypted_content=requires_encrypted_content
-            ):
+            if not isinstance(part, CompactionPart) or not _compaction_part_is_wire_boundary(message, part, accepts):
                 continue
             tail = [replace(message, parts=message.parts[part_index:]), *messages[message_index + 1 :]]
             retained = standing_prompt_retained and bool(

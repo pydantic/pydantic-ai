@@ -1083,6 +1083,15 @@ POLICY: dict[type, Fields | Dropped] = {
                 "history combined with the server's own (docs/capabilities/compaction.md, 'Client-held history')."
             ),
             'id': _CONVERSATION,
+            'encrypted_content': Keep(
+                'Kept so the conversation stays compacted, like `content`: opaque data only a model that accepts it '
+                'can read, which a client could replay anyway (docs/capabilities/compaction.md, '
+                "'Client-held history')."
+            ),
+            'kind': Keep(
+                'Kept with the part, like `content`: a client can drop history or send a summary anyway, and '
+                '`strip_compaction_parts=True` drops the part whole.'
+            ),
             'provider_name': _CONVERSATION,
             'provider_details': Rewrite(
                 'strip',
@@ -1412,8 +1421,14 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
             NativeToolSearchCallPart(args={'queries': ['look']}, tool_call_id='native-2'),
             NativeToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='native-2', timestamp=_T),
             CompactionPart(
-                'Summary.', id='compaction-1', provider_name='openai', provider_details={'k': 1}, metadata={'m': 1}
+                'Summary.',
+                id='compaction-1',
+                encrypted_content='encrypted',
+                provider_name='openai',
+                provider_details={'k': 1},
+                metadata={'m': 1},
             ),
+            CompactionPart('Earlier messages were left out.', kind='truncation'),
         ],
         usage=_USAGE,
         model_name='gpt-5',

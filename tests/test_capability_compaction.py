@@ -635,12 +635,19 @@ def _empty_summary(request: CompactionRequest) -> CompactionResult:
     return CompactionResult(messages=messages, part=part, handler='h')
 
 
+def _truncation_without_a_note(request: CompactionRequest) -> CompactionResult:
+    """A truncation carries its note, so one without is as empty as a failed summary."""
+    part = CompactionPart(kind='truncation')
+    return CompactionResult(messages=[ModelRequest(parts=[part]), *request.messages[-2:]], part=part, handler='h')
+
+
 @pytest.mark.parametrize(
     ('build', 'error', 'match'),
     [
         (_without_part, UserError, "compacted by 'h' must contain its `CompactionResult.part`"),
         (_not_ending_in_request, UserError, "compacted by 'h' must end with the request being answered"),
         (_empty_summary, UnexpectedModelBehavior, "The compaction by 'h' produced an empty summary"),
+        (_truncation_without_a_note, UnexpectedModelBehavior, "The compaction by 'h' produced an empty summary"),
     ],
 )
 async def test_result_is_checked(build: CompactionBuilder, error: type[Exception], match: str):
@@ -671,7 +678,7 @@ def _summary_after_the_system_prompt(request: CompactionRequest) -> CompactionRe
 
 def _provider_part_ahead_of_the_system_prompt(request: CompactionRequest) -> CompactionResult:
     """A provider's compaction response at the start, which the provider takes the place of the history with."""
-    part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
+    part = CompactionPart(encrypted_content='gAAA', provider_name='openai')
     return CompactionResult(
         messages=[ModelResponse(parts=[part], provider_name='openai'), request.messages[-1]],
         part=part,
@@ -690,7 +697,20 @@ async def test_a_summary_must_not_go_ahead_of_the_standing_system_prompt():
         await agent.run('hi')
 
 
-@pytest.mark.parametrize('build', [_summary_after_the_system_prompt, _provider_part_ahead_of_the_system_prompt])
+def _truncation_with_a_note(request: CompactionRequest) -> CompactionResult:
+    """A truncation's note stands in for the history it dropped."""
+    opening = request.messages[0]
+    assert isinstance(opening, ModelRequest)
+    [system_prompt, *_] = opening.parts
+    part = CompactionPart('Earlier messages were left out.', kind='truncation')
+    return CompactionResult(
+        messages=[ModelRequest(parts=[system_prompt, part]), request.messages[-1]], part=part, handler='h'
+    )
+
+
+@pytest.mark.parametrize(
+    'build', [_summary_after_the_system_prompt, _provider_part_ahead_of_the_system_prompt, _truncation_with_a_note]
+)
 async def test_compactions_that_keep_the_standing_system_prompt_first_pass(build: CompactionBuilder):
     """A summary after the standing system prompt is fine, and a provider's part in its response isn't checked."""
     seen: list[list[ModelMessage]] = []
@@ -702,7 +722,7 @@ async def test_compactions_that_keep_the_standing_system_prompt_first_pass(build
 
 async def test_compaction_only_response_records_the_summary_size():
     """A provider's compaction response is stamped with the summary's size as its context size."""
-    part = CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})
+    part = CompactionPart(encrypted_content='gAAA', provider_name='openai')
     compaction = ModelResponse(parts=[part], usage=COMPACTION_USAGE, provider_name='openai')
 
     def native(request: CompactionRequest) -> CompactionResult:
@@ -719,7 +739,7 @@ async def test_compaction_only_response_records_the_summary_size():
     assert seen[0][0] is compaction
     assert result.all_messages()[0] == snapshot(
         ModelResponse(
-            parts=[CompactionPart(provider_name='openai', provider_details={'encrypted_content': 'gAAA'})],
+            parts=[CompactionPart(encrypted_content='gAAA', provider_name='openai')],
             usage=RequestUsage(input_tokens=1000, output_tokens=50),
             timestamp=IsDatetime(),
             provider_name='openai',
@@ -1538,6 +1558,8 @@ async def test_compactions_serialize_without_what_they_replaced():
                 'part': {
                     'content': 'summarize for test',
                     'id': None,
+                    'encrypted_content': None,
+                    'kind': 'summary',
                     'provider_name': None,
                     'provider_details': None,
                     'metadata': None,
