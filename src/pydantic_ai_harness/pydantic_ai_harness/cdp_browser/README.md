@@ -361,5 +361,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   each other's pages separate `user_data_dir`s, or none.
 - With `keep_open=True`, Chrome keeps running after the run, unguarded, until a person closes it or a later run
   attaches (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
+- On Windows, runs never attach to another run's Chrome: `CDPBrowser` cannot tell there whether the launching process is
+  still running, so a second run on a profile in use fails instead.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
   on the same idle profile at once can both launch one, and the second Chrome hands over to the first.
