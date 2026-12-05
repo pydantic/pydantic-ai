@@ -36,6 +36,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
+from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -1262,7 +1263,7 @@ class TestEndToEnd:
         assert not (tmp_path / 'ran').exists()
 
     async def test_refuses_a_run_level_workspace_below_operator_authority(self, tmp_path: Path) -> None:
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority='none')
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all='none')
         agent = Agent(_authoring_model(tmp_path), capabilities=[CapabilityCreation(tmp_path / 'store')])
         with pytest.raises(UserError, match="has `'none'` authority"):
             await agent.run('go', workspace=workspace)
@@ -1379,7 +1380,7 @@ class TestLoadActive:
         self, tmp_path: Path, authority: Authority
     ) -> None:
         creation = CapabilityCreation[None](_stored_without_validation(tmp_path))
-        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority=authority)
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), lower_all=authority)
         with pytest.raises(UserError, match=f"has `'{authority}'` authority"):
             await creation.load_active(workspace)
         assert not (tmp_path / 'ran').exists()
@@ -1405,7 +1406,7 @@ class TestLoadActive:
             await creation.load_active(backend)
         assert not (tmp_path / 'ran').exists()
 
-        named = AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={str(store): 'operator'})
+        named = layered_authority_workspace(Workspace(backend), 'operator', {str(store): 'operator'})
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
 

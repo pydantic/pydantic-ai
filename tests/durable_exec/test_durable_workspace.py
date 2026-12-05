@@ -322,9 +322,9 @@ async def test_an_explicit_workspace_with_another_authority_is_rejected(tmp_path
     backend = LocalWorkspaceBackend(tmp_path)
 
     with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
-        await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), authority='none'))
+        await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), lower_all='none'))
 
-    result = await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), authority='user'))
+    result = await agent.run('go', workspace=AuthorityWorkspace(Workspace(backend), lower_all='user'))
     assert isinstance(result.workspace, DurableWorkspace)
     assert result.workspace.authority == 'user'
 
@@ -354,7 +354,7 @@ async def test_path_authority_survives_the_durable_layer(tmp_path: Path) -> None
     with pytest.raises(UserError, match=r'a `workspace=` policy would be lost'):
         await agent.run(
             'go',
-            workspace=AuthorityWorkspace(Workspace(backend), authority='operator', path_authority={'vendor': 'user'}),
+            workspace=AuthorityWorkspace(Workspace(backend), lower={'vendor': 'user'}),
         )
 
 
