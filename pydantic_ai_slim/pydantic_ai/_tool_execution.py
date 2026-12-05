@@ -703,7 +703,9 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
 
     # --- Output tool helpers ------------------------------------------------
 
-    def _status_part(self, call: _messages.ToolCallPart, content: str) -> _messages.ToolReturnPart:
+    def _status_part(
+        self, call: _messages.ToolCallPart, content: str, *, outcome: Literal['success', 'skipped'] = 'success'
+    ) -> _messages.ToolReturnPart:
         """Build a status `ToolReturnPart` for an output tool call (success or skip). No side effects."""
         return _messages.ToolReturnPart(
             tool_name=call.tool_name,
@@ -711,6 +713,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             tool_call_id=call.tool_call_id,
             tool_kind=call.tool_kind,
             ui_visibility=call.ui_visibility,
+            outcome=outcome,
         )
 
     def _record_output_part(
@@ -792,7 +795,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             for event in self._emit_winning_output(call):
                 yield event
         elif self.final_result is not None:
-            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED)
+            part = self._status_part(call, OUTPUT_SKIPPED_FINAL_ALREADY_PROCESSED, outcome='skipped')
             for event in self._record_output_part(call, part, args_valid=None):
                 yield event
         else:
@@ -892,6 +895,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             content=TOOL_SKIPPED_FINAL_ALREADY_PROCESSED,
             tool_call_id=call.tool_call_id,
             ui_visibility=call.ui_visibility,
+            outcome='skipped',
         )
         self.output_parts.append(part)
         yield _messages.FunctionToolCallEvent(call)
@@ -1383,6 +1387,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
                 tool_call_id=call.tool_call_id,
                 ui_visibility=call.ui_visibility,
+                outcome='skipped',
             )
             self.output_parts.append(part)
             yield _messages.FunctionToolResultEvent(part)

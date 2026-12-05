@@ -336,7 +336,7 @@ def map_computer_result(
     images = [item for item in content if isinstance(item, BinaryImage)]
     extra_images = images[:-1] if image is not None else images
     notes: list[str] = []
-    # A denied or interrupted call didn't run.
+    # A denied, interrupted or skipped call didn't run.
     if changed_after_storing and part.outcome in ('success', 'failed'):
         notes.append(f'The call ran as {call.tool_name} with the arguments {call.args_as_json_str()}.')
     if computer_return is None or image is None or _needs_result_text(computer_return.result) or extra_images or notes:

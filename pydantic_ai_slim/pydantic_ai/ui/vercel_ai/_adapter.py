@@ -626,18 +626,19 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         restore_canonical_system(context.builder, provider_name, provider_meta.get('canonical_system'))
 
         if part.state == 'output-available':
-            # A synthesized interrupted return dumps as neutral `output-available`
-            # with an `'interrupted'` outcome claim in the metadata channel; restore
-            # it so a round-trip doesn't upgrade the outcome to `'success'`. Every
+            # A synthesized interrupted return, or a call skipped after the final result,
+            # dumps as neutral `output-available` with an `'interrupted'` / `'skipped'`
+            # outcome claim in the metadata channel; restore it so a round-trip doesn't
+            # upgrade the outcome to `'success'`. Every
             # return keeps the call's `tool_kind`: one that isn't a success is never
             # promoted to its typed subclass, so the kind can't pass for success.
-            interrupted = provider_meta.get('outcome') == 'interrupted'
+            claimed = provider_meta.get('outcome')
             context.pending_returns.append(
                 ToolReturnPart(
                     tool_name=tool_name,
                     tool_call_id=part.tool_call_id,
                     content=_validate_tool_output(part.output),
-                    outcome='interrupted' if interrupted else 'success',
+                    outcome=claimed if claimed in ('interrupted', 'skipped') else 'success',
                     tool_kind=tool_kind,
                 )
             )
@@ -646,8 +647,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             # claim in the metadata channel is what tells a retry apart from a
             # definitive failure; without it the return reloads as `'failed'`.
             # A call the run discarded is closed with `tool-input-error`, which
-            # also lands in `output-error`, so its `'success'` stub or
-            # `'interrupted'` closeout is restored from the same claim.
+            # also lands in `output-error`, so its `'skipped'` stub or
+            # `'interrupted'` closeout is restored from the same claim (a
+            # `'success'` claim comes from streams sent before `'skipped'` existed).
             claimed_outcome = result_meta.get('outcome', provider_meta.get('outcome'))
             retried = claimed_outcome == 'retried'
             structured = provider_meta.get('content') if retried else None
@@ -659,7 +661,9 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     # ride the metadata channel as the list they are, so the
                     # provider is sent the same structure after a round-trip.
                     content=_validate_tool_output(structured) if isinstance(structured, list) else part.error_text,
-                    outcome=claimed_outcome if claimed_outcome in ('retried', 'success', 'interrupted') else 'failed',
+                    outcome=claimed_outcome
+                    if claimed_outcome in ('retried', 'success', 'interrupted', 'skipped')
+                    else 'failed',
                     retry=parse_tool_retry(provider_meta.get('retry')) if retried else None,
                     tool_kind=tool_kind,
                 )
@@ -1025,13 +1029,13 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
     ) -> list[UIMessagePart]:
         """Convert a ToolCallPart (with optional result) into UIMessageParts."""
         tool_result = tool_results.get(part.tool_call_id)
-        # The two outcomes the UI part state can't represent on its own: `'interrupted'` dumps as
+        # The outcomes the UI part state can't represent on its own: `'interrupted'` and `'skipped'` dump as
         # neutral `output-available` below, and `'retried'` shares `output-error` with `'failed'`.
         # Both ride the metadata channel so a dump/load round-trip doesn't degrade them to
         # `'success'` / `'failed'`, which would change how the return serializes to the provider.
         carried_outcome = (
             tool_result.outcome
-            if isinstance(tool_result, ToolReturnPart) and tool_result.outcome in ('interrupted', 'retried')
+            if isinstance(tool_result, ToolReturnPart) and tool_result.outcome in ('interrupted', 'retried', 'skipped')
             else None
         )
         call_provider_metadata = dump_provider_metadata(
@@ -1080,8 +1084,8 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
                     )
                 )
             else:
-                # `'success'` and `'interrupted'` both render as neutral tool output; only the
-                # error outcomes are errors, so a synthesized `'interrupted'` return (from
+                # `'success'`, `'interrupted'` and `'skipped'` all render as neutral tool output; only
+                # the error outcomes are errors, so a synthesized `'interrupted'` return (from
                 # message-history repair) shows its interruption message as the output rather
                 # than an error.
                 ui_parts.append(
