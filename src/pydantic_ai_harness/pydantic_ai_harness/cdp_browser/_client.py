@@ -28,13 +28,14 @@ import asyncio
 import itertools
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -63,6 +64,16 @@ SHUTDOWN_GRACE_SECONDS = 5.0
 
 PROFILE_REMOVAL_ATTEMPTS = 20
 """How many times the profile directory removal is tried while Chrome's last child processes exit."""
+
+DEVTOOLS_PORT = re.compile(r'[0-9]{1,5}')
+DEVTOOLS_PATH = re.compile(r'/devtools/browser/[0-9A-Za-z-]+')
+"""The two lines Chrome writes to `DevToolsActivePort`; anything else is not trusted as a DevTools address."""
+
+OWNER_FILE = 'pydantic-ai-cdp-browser.json'
+"""Written to a kept profile at launch: the Chrome's DevTools address, and who launched it with which settings."""
+
+PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
+"""One lock per kept profile, held while a run finds or launches its Chrome."""
 
 CLOSED_ERRORS = (ConnectionError, ConnectionClosed)
 """What a command raises when the DevTools connection is gone."""
@@ -93,8 +104,8 @@ async def launch_chrome(
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
-    still writing fails with "Directory not empty". When `keep_open()` is true on exit, only the DevTools connection is
-    closed and Chrome keeps running, for a person to use and a later run on the same profile to attach to.
+    still writing fails with "Directory not empty". When `keep_open()` is true on exit, only the DevTools connection
+    is closed and Chrome keeps running, for a person to use and a later run on the same profile to attach to.
     """
     # The search stats candidate paths, so it runs off the event loop.
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
@@ -102,7 +113,8 @@ async def launch_chrome(
         profile = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, prefix='pydantic-ai-chrome-')))
     else:
         profile = Path(user_data_dir).expanduser()
-        await anyio.Path(profile).mkdir(parents=True, exist_ok=True)
+        # Only the user can read the sign-ins it will hold.
+        await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
     kept = False
@@ -149,6 +161,7 @@ async def connect_or_launch_chrome(
     chrome_path: str | None = None,
     sandbox: bool = True,
     user_data_dir: str | Path | None = None,
+    owner: str = '',
     keep_open: Callable[[], bool] = lambda: False,
 ) -> AsyncGenerator[tuple[CDPClient, bool]]:
     """Connect to the Chrome already running on `user_data_dir`, or launch one as `launch_chrome` does.
@@ -157,36 +170,95 @@ async def connect_or_launch_chrome(
     Chrome connects to it instead. Yields `(client, attached)`: when `attached` is `True` the Chrome is another run's
     and is left running on exit, so the caller opens its own tab and closes only that. The launch options
     (`extra_args`, `headless`, `chrome_path`, `sandbox`) then have no effect: that Chrome was started with its own.
+
+    A launch on `user_data_dir` records `owner` with the Chrome's DevTools address in `OWNER_FILE`, and a run connects
+    only to a Chrome recorded with the same `owner`, so it never adopts a Chrome started with other settings, or by
+    someone else. Finding and launching hold a lock per profile, so concurrent runs in one process don't both launch.
     """
-    if user_data_dir is not None and (ws_url := await existing_devtools_url(Path(user_data_dir).expanduser())):
-        stack = AsyncExitStack()
+    if user_data_dir is None:
+        async with launch_chrome(
+            extra_args=extra_args, headless=headless, chrome_path=chrome_path, sandbox=sandbox
+        ) as client:
+            yield client, False
+        return
+    profile = Path(user_data_dir).expanduser()
+    stack = AsyncExitStack()
+    async with PROFILE_LOCKS.setdefault(profile, anyio.Lock()):
         try:
-            client = await stack.enter_async_context(attach_chrome(ws_url))
+            client, attached = await _attach_or_launch(
+                stack,
+                profile,
+                owner,
+                partial(
+                    launch_chrome,
+                    extra_args=extra_args,
+                    headless=headless,
+                    chrome_path=chrome_path,
+                    sandbox=sandbox,
+                    user_data_dir=profile,
+                    keep_open=keep_open,
+                ),
+            )
+        except BaseException:
+            await stack.aclose()
+            raise
+    async with stack:
+        yield client, attached
+
+
+async def _attach_or_launch(
+    stack: AsyncExitStack,
+    profile: Path,
+    owner: str,
+    launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
+) -> tuple[CDPClient, bool]:
+    if (ws_url := await existing_devtools_url(profile)) is not None:
+        attach = AsyncExitStack()
+        try:
+            client = await attach.enter_async_context(attach_chrome(ws_url))
         except (OSError, *CLOSED_ERRORS):
             # The port file outlived its Chrome: launch a new one, which writes its own.
-            await stack.aclose()
+            await attach.aclose()
         else:
-            async with stack:
-                yield client, True
-            return
-    async with launch_chrome(
-        extra_args=extra_args,
-        headless=headless,
-        chrome_path=chrome_path,
-        sandbox=sandbox,
-        user_data_dir=user_data_dir,
-        keep_open=keep_open,
-    ) as client:
-        yield client, False
+            stack.push_async_exit(attach)
+            if await _recorded_owner(profile, ws_url) != owner:
+                raise RuntimeError(
+                    f'A Chrome that CDPBrowser did not start with these settings is running on {profile}: '
+                    'close it, or use another user_data_dir.'
+                )
+            return client, True
+    client = await stack.enter_async_context(launch())
+    record = {'devtools': await existing_devtools_url(profile), 'owner': owner}
+    await anyio.Path(profile / OWNER_FILE).write_text(json.dumps(record))
+    return client, False
+
+
+async def _recorded_owner(profile: Path, ws_url: str) -> str | None:
+    """The `owner` a launch recorded for the Chrome at `ws_url`, or `None` if that Chrome's launch recorded none."""
+    try:
+        record = json.loads(await anyio.Path(profile / OWNER_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    if not is_str_keyed_dict(record) or record.get('devtools') != ws_url:
+        return None
+    owner = record.get('owner')
+    return owner if isinstance(owner, str) else None
 
 
 async def existing_devtools_url(profile: Path) -> str | None:
     """The browser websocket URL a running Chrome wrote to `profile`'s `DevToolsActivePort`, or `None` without one."""
     try:
-        lines = (await anyio.Path(profile / 'DevToolsActivePort').read_text()).splitlines()
+        return devtools_url((await anyio.Path(profile / 'DevToolsActivePort').read_text()).splitlines())
     except OSError:
         return None
-    if len(lines) < 2 or not lines[0].isdigit():
+
+
+def devtools_url(lines: Sequence[str]) -> str | None:
+    """The loopback websocket URL `DevToolsActivePort`'s port and browser path name, or `None` if they are malformed.
+
+    Both are checked, so a file someone else wrote cannot point the connection away from 127.0.0.1.
+    """
+    if len(lines) < 2 or not DEVTOOLS_PORT.fullmatch(lines[0]) or not DEVTOOLS_PATH.fullmatch(lines[1]):
         return None
     return f'ws://127.0.0.1:{lines[0]}{lines[1]}'
 
@@ -235,8 +307,8 @@ async def read_devtools_url(profile: Path, process: Process) -> str:
     try:
         with anyio.fail_after(STARTUP_TIMEOUT_SECONDS):
             while True:
-                if await port_file.exists() and len(lines := (await port_file.read_text()).splitlines()) >= 2:
-                    return f'ws://127.0.0.1:{lines[0]}{lines[1]}'
+                if await port_file.exists() and (url := devtools_url((await port_file.read_text()).splitlines())):
+                    return url
                 if process.returncode is not None:
                     raise RuntimeError(f'Chrome exited with code {process.returncode} before opening its DevTools port')
                 await anyio.sleep(0.05)
