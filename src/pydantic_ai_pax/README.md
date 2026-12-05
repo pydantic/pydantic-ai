@@ -124,7 +124,7 @@ A few keys to know:
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste an image from the clipboard. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Show or hide the full output of commands. Output already in the terminal's scrollback is shown on the alternate screen, which stays for the session. |
 | <kbd>@</kbd> then <kbd>Tab</kbd> | Complete a file path. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> or `/exit` | Quit, and print the command that resumes the session. |
 
 Run `/input` to configure send, steer, and newline keys and choose Mac, PC, or neutral
 labels. `/input test` safely shows the keys your connection actually reports; Ctrl+G
@@ -311,6 +311,13 @@ From your shell, `pax --resume` opens the same browser, and `pax --continue` (`-
 restores the most recent session in the current directory. `/resume claude` and
 `/resume codex` continue a session you started in Claude Code or Codex, in the folder
 it ran in.
+
+When you quit, Pax prints the command that reopens the session you were in:
+
+```text
+Resume this session with:
+pax --resume SESSION-ID
+```
 
 With `/web` running, the browser can open other sessions while this one runs. `/resume`
 of one of them shows it here, even mid-turn, instead of copying it; the session you

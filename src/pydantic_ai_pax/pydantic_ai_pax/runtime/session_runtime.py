@@ -676,7 +676,7 @@ def create_shell(
     updates.capture = lambda: web_serving(loader) is not None
     updates.serving = lambda: web_serving(loader)
     # Deliberately no `--session-id` for an unsaved conversation, unlike `relaunch`: it has nothing to resume yet.
-    updates.resume = lambda: _saved_id(shell.session)
+    updates.resume = lambda: saved_id(shell.session)
     models.plugins = loader.model_providers
     models.logins = loader.logins
     context.plugin_models = loader.model_names
@@ -840,7 +840,7 @@ def _show_in_terminal(
         TranscriptBuffer.rebind(transcript)
 
 
-def _saved_id(session: Session[DepsT, OutputT]) -> str | None:
+def saved_id(session: Session[DepsT, OutputT]) -> str | None:
     """The conversation's ID once it is saved: only then can `--resume` open it, as `relaunch` resumes it."""
     return session.summary.id if session.summary.revision else None
 
@@ -1094,7 +1094,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         summary = self.session.summary
         return Relaunch(
             executable=executable,
-            session_id=_saved_id(self.session),
+            session_id=saved_id(self.session),
             # A conversation named with `--session-id` keeps its ID until its first prompt saves it.
             new_session_id=summary.id if not summary.revision and self.sessions.chosen else None,
             web=web,

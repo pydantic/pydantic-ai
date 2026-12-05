@@ -62,7 +62,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/pr [confirm\|TITLE]` | Show a pull request the model drafts; `confirm`, or a `TITLE` of your own, pushes the branch and opens it with `gh` |
 | `/update [now]` | Show whether a newer Pax is out on `updates.channel`, with **Update…** to install it; `/update now` installs at once and restarts |
 | `/reload` | Reload Pax's own code without restarting |
-| `/exit` | Quit |
+| `/exit` | Quit; see [Saved sessions](#saved-sessions-and-resume) for the resume command it prints |
 | `/SKILL-NAME [ARGS]` | Send an Agent Skill as your next prompt |
 | `!COMMAND` | Run a shell command, in the sandbox in a `/sandbox` conversation; the command and output are saved for the next prompt |
 | `!!COMMAND` | Give an interactive program the whole terminal, on this machine only; only its exit status is saved |
@@ -3211,6 +3211,26 @@ archived ones are skipped. When this directory has none, Pax says so and starts
 a new session; `--session-id` then names it. `--continue` works with `-p` and
 `--web`, and takes `--fork-session` like `--resume SESSION-ID`. Only one of
 `--continue` and the `--resume` flags can be given.
+
+When a terminal session ends, with `/exit`, Ctrl+D, a second Ctrl+C, or an error, Pax prints the
+command that resumes the session the terminal showed:
+
+```text
+Resume this session with:
+pax --resume SESSION-ID
+```
+
+The command repeats `--database`, when it is not the default, and `--agent`. It leaves out `-m`,
+`--minimal`, `-x`, and `--request-limit`; add them again if you want them. It prints nothing when
+an argument of the command holds a non-printable character or, on Windows, `"`, `%`, `$`, `!`,
+or a backtick. `--resume SESSION-ID`
+works only from the session's folder, so Pax names that folder when it is not the one you launched
+from. When the folder was removed, for example with its worktree, Pax says so and prints
+`pax --resume`, whose browser can continue the session where you are. Nothing prints for a session
+no prompt was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command,
+and a process that is killed, such as by closing the terminal, cannot print one.
+
+From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
 Inside Pax, `/resume` opens the same browser and `/resume SESSION-ID` restores a
 session directly. Opening or restoring a session does not call the coding model
