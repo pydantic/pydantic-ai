@@ -435,8 +435,9 @@ Fields: `headless=True`, `allow_headless_override=False`, `allow_keep_open=False
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
-- Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
-  its own. A missing Chrome fails the run with `FileNotFoundError`.
+- By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
+  run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
+  launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
