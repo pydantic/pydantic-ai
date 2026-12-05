@@ -1195,9 +1195,8 @@ class TestCDPBrowserProfile:
         result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[capability]).run('hi')
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert len(chrome.launches) == 1
-        assert commands(chrome, None) == snapshot(
-            ['Browser.setDownloadBehavior', 'Target.createTarget', 'Target.setAutoAttach', 'Target.closeTarget']
-        )
+        # The download denial stays the launching run's: Chrome drops it when the connection that set it closes.
+        assert commands(chrome, None) == snapshot(['Target.createTarget', 'Target.setAutoAttach', 'Target.closeTarget'])
         # The first run opened TAB-1 on its kept profile; this run opened TAB-2 and closed only that.
         assert [params for _, method, params in chrome.received if method == 'Target.closeTarget'] == [
             {'targetId': 'TAB-2'}
@@ -1312,6 +1311,27 @@ class TestCDPBrowserProfile:
             release.set()
         assert len(chrome.launches) == 1
         assert commands(chrome, None).count('Target.createTarget') == 2
+
+    async def test_a_sandboxed_run_does_not_attach_to_an_unsandboxed_chrome(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        unsandboxed = CDPBrowser(user_data_dir=profile, chrome_sandbox=False)
+        await Agent(calls_then_reply(), capabilities=[unsandboxed]).run('first')
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_closing_the_tab_gives_up_on_a_chrome_that_stops_answering(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        monkeypatch.setattr(toolset_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        chrome.unanswered_methods = {'Target.closeTarget'}
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert 'Target.closeTarget' in commands(chrome, None)
 
     async def test_a_policy_subclass_shares_chrome_only_with_the_same_policy(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

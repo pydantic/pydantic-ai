@@ -31,6 +31,7 @@ from pydantic_ai_harness._browser_egress import (
 from pydantic_ai_harness._typeguards import is_str_keyed_dict
 from pydantic_ai_harness.cdp_browser._client import (
     CLOSED_ERRORS,
+    SHUTDOWN_GRACE_SECONDS,
     CDPClient,
     CDPError,
     CDPSession,
@@ -299,7 +300,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,
                     user_data_dir=self.user_data_dir,
-                    owner=egress_owner(self.policy),
+                    owner=json.dumps({'egress': egress_owner(self.policy), 'sandbox': self.chrome_sandbox}),
                 )
             )
             # On a kept profile, Chrome can also open tabs the profile saved, so the run takes a tab of its own.
@@ -352,7 +353,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         popups, self._popups = self._popups, set()
         if client is None or target_id is None:
             return
-        with anyio.CancelScope(shield=True):
+        # Bounded as Chrome's own shutdown is, so a Chrome that stops answering cannot hold up the end of the run.
+        with anyio.CancelScope(shield=True), anyio.move_on_after(SHUTDOWN_GRACE_SECONDS):
             for closing in (target_id, *sorted(popups)):
                 with suppress(CDPError, *CLOSED_ERRORS):
                     await client.send('Target.closeTarget', {'targetId': closing})
