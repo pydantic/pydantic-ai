@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,7 @@ from pathlib import Path
 import anyio
 from anyio.abc import Process
 
-from pydantic_ai_harness._typeguards import is_str_keyed_dict
+from pydantic_ai_harness._typeguards import is_object_list, is_str_keyed_dict
 
 try:
     from websockets.asyncio.client import ClientConnection, connect
@@ -139,6 +140,8 @@ async def launch_chrome(
                 client = CDPClient(ws)
                 async with client.run():
                     try:
+                        if user_data_dir is not None:
+                            await check_own_browser(client, process)
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
@@ -236,17 +239,46 @@ async def _attach_or_launch(
 
 
 def check_private(profile: Path) -> None:
-    """Refuse a profile another user owns or can write to, since its `DevToolsActivePort` decides what runs attach to."""
+    """Refuse a profile another user could replace, since its `DevToolsActivePort` decides what runs attach to.
+
+    The profile must be the user's and writable by no one else, and each directory above it owned by the user or root
+    and writable by no one else unless sticky, as `/tmp` is, so no other user can swap the profile for their own.
+    """
     getuid = getattr(os, 'getuid', None)
     # Windows has no POSIX owner or mode bits to check.
     if getuid is None:  # pragma: no cover
         return
+    uid = getuid()
     info = profile.stat()
-    if info.st_uid != getuid() or info.st_mode & 0o022:
+    if info.st_uid != uid or info.st_mode & 0o022:
         raise RuntimeError(
             f'{profile} is owned by another user or writable by others, so CDPBrowser does not use a Chrome found '
             'there: make it private to you, or use another user_data_dir.'
         )
+    for parent in profile.resolve().parents:
+        info = parent.stat()
+        if info.st_uid not in (uid, 0) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise RuntimeError(
+                f'{parent}, above {profile}, can be changed by another user, so CDPBrowser does not use a Chrome found '
+                'there: use a user_data_dir under a directory only you can change.'
+            )
+
+
+async def check_own_browser(client: CDPClient, process: Process) -> None:
+    """Refuse a DevTools port that is not the launched Chrome's.
+
+    A Chrome started on a profile another Chrome already holds hands over to it and exits, so the port file can be that
+    other Chrome's, which this launch's settings must not be recorded for.
+    """
+    info = await client.send('SystemInfo.getProcessInfo')
+    processes = info.get('processInfo')
+    browser = [
+        entry.get('id')
+        for entry in (processes if is_object_list(processes) else [])
+        if is_str_keyed_dict(entry) and entry.get('type') == 'browser'
+    ]
+    if browser != [process.pid]:
+        raise RuntimeError('Another Chrome took over the profile while this one started: try again.')
 
 
 def write_replacing(path: Path, text: str) -> None:
