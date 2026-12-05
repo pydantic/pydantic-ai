@@ -1397,6 +1397,20 @@ class TestCDPBrowserProfile:
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-features, --proxy-server'):
             CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
+        with pytest.raises(UserError, match=r'extra_args cannot set --incognito'):
+            CDPBrowser(extra_args=['--incognito'])
+        with pytest.raises(UserError, match=r"extra_args takes only `--` flags, not 'https://internal.example/'"):
+            CDPBrowser(extra_args=['https://internal.example/'])
+
+    async def test_a_headless_run_does_not_attach_to_a_headed_chrome(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile, headless=False)]).run('a')
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
 
     def test_from_spec_takes_a_profile_and_extra_args(self):
         capability = CDPBrowser[None].from_spec(user_data_dir='~/profile', extra_args=['--lang=en'])

@@ -104,7 +104,7 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
-| `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, raise `UserError`. |
+| `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app` or `--incognito`, and anything not starting with `--` raise `UserError`. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
@@ -182,7 +182,8 @@ missing or nothing answers on its port. The shared Chrome keeps the launch optio
 `chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
 taking the other runs' tabs with it.
 
-A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings and `chrome_sandbox`, since
+A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox` and
+`headless`, since
 the WebSocket proxy is the launching run's. The launch records them, with the Chrome's DevTools address, in
 `pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
 started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to. A

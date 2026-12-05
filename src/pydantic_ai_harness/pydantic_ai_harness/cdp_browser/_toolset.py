@@ -100,13 +100,21 @@ RESERVED_FLAGS = frozenset(
         '--enable-features',
         '--headless',
         '--no-sandbox',
+        # These open pages before the egress guard is attached, or move the run off the profile it was given.
+        '--app',
+        '--incognito',
+        '--guest',
+        '--restore-last-session',
     }
 )
 """Flags `extra_args` may not pass: `CDPBrowser` sets them, and a later one would replace the egress guard's set-up."""
 
 
 def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
-    """Refuse a flag in `RESERVED_FLAGS`, and return the flags as a tuple."""
+    """Refuse a flag in `RESERVED_FLAGS` and anything that is not a flag, and return the flags as a tuple."""
+    if positional := [arg for arg in extra_args if not arg.startswith('--')]:
+        # Chrome opens a bare argument as a URL at startup, before the egress guard is attached.
+        raise UserError(f'extra_args takes only `--` flags, not {", ".join(map(repr, positional))}.')
     if reserved := sorted({flag.split('=', 1)[0] for flag in extra_args} & RESERVED_FLAGS):
         raise UserError(
             f'extra_args cannot set {", ".join(reserved)}: CDPBrowser sets these itself, from its own options and its '
@@ -300,7 +308,10 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,
                     user_data_dir=self.user_data_dir,
-                    owner=json.dumps({'egress': egress_owner(self.policy), 'sandbox': self.chrome_sandbox}),
+                    # A window shares the desktop clipboard, so a headless run does not take one over either.
+                    owner=json.dumps(
+                        {'egress': egress_owner(self.policy), 'sandbox': self.chrome_sandbox, 'headless': self.headless}
+                    ),
                 )
             )
             # On a kept profile, Chrome can also open tabs the profile saved, so the run takes a tab of its own.
