@@ -168,6 +168,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'permissions.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
+        'skills.md',
         'tool-budgets.md',
         'wrap-up-at-limits.md',
     }
