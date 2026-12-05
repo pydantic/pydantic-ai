@@ -1071,6 +1071,11 @@ class ToolManager(Generic[AgentDepsT]):
             _name, tool = self._resolve_tool(call)
             ctx = self._build_tool_context(call, tool, allow_partial=False, approved=approved, metadata=metadata)
             validated_args = await self._run_validate_hooks(call, tool, ctx, allow_partial=False)
+            if validated_args is None:
+                raise UserError(
+                    'An `on_tool_validate_error` hook returned None instead of validated tool arguments. '
+                    'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
+                )
             return self._make_validation_success(call, tool, ctx, validated_args)
         except SkipToolValidation as e:
             assert tool is not None
