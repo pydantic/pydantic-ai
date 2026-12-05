@@ -322,6 +322,7 @@ async def test_disable_via_settings_persists_and_unloads(tmp_path: Path, monkeyp
 
 
 def test_settings_forwarded_to_cdp_browser() -> None:
+    """Not a VCR test: forwarding plugin settings onto `CDPBrowser` fields makes no model request to record."""
     loaded = load_plugin(
         CDPBrowserPlugin,
         _host(
@@ -345,6 +346,7 @@ def test_settings_forwarded_to_cdp_browser() -> None:
 
 
 def test_settings_validation() -> None:
+    """Not a VCR test: `CDPBrowserSettings` validation fails before any model request, so there is nothing to record."""
     with pytest.raises(ValidationError):
         CDPBrowserSettings.model_validate({'allowed_domains': []})
     with pytest.raises(ValidationError):
@@ -352,6 +354,7 @@ def test_settings_validation() -> None:
 
 
 def test_settings_menu_edits_and_resets_every_field() -> None:
+    """Not a VCR test: the `CDPBrowserSource` menu rows are local settings UI that a recording cannot show."""
     saved: list[dict[str, JsonValue]] = []
     host = _host(saved=saved)
     plugin = CDPBrowserPlugin(host, host.settings(CDPBrowserSettings))
