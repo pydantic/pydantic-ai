@@ -222,6 +222,7 @@ class _RequestParams:
     serialized_run_context: Any
     model_id: str | None = None
     attempt: int = 1
+    response_model_id: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -383,6 +384,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
                 model_id=params.model_id,
                 attempt=params.attempt,
+                response_model_id=params.response_model_id,
             ),
             ctx.deps,
         )
@@ -404,6 +406,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
             model_request_parameters=request.model_request_parameters,
             run_context=ctx,
             attempt=request.attempt,
+            response_model_id=request.response_model_id,
         )
 
 

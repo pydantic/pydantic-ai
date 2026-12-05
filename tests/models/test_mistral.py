@@ -10,7 +10,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import cached_property
 from typing import Any, Literal, NotRequired, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import httpx
 import httpx2
@@ -28,6 +28,8 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseStartEvent,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
@@ -1172,6 +1174,28 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
     assert steps == snapshot(
         [
             (
+                ModelResponseStartEvent(origin=ANY, model_name='gpt-4', provider_name='mistral'),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "coun',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=1, output_tokens=1),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime()},
+                    provider_response_id='x',
+                    state='incomplete',
+                ),
+            ),
+            (
                 PartStartEvent(
                     index=0,
                     part=ToolCallPart(
@@ -1294,6 +1318,52 @@ async def test_stream_structured_output_tool_call(allow_model_requests: None):
                     provider_response_id='x',
                     finish_reason='tool_call',
                     state='incomplete',
+                ),
+            ),
+            (
+                ModelResponseEndEvent(
+                    origin=ANY,
+                    status='complete',
+                    response=ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name='final_result',
+                                args='{"city": "Paris", "country": "France"}',
+                                tool_call_id='c1',
+                                tool_kind='output',
+                            )
+                        ],
+                        usage=RequestUsage(input_tokens=3, output_tokens=3),
+                        model_name='gpt-4',
+                        model_id='mistral:mistral-large-latest',
+                        timestamp=IsDatetime(),
+                        provider_name='mistral',
+                        provider_url='https://api.mistral.ai',
+                        provider_details={'timestamp': IsDatetime(), 'finish_reason': 'tool_calls'},
+                        provider_response_id='x',
+                        finish_reason='tool_call',
+                        run_id=IsStr(),
+                        conversation_id=IsStr(),
+                    ),
+                ),
+                ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name='final_result',
+                            args='{"city": "Paris", "country": "France"}',
+                            tool_call_id='c1',
+                            tool_kind='output',
+                        )
+                    ],
+                    usage=RequestUsage(input_tokens=3, output_tokens=3),
+                    model_name='gpt-4',
+                    model_id='mistral:mistral-large-latest',
+                    timestamp=IsDatetime(),
+                    provider_name='mistral',
+                    provider_url='https://api.mistral.ai',
+                    provider_details={'timestamp': IsDatetime(), 'finish_reason': 'tool_calls'},
+                    provider_response_id='x',
+                    finish_reason='tool_call',
                 ),
             ),
         ]

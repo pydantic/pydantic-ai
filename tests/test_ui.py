@@ -36,7 +36,10 @@ from pydantic_ai.messages import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseOrigin,
     ModelResponseRejectedEvent,
+    ModelResponseStartEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
     OutputToolCallEvent,
@@ -44,6 +47,8 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextPart,
     TextPartDelta,
@@ -339,6 +344,42 @@ async def test_run_stream_rejected_response_ends_its_turn():
             '</response>',
             f'<run-result>{ANSWER}</run-result>',
             '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_without_boundaries_answers_only_the_rejected_responses_tool_calls():
+    """A tool call the run executed isn't answered again when a later response is rejected.
+
+    A stream without response boundaries, like one built by hand, never starts a new response, so the call the run
+    took over has to be forgotten when it does.
+    """
+    weather = ToolCallPart('get_weather', {'city': 'Paris'}, tool_call_id='weather')
+    rejected_call = ToolCallPart('get_weather', {'city': 'Rome'}, tool_call_id='rejected')
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=weather)
+        yield PartEndEvent(index=0, part=weather)
+        yield FunctionToolCallEvent(weather)
+        yield FunctionToolResultEvent(ToolReturnPart('get_weather', 'sunny', tool_call_id='weather'))
+        yield PartStartEvent(index=0, part=rejected_call)
+        yield PartEndEvent(index=0, part=rejected_call)
+        yield ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[rejected_call]),
+            reason=RetryFeedbackPart(content='Try again.', retry=RetryInfo(cause='model_retry')),
+            run_step=2,
+            attempt=1,
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Weather?')])
+    event_stream = DummyUIEventStream(run_input=request)
+    events = [event async for event in event_stream.transform_stream(event_generator())]
+
+    results = [event for event in events if event.startswith('<function-tool-result')]
+    assert results == snapshot(
+        [
+            "<function-tool-result name='get_weather'>sunny</function-tool-result>",
+            "<function-tool-result name='get_weather'>The response was rejected, so the tool call was not executed.</function-tool-result>",
         ]
     )
 
@@ -1079,6 +1120,175 @@ async def test_event_stream_enqueued_messages_hook():
             "<enqueued-messages id='enqueue_1' count=1 />",
             '</stream>',
         ]
+    )
+
+
+class ResponseBoundaryAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_model_response_start(self, event: ModelResponseStartEvent) -> AsyncIterator[str]:
+        yield f'<response-start model={event.model_name!r} />'
+
+    async def handle_model_response_end(self, event: ModelResponseEndEvent) -> AsyncIterator[str]:
+        yield f'<response-end status={event.status!r} />'
+
+
+async def test_event_stream_response_boundary_hooks():
+    """`ModelResponseStartEvent` and `ModelResponseEndEvent` dispatch to no-op hooks that subclasses can override.
+
+    The end comes after the stream closed what the response left open, here its interrupted text part.
+    """
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+
+    def event_generator():
+        async def generate():
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+            yield ModelResponseEndEvent(origin=origin, status='interrupted', response=None)
+
+        return generate()
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+
+    base_events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+    assert '<response-start' not in ''.join(base_events)
+
+    events = [
+        event
+        async for event in ResponseBoundaryAwareUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            "<response-start model='a' />",
+            '<text follows_text=False>Hel',
+            '</text followed_by_text=False>',
+            "<response-end status='interrupted' />",
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_response_start_closes_the_open_part_and_response_of_the_previous_one():
+    """A response that starts before the previous one ended closes its open part, then its response turn."""
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+
+    async def event_generator():
+        yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=TextPart(content='Hel'))
+        yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+        yield PartStartEvent(index=0, part=TextPart(content='Hello'))
+        yield PartEndEvent(index=0, part=TextPart(content='Hello'))
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '<text follows_text=False>Hel',
+            '</text followed_by_text=False>',
+            '</response>',
+            '<response>',
+            '<text follows_text=False>Hello',
+            '</text followed_by_text=False>',
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_rejected_response_ends_the_part_it_left_open():
+    """A rejection that arrives mid-part ends the part before its turn does."""
+    rejected_text = TextPart(content='Hel')
+
+    async def event_generator():
+        yield PartStartEvent(index=0, part=rejected_text)
+        yield ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[rejected_text]),
+            reason=RetryFeedbackPart(content='Try again.', retry=RetryInfo(cause='model_retry')),
+            run_step=1,
+            attempt=1,
+        )
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    events = [event async for event in DummyUIEventStream(run_input=request).transform_stream(event_generator())]
+
+    assert events == snapshot(
+        [
+            '<stream>',
+            '<response>',
+            '<text follows_text=False>Hel',
+            '</text followed_by_text=False>',
+            '<rejected run_step=1 attempt=1 />',
+            '</response>',
+            '</stream>',
+        ]
+    )
+
+
+async def test_event_stream_error_leaves_a_private_output_call_unanswered():
+    """A stream that errors after its final result named a `'private'` output call has nothing to close for it."""
+
+    async def event_generator() -> AsyncIterator[NativeEvent]:
+        yield FinalResultEvent(tool_name='final_result', tool_call_id='private_call')
+        raise RuntimeError('boom')
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+    event_stream = DummyUIEventStream(run_input=request, default_ui_visibility='private')
+    events = [event async for event in event_stream.transform_stream(event_generator())]
+
+    assert not any(event.startswith('<output-tool-result') for event in events)
+    assert "<error type='RuntimeError'>boom</error>" in events
+
+
+class ResponseEndPartsUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
+    async def handle_model_response_end(self, event: ModelResponseEndEvent) -> AsyncIterator[str]:
+        assert event.response is not None
+        yield f'<response-end parts={event.response.parts!r} />'
+
+
+async def test_event_stream_response_end_hides_private_tool_calls_from_the_response():
+    """The response a `ModelResponseEndEvent` carries is shown to `handle_model_response_end` as its parts are.
+
+    A `'private'` call is left out of it, as it is left out of the part events, so an adapter serializing the
+    response can't send the client what the part hooks hid.
+    """
+    origin = ModelResponseOrigin(run_id='run', run_step=1)
+    private_call = ToolCallPart('secret', {'key': 'k'}, tool_call_id='call_1', ui_visibility='private')
+    text = TextPart(content='Done.')
+
+    def event_generator():
+        async def generate():
+            yield ModelResponseStartEvent(origin=origin, model_name='a', provider_name=None)
+            yield PartStartEvent(index=0, part=private_call)
+            yield PartEndEvent(index=0, part=private_call)
+            yield PartStartEvent(index=1, part=text)
+            yield PartEndEvent(index=1, part=text)
+            yield ModelResponseEndEvent(
+                origin=origin, status='complete', response=ModelResponse(parts=[private_call, text])
+            )
+            yield ModelResponseStartEvent(
+                origin=ModelResponseOrigin(run_id='run', run_step=2), model_name='a', provider_name=None
+            )
+            yield PartStartEvent(index=0, part=private_call)
+            yield PartEndEvent(index=0, part=private_call)
+            yield ModelResponseEndEvent(
+                origin=ModelResponseOrigin(run_id='run', run_step=2),
+                status='complete',
+                response=ModelResponse(parts=[private_call]),
+            )
+
+        return generate()
+
+    request = DummyUIRunInput(messages=[ModelRequest.user_text_prompt('Hi')])
+
+    events = [
+        event async for event in ResponseEndPartsUIEventStream(run_input=request).transform_stream(event_generator())
+    ]
+    assert [event for event in events if event.startswith('<response-end')] == snapshot(
+        ["<response-end parts=[TextPart(content='Done.')] />", '<response-end parts=[] />']
     )
 
 
