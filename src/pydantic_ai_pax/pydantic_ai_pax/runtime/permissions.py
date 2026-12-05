@@ -57,6 +57,9 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+TOOL_UNANSWERED = (
+    'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
+)
 PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
@@ -101,8 +104,10 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
     ) -> DeferredToolResults | None:
         results = await super().handle_deferred_tool_calls(ctx, requests=requests)
         if results is not None:
-            for held in (*permission_requests(requests), *_tool_call_requests(requests)):
+            for held in permission_requests(requests):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
+            for tool_call in _tool_call_requests(requests):
+                results.approvals[tool_call.call.tool_call_id] = ToolDenied(TOOL_UNANSWERED)
             for plan in plan_approval_requests(requests):
                 results.approvals[plan.call.tool_call_id] = ToolDenied(PLAN_UNANSWERED)
         return results
