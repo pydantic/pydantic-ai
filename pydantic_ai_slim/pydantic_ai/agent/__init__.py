@@ -5,6 +5,7 @@ import contextvars
 import dataclasses
 import functools
 import inspect
+import sys
 import warnings
 import weakref
 from collections.abc import (
@@ -5612,13 +5613,25 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 # Enter toolset AFTER context vars are propagated so that toolset
                 # __aenter__/__aexit__ run inside the run span context.
                 await stack.enter_async_context(self.toolset)
-                # Exits before the toolset, which in-flight work may still be calling.
-                stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 try:
                     yield agent_run
                 finally:
-                    if agent_run.result is not None:
-                        self.resolve_metadata(agent_run.ctx)
+                    try:
+                        if agent_run.result is not None:
+                            self.resolve_metadata(agent_run.ctx)
+                    finally:
+                        # Close the registry before the lifecycle hooks run,
+                        # so `'cancel'` work has stopped by the time
+                        # `after_run` runs, and a failing `cancel` callback
+                        # reaches `on_run_error` as the run's error instead of
+                        # raising after the hooks have already seen a success.
+                        # Still inside the toolset, which work the close stops
+                        # may still be calling. A failing run keeps its own
+                        # error: the close only raises a callback error when
+                        # the run itself didn't fail.
+                        exc = sys.exception()
+                        exc_type = type(exc) if exc is not None else None
+                        await graph_deps.in_flight._close_on_exit(exc_type)  # pyright: ignore[reportPrivateUsage]
 
 
 @contextmanager

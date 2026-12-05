@@ -12,6 +12,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Any
 
 import anyio
 import pytest
@@ -20,7 +21,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai import Agent, RunCancelled, RunContext
 from pydantic_ai._enqueue import EnqueueGuard
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import ApprovalRequired, UserError
 from pydantic_ai.external_events import ExternalEventWaiter, external_event_scope, wait_for_external_event
@@ -45,6 +46,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import PendingModelResponse
+from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
 from pydantic_ai.usage import RunUsage
 
@@ -529,6 +531,89 @@ async def test_a_failing_cancel_callback_doesnt_replace_the_runs_own_error():
         await agent.run('go')
 
     assert handles['job'].state == 'cancelled'
+
+
+@dataclass
+class _HookRecorder(AbstractCapability[Any]):
+    """Records the run lifecycle hooks a run calls, in order."""
+
+    log: list[str] = field(default_factory=list[str])
+
+    async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        self.log.append('after_run')
+        return result
+
+    async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
+        self.log.append(f'on_run_error:{type(error).__name__}')
+        raise error
+
+
+async def test_a_failing_cancel_callback_reaches_on_run_error():
+    """A `cancel` callback that raises when the run ends reaches `on_run_error`.
+
+    The registry closes before the lifecycle hooks run, so the hooks and the
+    caller agree the run failed: `after_run` never sees the success, and
+    `on_run_error` sees the callback's error.
+    """
+    recorder = _HookRecorder()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[recorder])
+
+    def fail_to_cancel() -> None:
+        raise RuntimeError('process already gone')
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        ctx.in_flight.register(kind='test', name='job', id='job', on_end='cancel', cancel=fail_to_cancel)
+        return 'started'
+
+    with no_leaked_tasks(), pytest.raises(RuntimeError, match='process already gone'):
+        await agent.run('go')
+
+    assert recorder.log == ['on_run_error:RuntimeError']
+
+
+async def test_cancel_work_stops_before_after_run():
+    """`'cancel'` work has stopped by the time `after_run` runs.
+
+    A hook never observes `'cancel'` work still running.
+    """
+    order: list[str] = []
+
+    @dataclass
+    class _OrderRecorder(AbstractCapability[Any]):
+        async def after_run(self, ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            order.append('after_run')
+            return result
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='start', args={})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model_fn), capabilities=[_OrderRecorder()])
+
+    @agent.tool
+    async def start(ctx: RunContext) -> str:
+        ctx.in_flight.register(
+            kind='test',
+            name='job',
+            id='job',
+            on_end='cancel',
+            cancel=lambda: order.append('cancelled'),
+        )
+        return 'started'
+
+    with no_leaked_tasks():
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert order == ['cancelled', 'after_run']
 
 
 async def test_work_failing_at_a_step_boundary_ends_the_run():
