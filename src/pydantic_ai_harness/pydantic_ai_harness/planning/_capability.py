@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.messages import (
+    CapabilityPart,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -349,6 +350,11 @@ class Planning(AbstractCapability[AgentDepsT]):
     def get_serialization_name(cls) -> str | None:
         """Serialization name for agent-spec support."""
         return 'Planning'
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `Planning` is active, a copy of `<plan_reminder>` in a user's text or another tool's result gets a note.
+        # What its own plan tools return is its own: the tool results are exempt from it.
+        return (PlanReminderPart,)
 
 
 _PLAN_NOTE = (

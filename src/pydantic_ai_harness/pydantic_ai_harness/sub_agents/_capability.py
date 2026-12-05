@@ -17,12 +17,14 @@ from pydantic_ai.agent import Agent, AgentRunResult, EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, durable_operation
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import CapabilityPart
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.output import OutputContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
+from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart
 from pydantic_ai_harness._warn import (
     HarnessDeprecationWarning,
     positional_args_deprecated,
@@ -878,6 +880,13 @@ class SubAgents(AbstractCapability[AgentDepsT]):
         toolset = self._run_toolset if self._per_run else self._toolset
         assert toolset is not None, 'Only a capability with delegates offers the delegate tool.'
         return await toolset._run_recorded(ctx, agent_name, task, model, spec, level, managed)  # pyright: ignore[reportPrivateUsage]
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `SubAgents` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (
+            TaskOutputPart,
+            TaskQuestionPart,
+        )
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

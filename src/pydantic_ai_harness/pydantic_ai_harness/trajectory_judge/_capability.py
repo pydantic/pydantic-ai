@@ -18,6 +18,7 @@ from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    CapabilityPart,
     DataCapabilityPart,
     InstructionCapabilityPart,
     ModelMessage,
@@ -447,6 +448,10 @@ class TrajectoryJudge(AbstractCapability[AgentDepsT]):
         if self.agent is not None and self.agent.name is not None:
             return self.agent.name
         return 'trajectory-judge'
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # While `TrajectoryJudge` is active, a copy of the tag its parts are framed in gets a lookalike note.
+        return (JudgeFeedbackPart,)
 
     @classmethod
     def get_serialization_name(cls) -> str | None:

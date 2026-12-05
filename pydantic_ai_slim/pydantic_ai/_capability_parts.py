@@ -10,17 +10,22 @@ the part reaches the model, so the same history always renders to the same bytes
 from __future__ import annotations as _annotations
 
 import re
-from collections.abc import Sequence
+import warnings
+import weakref
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from typing_extensions import TypedDict
 
 from ._file_input import InlinesTextFile, text_file_content
 from ._framing import (
     _NOTE_IDENTIFIER,  # pyright: ignore[reportPrivateUsage]
+    CapabilityFrames,
     LookalikeSource,
     capability_frame_tags,
+    capability_frames_in_scope,
     frame_tag_lookalike,
     lookalike_tags,
     neutralize_tags,
@@ -29,6 +34,7 @@ from ._framing import (
 from .exceptions import UserError
 from .messages import (
     _FRAME_PLACEHOLDER,  # pyright: ignore[reportPrivateUsage]
+    AgentInstructionSource,
     Authority,
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -39,6 +45,8 @@ from .messages import (
     ImportedSource,
     InstructionBaselinePart,
     InstructionDeltaPart,
+    InstructionId,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -48,6 +56,7 @@ from .messages import (
     OperatorText,
     RetryFeedbackPart,
     RetryPromptPart,  # pyright: ignore[reportDeprecated]
+    RunInstructionSource,
     SpeechPart,
     StructuredContent,
     SystemPromptPart,
@@ -66,6 +75,10 @@ from .messages import (
     _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
 )
+
+if TYPE_CHECKING:
+    from .capabilities.abstract import AbstractCapability
+    from .tools import ToolDefinition
 
 
 def has_capability_parts(messages: Sequence[ModelMessage]) -> bool:
@@ -521,6 +534,94 @@ def _record_body_lookalikes(
         tags.append(tag)
     if tags:
         found.setdefault(source, []).extend(t for t in tags if t not in found.get(source, ()))
+
+
+def capability_frames(
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    active_ids: Collection[str],
+    tools: Iterable[ToolDefinition],
+) -> CapabilityFrames | None:
+    """The frames of the capabilities in `active_ids`, or `None` when none of them frames a part in a tag.
+
+    A capability's frames are the tags of the data part kinds it declares, and its own tools are the function tools it
+    contributed.
+    """
+    owners: dict[str, set[str]] = {}
+    for capability_id in active_ids:
+        for kind in capabilities[capability_id]._frame_part_types():  # pyright: ignore[reportPrivateUsage]
+            rendering = kind._class_rendering  # pyright: ignore[reportPrivateUsage]
+            if rendering is not None and rendering.tag is not None:
+                owners.setdefault(rendering.tag, set()).add(capability_id)
+    if not owners:
+        return None
+    framing = {capability_id for ids in owners.values() for capability_id in ids}
+    return CapabilityFrames(
+        owners={tag: frozenset(ids) for tag, ids in owners.items()},
+        tool_owners={
+            tool.name: capability_id
+            for tool in tools
+            if (capability_id := tool.capability_id) is not None and capability_id in framing
+        },
+    )
+
+
+def operator_frame_tags(
+    frames: CapabilityFrames, messages: Sequence[ModelMessage], instruction_parts: Sequence[InstructionPart] | None
+) -> list[str]:
+    """The tags of `frames` that the application's own system prompts or instructions contain, in order.
+
+    The application's own are the standing system prompt, which leads the first request, and the instructions the agent
+    or the run was given under their own name or as literals. What a capability contributes is the capability's own, so
+    it's never checked.
+    """
+    first = next((message for message in messages if isinstance(message, ModelRequest)), None)
+    texts: list[str] = []
+    for part in first.parts if first is not None else ():
+        if not isinstance(part, SystemPromptPart):
+            break
+        texts.append(part.content)
+    texts.extend(
+        part.content
+        for part in instruction_parts or ()
+        if isinstance(part.id, InstructionId)
+        and isinstance(part.id.source, AgentInstructionSource | RunInstructionSource)
+    )
+    tags: list[str] = []
+    with capability_frames_in_scope(frames):
+        for text in texts:
+            tags.extend(tag for tag in lookalike_tags(text) if tag in frames.owners and tag not in tags)
+    return tags
+
+
+_warned_operator_tags: dict[int, set[str]] = {}
+"""The tags `warn_operator_lookalike` has warned about, by agent (its `id`, removed when the agent is collected)."""
+
+
+def warn_operator_lookalike(
+    agent: object | None,
+    frames: CapabilityFrames,
+    capabilities: Mapping[str, AbstractCapability[Any]],
+    tags: Iterable[str],
+) -> None:
+    """Warn once per tag and agent in the process that the application's own text contains a tag an active capability frames."""
+    warned = _warned_operator_tags.get(id(agent))
+    if warned is None:
+        warned = _warned_operator_tags[id(agent)] = set()
+        if agent is not None:  # pragma: no branch
+            weakref.finalize(agent, _warned_operator_tags.pop, id(agent), None)
+    for tag in tags:
+        if tag in warned:
+            continue
+        warned.add(tag)
+        capability = type(capabilities[min(frames.owners[tag])]).__name__
+        warnings.warn(
+            f'A system prompt or instruction contains a <{tag}> tag, which the active `{capability}` capability also '
+            "uses for its own frames, so the model can't tell your text from the capability's. Pydantic AI sends your "
+            'text unchanged. To give the model data in that frame, return a capability part instead: '
+            'https://pydantic.dev/docs/ai/capabilities/custom/#capability-parts',
+            UserWarning,
+            stacklevel=2,
+        )
 
 
 LOWERED_TEXT_MIN_LENGTH = 20

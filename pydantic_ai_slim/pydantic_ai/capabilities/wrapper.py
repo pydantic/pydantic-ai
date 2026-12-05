@@ -13,6 +13,7 @@ from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import (
     AgentStreamEvent,
     Authority,
+    CapabilityPart,
     ModelResponse,
     ToolCallPart,
     _lower_authority,  # pyright: ignore[reportPrivateUsage]
@@ -181,6 +182,10 @@ class WrapperCapability(AbstractCapability[AgentDepsT]):
     @classmethod
     def get_serialization_name(cls) -> str | None:
         return None
+
+    def _frame_part_types(self) -> Sequence[type[CapabilityPart]]:
+        # A wrapper over a leaf is the capability the run registers for it, so it answers for the leaf's parts.
+        return self.wrapped._frame_part_types()
 
     def get_description(self) -> CapabilityDescription[AgentDepsT] | None:
         return self.description if self.description is not None else self.wrapped.get_description()
