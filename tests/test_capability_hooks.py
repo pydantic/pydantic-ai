@@ -161,6 +161,41 @@ class TestRunHooks:
         await agent.run('hello')
         assert 'after_run' in cap.log
 
+    async def test_after_run_hook_returns_none_raises_user_error_naming_hook(self):
+        hooks = Hooks()
+
+        @hooks.on.after_run
+        async def return_none(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'An `after_run` hook returned None instead of an `AgentRunResult`. Return an `AgentRunResult`.'
+        )
+
+    async def test_none_return_replaced_by_later_hook_does_not_raise(self):
+        hooks = Hooks()
+        original_results: list[AgentRunResult[Any]] = []
+
+        @hooks.on.after_run
+        async def return_none(ctx: RunContext[Any], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+            original_results.append(result)
+            return None  # pyright: ignore[reportReturnType]
+
+        @hooks.on.after_run
+        async def replace_none(ctx: RunContext[Any], *, result: AgentRunResult[Any] | None) -> AgentRunResult[Any]:
+            assert result is None
+            return original_results[0]
+
+        agent = Agent(TestModel(), capabilities=[hooks])
+        result = await agent.run('hello')
+
+        assert result is original_results[0]
+
     async def test_wrap_run(self):
         cap = LoggingCapability()
         agent = Agent(FunctionModel(simple_model_function), capabilities=[cap])
@@ -2596,6 +2631,43 @@ class TestNodeRunHooks:
         assert 'after_node_run:ModelRequestNode' in cap.log
         assert 'after_node_run:CallToolsNode' in cap.log
 
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_after_node_run_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        from pydantic_ai._agent_graph import ModelRequestNode
+
+        hooks = Hooks()
+
+        @hooks.on.after_node_run
+        async def return_none(
+            ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]
+        ) -> NodeResult[Any]:
+            if isinstance(node, ModelRequestNode):
+                return None  # pyright: ignore[reportReturnType]
+            return result
+
+        model = (
+            FunctionModel(tool_calling_model, stream_function=tool_calling_stream_function)
+            if streaming
+            else TestModel()
+        )
+        agent = Agent(model, capabilities=[hooks])
+        if streaming:
+
+            @agent.tool_plain
+            def my_tool() -> str:
+                return 'tool result'
+
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'An `after_node_run` hook returned None instead of a node or `End`. Return the next node or `End`.'
+        )
+
     async def test_node_hook_order(self):
         cap = LoggingCapability()
         agent = Agent(FunctionModel(simple_model_function), capabilities=[cap])
@@ -2627,6 +2699,50 @@ class TestRunErrorHooks:
         agent = Agent(FunctionModel(simple_model_function), capabilities=[cap])
         await agent.run('hello')
         assert 'on_run_error' not in cap.log
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_on_node_run_error_hook_returns_none_raises_user_error_naming_hook(self, streaming: bool):
+        hooks = Hooks()
+
+        @hooks.on.node_run_error
+        async def return_none(ctx: RunContext[Any], *, node: Any, error: Exception) -> Any:
+            return None
+
+        if streaming:
+            from pydantic_ai._agent_graph import CallToolsNode
+
+            @hooks.on.node_run
+            async def raise_after_model_stream(ctx: RunContext[Any], *, node: Any, handler: Any) -> Any:
+                if isinstance(node, CallToolsNode):
+                    raise RuntimeError('post-stream failure')
+                return await handler(node)
+
+            model = FunctionModel(tool_calling_model, stream_function=tool_calling_stream_function)
+        else:
+
+            def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+                raise RuntimeError('model exploded')
+
+            model = FunctionModel(failing_model)
+
+        agent = Agent(model, capabilities=[hooks])
+        if streaming:
+
+            @agent.tool_plain
+            def my_tool() -> str:
+                return 'tool result'
+
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == (
+            'An `on_node_run_error` hook returned None instead of a node or `End`. '
+            'Return the next node or `End` to recover from the error, or raise to let it propagate.'
+        )
 
     async def test_on_run_error_can_transform_error(self):
         @dataclass
@@ -3132,6 +3248,61 @@ class TestToolValidateErrorHooks:
         result = await agent.run('greet someone')
         assert received_name == 'recovered-name'
         assert 'hello recovered-name' in result.output
+
+    async def test_on_tool_validate_error_hook_returns_none_raises_user_error_naming_hook(self):
+        hooks = Hooks()
+
+        @hooks.on.tool_validate_error
+        async def return_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Any
+        ) -> dict[str, Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        def bad_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('add', {'a': 'not a number', 'b': 2})])
+
+        agent = Agent(FunctionModel(bad_args_model), capabilities=[hooks])
+
+        @agent.tool_plain
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        with pytest.raises(UserError) as exc_info:
+            await agent.run('add two numbers')
+
+        assert str(exc_info.value) == (
+            'An `on_tool_validate_error` hook returned None instead of validated tool arguments. '
+            'Return a `dict` of validated tool arguments to recover from the validation error, or raise to let it propagate.'
+        )
+
+    async def test_on_tool_validate_error_none_does_not_record_validation_as_successful(self):
+        hooks = Hooks()
+
+        @hooks.on.tool_validate_error
+        async def return_none(
+            ctx: RunContext[Any], *, call: ToolCallPart, tool_def: ToolDefinition, args: Any, error: Any
+        ) -> dict[str, Any]:
+            return None  # pyright: ignore[reportReturnType]
+
+        def bad_args_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart('add', {'a': 'not a number', 'b': 2})])
+
+        agent = Agent(FunctionModel(bad_args_model, stream_function=tool_calling_stream_function), capabilities=[hooks])
+
+        @agent.tool_plain
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        events: list[AgentStreamEvent] = []
+
+        async def record_events(ctx: RunContext[None], stream: AsyncIterable[AgentStreamEvent]) -> None:
+            async for event in stream:
+                events.append(event)
+
+        with pytest.raises(UserError):
+            await agent.run('add two numbers', event_stream_handler=record_events)
+
+        assert not any(isinstance(event, FunctionToolCallEvent) and event.args_valid for event in events)
 
     async def test_default_on_tool_validate_error_reraises(self):
         """The default on_tool_validate_error re-raises, exercised with a minimal capability."""
