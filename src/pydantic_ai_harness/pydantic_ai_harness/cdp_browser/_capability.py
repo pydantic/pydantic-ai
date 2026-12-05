@@ -18,7 +18,7 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset
+from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -88,8 +88,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     extra_args: Sequence[str] = ()
     """More Chrome command-line flags, such as `--window-size=1280,900`, added after the ones `CDPBrowser` always passes.
 
-    A flag can undo what the egress guard sets up, such as the proxy that WebSocket connections go through, so pass
-    only flags you have checked.
+    Flags `CDPBrowser` sets itself, such as `--proxy-server`, `--user-data-dir` and `--disable-features`, raise
+    `UserError`: a second one would replace its own, and with it the egress guard's set-up.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
@@ -156,7 +156,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             )
         # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
-        self.extra_args = tuple(self.extra_args)
+        self.extra_args = check_extra_args(self.extra_args)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )

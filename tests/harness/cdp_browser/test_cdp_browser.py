@@ -1167,34 +1167,38 @@ class TestCDPBrowserProfile:
         profile = tmp_path / 'profile'
         profile.mkdir()
         (profile / 'Cookies').write_text('kept')
-        # A port file a crashed Chrome left behind would otherwise be read as this launch's port.
-        (profile / 'DevToolsActivePort').write_text('not-a-port\n')
+        # A port file a crashed Chrome left behind is removed, so it is not read as this launch's port.
+        (profile / 'DevToolsActivePort').write_text(f'{reserve_loopback_port()}\n/devtools/browser/gone\n')
         capability = CDPBrowser(user_data_dir=profile, extra_args=['--window-size=1280,900'])
         result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[capability]).run('hi')
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
+        assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
         assert f'--user-data-dir={profile}' in args
         assert args.index('--window-size=1280,900') > args.index('--disable-features=FedCm')
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
 
-    async def test_a_missing_profile_directory_is_created(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=str(profile))]).run('hi')
-        assert profile.is_dir()
+        assert profile.is_dir() and profile.stat().st_mode & 0o077 == 0
         assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
 
     async def test_a_run_opens_its_own_tab_in_the_chrome_already_on_its_profile(
-        self, chrome: FakeChrome, tmp_path: Path
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """A running Chrome holds the profile, so the run connects to it and drives a tab of its own."""
+        """A Chrome another run launched holds the profile, so the run connects to it and drives a tab of its own."""
         profile = tmp_path / 'shared'
-        profile.mkdir()
-        (profile / 'DevToolsActivePort').write_text(f'{chrome.port}\n/devtools/browser/fake\n')
+        # The first run's Chrome outlives its connection, so its port file stays, as while that run is still going.
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        chrome.received.clear()
         capability = CDPBrowser(user_data_dir=profile, extra_args=['--ignored-when-attaching'])
         result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[capability]).run('hi')
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
-        assert chrome.launches == []
+        assert len(chrome.launches) == 1
         assert commands(chrome, None) == snapshot(
             ['Browser.setDownloadBehavior', 'Target.createTarget', 'Target.setAutoAttach', 'Target.closeTarget']
         )
@@ -1205,7 +1209,41 @@ class TestCDPBrowserProfile:
         assert 'Runtime.evaluate' not in commands(chrome, PAGE_SESSION)
         assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-1')
 
-    @pytest.mark.parametrize('port_file', ['9222\n', 'not-a-port\n/devtools/browser/x\n', 'closed'])
+    async def test_a_chrome_started_with_other_settings_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Its WebSocket proxy enforces the launching run's egress settings, so a run with others refuses it."""
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        launching = CDPBrowser(user_data_dir=profile, allowed_domains=['example.com'])
+        await Agent(calls_then_reply(), capabilities=[launching]).run('first')
+        with pytest.raises(RuntimeError, match='A Chrome that CDPBrowser did not start with these settings is running'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
+
+    @pytest.mark.parametrize('owner_file', [None, 'not json', '[]', '{"devtools": "ws://elsewhere"}'])
+    async def test_a_chrome_cdp_browser_did_not_launch_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, owner_file: str | None
+    ):
+        profile = tmp_path / 'shared'
+        profile.mkdir()
+        (profile / 'DevToolsActivePort').write_text(f'{chrome.port}\n/devtools/browser/fake\n')
+        if owner_file is not None:
+            (profile / 'pydantic-ai-cdp-browser.json').write_text(owner_file)
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
+
+    @pytest.mark.parametrize(
+        'port_file',
+        [
+            '9222\n',
+            'not-a-port\n/devtools/browser/x\n',
+            '9222\n@evil.example/devtools/browser/x\n',
+            'closed',
+        ],
+    )
     async def test_a_port_file_without_a_chrome_behind_it_launches_one(
         self, chrome: FakeChrome, tmp_path: Path, port_file: str
     ):
@@ -1218,13 +1256,35 @@ class TestCDPBrowserProfile:
         assert len(chrome.launches) == 1
         assert 'Target.createTarget' not in commands(chrome, None)
 
-    async def test_a_tab_chrome_does_not_open_fails_the_run(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_tab_chrome_does_not_open_fails_the_run(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         profile = tmp_path / 'shared'
-        profile.mkdir()
-        (profile / 'DevToolsActivePort').write_text(f'{chrome.port}\n/devtools/browser/fake\n')
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
         chrome.bare_replies = {'Target.createTarget'}
         with pytest.raises(RuntimeError, match=r'Chrome did not open a tab: Target\.createTarget returned \{\}'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_tab_is_closed_when_setup_fails_after_opening_it(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        chrome.received.clear()
+        chrome.errors = {'Target.setAutoAttach': 'no'}
+        with pytest.raises(client_module.CDPError, match='no'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert [params for _, method, params in chrome.received if method == 'Target.closeTarget'] == [
+            {'targetId': 'TAB-1'}
+        ]
+
+    def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
+        with pytest.raises(UserError, match=r'extra_args cannot set --disable-features, --proxy-server'):
+            CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
 
     def test_from_spec_takes_a_profile_and_extra_args(self):
         capability = CDPBrowser[None].from_spec(user_data_dir='~/profile', extra_args=['--lang=en'])

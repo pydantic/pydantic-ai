@@ -129,6 +129,8 @@ class FakeChrome:
     """What the overlay answers to `at`: truthy when it shows the point and asks for the pause before the action."""
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
     """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
+    port_file_at_launch: list[bool] = field(default_factory=list[bool])
+    """Whether each launch found a `DevToolsActivePort` already in its profile."""
     opened_tabs: list[str] = field(default_factory=list[str])
     """Tabs opened with `Target.createTarget`, attached after the first page when auto-attach turns on."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
@@ -151,6 +153,7 @@ class FakeChrome:
         process = FakeProcess(pid=4_000_000 + len(self.processes))
         self.processes.append(process)
         profile = Path(next(arg for arg in args if arg.startswith('--user-data-dir=')).split('=', 1)[1])
+        self.port_file_at_launch.append(await anyio.Path(profile / 'DevToolsActivePort').exists())
         if self.write_port:
             await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n/devtools/browser/fake\n')
         if self.exit_on_start:
@@ -315,6 +318,9 @@ class FakeChrome:
         elif method == 'Browser.close':
             if not self.ignore_close:
                 self.process.exit(0)
+                # Chrome removes its port file as it exits, so a later run on the profile launches a new one.
+                profile = next(arg for arg in self.launches[-1] if arg.startswith('--user-data-dir=')).split('=', 1)[1]
+                (Path(profile) / 'DevToolsActivePort').unlink(missing_ok=True)
                 assert self._ws is not None
                 await self._ws.close()
         else:
