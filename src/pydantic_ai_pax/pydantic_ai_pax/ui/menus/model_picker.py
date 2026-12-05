@@ -24,6 +24,7 @@ class ModelPickerAction(Enum):
     """Actions distinct from saved model names."""
 
     ADD = 'add'
+    DECISION = 'decision'
     NEW_CHAIN = 'new chain'
 
 
@@ -50,10 +51,12 @@ class RenameChain:
     """The chain's `NAME`, without `chain:`."""
 
 
-MODEL_SUBCOMMANDS = ('add', 'settings', 'chains')
+MODEL_SUBCOMMANDS = ('add', 'decision', 'settings', 'chains')
 """`/model` subcommands; model names normally start with `PROVIDER:`, so none is called like one."""
 
-_USAGE = 'Usage: /model [NAME] | /model add [NAME] | /model settings [NAME] | /model chains'
+_USAGE = (
+    'Usage: /model [NAME] | /model add [NAME] | /model decision [NAME|off] | /model settings [NAME] | /model chains'
+)
 _DELETE_DETAILS = (
     'Remove this saved model and its\nper-model settings.\n\nProvider credentials are kept.\nThis cannot be undone.'
 )
@@ -95,6 +98,8 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
+    current_dm = context.settings.decision_model
+    items.append(MenuItem(f'Decision model ({current_dm or "none"})...', value=ModelPickerAction.DECISION))
     items.append(MenuItem('Fallback chains', disabled=True))
     items += [row(name) for name in names if chain_name(name) is not None]
     items.append(MenuItem('New fallback chain...', value=ModelPickerAction.NEW_CHAIN))
@@ -151,6 +156,8 @@ def _picker_preview(item: MenuItem, *, chains: dict[str, list[str]], protected: 
         return f'{item.value}\n\nEnter selects this model\nfor the next prompt.\n\n{fill(deletion, width=35)}'
     if item.value is ModelPickerAction.NEW_CHAIN:
         return 'Create a fallback chain:\nmodels tried in order, each\ntaking over when the one\nbefore it fails.'
+    if item.value is ModelPickerAction.DECISION:
+        return 'Pick the decision model\nthat smart_search, relevance\ncompaction, and system_one\nuse, or turn it off.'
     return 'Browse providers to add\nand select a model.'
 
 
@@ -219,7 +226,7 @@ def _remove(context: CommandContext, name: str) -> tuple[bool, str]:
 async def model_command(
     context: CommandContext, args: list[str], *, console: Console, runners: Runners = TERMINAL
 ) -> str:
-    """Select a model by name or through the picker, or run the `add`, `settings`, and `chains` subcommands.
+    """Select a model by name or through the picker, or run the `add`, `decision`, `settings`, and `chains` subcommands.
 
     A name not yet in the saved list is added; an unknown model fails on the next request. `console` is
     the shell's, which a provider sign-in from `/model add` prints through.
@@ -228,6 +235,10 @@ async def model_command(
         from pydantic_ai_pax.ui.menus.model_menu import model_settings_command
 
         return await model_settings_command(context, args[1:], runners=runners)
+    if args[:1] == ['decision']:
+        from pydantic_ai_pax.ui.menus.decision_menu import decision_command
+
+        return await decision_command(context, args[1:], runners=runners)
     if args == ['add']:
         from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
 
@@ -249,6 +260,11 @@ async def model_command(
         from pydantic_ai_pax.ui.menus.model_menu import open_add_model_menu
 
         messages.append(await open_add_model_menu(context, console=console, runners=runners))
+        return '\n'.join(messages)
+    if result.item.value is ModelPickerAction.DECISION:
+        from pydantic_ai_pax.ui.menus.decision_menu import open_decision_menu
+
+        messages.append(await open_decision_menu(context, runners=runners))
         return '\n'.join(messages)
     if not isinstance(result.item.value, str):
         return '\n'.join(messages) or 'No changes.'
