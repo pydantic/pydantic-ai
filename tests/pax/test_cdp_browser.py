@@ -12,12 +12,12 @@ from rich.console import Console
 from websockets.asyncio.server import serve
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import Capability
+from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
-from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest
+from pydantic_ai_harness.permissions import PermissionDecision, PermissionMode, PermissionRequest, Permissions
 from pydantic_ai_harness.plan_mode import PlanMode
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.app import STOCK_PLUGINS
@@ -449,14 +449,18 @@ async def test_permissions_hold_browser_cdp_outside_full(
 
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
-@pytest.mark.parametrize('narrowed_by', ['plan_mode', 'run_permissions'])
+@pytest.mark.parametrize('narrowed_by', ['plan_mode', 'run_permissions', 'agent_full_permissions_first'])
 async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
     fake_chrome: FakeChrome, narrowed_by: str
 ) -> None:
-    """With `full` saved, `browser_cdp` is still held while plan mode is on or the run's `Permissions` mode is narrower."""
+    """With `full` saved, `browser_cdp` is still held while plan mode is on or any run `Permissions` mode is narrower."""
     loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode='full'))
     run_mode: PermissionMode = 'full' if narrowed_by == 'plan_mode' else 'read-only'
-    plan_mode = [PlanMode[None](planning=False)] if narrowed_by == 'plan_mode' else []
+    extra: list[AbstractCapability[None]] = []
+    if narrowed_by == 'plan_mode':
+        extra.append(PlanMode[None](planning=False))
+    elif narrowed_by == 'agent_full_permissions_first':
+        extra.append(Permissions[None]('full'))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if 'browser_cdp' not in {tool.name for tool in info.function_tools}:
@@ -468,7 +472,7 @@ async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
     result = await Agent(
         FunctionModel(respond),
         deps_type=type(None),
-        capabilities=[*loaded.capabilities, *session_permissions(lambda: run_mode), *plan_mode],
+        capabilities=[*loaded.capabilities, *extra, *session_permissions(lambda: run_mode)],
     ).run('reload page')
     assert result.output == 'done'
     [returned] = [

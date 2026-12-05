@@ -38,7 +38,10 @@ class CDPBrowserSettings(BaseModel):
     """The JSON a `cdp_browser` declaration may carry: `CDPBrowser`'s configurable options."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    headless: bool = Field(default=True, description='Run Chrome without a window.')
+    headless: bool = Field(
+        default=True,
+        description='Run Chrome without a window; a visible window lets the model paste from your desktop clipboard.',
+    )
     chrome_path: str | None = Field(
         default=None,
         description='Path to the Chrome or Chromium binary; leave blank to use `CHROME_PATH` or auto-detect.',
@@ -138,15 +141,15 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
     def _holds(self, ctx: RunContext[DepsT]) -> bool:
         """Whether `browser_cdp` asks first: while plan mode is on, or when the run's permission mode isn't `full`.
 
-        The run's `Permissions` mode wins over the saved setting, so a mode the session narrows for a turn, such as
-        read-only after plan mode is switched on mid-turn, applies here too.
+        The run's `Permissions` modes win over the saved setting, so a mode the session narrows for a turn, such as
+        read-only after plan mode is switched on mid-turn, applies here too. When more than one `Permissions` is
+        bound, any mode narrower than `full` holds the call.
         """
         bound = list(ctx.capabilities.values())
         if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
             return True
-        permissions = next((capability for capability in bound if isinstance(capability, Permissions)), None)
-        mode = self.permission_mode() if permissions is None else permissions.mode_for(ctx)
-        return mode != 'full'
+        modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
+        return any(mode != 'full' for mode in modes or [self.permission_mode()])
 
 
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
@@ -188,7 +191,7 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='headless',
         label='Headless',
-        description='Run Chrome without a visible window.',
+        description='Headless hides Chrome; a visible window lets the model paste from your desktop clipboard.',
         default='true',
         choices=_BOOL_CHOICES,
         choice_labels={'true': 'headless', 'false': 'visible window'},
