@@ -124,3 +124,11 @@ settings = CohereModelSettings(
 agent = Agent(model, model_settings=settings)
 ...
 ```
+
+## Native output
+
+`command-a-plus*`, `command-a-03*`, `command-a-reasoning*`, and `command-r7b-12*` models support [`NativeOutput`](../output.md#native-output) and [`PromptedOutput`](../output.md#prompted-output), which send a `response_format` request parameter to Cohere. Tool output stays the default for every model. On other Cohere model IDs, `NativeOutput` raises a `UserError`, and `PromptedOutput` relies on the prompt alone.
+
+Schemas using keywords Cohere's `response_format` does not support (numeric, length and count constraints, anchored or lookahead `pattern`s, `oneOf`) are rewritten: constraints are moved into descriptions and `oneOf` is rewritten as `anyOf`. Cohere returns a 400 for schemas with no faithful rewrite, such as an object with no required fields (for example `dict[str, str]`); use tool output for those.
+
+Cohere's Chat API reference says `response_format` can't be combined with tools or documents, but the models above accept both, and Pydantic AI sends `response_format` alongside tools.
