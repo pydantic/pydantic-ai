@@ -2948,12 +2948,48 @@ def _initial_input_tokens(response: GenerateContentResponse) -> int | None:
     return usage_metadata.initial_prompt_token_count
 
 
+def _grounding_queries_from_metadata(grounding_metadata: list[GroundingMetadata]) -> set[str]:
+    """Deduplicate the non-empty search queries reported in Google Search grounding metadata."""
+    return {query for metadata in grounding_metadata for query in metadata.web_search_queries or [] if query.strip()}
+
+
+def _web_search_tool_calls(response: GenerateContentResponse) -> list[ToolCall]:
+    """Collect the `web_search` tool-call parts of a response, in order."""
+    tool_calls: list[ToolCall] = []
+    for candidate in response.candidates or []:
+        if candidate.content is None:
+            continue
+        for part in candidate.content.parts or []:
+            tool_call = part.tool_call
+            if not tool_call or tool_call.tool_type != ToolType.GOOGLE_SEARCH_WEB:
+                continue
+            tool_calls.append(tool_call)
+    return tool_calls
+
+
+def _grounding_queries_from_parts(response: GenerateContentResponse) -> set[str]:
+    """Deduplicate the non-empty queries from the `web_search` tool-call parts of a response."""
+    queries: set[str] = set()
+    for tool_call in _web_search_tool_calls(response):
+        for query in (tool_call.args or {}).get('queries') or []:  # pyright: ignore[reportUnknownVariableType]
+            if isinstance(query, str) and query.strip():
+                queries.add(query)
+    return queries
+
+
 def _grounding_searches(response: GenerateContentResponse) -> tuple[set[str], bool]:
-    """Return the unique non-empty Google Search grounding queries and whether any web source came back."""
+    """Return the unique non-empty Google Search grounding queries and whether any web source came back.
+
+    Responses that carry grounding metadata report their queries there. Responses without metadata — e.g.
+    when Gemini 3 returns native tool calls instead — are counted from their `web_search` tool-call parts.
+    """
     grounding = [c.grounding_metadata for c in response.candidates or [] if c.grounding_metadata is not None]
-    queries = {query for g in grounding for query in g.web_search_queries or [] if query.strip()}
-    returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
-    return queries, returned_web_source
+    if grounding:
+        queries = _grounding_queries_from_metadata(grounding)
+        returned_web_source = any(chunk.web and chunk.web.uri for g in grounding for chunk in g.grounding_chunks or [])
+        return queries, returned_web_source
+    queries = _grounding_queries_from_parts(response)
+    return queries, bool(queries)
 
 
 def _set_web_search_usage(

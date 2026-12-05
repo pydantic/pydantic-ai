@@ -40,7 +40,9 @@ from ...conftest import IsDatetime, IsList, IsStr, RequestCapture, try_import
 from ..citation_utils import IsCitationList
 
 with try_import() as imports_successful:
-    from pydantic_ai.models.google import GoogleModel
+    from google.genai import types as google_types
+
+    from pydantic_ai.models.google import GoogleModel, _grounding_searches  # pyright: ignore[reportPrivateUsage]
     from pydantic_ai.providers.google import GoogleProvider
 
 if TYPE_CHECKING:
@@ -590,9 +592,10 @@ async def test_function_tools_with_builtin_tools(allow_model_requests: None, goo
                     input_tokens=47,
                     output_tokens=86,
                     input_text_tokens=47,
-                    details={'thoughts_tokens': 55, 'text_prompt_tokens': 47},
+                    details={'thoughts_tokens': 55, 'text_prompt_tokens': 47, 'web_search_requests': 1},
                     output_reasoning_tokens=55,
-                    cost=Decimal('0.0002815'),
+                    web_searches=1,
+                    cost=Decimal('0.0142815'),
                 ),
                 model_name='gemini-3-flash-preview',
                 model_id='google:gemini-3-flash-preview',
@@ -969,9 +972,10 @@ async def test_tool_output_with_builtin_tools(allow_model_requests: None, google
                     input_tokens=279,
                     output_tokens=31,
                     input_text_tokens=176,
-                    details={'thoughts_tokens': 31, 'text_prompt_tokens': 176},
+                    details={'thoughts_tokens': 31, 'text_prompt_tokens': 176, 'web_search_requests': 1},
                     output_reasoning_tokens=31,
-                    cost=Decimal('0.0002325'),
+                    web_searches=1,
+                    cost=Decimal('0.0142325'),
                 ),
                 model_name='gemini-3-flash-preview',
                 model_id='google:gemini-3-flash-preview',
@@ -1094,10 +1098,16 @@ async def test_auto_mode_with_function_and_builtin_tools(allow_model_requests: N
                     input_tokens=510,
                     output_tokens=18,
                     input_text_tokens=301,
-                    details={'thoughts_tokens': 18, 'tool_use_prompt_tokens': 78, 'text_prompt_tokens': 301},
+                    details={
+                        'thoughts_tokens': 18,
+                        'tool_use_prompt_tokens': 78,
+                        'text_prompt_tokens': 301,
+                        'web_search_requests': 1,
+                    },
                     output_reasoning_tokens=18,
                     input_tool_tokens=78,
-                    cost=Decimal('0.000309'),
+                    web_searches=1,
+                    cost=Decimal('0.014309'),
                 ),
                 model_name='gemini-3-flash-preview',
                 model_id='google:gemini-3-flash-preview',
@@ -1251,3 +1261,135 @@ async def test_google_image_generation_local_fallback_with_tool_output(
             }
         ]
     )
+
+
+def test_grounding_searches_falls_back_to_web_search_parts():
+    """Without grounding metadata, queries are collected from the `web_search` tool-call parts, deduplicated."""
+    response = google_types.GenerateContentResponse(
+        candidates=[
+            google_types.Candidate(
+                content=google_types.Content(
+                    parts=[
+                        google_types.Part(
+                            tool_call=google_types.ToolCall(
+                                id='a',
+                                tool_type=google_types.ToolType.GOOGLE_SEARCH_WEB,
+                                args={'queries': ['q1', ' ', 'q1']},
+                            )
+                        ),
+                        google_types.Part(text='Mexico City is the largest city in Mexico.'),
+                    ]
+                )
+            )
+        ]
+    )
+    assert _grounding_searches(response) == ({'q1'}, True)
+
+
+def test_grounding_searches_prefers_grounding_metadata():
+    """When grounding metadata is present, part queries are ignored."""
+    response = google_types.GenerateContentResponse(
+        candidates=[
+            google_types.Candidate(
+                grounding_metadata=google_types.GroundingMetadata(web_search_queries=['meta query', ' ']),
+                content=google_types.Content(
+                    parts=[
+                        google_types.Part(
+                            tool_call=google_types.ToolCall(
+                                id='a',
+                                tool_type=google_types.ToolType.GOOGLE_SEARCH_WEB,
+                                args={'queries': ['part query']},
+                            )
+                        )
+                    ]
+                ),
+            )
+        ]
+    )
+    assert _grounding_searches(response) == ({'meta query'}, False)
+
+
+def test_grounding_searches_detects_returned_web_source():
+    """A grounding chunk with a web URI marks a returned web source."""
+    response = google_types.GenerateContentResponse(
+        candidates=[
+            google_types.Candidate(
+                grounding_metadata=google_types.GroundingMetadata(
+                    web_search_queries=['meta query'],
+                    grounding_chunks=[
+                        google_types.GroundingChunk(web=google_types.GroundingChunkWeb(uri='https://example.com'))
+                    ],
+                )
+            )
+        ]
+    )
+    assert _grounding_searches(response) == ({'meta query'}, True)
+
+
+def test_grounding_searches_ignores_chunks_without_web_sources():
+    """Grounding chunks with no web URI do not mark a returned web source."""
+    response = google_types.GenerateContentResponse(
+        candidates=[
+            google_types.Candidate(
+                grounding_metadata=google_types.GroundingMetadata(
+                    grounding_chunks=[
+                        google_types.GroundingChunk(web=None),
+                        google_types.GroundingChunk(web=google_types.GroundingChunkWeb(uri='')),
+                    ]
+                )
+            )
+        ]
+    )
+    assert _grounding_searches(response) == (set(), False)
+
+
+def test_grounding_searches_from_parts_without_usable_queries():
+    """Tool calls whose args carry no usable queries yield no searches and no web source."""
+    response = google_types.GenerateContentResponse(
+        candidates=[
+            google_types.Candidate(
+                content=google_types.Content(
+                    parts=[
+                        google_types.Part(
+                            tool_call=google_types.ToolCall(
+                                id='a', tool_type=google_types.ToolType.GOOGLE_SEARCH_WEB, args={'queries': [' ', 123]}
+                            )
+                        ),
+                        google_types.Part(
+                            tool_call=google_types.ToolCall(
+                                id='b', tool_type=google_types.ToolType.GOOGLE_SEARCH_WEB, args={}
+                            )
+                        ),
+                        google_types.Part(
+                            tool_call=google_types.ToolCall(id='c', tool_type=google_types.ToolType.GOOGLE_SEARCH_WEB)
+                        ),
+                    ]
+                )
+            )
+        ]
+    )
+    assert _grounding_searches(response) == (set(), False)
+    assert _grounding_searches(google_types.GenerateContentResponse(candidates=None)) == (set(), False)
+
+
+def test_grounding_searches_from_parts_skips_unrelated_parts():
+    """Only `web_search` tool-call parts contribute queries; a candidate without content is skipped."""
+    response = google_types.GenerateContentResponse(
+        candidates=[
+            google_types.Candidate(),
+            google_types.Candidate(content=google_types.Content()),
+            google_types.Candidate(
+                content=google_types.Content(
+                    parts=[
+                        google_types.Part(),
+                        google_types.Part(
+                            tool_call=google_types.ToolCall(
+                                id='a', tool_type=google_types.ToolType.GOOGLE_SEARCH_WEB, args={'queries': ['kept']}
+                            )
+                        ),
+                    ]
+                )
+            ),
+        ]
+    )
+    assert _grounding_searches(response) == ({'kept'}, True)
