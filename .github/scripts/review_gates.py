@@ -206,6 +206,7 @@ class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
     def pull_request(self) -> ReviewPullRequest: ...
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
@@ -587,17 +588,25 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
                 print('Observed PR head is no longer open/current; no new statuses written.')
                 return 0
             head = pull.head.sha
+            # Commit statuses belong to the head commit, so open PRs at one head share every `Gate:` status.
+            if shared := github.pulls_sharing_head(pull):
+                others = ', '.join(f'#{number}' for number in shared)
+                failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
+                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
+                break
             reviews = github.reviews()
             comments = github.review_comments()
             resolved = github.resolved_comment_ids()
             verdicts = review_verdicts(github, pull, reviews, comments, resolved)
             verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
-            # A push, relabel or thread resolution during the API reads must not publish an old snapshot.
+            # A push, relabel, thread resolution or new PR at the head during the API reads must not
+            # publish an old snapshot.
             if (
                 github.pull_request() == pull
                 and github.reviews() == reviews
                 and github.review_comments() == comments
                 and github.resolved_comment_ids() == resolved
+                and not github.pulls_sharing_head(pull)
             ):
                 break
         else:
@@ -646,6 +655,11 @@ class _Tree(BaseModel):
     truncated: bool
 
 
+class _PullHead(BaseModel):
+    state: Literal['open', 'closed']
+    head: Commit
+
+
 _PERMISSION = TypeAdapter(_Permission)
 _ISSUE = TypeAdapter(_Issue)
 _COMMIT_PAGES = TypeAdapter(list[list[Commit]])
@@ -672,16 +686,40 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 
 
 class ReviewGhCli(GhCli):
-    """Review metadata and commit statuses through the shared GitHub client."""
+    """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
-    def __init__(self, repo: str, number: int) -> None:
+    def __init__(self, repo: str, number: int, status_token: str) -> None:
         super().__init__(repo, number)
         self._owner, self._name = repo.split('/')
         self._number = number
+        self._status_token = status_token
 
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
+
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
+        """The other open PRs whose head is this PR's head.
+
+        GitHub keeps every PR's head at `refs/pull/<n>/head`, a closed PR's included. The commit-to-PR
+        endpoints list no fork PR, and listing every open PR takes a request per 100 of them.
+        """
+        listed = subprocess.run(
+            ['git', 'ls-remote', 'origin', 'refs/pull/*/head'], capture_output=True, text=True, check=False
+        )
+        if listed.returncode:
+            raise GateError(f'Cannot list pull request heads: {listed.stderr.strip()}')
+        candidates = sorted(
+            int(ref.split('/')[2])
+            for sha, ref in (line.split('\t') for line in listed.stdout.splitlines())
+            if sha == pull.head.sha and ref != f'refs/pull/{pull.number}/head'
+        )
+        return [
+            number
+            for number in candidates
+            if (other := _PullHead.model_validate_json(self._api(f'{self._repo}/pulls/{number}'))).state == 'open'
+            and other.head.sha == pull.head.sha
+        ]
 
     def permission(self, login: str) -> str:
         """Fail closed: an account the endpoint cannot resolve has no write access."""
@@ -836,13 +874,22 @@ class ReviewGhCli(GhCli):
             'description': description,
             'target_url': url,
         }
-        self._api('--method', 'POST', '--input', '-', f'{self._repo}/statuses/{head}', input=json.dumps(payload))
+        self._api(
+            '--method',
+            'POST',
+            '--input',
+            '-',
+            f'{self._repo}/statuses/{head}',
+            input=json.dumps(payload),
+            token=self._status_token,
+        )
 
 
 def main() -> int:
     """Evaluate the verified PR or merge group pinned by the workflow."""
     env = os.environ
-    return reconcile_reviews(ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0')), env)
+    github = ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'])
+    return reconcile_reviews(github, env)
 
 
 if __name__ == '__main__':
