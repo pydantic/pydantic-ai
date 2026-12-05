@@ -435,9 +435,11 @@ Key facts for building realtime agents:
 - **Tools**: every tool runs in the background, so a slow tool never blocks the session. Whether
   the model keeps speaking and answering meanwhile is the profile's `async_tool_call_mode`:
   `'always'` (OpenAI, Azure, GPT-Live, xAI, `gemini-3.8-live-extended-thinking`), `'optional'`
-  (Gemini native-audio and `gemini-3.8-live`, on only with the shared `async_tool_calls=True`
+  (Gemini native-audio, `gemini-3.8-live` and `gemini-4-live`, on only with the shared `async_tool_calls=True`
   setting, which the other models ignore), or `'never'` (other Gemini Live models, Eleven Realtime, ElevenLabs Agents). Don't use the
   deprecated `google_async_tool_calls` setting or `supports_async_tool_calls` profile flag.
+  `gemini-4-live` reasons in the background only at a `LOW`+ thinking level, which its profile doesn't cover:
+  the shared `thinking` setting only reaches `MINIMAL`.
   `gemini-3.8-live-extended-thinking` has no blocking mode and reasons in the background —
   it speaks a filler, runs the tool, and speaks again inside one exchange, so read
   `RealtimeTurnCompleteEvent` or await `session.wait_for_reply()` rather than watching each response
