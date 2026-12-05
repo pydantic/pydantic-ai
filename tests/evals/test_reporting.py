@@ -17,6 +17,7 @@ with try_import() as imports_successful:
     from pydantic_evals.reporting import (
         EvaluationRenderer,
         EvaluationReport,
+        RenderNumberConfig,
         ReportCase,
         ReportCaseAggregate,
         ReportCaseFailure,
@@ -258,6 +259,29 @@ async def test_evaluation_renderer_with_baseline(sample_report: EvaluationReport
 │           │                           │                        │                 │                 │              │                        │                                         │              │ total: 0.250 → 0.200 (-0.05 / -20.0%) │
 └───────────┴───────────────────────────┴────────────────────────┴─────────────────┴─────────────────┴──────────────┴────────────────────────┴─────────────────────────────────────────┴──────────────┴───────────────────────────────────────┘
 """)
+
+
+async def test_baseline_diff_below_tolerance_not_styled(sample_report: EvaluationReport):
+    """A difference below `diff_atol` is not significant: the cell shows both values but no styled diff suffix."""
+    baseline_report = EvaluationReport(
+        cases=[replace(sample_report.cases[0], metrics={'accuracy': 0.9})],
+        name='baseline_report',
+    )
+    new_report = EvaluationReport(
+        cases=[replace(sample_report.cases[0], metrics={'accuracy': 0.9002})],
+        name='test_report',
+    )
+
+    table = new_report.console_table(
+        baseline=baseline_report,
+        include_durations=False,
+        include_averages=False,
+        score_configs={},
+        metric_configs={'accuracy': RenderNumberConfig(value_formatter='{:.4f}', diff_atol=0.001, diff_rtol=0.0)},
+    )
+    cells = [str(cell) for column in table.columns for cell in column.cells]
+    accuracy_cell = next(cell for cell in cells if 'accuracy' in cell)
+    assert accuracy_cell == 'accuracy: 0.9000 → 0.9002'
 
 
 async def test_evaluation_renderer_with_removed_cases(sample_report: EvaluationReport):
