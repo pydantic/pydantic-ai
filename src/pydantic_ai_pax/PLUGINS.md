@@ -887,7 +887,7 @@ and `/plugins configure linear` (or `c` in `/plugins`) opens it again later:
    Server instructions      Include
    Save & close
 
- / search - Space cycle - Enter edit - R reset - Esc close
+ / search - Space cycle - Enter edit - R reset - Esc close (changes are saved)
 ```
 
 | Row | Choices | Default |
