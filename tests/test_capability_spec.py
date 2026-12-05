@@ -2942,6 +2942,7 @@ def test_model_json_schema_with_capabilities():
                             'type': 'boolean',
                         },
                         'include_content': {'title': 'Include Content', 'type': 'boolean'},
+                        'include_tool_definitions': {'title': 'Include Tool Definitions', 'type': 'boolean'},
                         'version': {'enum': [2, 3, 4, 5, 6], 'title': 'Version', 'type': 'integer'},
                         'use_aggregated_usage_attribute_names': {
                             'title': 'Use Aggregated Usage Attribute Names',

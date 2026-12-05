@@ -1043,7 +1043,7 @@ def _prepare_model_request_span_context(
         )
         json_schema_properties['model_request_parameters'] = {'type': 'object'}
     attributes['logfire.json_schema'] = to_json({'type': 'object', 'properties': json_schema_properties}).decode()
-    if tool_definitions := build_tool_definitions(prepared_parameters):
+    if settings.include_tool_definitions and (tool_definitions := build_tool_definitions(prepared_parameters)):
         attributes['gen_ai.tool.definitions'] = safe_to_json(tool_definitions).decode()
     attributes.update(model_settings_attributes(prepared_settings))
     return prepared, attributes
