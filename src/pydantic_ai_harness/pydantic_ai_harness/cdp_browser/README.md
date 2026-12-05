@@ -2,7 +2,8 @@
 
 `CDPBrowser` gives an agent a Chrome tab driven with raw
 [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) (CDP) commands, through one
-`browser_cdp` tool. Each run launches its own Chrome with a throwaway profile and closes it when the run ends.
+`browser_cdp` tool. Each run launches its own Chrome, with a throwaway profile unless you name one to keep, and
+closes it when the run ends.
 
 Raw CDP is a low-level API: a click is several commands, and extracting data means evaluating JavaScript. Models do
 best with it when they write code that calls `browser_cdp` in loops, so pair it with [Code Mode](../code_mode/). For
@@ -102,6 +103,8 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
+| `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
+| `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app` or `--incognito`, and anything not starting with `--` raise `UserError`. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
 | `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
@@ -158,6 +161,39 @@ labelled box around the element, pausing each interaction briefly so a person wa
 `Page.captureScreenshot` runs, so screenshots do not show it. The script runs in the page, so the page's own scripts can
 see it. The overlay sends its own commands whatever `allowed_methods` lists: `Page.addScriptToEvaluateOnNewDocument`,
 `Runtime.evaluate` and `DOM.getContentQuads`.
+
+## Keeping a profile
+
+`user_data_dir` names a profile directory that Chrome uses and keeps, so a site's cookies, sign-ins and storage carry
+over from one run to the next. A missing directory is created readable by its owner only. Without it, each run gets
+a throwaway profile, removed when the run ends.
+
+```python
+from pydantic_ai_harness.cdp_browser import CDPBrowser
+
+browser = CDPBrowser(user_data_dir='~/.cache/my-agent/chrome-profile')
+```
+
+Chrome runs one process per profile. A run whose `user_data_dir` a running Chrome already uses, such as a
+concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
+opened, when it ends. It
+finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new one when the file is
+missing or nothing answers on its port. The shared Chrome keeps the launch options (`headless`, `chrome_path`,
+`chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
+taking the other runs' tabs with it.
+
+A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
+`headless` and `extra_args`, whose launching process is still running, since
+the WebSocket proxy is the launching run's. The launch records them, with the Chrome's DevTools address, in
+`pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
+started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to, or
+one under a directory another user can change. A
+`policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with runs holding
+the same policy object, in the same process. Each run on a kept profile drives a new tab of its own, never a tab
+the profile restored.
+
+A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
+so keep it private to the user the agent runs as.
 
 ## Two of them
 
@@ -216,8 +252,9 @@ When eager (the default, `defer_loading=False`), Chrome launches when the run st
 and the run fails if it cannot start; unlike Playwright Browser, an eager run that never calls the tool still launches
 one. When deferred (`defer_loading=True`), Chrome launches lazily on the first `browser_cdp` call instead, so runs that
 never load or use the capability start no browser, and a launch failure is returned to the model as a retry rather than
-failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and its
-profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
+failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and a
+throwaway profile directory is removed once Chrome's processes release it. Concurrent runs each get their own
+Chrome, unless they share a `user_data_dir` (see [Keeping a profile](#keeping-a-profile)).
 
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
@@ -282,5 +319,16 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   Don't run it on a host shared with untrusted users, and don't give the same agent a tool that reaches the host's
   loopback, such as `Shell` on `BubblewrapWorkspace(network=True)`. The pipe transport is tracked in
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
-- It cannot attach to a browser that is already running; that is tracked in
-  [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+- It attaches to a running browser only when that Chrome uses the same `user_data_dir`; attaching to any other
+  browser is tracked in [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+- Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
+  included, and each answers dialogs on the others' tabs too. Give them the same egress settings.
+  A run that attached loses its tab when the run that launched Chrome ends. The download denial is the launching
+  run's setting, which Chrome keeps only while that run's connection is open.
+- Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
+  commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
+  each other's pages separate `user_data_dir`s, or none.
+- On Windows, runs never attach to another run's Chrome: `CDPBrowser` cannot tell there whether the launching process is
+  still running, so a second run on a profile in use fails instead.
+- Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
+  on the same idle profile at once can both launch one, and the second Chrome hands over to the first.

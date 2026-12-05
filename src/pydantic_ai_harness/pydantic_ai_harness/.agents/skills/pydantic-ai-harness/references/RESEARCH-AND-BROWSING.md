@@ -431,7 +431,7 @@ agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']),
 ```
 
 Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
-`chrome_sandbox=True`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
+`chrome_sandbox=True`, `user_data_dir=None`, `extra_args=()`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
@@ -444,6 +444,12 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   interception, including navigations page scripts start. DNS rebinding on HTTP requests is not covered.
 - `Page.captureScreenshot` returns image content (5 MB cap). Dialogs are dismissed; downloads are denied.
 - WebSocket connections go through a local proxy that applies the egress policy to their host and port.
+- `user_data_dir` keeps a Chrome profile (cookies, sign-ins, storage) across runs; `None` uses a throwaway one. A
+  run whose profile a running Chrome already uses opens its own tab in that Chrome, under that Chrome's launch
+  options, and loses it when the run that launched Chrome ends. It attaches only to a Chrome `CDPBrowser` launched
+  with the same egress settings; any other Chrome on the profile fails the run with `RuntimeError`.
+- `extra_args` adds Chrome flags after the ones `CDPBrowser` always passes; flags it sets itself, such as
+  `--proxy-server`, raise `UserError`.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").
 - Durable execution is rejected with `UserError` at agent construction.
 - `driver='<provider>:<model>'` (or `CDPDriver(model, text_model=..., tiebreak_model=..., max_steps=15,
