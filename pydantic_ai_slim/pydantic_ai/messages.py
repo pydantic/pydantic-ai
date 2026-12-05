@@ -53,7 +53,7 @@ from typing_extensions import TypeAliasType, TypedDict, TypeVar, deprecated
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
 
-from . import _otel_messages, _utils
+from . import _otel_messages, _state, _utils
 from ._event_registry import (
     RESERVED_EVENT_TAGS as _RESERVED_EVENT_TAGS,
     EventRegistry as _EventRegistry,
@@ -3695,16 +3695,13 @@ class InstructionDeltaPart:
             previous: The block's text as the model last received it, if known.
         """
         if self.content is not None:
-            full = _context_element(self.id, self.content)
-            if (
-                previous is not None
-                and self.base_hash is not None
-                and _instruction_text_hash(previous) == self.base_hash
-            ):
-                diff = _context_diff_element(self.id, previous, self.content)
-                if len(diff) < len(full):
-                    return diff
-            return full
+            content = self.content
+            return _state.render_change(
+                full=_context_element(self.id, content),
+                previous=previous,
+                base_hash=self.base_hash,
+                diff=lambda before: _context_diff_element(self.id, before, content),
+            )
         return _context_element(self.id, _withdrawal_text(inline_system=inline_system))
 
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
@@ -3712,11 +3709,6 @@ class InstructionDeltaPart:
         return [_otel_messages.TextPart(type='text', content=self.render())] if settings.include_content else []
 
     __repr__ = _utils.dataclasses_no_defaults_repr
-
-
-def _instruction_text_hash(text: str) -> str:
-    """The digest an `InstructionDeltaPart.base_hash` records for the text it replaces."""
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _withdrawal_text(*, inline_system: bool) -> str:
@@ -3950,7 +3942,7 @@ class InstructionDigest:
     @classmethod
     def of(cls, part: InstructionPart) -> InstructionDigest:
         """The digest of a rewrite-mode `part`."""
-        return cls(id=part.id, dynamic=part.dynamic, content_hash=_instruction_text_hash(part.content))
+        return cls(id=part.id, dynamic=part.dynamic, content_hash=_state.text_hash(part.content))
 
     def matches(self, part: InstructionPart) -> bool:
         """Whether `part` is a rewrite-mode block this digest records unchanged."""
