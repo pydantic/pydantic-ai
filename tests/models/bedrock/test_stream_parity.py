@@ -9,6 +9,7 @@ and replays each recording through both.
 from __future__ import annotations as _annotations
 
 import dataclasses
+import itertools
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -45,7 +46,8 @@ pytestmark = [
 _TESTS_DIR = Path(__file__).parents[2]
 
 
-def _recorded_streams() -> dict[str, HttpInteraction]:
+@pytest.fixture(scope='module')
+def recorded_streams() -> dict[str, HttpInteraction]:
     streams: dict[str, HttpInteraction] = {}
     for path in sorted(_TESTS_DIR.rglob('*.yaml')):
         if '/converse-stream' not in path.read_text():
@@ -57,6 +59,8 @@ def _recorded_streams() -> dict[str, HttpInteraction]:
             # An error response has no stream to compare.
             if interaction.request.uri.endswith('/converse-stream') and interaction.response.status == 200:
                 streams[f'{path.relative_to(_TESTS_DIR)}#{index}'] = interaction
+    # Guards against a cassette format change silently leaving nothing to compare.
+    assert len(streams) > 10
     return streams
 
 
@@ -199,13 +203,18 @@ async def _streamed_and_complete(
     return _comparable(streamed.get()), _comparable(complete)
 
 
-async def test_recorded_streams_match_the_complete_response(replay: _Replay) -> None:
-    streams = _recorded_streams()
-    # Guards against a cassette format change silently leaving nothing to compare.
-    assert len(streams) > 10
+# Splits the replays across tests so that no single test carries all of them against the per-test budget.
+_STRIDE = 8
 
+
+# One worker runs every offset, so the cassettes are scanned once.
+@pytest.mark.xdist_group(name='bedrock_stream_parity')
+@pytest.mark.parametrize('offset', range(_STRIDE))
+async def test_recorded_streams_match_the_complete_response(
+    offset: int, replay: _Replay, recorded_streams: dict[str, HttpInteraction]
+) -> None:
     streamed: dict[str, dict[str, Any]] = {}
     complete: dict[str, dict[str, Any]] = {}
-    for name, interaction in streams.items():
+    for name, interaction in itertools.islice(recorded_streams.items(), offset, None, _STRIDE):
         streamed[name], complete[name] = await _streamed_and_complete(interaction, replay)
     assert streamed == complete
