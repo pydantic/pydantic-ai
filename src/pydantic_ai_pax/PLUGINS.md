@@ -157,7 +157,7 @@ unset shows as `error` until you set it. Stdio server stderr goes to `mcp_logs/N
 
 Stdio servers also accept `cwd`; `http` and `sse` servers accept `auth: "oauth"`;
 every server accepts `timeout` (seconds for the initialize handshake),
-`enabled: false`, `defer_loading: false`, and `description`. Names start with a letter and contain letters, digits, and
+`enabled: false`, `defer_loading: false`, `description`, and `authority`. Names start with a letter and contain letters, digits, and
 hyphens. Underscores are reserved for the separator so server/tool name pairs
 cannot produce the same name.
 
@@ -196,7 +196,8 @@ A Pax build older than these keys rejects a `mcp.json` or project file that uses
 them. When servers given as plugin settings use them, `/plugins add`, `enable`, or
 `disable` in a session saves the `mcp` settings with the `mcp-defer-loading` feature
 tag, so an older build ignores every server saved in those settings, with a notice,
-instead of failing to load `mcp`.
+instead of failing to load `mcp`. A server that sets `authority` tags them with
+`mcp-authority` the same way, for builds from before that key.
 
 ### Project servers and trust
 
@@ -238,6 +239,25 @@ project server lasts for the session; edit the project file to change it
 permanently. When a name exists in more than one place, your own server wins,
 then plugin settings, then `.pax/mcp_servers.json` (or `.clai/mcp_servers.json`
 fallback), then `.mcp.json`.
+
+### How much a server is trusted
+
+Every server accepts `authority`: `"operator"`, `"user"` or `"none"`, how much
+authority what the server adds mid-conversation, such as its instructions, has with
+the model. Below `"operator"`, Pax lowers the server's capability with
+`with_authority`, so that content reaches the model as data rather than in your
+instructions. An unrecognized value is an error. Its tool names and descriptions
+still reach the model as the server wrote them.
+
+Where a server is configured only caps its `authority`, and never raises it. Your
+own servers and plugin-settings servers are capped at `"operator"`, so omitted, the
+field means `"operator"`. A server from a project file is capped at what
+[folder trust](docs/reference.md#folder-trust) gives that folder's files: `"none"`
+in an untrusted or undecided folder, `"operator"` in a trusted one. Omitted, it has
+as much as that allows. Accepting a file with `/mcp trust accept` lets its servers
+run; it doesn't raise the cap. A server that asks for more than its folder allows
+is capped, and Pax prints a line naming the server, the level it asked for and the
+level it got.
 
 ### Plugin settings and gaps
 

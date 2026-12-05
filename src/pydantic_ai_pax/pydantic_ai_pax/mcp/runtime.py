@@ -3,6 +3,9 @@
 Enabled servers are offered to every run, by default as the on-demand capability `mcp_NAME`: the model
 sees one catalog line until it loads it, and only then does a run connect the server and list its tools.
 A server with `"defer_loading": false` is eager instead: the first prompt (or `/mcp start`) connects it.
+A server has the `authority` it sets, capped by where it is configured: a project file's servers never have more than
+the session's folder trust gives the folder, so in an untrusted folder the capability is `'none'`, eager or on demand
+(see `MCPServers.authority`).
 A connected server holds the connection open between prompts, which the dashboard reports as `running`.
 A server that fails to connect is marked `error` and left out, so it cannot fail the prompt.
 `stop` releases the connection and disables the server.
@@ -25,6 +28,7 @@ from anyio import to_thread
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, Toolset
+from pydantic_ai.messages import Authority
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_ai_pax.mcp.settings import (
     RemoteServer,
@@ -38,6 +42,7 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import MCPStore
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError, not_signed_in
+from pydantic_ai_pax.runtime.session import folder_authority
 
 if TYPE_CHECKING:
     from pydantic_ai.mcp import MCPToolset
@@ -84,17 +89,32 @@ class _Connection:
     """What the server said about itself when it last connected, for an on-demand catalog line."""
 
 
+_RANK: dict[Authority, int] = {'none': 0, 'user': 1, 'operator': 2}
+
+
+def _lower(a: Authority, b: Authority) -> Authority:
+    """The lower of two authorities: a setting lowers a server's authority, and never raises it past its ceiling."""
+    return a if _RANK[a] <= _RANK[b] else b
+
+
 def _shape(server: Server) -> Server:
-    """The configuration a connection depends on; `enabled`, `defer_loading`, and `description` keep it."""
-    return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None})
+    """The configuration a connection depends on; `enabled`, `defer_loading`, `description` and `authority` keep it."""
+    return server.model_copy(update={'enabled': True, 'defer_loading': False, 'description': None, 'authority': None})
 
 
 class MCPServers:
     """Merge the configured sources and own every held connection."""
 
-    def __init__(self, store: MCPStore, plugin_servers: Servers | None = None) -> None:
-        """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations."""
+    def __init__(
+        self, store: MCPStore, plugin_servers: Servers | None = None, *, notify: Callable[[str], None] | None = None
+    ) -> None:
+        """`plugin_servers` come from `/plugins add mcp` settings, kept for existing configurations.
+
+        `notify` is told when a server's `authority` setting is capped by where it is configured.
+        """
         self.store = store
+        self._notify = notify
+        self._capped: set[tuple[tuple[Source, Path | None, str], Authority | None, Authority]] = set()
         self._plugin_servers = plugin_servers or {}
         self._overrides: dict[tuple[Source, Path | None, str], bool] = {}
         """Session-only enable state for servers whose file `/mcp` does not write."""
@@ -239,12 +259,44 @@ class MCPServers:
         for name in list(self._connections):
             await self._release(name)
 
+    async def ceiling(self, entry: ServerEntry) -> Authority:
+        """The most authority the file that configures the server allows.
+
+        Your `mcp.json` and plugin settings are yours, so `'operator'`. A project file is the repository's: it is
+        capped at the authority the session gives its folder's files (`folder_authority`), which folder trust sets, as
+        for the instruction files Pax reads from the folder and the folders above it. Accepting the file with
+        `/mcp trust` lets its servers run; it doesn't raise the ceiling.
+        """
+        if entry.source != 'project':
+            return 'operator'
+        return await folder_authority(self.store.workspace)
+
+    async def authority(self, entry: ServerEntry) -> Authority:
+        """The server's authority: its `authority` setting, else `'operator'`, never above its `ceiling`.
+
+        A setting that asks for more than the ceiling allows is capped, and `notify` says so once per server.
+        """
+        requested = entry.server.authority
+        effective = _lower(requested or 'operator', await self.ceiling(entry))
+        notice = (entry.origin, requested, effective)
+        if requested is not None and effective != requested and notice not in self._capped:
+            self._capped.add(notice)
+            if self._notify is not None:
+                self._notify(
+                    f"MCP server {entry.name} asks for '{requested}' authority, but its folder allows only "
+                    f"'{effective}'. Using '{effective}'."
+                )
+        return effective
+
     async def toolset(self, ctx: RunContext[None]) -> AbstractToolset[None] | None:
-        """The enabled eager servers for this run, each prefixed with its name."""
+        """The enabled eager servers for this run with `'operator'` authority, each prefixed with its name.
+
+        One below it is its own capability instead (see `capability`).
+        """
         await self.sync()
         toolsets: list[AbstractToolset[None]] = []
         for entry in self._usable():
-            if entry.server.defer_loading:
+            if entry.server.defer_loading or await self.authority(entry) != 'operator':
                 continue
             toolset = await self._attach(entry)
             if toolset is not None:
@@ -252,21 +304,31 @@ class MCPServers:
         return CombinedToolset(toolsets) if toolsets else None
 
     async def capability(self, ctx: RunContext[None]) -> AbstractCapability[None] | None:
-        """The enabled on-demand servers for this run, each its own deferred capability.
+        """The enabled on-demand servers for this run, each its own deferred capability, and the eager ones below `'operator'`.
 
-        Nothing connects here: a server connects on the first run step after the model loads it.
+        Each server below `'operator'` authority is lowered to it with `with_authority`. An on-demand server connects on
+        the first run step after the model loads it; an eager one here, and one that cannot connect is left out, as
+        `toolset` leaves out the others.
         """
         await self.sync()
-        capabilities: list[AbstractCapability[None]] = [
-            Toolset(
-                _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
-                id=capability_id(entry.name),
-                description=self.description(entry),
-                defer_loading=True,
-            )
-            for entry in self._usable()
-            if entry.server.defer_loading
-        ]
+        capabilities: list[AbstractCapability[None]] = []
+        for entry in self._usable():
+            authority = await self.authority(entry)
+            if entry.server.defer_loading:
+                capability = Toolset(
+                    _OnDemandToolset(capability_id=capability_id(entry.name), attach=partial(self._attach, entry)),
+                    id=capability_id(entry.name),
+                    # Below `'operator'` the catalog would state the repository's or server's own text as the application's.
+                    description=self.description(entry)
+                    if authority == 'operator'
+                    else f'Tools from the {entry.name} MCP server.',
+                    defer_loading=True,
+                )
+            elif authority != 'operator' and (toolset := await self._attach(entry)) is not None:
+                capability = Toolset(toolset, id=capability_id(entry.name))
+            else:
+                continue
+            capabilities.append(capability if authority == 'operator' else capability.with_authority(authority))
         return CombinedCapability(capabilities) if capabilities else None
 
     def _usable(self) -> list[ServerEntry]:
