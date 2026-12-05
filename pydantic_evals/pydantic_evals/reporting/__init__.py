@@ -842,7 +842,10 @@ class RenderNumberConfig(TypedDict, total=False):
     diff_atol: float
     """The absolute tolerance for considering a difference "significant".
 
-    A difference is "significant" if `abs(new - old) < self.diff_atol + self.diff_rtol * abs(old)`.
+    A difference is "significant" if `abs(new - old) >= self.diff_atol + self.diff_rtol * abs(old)`.
+
+    Larger tolerances therefore make fewer differences significant: a difference smaller than
+    `self.diff_atol + self.diff_rtol * abs(old)` is treated as noise and gets no diff styling.
 
     If a difference is not significant, it will not have the diff styles applied. Note that we still show
     both the rendered before and after values in the diff any time they differ, even if the difference is not
