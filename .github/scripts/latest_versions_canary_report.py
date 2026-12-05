@@ -611,7 +611,7 @@ def main() -> int:
     args = parser.parse_args()
     result: str = args.result
     # A leg that hits `timeout-minutes` ends the canary job as `cancelled`. Cancelling the whole run never gets here:
-    # the report job's `!cancelled()` skips it.
+    # the report job's `!cancelled()` skips it. A skipped canary ran nothing.
     if result == 'skipped':
         print(f'canary result {result!r}: nothing to report')
         return 0

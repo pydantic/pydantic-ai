@@ -799,17 +799,17 @@ def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, mo
 
 
 @pytest.mark.parametrize(
-    'reported,signatures',
+    'legs_reported,signatures',
     [
         (True, [f'test step times out or is cancelled on Python {python}' for python in ('3.11', '3.15')]),
         (False, ['canary run fails with no readable report']),
     ],
 )
 def test_main_files_a_cancelled_canary(
-    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch, reported: bool, signatures: list[str]
+    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch, legs_reported: bool, signatures: list[str]
 ):
     reports = tmp_path / 'reports'
-    if reported:
+    if legs_reported:
         write_leg(reports, '3.11', test='cancelled')
         write_leg(reports, '3.15', test='cancelled')
     client = FakeClient()
