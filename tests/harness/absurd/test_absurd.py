@@ -53,6 +53,7 @@ from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolse
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
+    _CONTROL_FLOW_KINDS,  # pyright: ignore[reportPrivateUsage]
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
@@ -602,31 +603,48 @@ class TestToolResults:
     def test_every_core_result_kind_is_classified(self) -> None:
         # A result kind core adds must be sorted into checkpointed or not before it can reach a task.
         kinds = set(TypeAdapter(CallToolResult).json_schema()['discriminator']['mapping'])
-        assert kinds == _RAW_RESULT_KINDS | _UNCHECKPOINTED_KINDS
+        assert kinds == _RAW_RESULT_KINDS | _CONTROL_FLOW_KINDS | _UNCHECKPOINTED_KINDS
 
-    async def test_model_retry_is_not_checkpointed_and_the_tool_reruns_on_replay(self, absurd: AsyncAbsurd) -> None:
+    async def test_model_retry_is_checkpointed_and_the_tool_does_not_rerun_on_replay(self, absurd: AsyncAbsurd) -> None:
         model_calls = {'calls': 0}
         tool_calls = {'calls': 0}
         toolset = FunctionToolset(id='tools')
 
         @toolset.tool_plain
         def flaky() -> str:
-            tool_calls['calls'] += 1
-            raise ModelRetry('nope, try again')
+            tool_calls['calls'] += 1  # the side effect, before asking for a retry
+            if tool_calls['calls'] == 1:
+                raise ModelRetry('nope, try again')
+            # Only a replay that runs the recorded call again reaches the line below.
+            return 'fine'  # pragma: no cover
 
         model = _tool_calling_model(ToolCallPart('flaky'), counter=model_calls)
         agent = Agent(model, name='retry', toolsets=[toolset], capabilities=[AbsurdDurability()])
 
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
-        # The `ModelRetry` propagates out of the step, so nothing is stored.
-        assert list(await checkpoints(absurd, ctx.task_id)) == ['retry__model.request', 'retry__model.request#2']
+        assert list(await checkpoints(absurd, ctx.task_id)) == [
+            'retry__model.request',
+            'retry__function_toolset__tools.call_tool:flaky',
+            'retry__model.request#2',
+        ]
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
 
-        # Both model responses come from their checkpoints; only the tool runs again.
+        # Every step, including the retried tool call, is served from its checkpoint.
+        def returned(messages: list[ModelMessage]) -> list[tuple[str, object, str]]:
+            return [
+                (p.tool_name, p.content, p.outcome) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)
+            ]
+
         assert first.output == second.output == 'done'
-        assert model_calls['calls'] == tool_calls['calls'] == 2
+        assert (
+            returned(second.all_messages())
+            == returned(first.all_messages())
+            == [('flaky', 'nope, try again', 'retried')]
+        )
+        assert tool_calls['calls'] == 1
+        assert model_calls['calls'] == 2
 
     async def test_tool_return_with_non_user_content_is_not_checkpointed_and_the_tool_reruns_on_replay(
         self, absurd: AsyncAbsurd
@@ -723,8 +741,9 @@ class TestToolResults:
                     'result': {'kind': 'tool-return', 'return_value': 'x', 'content': 'y'},
                 }
             },
+            {'__pydantic_ai_harness_absurd_control_flow__': {'kind': 'model_retry', 'message': 'try again'}},
         ],
-        ids=['tool-return-kind', 'reserved-key', 'envelope-shaped'],
+        ids=['tool-return-kind', 'reserved-key', 'envelope-shaped', 'control-flow-shaped'],
     )
     async def test_raw_dict_that_looks_encoded_round_trips(self, absurd: AsyncAbsurd, value: dict[str, object]) -> None:
         calls = {'calls': 0}
