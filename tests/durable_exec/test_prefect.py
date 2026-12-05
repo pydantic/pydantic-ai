@@ -263,6 +263,19 @@ def test_durability_codecs() -> None:
     assert JSON_CODEC.load(list[int], value) == value
 
 
+def test_prefect_durability_engine_spec_declares_how_flow_code_runs() -> None:
+    """Flow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = PrefectDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        False,
+        True,
+        False,
+    )
+
+
 def test_durability_engine_spec_rejects_missing_lifecycle() -> None:
     with pytest.raises(
         UserError,
