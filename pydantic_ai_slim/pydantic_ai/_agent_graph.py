@@ -2432,6 +2432,7 @@ async def _prepare_request_parameters(
         _telemetry_mcp_url_toolset_ids=mcp_telemetry_url_toolset_ids(ctx.deps.tool_manager.toolset),
         deferred_capability_ids=deferred_capability_ids,
         deferred_capabilities=await _deferred_capability_catalog(run_context),
+        may_add_deferred_tools=bool(deferred_capability_ids),
         revealed_tool_names=_revealed_tool_names(
             run_context.discovered_tool_names,
             function_tools,

@@ -1,0 +1,278 @@
+"""The wire-only `pydantic_ai_deferred_tools` placeholder on Anthropic.
+
+A run with a deferred capability declares a placeholder deferred tool from its first request, so a deferred tool that
+first appears mid-run (a capability load, a tool added by a hook) lands behind it and leaves the cached prefix of the
+earlier requests intact. The placeholder never reaches `ctx.tools` or history, and is left out wherever another
+deferred entry already holds the position or the model can't take `defer_loading`.
+"""
+
+from __future__ import annotations as _annotations
+
+from typing import Any
+
+import pytest
+
+from pydantic_ai import Agent, ModelMessage, ModelMessagesTypeAdapter, ModelRequest, RunContext, Tool, UserPromptPart
+from pydantic_ai.capabilities import Capability, ToolSearch
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset
+
+from ..conftest import RequestCapture, try_import
+from .conftest import AnthropicModelFactory, json_objects
+
+with try_import() as imports_successful:
+    from anthropic.types.beta import BetaTextBlock, BetaUsage
+
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    from .test_anthropic import MockAnthropic, completion_message, get_mock_chat_completion_kwargs
+
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='anthropic not installed')
+
+_DEFERRED_TOOLS_PLACEHOLDER: dict[str, Any] = {
+    'name': 'pydantic_ai_deferred_tools',
+    'description': 'Placeholder that lets deferred tools be added later; never callable.',
+    'input_schema': {'type': 'object', 'properties': {}},
+    'defer_loading': True,
+}
+
+
+def _refunds_capability() -> Capability[None]:
+    refunds = Capability[None](id='refunds', description='Refund policy tools.', defer_loading=True)
+
+    @refunds.tool_plain
+    def lookup_refund_policy(order_id: str) -> str:  # pragma: no cover
+        return f'{order_id}: refund allowed'
+
+    return refunds
+
+
+def _tool_names(body: dict[str, Any]) -> list[str]:
+    return [str(tool.get('name', tool.get('type'))) for tool in json_objects(body['tools'])]
+
+
+@pytest.mark.vcr()
+async def test_anthropic_deferred_capability_run_declares_a_placeholder_deferred_tool_on_every_request(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """A run with a deferred capability declares the placeholder from its first request, before any load.
+
+    The first deferred declaration adds a one-time preamble to the prompt on some models, so it has to be in the
+    prefix before the first real deferred tool is revealed, not on the request where that happens. The placeholder is
+    wire-only: the run's tools and history never hold it.
+    """
+    agent: Agent[None, str] = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None), capabilities=[_refunds_capability()]
+    )
+
+    result = await agent.run('First load the refunds capability. Then reply with just "Done."')
+
+    bodies = request_capture.bodies('/v1/messages')
+    assert len(bodies) >= 2
+    for body in bodies:
+        assert _tool_names(body) == ['load_capability', 'pydantic_ai_deferred_tools', 'lookup_refund_policy']
+        assert json_objects(body['tools'])[1] == _DEFERRED_TOOLS_PLACEHOLDER
+    assert 'pydantic_ai_deferred_tools' not in ModelMessagesTypeAdapter.dump_json(result.all_messages()).decode()
+
+
+@pytest.mark.vcr()
+async def test_anthropic_deferred_capability_tool_added_mid_run_follows_the_placeholder(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """A deferred tool that first appears mid-run lands after a placeholder declared from the first request.
+
+    No tool is deferred on request 1, so without the placeholder the later request would be the first to
+    declare a deferred tool (and, on some models, add the one-time preamble), moving the cached prefix. Each
+    request's tools must stay a prefix of the next one's, with the placeholder at the same index throughout.
+    """
+    toolset = FunctionToolset[None]()
+    notes = Capability[None](id='notes', description='Notes tools.', toolsets=[toolset], defer_loading=True)
+    agent: Agent[None, str] = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None), capabilities=[notes]
+    )
+
+    @agent.tool_plain
+    def add_tool() -> str:
+        def late_notes_lookup(topic: str) -> str:  # pragma: no cover
+            return topic
+
+        toolset.add_function(late_notes_lookup)
+        return 'Added.'
+
+    await agent.run('Call add_tool once, then reply with just "Done."')
+
+    names = [_tool_names(body) for body in request_capture.bodies('/v1/messages')]
+    assert len(names) >= 2
+    assert names[0] == ['load_capability', 'add_tool', 'pydantic_ai_deferred_tools']
+    for earlier, later in zip(names, names[1:]):
+        assert later[: len(earlier)] == earlier
+    assert names[-1] == ['load_capability', 'add_tool', 'pydantic_ai_deferred_tools', 'late_notes_lookup']
+    last_tools = json_objects(request_capture.bodies('/v1/messages')[-1]['tools'])
+    assert last_tools[3]['defer_loading'] is True
+
+
+@pytest.mark.vcr()
+async def test_anthropic_placeholder_deferred_tool_is_declared_alike_in_a_later_run(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """A later run over a history that loaded the capability declares the same `tools` as the first run did."""
+    agent: Agent[None, str] = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None), capabilities=[_refunds_capability()]
+    )
+
+    first = await agent.run('First load the refunds capability. Then reply with just "Done."')
+    first_count = len(request_capture.bodies('/v1/messages'))
+    await agent.run('Reply with just "Again."', message_history=first.all_messages())
+
+    bodies = request_capture.bodies('/v1/messages')
+    assert len(bodies) > first_count
+    assert bodies[first_count]['tools'] == bodies[0]['tools']
+
+
+@pytest.mark.vcr()
+async def test_anthropic_placeholder_deferred_tool_is_not_an_agent_tool(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """The placeholder is not in `ctx.tools`: the model can't call it, and tools can't see it."""
+    agent: Agent[None, str] = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None), capabilities=[_refunds_capability()]
+    )
+    seen: list[str] = []
+
+    @agent.tool
+    def inspect_tools(ctx: RunContext[None]) -> str:
+        seen.extend(ctx.tools)
+        return 'ok'
+
+    await agent.run('Call inspect_tools once, then reply with just "Done."')
+
+    assert sorted(seen) == ['inspect_tools', 'load_capability', 'lookup_refund_policy']
+    assert 'pydantic_ai_deferred_tools' in _tool_names(request_capture.body('/v1/messages'))
+
+
+@pytest.mark.vcr()
+async def test_anthropic_placeholder_deferred_tool_is_left_out_without_a_deferred_capability(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """A run without a deferred capability may never reveal a deferred tool mid-run, so it declares no placeholder."""
+    agent: Agent[None, str] = Agent(anthropic_model('claude-haiku-4-5', capture=True), deps_type=type(None))
+
+    @agent.tool_plain
+    def lookup_refund_policy(order_id: str) -> str:  # pragma: no cover
+        return f'{order_id}: refund allowed'
+
+    await agent.run('Reply with just "Done."')
+
+    assert _tool_names(request_capture.body('/v1/messages')) == ['lookup_refund_policy']
+
+
+@pytest.mark.vcr()
+async def test_anthropic_placeholder_deferred_tool_is_left_out_with_native_tool_search(
+    allow_model_requests: None, anthropic_model: AnthropicModelFactory, request_capture: RequestCapture
+):
+    """The tool-search corpus already declares deferred entries, so a native search surface gets no placeholder."""
+
+    def searchable_tool(query: str) -> str:  # pragma: no cover
+        return query
+
+    agent: Agent[None, str] = Agent(
+        anthropic_model('claude-haiku-4-5', capture=True),
+        deps_type=type(None),
+        tools=[Tool(searchable_tool, defer_loading=True)],
+        capabilities=[_refunds_capability(), ToolSearch(strategy='regex')],
+    )
+
+    await agent.run('Reply with just "Done."')
+
+    names = _tool_names(request_capture.body('/v1/messages'))
+    assert 'tool_search_tool_regex' in names
+    assert 'pydantic_ai_deferred_tools' not in names
+
+
+@pytest.mark.parametrize('count_tokens', [False, True])
+async def test_anthropic_placeholder_deferred_tool_is_left_out_on_a_model_without_standalone_deferral(
+    allow_model_requests: None, count_tokens: bool
+):
+    """A model that can't take `defer_loading` withholds deferred tools instead, so it declares no placeholder.
+
+    Not a VCR test: it needs a model without standalone deferral and hand-built `ModelRequestParameters`
+    (including `count_tokens`), and no agent run on a recorded model reaches that combination.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='unused', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    )
+    model = AnthropicModel('claude-3-5-haiku-latest', provider=AnthropicProvider(anthropic_client=mock_client))
+    assert model.tool_deferral_mode is None
+    params = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(name='load_capability', parameters_json_schema={'type': 'object'}),
+            ToolDefinition(name='lookup_refund_policy', parameters_json_schema={'type': 'object'}, defer_loading=True),
+        ],
+        tool_visibility={'lookup_refund_policy': 'deferred'},
+        may_add_deferred_tools=True,
+    )
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hi')])]
+
+    if count_tokens:
+        await model.count_tokens(messages, None, params)
+    else:
+        await model.request(messages, None, params)
+
+    [request] = get_mock_chat_completion_kwargs(mock_client)
+    assert [tool['name'] for tool in request['tools']] == ['load_capability']
+
+
+async def test_anthropic_count_tokens_counts_the_placeholder_deferred_tool(allow_model_requests: None):
+    """The count sends the placeholder the request does, so the counted prompt matches the real one.
+
+    Not a VCR test: it compares `count_tokens` and `request` for the same hand-built `ModelRequestParameters`,
+    a model-level call no agent run makes.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='unused', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    )
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='load_capability', parameters_json_schema={'type': 'object'})],
+        may_add_deferred_tools=True,
+    )
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hi')])]
+
+    await model.count_tokens(messages, None, params)
+    await model.request(messages, None, params)
+
+    count, request = get_mock_chat_completion_kwargs(mock_client)
+    assert count['tools'] == request['tools']
+    assert count['tools'][-1] == _DEFERRED_TOOLS_PLACEHOLDER
+
+
+@pytest.mark.parametrize('count_tokens', [False, True])
+async def test_anthropic_placeholder_deferred_tool_does_not_satisfy_the_all_deferred_guard(
+    allow_model_requests: None, count_tokens: bool
+):
+    """The placeholder is deferred, so it is left out where every other entry is, and the guard still raises.
+
+    Unit test at the `ModelRequestParameters` level: `load_capability` is always visible in a run with a deferred
+    capability, so a run can't reach this.
+    """
+    mock_client = MockAnthropic.create_mock(
+        completion_message([BetaTextBlock(text='unused', type='text')], BetaUsage(input_tokens=1, output_tokens=1))
+    )
+    model = AnthropicModel('claude-sonnet-5-5', provider=AnthropicProvider(anthropic_client=mock_client))
+    params = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(name='only_tool', parameters_json_schema={'type': 'object'}, defer_loading=True)
+        ],
+        tool_visibility={'only_tool': 'deferred'},
+        may_add_deferred_tools=True,
+    )
+    messages: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content='Hi')])]
+    with pytest.raises(UserError, match=r'Make at least one tool visible'):
+        if count_tokens:
+            await model.count_tokens(messages, None, params)
+        else:
+            await model.request(messages, None, params)
+    assert get_mock_chat_completion_kwargs(mock_client) == []
