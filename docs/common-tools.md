@@ -90,6 +90,7 @@ Would you like help finding a current source or additional details on where to l
 The web fetch tool allows your agent to fetch the content of web pages and convert them to markdown.
 It uses [SSRF protection](https://owasp.org/www-community/attacks/Server_Side_Request_Forgery) to prevent server-side request forgery attacks.
 The private addresses it refuses are described under [Blocked addresses](input.md#blocked-addresses); `allow_local_urls=True` allows them, except cloud metadata addresses, which stay blocked.
+Text is decoded with the charset in the response's `Content-Type` header; an HTML page without one is decoded with the charset it declares in a `<meta charset>` or `http-equiv` tag, and anything else as UTF-8.
 
 ### Installation
 
