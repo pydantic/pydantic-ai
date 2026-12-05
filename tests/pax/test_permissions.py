@@ -501,7 +501,7 @@ def test_settings_copy_the_harness_permission_mode() -> None:
     [(True, None), (False, 'not now'), (False, None)],
 )
 async def test_approval_handler_answers_require_tool_approval_calls(approved: bool, denial_reason: str | None) -> None:
-    """`approval_handler` prompts for `_require_tool_approval` calls with full arguments and tool-call wording."""
+    """`approval_handler` prompts for `require_tool_approval` calls with full arguments and tool-call wording."""
     seen: list[PermissionRequest] = []
 
     async def approver(request: PermissionRequest) -> PermissionDecision:

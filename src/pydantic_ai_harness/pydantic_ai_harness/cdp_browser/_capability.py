@@ -67,7 +67,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     allow_headless_override: bool = False
     """Let the model pass `headless` to a tool call, to show the browser in a window or hide it again.
 
-    Switching restarts Chrome on a blank page. Without this, the tools' schemas leave `headless` out.
+    Switching restarts Chrome on a blank page. Without this, the tools' schemas leave `headless` out. A headed run
+    shares the desktop's clipboard, so this also lets the model, and any page text that steers it, paste and read it.
     """
 
     allow_keep_open: bool = False

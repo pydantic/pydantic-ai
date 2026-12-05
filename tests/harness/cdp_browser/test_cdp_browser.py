@@ -20,7 +20,6 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -62,7 +61,7 @@ from tests.harness._legacy_durable_wrappers import (
     wrap_in_legacy_durable_agent,
 )
 
-from ._fake_chrome import PAGE_SESSION, FakeChrome, pause_expression
+from ._fake_chrome import PAGE_SESSION, FakeChrome, FakeProcess, pause_expression
 
 
 def calls_then_reply(*calls: dict[str, object]) -> FunctionModel:
@@ -1077,10 +1076,7 @@ class TestDurabilityRejection:
 
 
 class TestDeferredLoading:
-    async def test_deferred_capability_does_not_launch_chrome_until_used(
-        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setattr(client_module, 'find_chrome', Mock(side_effect=FileNotFoundError('Chrome not found')))
+    async def test_deferred_capability_does_not_launch_chrome_until_used(self, chrome: FakeChrome):
         seen_tools: list[list[str]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -1202,12 +1198,14 @@ class TestCDPBrowserProfile:
         assert commands(chrome, None) == snapshot(
             ['Browser.setDownloadBehavior', 'Target.createTarget', 'Target.setAutoAttach', 'Target.closeTarget']
         )
+        # The first run opened TAB-1 on its kept profile; this run opened TAB-2 and closed only that.
         assert [params for _, method, params in chrome.received if method == 'Target.closeTarget'] == [
-            {'targetId': 'TAB-1'}
+            {'targetId': 'TAB-2'}
         ]
-        # The other run's tab is guarded too, but the command went to this run's tab.
+        # The other run's tabs are guarded too, but the command went to this run's tab.
         assert 'Runtime.evaluate' not in commands(chrome, PAGE_SESSION)
-        assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-1')
+        assert 'Runtime.evaluate' not in commands(chrome, 'session-TAB-1')
+        assert 'Runtime.evaluate' in commands(chrome, 'session-TAB-2')
 
     async def test_a_chrome_started_with_other_settings_is_not_adopted(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1253,8 +1251,7 @@ class TestCDPBrowserProfile:
             port_file = f'{reserve_loopback_port()}\n/devtools/browser/gone\n'
         (profile / 'DevToolsActivePort').write_text(port_file)
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
-        assert len(chrome.launches) == 1
-        assert 'Target.createTarget' not in commands(chrome, None)
+        assert len(chrome.launches) == 1 and 'Browser.close' in commands(chrome, None)
 
     async def test_a_tab_chrome_does_not_open_fails_the_run(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1279,8 +1276,95 @@ class TestCDPBrowserProfile:
         with pytest.raises(client_module.CDPError, match='no'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert [params for _, method, params in chrome.received if method == 'Target.closeTarget'] == [
-            {'targetId': 'TAB-1'}
+            {'targetId': 'TAB-2'}
         ]
+
+    async def test_runs_on_one_profile_find_or_launch_chrome_one_at_a_time(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The second run waits while the first launches, then opens a tab in its Chrome rather than launching one."""
+        profile = tmp_path / 'shared'
+        launching, second_attached = anyio.Event(), anyio.Event()
+        release = anyio.Event()
+        start = chrome.start
+
+        async def gated_start(args: list[str]) -> FakeProcess:
+            launching.set()
+            await release.wait()
+            return await start(args)
+
+        monkeypatch.setattr(client_module, 'start_process', gated_start)
+
+        async def first(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            await second_attached.wait()
+            return ModelResponse(parts=[TextPart('first')])
+
+        async def second(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            second_attached.set()
+            return ModelResponse(parts=[TextPart('second')])
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(Agent(FunctionModel(first), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'a')
+            await launching.wait()
+            tg.start_soon(Agent(FunctionModel(second), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+            # Without the profile lock, the second run would find no port file yet and launch a Chrome of its own.
+            await anyio.wait_all_tasks_blocked()
+            release.set()
+        assert len(chrome.launches) == 1
+        assert commands(chrome, None).count('Target.createTarget') == 2
+
+    async def test_a_policy_subclass_shares_chrome_only_with_the_same_policy(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A subclass can refuse on state the policy's fields don't show, so an equal-looking one is not trusted."""
+
+        class Custom(EgressPolicy):
+            pass
+
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        policy = Custom()
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile, policy=policy)]).run('a')
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile, policy=policy)]).run('b')
+        assert len(chrome.launches) == 1
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile, policy=Custom())]).run('c')
+
+    async def test_popups_of_the_run_are_closed_with_its_tab(self, chrome: FakeChrome, tmp_path: Path):
+        """A popup outlives its opener's connection, so the run closes the pages its tab opened."""
+
+        def popup(target_id: str, opener: str) -> dict[str, object]:
+            info = {'targetId': target_id, 'type': 'page', 'openerId': opener}
+            params = {'sessionId': f'popup-{target_id}', 'targetInfo': info, 'waitingForDebugger': True}
+            return {'method': 'Target.attachedToTarget', 'params': params}
+
+        chrome.browser_events = [popup('POPUP', 'TAB-1'), popup('NESTED', 'POPUP'), popup('OTHER', 'PAGE-TARGET')]
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        closed = [params['targetId'] for _, method, params in chrome.received if method == 'Target.closeTarget']
+        assert closed == ['TAB-1', 'NESTED', 'POPUP']
+
+    async def test_a_profile_others_can_write_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Its port file decides which Chrome a run sends commands to, so another user must not be able to plant one."""
+        profile = tmp_path / 'shared'
+        profile.mkdir()
+        profile.chmod(0o777)
+        with pytest.raises(RuntimeError, match='owned by another user or writable by others'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert chrome.launches == []
+
+    async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        profile = tmp_path / 'profile'
+        profile.mkdir()
+        outside = tmp_path / 'outside.txt'
+        outside.write_text('untouched')
+        (profile / 'pydantic-ai-cdp-browser.json').symlink_to(outside)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert outside.read_text() == 'untouched'
+        record = profile / 'pydantic-ai-cdp-browser.json'
+        assert not record.is_symlink() and 'owner' in record.read_text()
 
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-features, --proxy-server'):
@@ -1400,6 +1484,78 @@ class TestCDPBrowserWindow:
         await agent.run('hi')
         assert len(chrome.launches) == 2
         assert commands(chrome, None).count('Browser.close') == 1, 'only the Chrome it switched away from'
+
+    async def test_headless_alone_is_offered_without_keep_open(self, chrome: FakeChrome):
+        """Each flag offers only its own argument."""
+        seen: list[tuple[str | None, list[str]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not tool_returns(messages):
+                [tool] = info.function_tools
+                seen.append((info.instructions, list(tool.parameters_json_schema['properties'])))
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('1', keep_open=True))])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(allow_headless_override=True)]).run('hi')
+        [(instructions, properties)] = seen
+        assert properties == ['method', 'params', 'wait_for_event', 'timeout', 'headless']
+        assert instructions is not None and 'headless=False' in instructions and 'keep_open' not in instructions
+        assert retries(result.all_messages()) == [
+            '`keep_open` cannot be set on this browser: leave it out of the call.'
+        ]
+
+    async def test_browser_drive_refuses_the_window_arguments_unless_allowed(self, chrome: FakeChrome):
+        driver = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('unused')]))
+        calls = [{'goal': 'look', 'headless': False}, {'goal': 'look', 'keep_open': True}]
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            step = len(tool_returns(messages))
+            if step < len(calls):
+                return ModelResponse(parts=[ToolCallPart('browser_drive', calls[step])])
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(driver=driver)]).run('hi')
+        assert retries(result.all_messages()) == [
+            '`headless` cannot be set on this browser: leave it out of the call.',
+            '`keep_open` cannot be set on this browser: leave it out of the call.',
+        ]
+
+    async def test_browser_drive_switches_headless(self, chrome: FakeChrome):
+        driver = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('unused')]))
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not tool_returns(messages):
+                return ModelResponse(parts=[ToolCallPart('browser_drive', {'goal': 'look', 'headless': False})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        capability = CDPBrowser(driver=driver, allow_headless_override=True)
+        await Agent(FunctionModel(respond), capabilities=[capability]).run('hi')
+        assert [('--headless=new' in args) for args in chrome.launches] == [True, False]
+
+    async def test_a_headless_switch_waits_for_a_call_using_the_tab(self, chrome: FakeChrome):
+        """The switch closes Chrome, so it waits for the call in flight instead of cutting its connection."""
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not tool_returns(messages):
+                calls = [evaluate('hang', timeout=0.05), evaluate('1', headless=False)]
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', call) for call in calls])
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(allow_headless_override=True)]).run('hi')
+        assert retries(result.all_messages()) == [
+            'Runtime.evaluate did not answer within 0.05s, so the page script was stopped; '
+            'try a simpler command or a longer timeout'
+        ]
+        assert len(chrome.launches) == 2
+
+    async def test_a_headless_run_does_not_attach_to_a_window_left_open(self, chrome: FakeChrome, tmp_path: Path):
+        """A window shares the desktop clipboard, so a run that is to stay headless does not take one over."""
+        profile = tmp_path / 'profile'
+        headed = CDPBrowser(user_data_dir=profile, headless=False, allow_keep_open=True)
+        await Agent(calls_then_reply(evaluate('1', keep_open=True)), capabilities=[headed]).run('sign in')
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+        assert len(chrome.launches) == 1
 
     def test_keep_open_needs_a_profile(self):
         with pytest.raises(UserError, match='allow_keep_open leaves Chrome running'):
