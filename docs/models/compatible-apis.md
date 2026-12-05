@@ -545,6 +545,27 @@ agent = Agent(model)
 
 WaveSpeed names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://llm.wavespeed.ai/v1/models` [lists the current model IDs](https://wavespeed.ai/docs/supported-llm-models) without an API key.
 
+### GMI Cloud {#gmi-cloud}
+
+GMI Cloud serves models from many vendors through an OpenAI-compatible Chat Completions API at `https://api.gmi-serving.com/v1`. Pass your GMI Cloud API key (`GMI_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'gmi',
+    base_url='https://api.gmi-serving.com/v1',
+    api_key='your-gmi-api-key',
+)
+model = OpenAIChatModel('qwen/qwen3.8-27b', provider=provider)
+agent = Agent(model)
+...
+```
+
+GMI Cloud names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://api.gmi-serving.com/v1/models` lists the current model IDs.
+
 ## Non-standard finish reasons
 
 When an OpenAI-compatible API returns a `finish_reason` outside the five that OpenAI defines, `OpenAIChatModel` keeps the response, gives it a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `None`, and keeps the raw value in [`provider_details['finish_reason']`][pydantic_ai.messages.ModelResponse.provider_details].
