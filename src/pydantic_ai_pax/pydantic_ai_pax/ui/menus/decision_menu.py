@@ -13,10 +13,11 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners, first_error
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 PRESETS: tuple[tuple[str, str], ...] = (
-    ('typesafe:jev-latest', 'TypeSafe Jev (latest). Reads TYPESAFE_API_KEY.'),
-    ('typesafe:jev-preview', 'TypeSafe Jev (preview). Reads TYPESAFE_API_KEY.'),
+    ('typesafe:jev-latest', 'TypeSafe Jev (latest). Needs the typesafe extra and reads TYPESAFE_API_KEY.'),
+    ('typesafe:jev-preview', 'TypeSafe Jev (preview). Needs the typesafe extra and reads TYPESAFE_API_KEY.'),
     ('system-one:nimble', 'System One Nimble. Set its base_url and api_key in /model settings.'),
     ('system-one:clm-latest', 'System One CLM (latest). Set its base_url and api_key in /model settings.'),
 )
@@ -24,8 +25,6 @@ PRESETS: tuple[tuple[str, str], ...] = (
 
 CUSTOM = '__decision_custom__'
 CLEAR = '__decision_clear__'
-OFF_WORDS = ('off', 'none', 'unset')
-"""What `/model decision WORD` takes as clearing the setting."""
 
 
 @dataclass(frozen=True)
@@ -42,7 +41,11 @@ def build_decision_menu(context: CommandContext) -> Menu:
     if current is not None and current not in dict(presets):
         presets.insert(0, (current, 'The decision model set now.'))
     descriptions = dict(presets)
-    items = [MenuItem(f'{name} (current)' if name == current else name, value=name) for name, _ in presets]
+    # A saved name can come from an approved project file, so its control characters are made inert.
+    items = [
+        MenuItem(terminal_text(f'{name} (current)' if name == current else name, keep=''), value=name)
+        for name, _ in presets
+    ]
     items.append(MenuItem('Custom decision model...', value=CUSTOM))
     descriptions[CUSTOM] = 'Type a system-one: or typesafe: model name, then set its base_url and api_key.'
     if current is not None:
@@ -71,7 +74,7 @@ def _pick(context: CommandContext, runners: Runners) -> _Choice | None:
         TextInputBuilder('Custom decision model')
         .style(markdown_style())
         .prompt('Model: ')
-        .initial(context.settings.decision_model or 'system-one:')
+        .initial(terminal_text(context.settings.decision_model or 'system-one:', keep=''))
         .validator(lambda text: _problem(context, text.strip()))
         .footer_hint('Enter next - Esc close')
         .key_source(menu_key)
@@ -111,6 +114,6 @@ async def decision_command(context: CommandContext, args: list[str], *, runners:
         raise ValueError('Usage: /model decision [NAME|off]')
     if not args:
         return await open_decision_menu(context, runners=runners)
-    if args[0] in OFF_WORDS:
+    if args[0] == 'off':
         return context.reset_setting(DECISION_MODEL)
     return context.set_setting([DECISION_MODEL, args[0]])

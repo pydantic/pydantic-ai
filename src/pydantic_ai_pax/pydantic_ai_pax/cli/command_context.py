@@ -195,10 +195,11 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        if key == 'model' and settings.model:
+        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
+        if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
-            check_installed(settings.model)
+            check_installed(checked)
         return value, settings
 
     def model_settings(self, model: str) -> ModelSettings | None:

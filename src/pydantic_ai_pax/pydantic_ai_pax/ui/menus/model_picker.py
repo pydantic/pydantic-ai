@@ -18,6 +18,7 @@ from pydantic_ai_pax.ui.menus.chain_menu import ChainChange, chain_details, edit
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, FieldRow, Runners, first_error, shown
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 
 class ModelPickerAction(Enum):
@@ -98,8 +99,8 @@ def build_model_picker(context: CommandContext, *, message: str = '', focus: obj
 
     items = [row(name) for name in names if chain_name(name) is None]
     items.append(MenuItem('Add a model...', value=ModelPickerAction.ADD))
-    current_dm = context.settings.decision_model
-    items.append(MenuItem(f'Decision model ({current_dm or "none"})...', value=ModelPickerAction.DECISION))
+    decision = terminal_text(context.settings.decision_model or 'none', keep='')
+    items.append(MenuItem(f'Decision model ({decision})...', value=ModelPickerAction.DECISION))
     items.append(MenuItem('Fallback chains', disabled=True))
     items += [row(name) for name in names if chain_name(name) is not None]
     items.append(MenuItem('New fallback chain...', value=ModelPickerAction.NEW_CHAIN))

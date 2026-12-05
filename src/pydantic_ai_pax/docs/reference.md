@@ -2621,7 +2621,7 @@ A [decision model](https://pydantic.dev/docs/ai/models/decision/) answers typed 
 probabilities and writes no text, so it is never the model a conversation runs on. Name one with
 `run.decision_model`: a `system-one:` model served over the
 [System One API](https://pydantic.dev/docs/ai/models/system-one/), such as Nimble from a local Ollama, or a
-`typesafe:` model such as TypeSafe's `typesafe:jev-latest`, which reads `TYPESAFE_API_KEY`:
+`typesafe:` model such as TypeSafe's `typesafe:jev-latest`, which needs the `typesafe` extra and reads `TYPESAFE_API_KEY`:
 
 ```text
 /model decision system-one:nimble
