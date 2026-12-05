@@ -56,6 +56,9 @@ async def test_a_typesafe_decision_model_needs_its_extra(tmp_path: Path, monkeyp
     with pytest.raises(ValueError, match='the `typesafe` extra is not installed'):
         await model_command(context, ['decision', 'typesafe:jev-latest'], console=QUIET)
     assert context.store.load().decision_model is None and applied == []
+    with pytest.raises(ValueError) as error:
+        await model_command(context, ['decision', 'typesafe:\x1b]0;spoof\x07'], console=QUIET)
+    assert '\x1b' not in str(error.value) and '\\x1b]0;spoof\\x07' in str(error.value)
 
 
 async def test_a_typesafe_decision_model_is_saved_with_its_extra(tmp_path: Path) -> None:
@@ -68,7 +71,7 @@ async def test_a_typesafe_decision_model_is_saved_with_its_extra(tmp_path: Path)
 async def test_model_decision_menu_picks_a_preset_and_turns_it_off(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    context, _ = make_context(tmp_path)
+    context, applied = make_context(tmp_path)
     script = Script(lists=[pick('system-one:nimble')], choices=[], texts=[])
     assert 'run.decision_model' in await model_command(context, ['decision'], console=QUIET, runners=script.runners)
     assert context.settings.decision_model == 'system-one:nimble'
@@ -80,6 +83,11 @@ async def test_model_decision_menu_picks_a_preset_and_turns_it_off(
         assert label in painted
     assert 'Turn the decision model off' in painted
     assert 'System One Nimble' in painted, 'the current preset is highlighted'
+
+    applied.clear()
+    script = Script(lists=[pick('system-one:nimble')], choices=[], texts=[])
+    assert await model_command(context, ['decision'], console=QUIET, runners=script.runners) == 'No changes.'
+    assert applied == []
 
     script = Script(lists=[pick(CLEAR)], choices=[], texts=[])
     await model_command(context, ['decision'], console=QUIET, runners=script.runners)

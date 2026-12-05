@@ -68,6 +68,9 @@ def _pick(context: CommandContext, runners: Runners) -> _Choice | None:
     choice = result.item.value
     if choice == CLEAR:
         return _Choice(message=context.reset_setting(DECISION_MODEL))
+    if choice == context.settings.decision_model:
+        # Picking the current one saves nothing, so a value a project file set stays the project's.
+        return None
     if choice != CUSTOM:
         return _Choice(message=context.set_setting([DECISION_MODEL, choice]))
     typed = runners.run_text(

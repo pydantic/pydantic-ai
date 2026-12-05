@@ -199,7 +199,11 @@ class CommandContext:
         if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
-            check_installed(checked)
+            try:
+                check_installed(checked)
+            except ValueError as exc:
+                # The name can come from an approved project file, and the message is printed to the terminal.
+                raise ValueError(terminal_text(str(exc), keep='')) from exc
         return value, settings
 
     def model_settings(self, model: str) -> ModelSettings | None:
