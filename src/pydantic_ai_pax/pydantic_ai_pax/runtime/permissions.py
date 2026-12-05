@@ -2,17 +2,17 @@
 
 A held call is put to the user as an `ask_user` question with three choices, so the terminal picker and
 the browser's question card both answer it; a typed answer denies the call with that reason. Whichever
-plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` whose handler is
-harness `approval_ask`. A call no handler answered, as in a session no one can be asked in, is denied by
+plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
+harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
 `full` by `KeepDelegatesChecked`.
 """
 
 import difflib
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -37,9 +37,10 @@ from pydantic_ai_harness.permissions import (
     PermissionMode,
     PermissionRequest,
     Permissions,
-    approval_ask,
+    ask_permissions,
     permission_requests,
 )
+from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
@@ -56,6 +57,7 @@ APPROVE = 'Approve'
 APPROVE_SESSION = 'Approve for this session'
 DENY = 'Deny'
 UNANSWERED = 'No one could be asked to approve it here; /permissions full lets such calls run.'
+PLAN_UNANSWERED = 'No one could be asked to approve the plan here; switch plan mode off with /plan off.'
 _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
@@ -101,6 +103,8 @@ class DenyUnansweredInSession(DenyUnanswered[AgentDepsT]):
         if results is not None:
             for held in (*permission_requests(requests), *_tool_call_requests(requests)):
                 results.approvals[held.call.tool_call_id] = ToolDenied(UNANSWERED)
+            for plan in plan_approval_requests(requests):
+                results.approvals[plan.call.tool_call_id] = ToolDenied(PLAN_UNANSWERED)
         return results
 
 
@@ -192,24 +196,53 @@ def _tool_call_denial(reason: str | None) -> str:
     return f'{message} Their reason: {reason}' if reason else message
 
 
-def approval_handler(approve: Approver) -> ApprovalHandler[AgentDepsT]:
-    """Answer calls `Permissions` holds and Pax tool calls held with `require_tool_approval` using `approve`."""
-    ask_harness = approval_ask(approve)
+async def _ask_tool_calls(requests: DeferredToolRequests, approve: Approver) -> DeferredToolResults | None:
+    """Put each call held with `require_tool_approval` to `approve`, one at a time; `None` when there is none."""
+    held = _tool_call_requests(requests)
+    if not held:
+        return None
+    approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+    for request in held:
+        chosen = await approve(request)
+        approvals[request.call.tool_call_id] = (
+            ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
+        )
+    return DeferredToolResults(approvals=approvals)
+
+
+def approval_handler(approve: Approver, *, approve_plan: PlanApprover | None = None) -> ApprovalHandler[AgentDepsT]:
+    """Answer the calls `Permissions`, `require_tool_approval` and, when given, `PlanMode` hold.
+
+    Other deferred calls are left to later handlers.
+    """
 
     async def ask(ctx: RunContext[AgentDepsT], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
-        results = await ask_harness(ctx, requests, token)
-        held = _tool_call_requests(requests)
-        if not held:
-            return results
-        approvals: dict[str, bool | DeferredToolApprovalResult] = dict(results.approvals)
-        for request in held:
-            chosen = await approve(request)
-            approvals[request.call.tool_call_id] = (
-                ToolApproved() if chosen.approved else ToolDenied(_tool_call_denial(chosen.reason))
-            )
-        return DeferredToolResults(approvals=approvals, metadata=results.metadata)
+        del ctx, token
+        answered = [await ask_permissions(requests, approve), await _ask_tool_calls(requests, approve)]
+        if approve_plan is not None:
+            answered.append(await ask_plan_approval(requests, approve_plan))
+        results = [result for result in answered if result is not None]
+        if not results:
+            # Empty results, not `None`, which would make the run wait for a token no one will resolve.
+            return requests.build_results()
+        approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+        metadata: dict[str, dict[str, Any]] = {}
+        for result in results:
+            approvals.update(result.approvals)
+            metadata.update(result.metadata)
+        return DeferredToolResults(approvals=approvals, metadata=metadata)
 
     return ApprovalHandler[AgentDepsT](ask)
+
+
+def is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[AbstractCapability[AgentDepsT]]:
+    """Whether `capability` is an `AbstractCapability` rather than a dynamic capability callable."""
+    return isinstance(capability, AbstractCapability)
+
+
+def has_approval_handler(supplied: Sequence[AgentCapability[AgentDepsT]]) -> bool:
+    """Whether `supplied` binds an `ApprovalHandler`, directly or inside a `WrapperCapability`."""
+    return any(_is_approval_handler(capability) for capability in supplied if is_capability(capability))
 
 
 def unattended_only(
@@ -221,10 +254,7 @@ def unattended_only(
     capability, counts too. An attended session leaves calls nobody handles, and questions, as they were,
     instead of denying them.
     """
-    capabilities: list[AbstractCapability[AgentDepsT]] = [
-        capability for capability in supplied if isinstance(capability, AbstractCapability)
-    ]
-    if not any(_is_approval_handler(capability) for capability in capabilities):
+    if not has_approval_handler(supplied):
         return tuple(permissions)
     return tuple(capability for capability in permissions if not isinstance(capability, DenyUnansweredInSession))
 
@@ -261,6 +291,60 @@ def approval_question(request: PermissionRequest) -> AskUserRequest:
     )
 
 
+def call_approval_question(call: ToolCallPart) -> AskUserRequest:
+    """A held call `Permissions` does not hold, as a question: approve it once, or deny it; a typed answer denies."""
+    text = printable(f'Run {call.tool_name}({call.args_as_json_str()})?')
+    if len(text) > _QUESTION_LENGTH:
+        text = text[: _QUESTION_LENGTH - 2] + '…?'
+    return AskUserRequest(
+        id=call.tool_call_id,
+        questions=(
+            Question(
+                header=HEADER,
+                question=text,
+                options=(
+                    QuestionOption(label=APPROVE, description='Run it this once.'),
+                    QuestionOption(
+                        label=DENY, description='Do not run it. Type a reason instead to send it to the model.'
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+async def ask_call_approvals(
+    requests: DeferredToolRequests, approve: Callable[[ToolCallPart], Awaitable[PermissionDecision]]
+) -> DeferredToolResults | None:
+    """Put each approval in `requests` that `Permissions` does not hold to `approve`, one at a time.
+
+    Those are calls such as a `requires_approval=True` tool's; the ones `Permissions` holds are left to its handler.
+    `None` when there is none.
+    """
+    held = {
+        request.call.tool_call_id
+        for request in (
+            *permission_requests(requests),
+            *_tool_call_requests(requests),
+            *plan_approval_requests(requests),
+        )
+    }
+    calls = [call for call in requests.approvals if call.tool_call_id not in held]
+    if not calls:
+        return None
+    approvals: dict[str, bool | DeferredToolApprovalResult] = {}
+    for call in calls:
+        answer = await approve(call)
+        if answer.approved:
+            approvals[call.tool_call_id] = ToolApproved()
+            continue
+        message = 'The user denied this tool call, so it did not run.'
+        approvals[call.tool_call_id] = ToolDenied(
+            f'{message} Their reason: {answer.reason}' if answer.reason else message
+        )
+    return DeferredToolResults(approvals=approvals)
+
+
 def shown_in_full(request: PermissionRequest) -> bool:
     """Whether `approval_question` shows all of `request`'s command or path, rather than cutting it."""
     return len(_question_text(request)) <= _QUESTION_LENGTH
@@ -268,10 +352,10 @@ def shown_in_full(request: PermissionRequest) -> bool:
 
 def _question_text(request: PermissionRequest) -> str:
     if isinstance(request, _ToolCallRequest):
-        return _printable(f'{request.reason} Allow this tool call?\n{request.subject}')
+        return printable(f'{request.reason} Allow this tool call?\n{request.subject}')
     if request.action == 'command':
-        return _printable(f'{request.reason} Run this command?\n{request.subject}')
-    return _printable(f'{request.reason} Write {request.subject}?')
+        return printable(f'{request.reason} Run this command?\n{request.subject}')
+    return printable(f'{request.reason} Write {request.subject}?')
 
 
 def decision(response: AskUserResponse) -> PermissionDecision:
@@ -322,7 +406,7 @@ def proposed_diff(request: PermissionRequest) -> str | None:
     return diff or None
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     """`text` with only what a question accepts: printable characters, spaces, and line breaks; tabs become spaces."""
     text = text.replace('\t', '    ')
     return ''.join(char for char in text if char == '\n' or char.isprintable() or unicodedata.category(char) == 'Zs')

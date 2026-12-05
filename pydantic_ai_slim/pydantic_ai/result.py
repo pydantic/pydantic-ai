@@ -135,6 +135,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             ):
                 continue
             last_response = response
+            self._raise_if_interrupted()
 
             try:
                 yield await self.validate_response_output(response, allow_partial=True)
@@ -142,6 +143,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 pass
 
         if self._raw_stream_response.final_result_event is not None:  # pragma: no branch
+            self._raise_if_interrupted()
             response = self.response
             # Final validation with allow_partial=False (the default).
             # We always yield the final result even if the content matches the last partial yield, because:
@@ -277,6 +279,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 model_name=self.response.model_name,
                 provider_api_url=self.response.provider_url,
                 provider_name=self.response.provider_name,
+                pricing_provider=self.response.pricing_provider,
                 genai_request_timestamp=self.response.timestamp,
                 price_context=self.response.provider_details,
             )
@@ -294,28 +297,38 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         if self._output_validated:
             return deepcopy(cast(OutputDataT, self._cached_output))
 
+        self._raise_if_interrupted()
+
         # Iterate through any stream events
         async for _ in self:
             pass
+
+        # `cancel()` may have landed while draining
+        self._raise_if_interrupted()
 
         # Final validation with `allow_partial=False` (default)
         self._cached_output = await self.validate_response_output(self.response)
         self._output_validated = True
         return deepcopy(self._cached_output)
 
+    def _raise_if_interrupted(self) -> None:
+        """Refuse to validate an output once `cancel()` interrupted the response.
+
+        A response the provider had already finished when `cancel()` arrived stays `'complete'`, so it still has an output.
+        """
+        if self.cancelled and self.response.state != 'complete':
+            raise _cancelled_stream_error()
+
     def _settled_output(self) -> tuple[OutputDataT, str | None]:
         """The validated output and the name of the output tool that produced it, if any.
 
         Every path that consumes a stream to the end validates the response and caches the result,
-        so by then `_cached_output` holds it. Cancelling does not: it marks the stream complete
-        without a final response, and there is no output to settle on.
+        so by then `_cached_output` holds it. Cancelling an unfinished response does not: it marks the
+        stream complete without a final output, and there is no output to settle on. A response the provider had
+        already finished isn't affected.
         """
         if self._cached_output is None and self.cancelled:
-            raise exceptions.UserError(
-                'The stream was cancelled before it produced an output, so this run has no settled '
-                'result. The messages recorded up to the interruption are still available from '
-                '`all_messages()`.'
-            )
+            raise _cancelled_stream_error()
         final_result_event = self._raw_stream_response.final_result_event
         return (
             cast(OutputDataT, self._cached_output),
@@ -1140,7 +1153,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
         Whether this stops remote generation or closes the underlying transport depends on the provider SDK.
 
         The interrupted response state is recorded in the message history so that
-        `all_messages()` includes it.
+        `all_messages()` includes it. If the provider had already finished the response when `cancel()` arrived,
+        there is nothing to interrupt: `cancel()` doesn't mark the run complete or record the response. It is
+        recorded, and `result` becomes available, once the stream is consumed (e.g. with `get_output()`).
 
         This stops only the current model response; the run continues. To end the whole run,
         use [`AgentRun.cancel()`][pydantic_ai.run.AgentRun.cancel] or
@@ -1150,8 +1165,9 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
             await self._stream_response.cancel()
             # Record the interrupted response in _all_messages so all_messages()
             # includes it. is_complete guard prevents double-append if the stream
-            # was already fully consumed before cancel was called.
-            if not self.is_complete:
+            # was already fully consumed before cancel was called. A response the provider
+            # had already finished isn't interrupted, so the run still finishes normally.
+            if not self.is_complete and self.response.state != 'complete':
                 self.is_complete = True
                 self._record_response(self.response)
 
@@ -1412,6 +1428,14 @@ class FinalResult(Generic[OutputDataT]):
     """ID of the tool call that produced the final output; `None` if the output came from unstructured text content."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+def _cancelled_stream_error() -> exceptions.UserError:
+    return exceptions.UserError(
+        'The stream was cancelled before it produced an output, so this run has no settled '
+        'result. The messages recorded up to the interruption are still available from '
+        '`all_messages()`.'
+    )
 
 
 def _get_usage_checking_stream_response(
