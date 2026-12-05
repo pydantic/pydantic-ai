@@ -1181,6 +1181,14 @@ class TestCDPBrowserProfile:
         assert profile.is_dir() and profile.stat().st_mode & 0o077 == 0
         assert chrome.launches[0][1:3] == ['--headless=new', f'--user-data-dir={profile}']
 
+    async def test_a_profile_under_home_is_expanded(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv('HOME', str(tmp_path))
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir='~/profile')]).run('hi')
+        assert f'--user-data-dir={tmp_path / "profile"}' in chrome.launches[0]
+        assert (tmp_path / 'profile').is_dir()
+
     async def test_a_run_opens_its_own_tab_in_the_chrome_already_on_its_profile(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
