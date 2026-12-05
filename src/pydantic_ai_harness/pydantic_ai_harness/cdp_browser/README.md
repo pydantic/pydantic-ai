@@ -175,7 +175,8 @@ browser = CDPBrowser(user_data_dir='~/.cache/my-agent/chrome-profile')
 ```
 
 Chrome runs one process per profile. A run whose `user_data_dir` a running Chrome already uses, such as a
-concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab when it ends. It
+concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
+opened, when it ends. It
 finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new one when the file is
 missing or nothing answers on its port. The shared Chrome keeps the launch options (`headless`, `chrome_path`,
 `chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
@@ -184,7 +185,10 @@ taking the other runs' tabs with it.
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, since the WebSocket proxy
 is the launching run's. The launch records them, with the Chrome's DevTools address, in
 `pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
-started, fails the run with a `RuntimeError`.
+started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to. A
+`policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with runs holding
+the same policy object, in the same process. Each run on a kept profile drives a new tab of its own, never a tab
+the profile restored.
 
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
@@ -318,5 +322,8 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
   included, and each answers dialogs on the others' tabs too. Give them the same egress settings.
   A run that attached loses its tab when the run that launched Chrome ends.
+- Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
+  commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
+  each other's pages separate `user_data_dir`s, or none.
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
   on the same idle profile at once can both launch one, and the second Chrome hands over to the first.

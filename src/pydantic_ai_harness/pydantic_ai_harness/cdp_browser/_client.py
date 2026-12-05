@@ -204,6 +204,8 @@ async def _attach_or_launch(
     owner: str,
     launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
 ) -> tuple[CDPClient, bool]:
+    if await anyio.Path(profile).exists():
+        await anyio.to_thread.run_sync(check_private, profile)
     if (ws_url := await existing_devtools_url(profile)) is not None:
         attach = AsyncExitStack()
         try:
@@ -220,9 +222,32 @@ async def _attach_or_launch(
                 )
             return client, True
     client = await stack.enter_async_context(launch())
-    record = {'devtools': await existing_devtools_url(profile), 'owner': owner}
-    await anyio.Path(profile / OWNER_FILE).write_text(json.dumps(record))
+    record = json.dumps({'devtools': await existing_devtools_url(profile), 'owner': owner})
+    await anyio.to_thread.run_sync(write_replacing, profile / OWNER_FILE, record)
     return client, False
+
+
+def check_private(profile: Path) -> None:
+    """Refuse a profile another user owns or can write to, since its `DevToolsActivePort` decides what runs attach to."""
+    getuid = getattr(os, 'getuid', None)
+    # Windows has no POSIX owner or mode bits to check.
+    if getuid is None:  # pragma: no cover
+        return
+    info = profile.stat()
+    if info.st_uid != getuid() or info.st_mode & 0o022:
+        raise RuntimeError(
+            f'{profile} is owned by another user or writable by others, so CDPBrowser does not use a Chrome found '
+            'there: make it private to you, or use another user_data_dir.'
+        )
+
+
+def write_replacing(path: Path, text: str) -> None:
+    """Write `text` to a new file next to `path` and move it into place, so a link planted at `path` is replaced."""
+    with tempfile.NamedTemporaryFile(
+        'w', encoding='utf-8', dir=path.parent, prefix=f'.{path.name}.', delete=False
+    ) as file:
+        file.write(text)
+    os.replace(file.name, path)
 
 
 async def _recorded_owner(profile: Path, ws_url: str) -> str | None:

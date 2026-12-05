@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass
@@ -174,11 +175,14 @@ class AttachedTarget:
 def egress_owner(policy: EgressPolicy) -> str:
     """The egress settings a Chrome on a kept profile is launched under, recorded so only a run with the same attaches.
 
-    A Chrome's WebSocket proxy is the launching run's, so a run with other egress settings must not share it.
+    A Chrome's WebSocket proxy is the launching run's, so a run with other egress settings must not share it. A
+    subclass can refuse on state these fields don't show, so its Chrome is shared only with the same policy object in
+    the same process.
     """
     return json.dumps(
         {
             'class': f'{type(policy).__module__}.{type(policy).__qualname__}',
+            'instance': None if type(policy) is EgressPolicy else f'{os.getpid()}:{id(policy)}',
             'allowed_domains': policy.allowed_domains,
             'blocked_domains': policy.blocked_domains,
             'block_private_addresses': policy.block_private_addresses,
@@ -252,7 +256,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._tab: CDPSession | None = None
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._own_target_id: str | None = None
-        """The tab this run opened in another run's Chrome, closed when the run ends; `None` in a Chrome of its own."""
+        """The tab this run opened, closed when the run ends; `None` on Chrome's first tab, closed with Chrome."""
+        self._popups: set[str] = set()
+        """Pages this run's tab, or a popup of it, opened."""
         self._targets: dict[str, AttachedTarget] = {}
         self._start_lock = anyio.Lock()
         self._tab_lock = anyio.Lock()
@@ -296,7 +302,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     owner=egress_owner(self.policy),
                 )
             )
-            tab = await self._open_tab(self._client, new_tab=attached)
+            # On a kept profile, Chrome can also open tabs the profile saved, so the run takes a tab of its own.
+            tab = await self._open_tab(self._client, new_tab=attached or self.user_data_dir is not None)
             if self.overlay:
                 tab = OverlaySession(tab)
                 stack.push_async_callback(tab.aclose)
@@ -340,17 +347,21 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         return None
 
     async def _close_own_tab(self) -> None:
-        """Close the tab this run opened in another run's Chrome, if it opened one."""
+        """Close the tab this run opened, and the popups it led to, since they can outlive the run's connection."""
         client, target_id, self._own_target_id = self._client, self._own_target_id, None
-        if client is not None and target_id is not None:
-            with anyio.CancelScope(shield=True), suppress(CDPError, *CLOSED_ERRORS):
-                await client.send('Target.closeTarget', {'targetId': target_id})
+        popups, self._popups = self._popups, set()
+        if client is None or target_id is None:
+            return
+        with anyio.CancelScope(shield=True):
+            for closing in (target_id, *sorted(popups)):
+                with suppress(CDPError, *CLOSED_ERRORS):
+                    await client.send('Target.closeTarget', {'targetId': closing})
 
     async def _open_tab(self, client: CDPClient, *, new_tab: bool = False) -> CDPSession:
         """Guard every target Chrome has or opens, and return the session of this run's tab.
 
-        In a Chrome of its own, that is the tab Chrome started with. In another run's Chrome (`new_tab`), it is a new
-        `about:blank` tab, so runs sharing the Chrome do not drive each other's pages.
+        Without `new_tab`, that is the tab Chrome started with. With it, it is a new `about:blank` tab, so runs sharing
+        a Chrome do not drive each other's pages, and a tab a kept profile restored is not taken for this run's.
         """
         self._first_page = client.session_future()
         client.on('Target.attachedToTarget', self._attached)
@@ -391,6 +402,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
         await session.send('Target.setAutoAttach', AUTO_ATTACH)
         await session.send('Runtime.runIfWaitingForDebugger')
+        opener = info.get('openerId')
+        if target.type == 'page' and self._own_target_id is not None and opener in {self._own_target_id, *self._popups}:
+            self._popups.add(target.target_id)
         ours = self._own_target_id is None or target.target_id == self._own_target_id
         if target.type == 'page' and ours and self._first_page is not None and not self._first_page.done():
             self._first_page.set_result(session)
