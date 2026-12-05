@@ -22,6 +22,8 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
@@ -36,7 +38,10 @@ class CDPBrowserSettings(BaseModel):
     """The JSON a `cdp_browser` declaration may carry: `CDPBrowser`'s configurable options."""
 
     model_config = ConfigDict(extra='forbid', frozen=True, strict=True)
-    headless: bool = Field(default=True, description='Run Chrome without a window.')
+    headless: bool = Field(
+        default=True,
+        description='Run Chrome without a window; a visible window lets the model paste from your desktop clipboard.',
+    )
     chrome_path: str | None = Field(
         default=None,
         description='Path to the Chrome or Chromium binary; leave blank to use `CHROME_PATH` or auto-detect.',
@@ -47,7 +52,10 @@ class CDPBrowserSettings(BaseModel):
     )
     allowed_domains: list[str] | None = Field(
         default=None,
-        description='Domains the browser may reach; `None` allows every public host.',
+        description=(
+            'Domains that navigation and page data requests (`fetch`, XHR, WebSocket) may reach; images and other '
+            'subresources are not limited. `None` allows every public host.'
+        ),
     )
     block_private_addresses: bool = Field(
         default=True,
@@ -107,7 +115,7 @@ def _check_chrome_available(chrome_path: str | None) -> None:
 
 @dataclass
 class _CDPBrowserGuard(AbstractCapability[DepsT]):
-    """Check Chrome availability on load and hold `browser_cdp` for approval outside `full` permission mode."""
+    """Check Chrome availability on load, and hold `browser_cdp` for approval outside `full` or while planning."""
 
     capability_id: str
     chrome_path: str | None
@@ -126,10 +134,22 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
                 await anyio.to_thread.run_sync(_check_chrome_available, self.chrome_path)
             except FileNotFoundError as exc:
                 raise ModelRetry(str(exc)) from None
-        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved:
-            if self.permission_mode() != 'full':
-                raise require_tool_approval('Browser access can reach external hosts.')
+        elif tool_def.capability_id == self.capability_id and not ctx.tool_call_approved and self._holds(ctx):
+            raise require_tool_approval('Browser access can reach external hosts.')
         return args
+
+    def _holds(self, ctx: RunContext[DepsT]) -> bool:
+        """Whether `browser_cdp` asks first: while plan mode is on, or when the run's permission mode isn't `full`.
+
+        The run's `Permissions` modes win over the saved setting, so a mode the session narrows for a turn, such as
+        read-only after plan mode is switched on mid-turn, applies here too. When more than one `Permissions` is
+        bound, any mode narrower than `full` holds the call.
+        """
+        bound = list(ctx.capabilities.values())
+        if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
+            return True
+        modes = [capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)]
+        return any(mode != 'full' for mode in modes or [self.permission_mode()])
 
 
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
@@ -171,7 +191,7 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='headless',
         label='Headless',
-        description='Run Chrome without a visible window.',
+        description='Headless hides Chrome; a visible window lets the model paste from your desktop clipboard.',
         default='true',
         choices=_BOOL_CHOICES,
         choice_labels={'true': 'headless', 'false': 'visible window'},
@@ -195,7 +215,10 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='allowed_domains',
         label='Allowed domains',
-        description='Comma-separated domains the browser may reach. Reset to allow every public host.',
+        description=(
+            'Comma-separated domains that navigation and page data requests may reach; subresources are not limited. '
+            'Reset to allow every public host.'
+        ),
         default='',
     ),
     FieldRow(

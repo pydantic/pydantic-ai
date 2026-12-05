@@ -20,7 +20,6 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -1077,10 +1076,7 @@ class TestDurabilityRejection:
 
 
 class TestDeferredLoading:
-    async def test_deferred_capability_does_not_launch_chrome_until_used(
-        self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
-    ):
-        monkeypatch.setattr(client_module, 'find_chrome', Mock(side_effect=FileNotFoundError('Chrome not found')))
+    async def test_deferred_capability_does_not_launch_chrome_until_used(self, chrome: FakeChrome):
         seen_tools: list[list[str]] = []
 
         def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

@@ -1,5 +1,0 @@
-{
-  "against": "v2.77.0",
-  "reason": "Pax 0.x: adds the built-in `system_one` (#15123) and `cdp_browser` (#15748) plugins, both enabled by default. `system_one` contributes nothing until `run.decision_model` is set, and `cdp_browser` uses `defer_loading=True` so no browser starts until requested (held for approval outside `full` mode); `/plugins disable` opts out of either. Every other declaration is unchanged.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15748"
-}
