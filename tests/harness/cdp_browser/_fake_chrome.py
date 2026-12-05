@@ -129,6 +129,8 @@ class FakeChrome:
     """What the overlay answers to `at`: truthy when it shows the point and asks for the pause before the action."""
     content_quads: object = field(default_factory=lambda: [[0, 0, 20, 0, 20, 10, 0, 10]])
     """What `DOM.getContentQuads` answers: the boxes of the node, as `[x1, y1, ..., x4, y4]` lists."""
+    opened_tabs: list[str] = field(default_factory=list[str])
+    """Tabs opened with `Target.createTarget`, attached after the first page when auto-attach turns on."""
     launches: list[list[str]] = field(default_factory=list[list[str]])
     processes: list[FakeProcess] = field(default_factory=list['FakeProcess'])
     killed_groups: list[int] = field(default_factory=list[int])
@@ -241,6 +243,10 @@ class FakeChrome:
                     await self.send_raw(event)
                 if self.attach_page:
                     await self._attach({'sessionId': PAGE_SESSION, 'targetId': PAGE_TARGET_ID, 'type': 'page'}, None)
+                for target_id in self.opened_tabs:
+                    await self._attach(
+                        {'sessionId': f'session-{target_id}', 'targetId': target_id, 'type': 'page'}, None
+                    )
             elif session_id == PAGE_SESSION:
                 for child in self.child_targets:
                     await self._attach(child, PAGE_SESSION)
@@ -278,6 +284,10 @@ class FakeChrome:
             await self._reply(message, {'frameTree': {'frame': {'id': PAGE_TARGET_ID}}})
         elif method == 'Page.createIsolatedWorld':
             await self._reply(message, {'executionContextId': 42})
+        elif method == 'Target.createTarget':
+            target_id = f'TAB-{len(self.opened_tabs) + 1}'
+            self.opened_tabs.append(target_id)
+            await self._reply(message, {'targetId': target_id})
         elif method == 'Runtime.evaluate':
             await self._evaluate(message, str(params['expression']), session_id)
         elif method == 'Runtime.callFunctionOn':
@@ -382,6 +392,6 @@ class FakeChrome:
         await self._reply(message, {'result': {'type': 'string', 'value': 'Example Domain'}})
 
     def _target_type(self, session_id: str | None) -> str:
-        if session_id == PAGE_SESSION:
+        if session_id == PAGE_SESSION or session_id in {f'session-{tab}' for tab in self.opened_tabs}:
             return 'page'
         return next(str(child['type']) for child in self.child_targets if child['sessionId'] == session_id)

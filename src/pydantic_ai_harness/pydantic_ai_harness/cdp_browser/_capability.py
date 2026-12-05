@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -29,8 +30,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     Protocol reference: <https://chromedevtools.github.io/devtools-protocol/>.
 
-    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome with a
-    throwaway profile and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
+    Adds the `browser_cdp` tool, and `browser_drive` when `driver` is set. Each run launches its own Chrome, with a
+    throwaway profile unless `user_data_dir` names one to keep, and closes it when the run ends. Raw CDP is a low-level API, so models do best with it when they
     write code that calls the tool in loops: combine it with `CodeMode`.
 
     ```python
@@ -73,6 +74,22 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     page compromises from reaching the host. Set `False` where the sandbox cannot start, such as a container without
     the kernel privileges it needs, or a Linux host that restricts unprivileged user namespaces for a Chromium build
     with no AppArmor profile of its own. A renderer exploit then runs with the agent's own access.
+    """
+
+    user_data_dir: str | Path | None = None
+    """A Chrome profile directory to use and keep, so cookies, logins and storage carry over between runs.
+
+    `None` (default) gives each run a throwaway profile, removed when the run ends. Chrome runs one process per profile,
+    so a run whose `user_data_dir` a running Chrome already uses, such as a concurrent run of the same agent, opens a
+    tab of its own in that Chrome instead of launching one. That Chrome keeps the launch options it was started with,
+    and closes when the run that launched it ends.
+    """
+
+    extra_args: Sequence[str] = ()
+    """More Chrome command-line flags, such as `--window-size=1280,900`, added after the ones `CDPBrowser` always passes.
+
+    A flag can undo what the egress guard sets up, such as the proxy that WebSocket connections go through, so pass
+    only flags you have checked.
     """
 
     allowed_methods: Sequence[str] = DEFAULT_ALLOWED_CDP_METHODS
@@ -139,6 +156,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             )
         # A tuple, so the same commands given as a list and as a tuple compare equal in `combine`.
         self.allowed_methods = tuple(self.allowed_methods)
+        self.extra_args = tuple(self.extra_args)
         self._policy = self.policy or EgressPolicy(
             allowed_domains=self.allowed_domains, block_private_addresses=self.block_private_addresses
         )
@@ -168,6 +186,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
+            user_data_dir=self.user_data_dir,
+            extra_args=self.extra_args,
             allowed_methods=self.allowed_methods,
             policy=self._policy,
             overlay=self.overlay,
@@ -184,6 +204,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         headless: bool = True,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
+        user_data_dir: str | None = None,
+        extra_args: list[str] | None = None,
         allowed_methods: list[str] | None = None,
         allowed_domains: list[str] | None = None,
         block_private_addresses: bool = True,
@@ -198,6 +220,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             headless=headless,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
+            user_data_dir=user_data_dir,
+            extra_args=() if extra_args is None else extra_args,
             allowed_methods=DEFAULT_ALLOWED_CDP_METHODS if allowed_methods is None else allowed_methods,
             allowed_domains=allowed_domains,
             block_private_addresses=block_private_addresses,
