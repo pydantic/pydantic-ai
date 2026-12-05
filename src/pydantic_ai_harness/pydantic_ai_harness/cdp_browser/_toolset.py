@@ -357,7 +357,18 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     # A run attaches only to a Chrome in the mode it would launch, so a headless run never gets a
                     # window, and the desktop clipboard with it, from a Chrome another run left open.
                     owner=json.dumps(
-                        {'egress': egress_owner(self.policy), 'sandbox': self.chrome_sandbox, 'headless': headless}
+                        # A run attaches only to a Chrome in the mode it would launch, so a headless run never gets a
+                        # window, and the desktop clipboard with it, from a Chrome another run left open.
+                        owner=json.dumps(
+                            {
+                                'egress': egress_owner(self.policy),
+                                'sandbox': self.chrome_sandbox,
+                                'headless': headless,
+                                # A flag such as `--disable-web-security` weakens the browser for every run in it.
+                                'extra_args': self.extra_args,
+                            }
+                        ),
+                        keep_open=lambda: self._keep_open,
                     ),
                     keep_open=lambda: self._keep_open,
                 )
