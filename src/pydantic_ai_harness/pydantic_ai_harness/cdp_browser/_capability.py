@@ -64,6 +64,20 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
     headless: bool = True
     """Run Chrome without a window."""
 
+    allow_headless_override: bool = False
+    """Let the model pass `headless` to a tool call, to show the browser in a window or hide it again.
+
+    Switching restarts Chrome on a blank page. Without this, the tools' schemas leave `headless` out. A headed run
+    shares the desktop's clipboard, so this also lets the model, and any page text that steers it, paste and read it.
+    """
+
+    allow_keep_open: bool = False
+    """Let the model pass `keep_open=True` to a tool call, to leave Chrome and its tab running when the run ends.
+
+    A person can then use the browser, for example to sign in, and the next run on the same `user_data_dir` attaches to
+    it. Needs `user_data_dir`. Without this, the tools' schemas leave `keep_open` out.
+    """
+
     chrome_path: str | None = None
     """The Chrome or Chromium binary. Defaults to `CHROME_PATH`, then the usual install locations."""
 
@@ -150,6 +164,11 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
+        if self.allow_keep_open and self.user_data_dir is None:
+            raise UserError(
+                'allow_keep_open leaves Chrome running for a later run to attach to, which it finds through its '
+                'profile: set user_data_dir.'
+            )
         if self.overlay and self.headless:
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'
@@ -184,6 +203,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
         toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
+            allow_headless_override=self.allow_headless_override,
+            allow_keep_open=self.allow_keep_open,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
             user_data_dir=self.user_data_dir,
@@ -202,6 +223,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         cls,
         *,
         headless: bool = True,
+        allow_headless_override: bool = False,
+        allow_keep_open: bool = False,
         chrome_path: str | None = None,
         chrome_sandbox: bool = True,
         user_data_dir: str | None = None,
@@ -218,6 +241,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
         return cls(
             headless=headless,
+            allow_headless_override=allow_headless_override,
+            allow_keep_open=allow_keep_open,
             chrome_path=chrome_path,
             chrome_sandbox=chrome_sandbox,
             user_data_dir=user_data_dir,

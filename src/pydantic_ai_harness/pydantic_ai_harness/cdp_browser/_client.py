@@ -71,6 +71,8 @@ DEVTOOLS_PATH = re.compile(r'/devtools/browser/[0-9A-Za-z-]+')
 """The two lines Chrome writes to `DevToolsActivePort`; anything else is not trusted as a DevTools address."""
 
 OWNER_FILE = 'pydantic-ai-cdp-browser.json'
+KEPT_OPEN = 'kept_open'
+"""The `launcher` of a Chrome a run left open with `keep_open`, which a later run may attach to."""
 """Written to a kept profile at launch: the Chrome's DevTools address, and who launched it with which settings."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
@@ -95,6 +97,7 @@ async def launch_chrome(
     chrome_path: str | None = None,
     sandbox: bool = True,
     user_data_dir: str | Path | None = None,
+    keep_open: Callable[[], bool] = lambda: False,
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome and yield a `CDPClient` connected to it.
 
@@ -104,7 +107,8 @@ async def launch_chrome(
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
-    still writing fails with "Directory not empty".
+    still writing fails with "Directory not empty". When `keep_open()` is true on exit, only the DevTools connection
+    is closed and Chrome keeps running, for a person to use and a later run on the same profile to attach to.
     """
     # The search stats candidate paths, so it runs off the event loop.
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
@@ -116,6 +120,7 @@ async def launch_chrome(
         await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
+    kept = False
     try:
         args = [
             executable,
@@ -143,9 +148,12 @@ async def launch_chrome(
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
-                        await close_browser(client, process)
+                        kept = user_data_dir is not None and keep_open()
+                        if not kept:
+                            await close_browser(client, process)
         finally:
-            await kill_process_group(process)
+            if not kept:
+                await kill_process_group(process)
     finally:
         if user_data_dir is None:
             await remove_profile(profile)
@@ -160,6 +168,7 @@ async def connect_or_launch_chrome(
     sandbox: bool = True,
     user_data_dir: str | Path | None = None,
     owner: str = '',
+    keep_open: Callable[[], bool] = lambda: False,
 ) -> AsyncGenerator[tuple[CDPClient, bool]]:
     """Connect to the Chrome already running on `user_data_dir`, or launch one as `launch_chrome` does.
 
@@ -193,6 +202,7 @@ async def connect_or_launch_chrome(
                     chrome_path=chrome_path,
                     sandbox=sandbox,
                     user_data_dir=profile,
+                    keep_open=keep_open,
                 ),
             )
         except BaseException:
@@ -200,6 +210,14 @@ async def connect_or_launch_chrome(
             raise
     async with stack:
         yield client, attached
+    if not attached and keep_open():
+        # The launching process is gone, so the record says the Chrome was left open on purpose, for a later run.
+        await anyio.to_thread.run_sync(_mark_kept_open, profile)
+
+
+def _mark_kept_open(profile: Path) -> None:
+    record = json.loads((profile / OWNER_FILE).read_text())
+    write_replacing(profile / OWNER_FILE, json.dumps({**record, 'launcher': KEPT_OPEN}))
 
 
 async def _attach_or_launch(
@@ -310,7 +328,7 @@ async def _recorded_owner(profile: Path, ws_url: str) -> str | None:
     # The Chrome's WebSocket proxy and download denial live in the launching process, so a Chrome that outlived it
     # has neither.
     launcher = record.get('launcher')
-    if not isinstance(launcher, int) or not process_alive(launcher):
+    if launcher != KEPT_OPEN and (not isinstance(launcher, int) or not process_alive(launcher)):
         return None
     owner = record.get('owner')
     return owner if isinstance(owner, str) else None

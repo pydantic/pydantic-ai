@@ -430,7 +430,7 @@ from pydantic_ai_harness import CDPBrowser, CodeMode
 agent = Agent('test', capabilities=[CDPBrowser(allowed_domains=['example.com']), CodeMode()])
 ```
 
-Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
+Fields: `headless=True`, `allow_headless_override=False`, `allow_keep_open=False`, `chrome_path=None` (`CHROME_PATH`, then the usual install locations),
 `chrome_sandbox=True`, `user_data_dir=None`, `extra_args=()`, `allowed_methods=DEFAULT_ALLOWED_CDP_METHODS`, `allowed_domains=None`,
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
@@ -448,6 +448,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   run whose profile a running Chrome already uses opens its own tab in that Chrome, under that Chrome's launch
   options, and loses it when the run that launched Chrome ends. It attaches only to a Chrome `CDPBrowser` launched
   with the same egress settings; any other Chrome on the profile fails the run with `RuntimeError`.
+- `allow_headless_override=True` adds `headless` to the tools (switching restarts Chrome); `allow_keep_open=True`
+  (needs `user_data_dir`) adds `keep_open`, which leaves Chrome running, unguarded, after the run for the next run to
+  attach to. Without them the tools' schemas leave both out.
 - `extra_args` adds Chrome flags after the ones `CDPBrowser` always passes; flags it sets itself, such as
   `--proxy-server`, raise `UserError`.
 - Set `chrome_sandbox=False` only where Chrome's sandbox cannot start (it exits with "No usable sandbox!").
