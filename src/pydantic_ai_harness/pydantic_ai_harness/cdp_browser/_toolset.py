@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 from collections.abc import Sequence
@@ -112,10 +113,11 @@ RESERVED_FLAGS = frozenset(
 
 def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
     """Refuse a flag in `RESERVED_FLAGS` and anything that is not a flag, and return the flags as a tuple."""
-    if positional := [arg for arg in extra_args if not arg.startswith('--')]:
+    if positional := [arg for arg in extra_args if not arg.strip().startswith('--')]:
         # Chrome opens a bare argument as a URL at startup, before the egress guard is attached.
         raise UserError(f'extra_args takes only `--` flags, not {", ".join(map(repr, positional))}.')
-    if reserved := sorted({flag.split('=', 1)[0] for flag in extra_args} & RESERVED_FLAGS):
+    # Chrome trims its arguments, and on Windows lowercases switch names, before reading them.
+    if reserved := sorted({flag.strip().split('=', 1)[0].lower() for flag in extra_args} & RESERVED_FLAGS):
         raise UserError(
             f'extra_args cannot set {", ".join(reserved)}: CDPBrowser sets these itself, from its own options and its '
             'egress guard.'
@@ -314,8 +316,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                             'egress': egress_owner(self.policy),
                             'sandbox': self.chrome_sandbox,
                             'headless': self.headless,
-                            # A flag such as `--disable-web-security` weakens the browser for every run in it.
-                            'extra_args': self.extra_args,
+                            # A flag such as `--disable-web-security` weakens the browser for every run in it. Only a
+                            # digest is kept, since a flag's value can be a secret.
+                            'extra_args': hashlib.sha256(json.dumps(self.extra_args).encode()).hexdigest(),
                         }
                     ),
                 )

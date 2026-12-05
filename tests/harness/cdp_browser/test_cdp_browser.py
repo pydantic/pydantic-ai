@@ -1419,6 +1419,51 @@ class TestCDPBrowserProfile:
         with pytest.raises(RuntimeError, match='Another Chrome took over the profile'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
         assert not (tmp_path / 'profile' / 'pydantic-ai-cdp-browser.json').exists()
+        # The other Chrome is left running: only the process this launch started is stopped.
+        assert 'Browser.close' not in commands(chrome, None)
+
+    async def test_a_profile_under_a_directory_another_user_owns_is_refused(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A directory's owner can rename entries in it whatever its mode, so it could swap the profile."""
+        profile = tmp_path / 'profile'
+        profile.mkdir(mode=0o700)
+        uid = profile.stat().st_uid
+        real_stat = Path.stat
+
+        def stat_as_other_owner(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            info = real_stat(path, follow_symlinks=follow_symlinks)
+            if path == tmp_path:
+                return os.stat_result((info.st_mode, info.st_ino, info.st_dev, info.st_nlink, uid + 1, *info[5:]))
+            return info
+
+        monkeypatch.setattr(Path, 'stat', stat_as_other_owner)
+        with pytest.raises(RuntimeError, match='can be changed by another user'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_new_profile_under_a_directory_others_can_change_is_refused(
+        self, chrome: FakeChrome, tmp_path: Path
+    ):
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        with pytest.raises(RuntimeError, match='can be changed by another user'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'new')]).run('hi')
+        assert chrome.launches == []
+
+    async def test_a_chrome_whose_launching_process_ended_is_not_adopted(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Its WebSocket proxy and download denial ended with that process, so attaching would run without them."""
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        # Above Linux's largest process id, so no process has it.
+        monkeypatch.setattr(os, 'getpid', lambda: 2**22 + 1)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
+        monkeypatch.undo()
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
 
     async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
         self, chrome: FakeChrome, tmp_path: Path
@@ -1436,8 +1481,8 @@ class TestCDPBrowserProfile:
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-features, --proxy-server'):
             CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
-        with pytest.raises(UserError, match=r'extra_args cannot set --incognito'):
-            CDPBrowser(extra_args=['--incognito'])
+        with pytest.raises(UserError, match=r'extra_args cannot set --incognito, --no-sandbox'):
+            CDPBrowser(extra_args=['--incognito', '--No-Sandbox '])
         with pytest.raises(UserError, match=r"extra_args takes only `--` flags, not 'https://internal.example/'"):
             CDPBrowser(extra_args=['https://internal.example/'])
 
