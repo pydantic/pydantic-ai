@@ -13,6 +13,7 @@ from websockets.asyncio.server import serve
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
@@ -27,11 +28,12 @@ from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBro
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import PluginHost, SessionStart, load_plugin
+from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
-from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
+from tests.harness.cdp_browser._fake_chrome import FakeChrome
+from tests.pax.decision_models import NAME as DECISION_MODEL_NAME, StubDecisionModel, decision_host, load_prepared
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
 
@@ -138,7 +140,7 @@ async def test_deferred_tools_hidden_and_no_browser_launched_until_loaded(
     fake_chrome: FakeChrome,
 ) -> None:
     """Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded."""
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await load_prepared(CDPBrowserPlugin, _host())
     seen_tools: list[list[str]] = []
     seen_instructions: list[str] = []
 
@@ -158,7 +160,7 @@ async def test_deferred_tools_hidden_and_no_browser_launched_until_loaded(
 async def test_normal_turn_succeeds_without_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: `TestModel` drives the run and Chrome is missing, so there is no request to record."""
     _no_chrome(monkeypatch)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await load_prepared(CDPBrowserPlugin, _host())
     result = await Agent(
         TestModel(call_tools=[], custom_output_text='ok'), deps_type=type(None), capabilities=loaded.capabilities
     ).run('just coding')
@@ -168,7 +170,7 @@ async def test_normal_turn_succeeds_without_chrome(monkeypatch: pytest.MonkeyPat
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrome: FakeChrome) -> None:
     """Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded."""
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await load_prepared(CDPBrowserPlugin, _host())
     seen_tools: list[list[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -200,8 +202,9 @@ async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrom
     assert seen_tools[0] == ['load_capability']
     assert 'browser_cdp' in seen_tools[1]
     assert len(fake_chrome.launches) == 1
+    # Pax keeps a profile, so the run drives a tab of its own rather than the one Chrome started with.
     assert (
-        PAGE_SESSION,
+        'session-TAB-1',
         'Runtime.evaluate',
         {'expression': 'document.title', 'returnByValue': True},
     ) in fake_chrome.received
@@ -210,7 +213,7 @@ async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrom
 async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a VCR test: `FunctionModel` drives the run and Chrome is missing, so there is no request to record."""
     _no_chrome(monkeypatch)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await load_prepared(CDPBrowserPlugin, _host())
     seen_tools: list[list[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -233,7 +236,7 @@ async def test_missing_chrome_returns_actionable_error_on_load(monkeypatch: pyte
 async def test_missing_configured_chrome_path_returns_error_on_load(tmp_path: Path) -> None:
     """Not a VCR test: `FunctionModel` drives the run and Chrome is missing, so there is no request to record."""
     missing = str(tmp_path / 'no-such-chrome')
-    loaded = load_plugin(CDPBrowserPlugin, _host({'chrome_path': missing}))
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'chrome_path': missing}))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -255,7 +258,7 @@ async def test_configured_chrome_path_succeeds_when_present(tmp_path: Path, fake
     """Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded."""
     binary = tmp_path / 'custom-chrome'
     binary.write_text('')
-    loaded = load_plugin(CDPBrowserPlugin, _host({'chrome_path': str(binary)}))
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'chrome_path': str(binary)}))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -274,7 +277,7 @@ async def test_missing_env_chrome_path_returns_error_on_load(tmp_path: Path, mon
     """Not a VCR test: `FunctionModel` drives the run and Chrome is missing, so there is no request to record."""
     missing = str(tmp_path / 'bad-env-chrome')
     monkeypatch.setenv('CHROME_PATH', missing)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await load_prepared(CDPBrowserPlugin, _host())
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
@@ -295,7 +298,7 @@ async def test_missing_chrome_does_not_block_other_deferred_capabilities(
 ) -> None:
     """Not a VCR test: `FunctionModel` drives the run and Chrome is missing, so there is no request to record."""
     _no_chrome(monkeypatch)
-    loaded = load_plugin(CDPBrowserPlugin, _host())
+    loaded = await load_prepared(CDPBrowserPlugin, _host())
     other = Capability[None](id='other_cap', description='Another deferred capability.', defer_loading=True)
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -334,9 +337,9 @@ async def test_disable_via_settings_persists_and_unloads(tmp_path: Path, monkeyp
         await reloaded.close('exit')
 
 
-def test_settings_forwarded_to_cdp_browser() -> None:
+async def test_settings_forwarded_to_cdp_browser(tmp_path: Path) -> None:
     """Not a VCR test: forwarding plugin settings onto `CDPBrowser` fields makes no model request to record."""
-    loaded = load_plugin(
+    loaded = await load_prepared(
         CDPBrowserPlugin,
         _host(
             {
@@ -356,6 +359,49 @@ def test_settings_forwarded_to_cdp_browser() -> None:
     assert browser.chrome_sandbox is False
     assert browser.allowed_domains == ['example.com']
     assert browser.block_private_addresses is False
+    assert browser.user_data_dir == tmp_path / 'state' / 'pydantic-ai-pax' / 'chrome-profile'
+    assert (browser.allow_headless_override, browser.allow_keep_open) == (True, True)
+    assert browser.driver is None
+    assert list(browser.get_toolset().tools) == ['browser_cdp']
+
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'user_data_dir': '/srv/chrome-profile'}))
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.user_data_dir == '/srv/chrome-profile'
+
+
+async def test_decision_model_adds_browser_drive() -> None:
+    """Not a VCR test: the plugin only hands `run.decision_model`'s model to `CDPBrowser`, sending no request."""
+    stub = StubDecisionModel()
+    loaded = await load_prepared(
+        CDPBrowserPlugin, decision_host('cdp_browser', decision_model=DECISION_MODEL_NAME, judge=stub)
+    )
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.driver is stub
+    assert browser.description is not None and '`browser_drive`' in browser.description
+    assert list(browser.get_toolset().tools) == ['browser_cdp', 'browser_drive']
+
+
+async def test_a_decision_model_that_cannot_be_built_leaves_browser_cdp() -> None:
+    """Not a VCR test: the model fails while it is built, before any request."""
+    output = io.StringIO()
+
+    async def unresolvable(model: str) -> str:
+        raise UserError(f'No endpoint for {model}.')
+
+    host = PluginHost[None](
+        name='cdp_browser',
+        console=Console(file=output),
+        settings={},
+        setting={'run.decision_model': DECISION_MODEL_NAME}.__getitem__,
+        resolve_model=unresolvable,
+    )
+    loaded = await load_prepared(CDPBrowserPlugin, host)
+    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.driver is None and list(browser.get_toolset().tools) == ['browser_cdp']
+    assert 'Browser driver is off: No endpoint for system-one:nimble.' in output.getvalue()
 
 
 def test_settings_validation() -> None:
@@ -375,29 +421,40 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     source = menu.source
     assert isinstance(source, CDPBrowserSource)
     rows = {row.key: row for row in source.rows()}
-    assert list(rows) == ['headless', 'chrome_path', 'chrome_sandbox', 'allowed_domains', 'block_private_addresses']
+    assert list(rows) == [
+        'headless',
+        'chrome_path',
+        'chrome_sandbox',
+        'user_data_dir',
+        'allowed_domains',
+        'block_private_addresses',
+    ]
 
     assert source.current(rows['headless']) == 'true'
     assert source.current(rows['chrome_path']) == ''
     assert source.current(rows['chrome_sandbox']) == 'true'
+    assert source.current(rows['user_data_dir']) == ''
     assert source.current(rows['allowed_domains']) == ''
     assert source.current(rows['block_private_addresses']) == 'true'
 
     assert source.problem(rows['headless'], 'false') is None
     assert source.problem(rows['headless'], 'maybe') is not None
     assert source.problem(rows['chrome_path'], '   ') is not None
+    assert source.problem(rows['user_data_dir'], '   ') is not None
     assert source.problem(rows['allowed_domains'], 'example.com, docs.pydantic.dev') is None
     assert source.problem(rows['allowed_domains'], ', ,') is not None
 
     source.apply(rows['headless'], 'false')
     source.apply(rows['chrome_path'], '/usr/bin/chromium')
     source.apply(rows['chrome_sandbox'], 'false')
+    source.apply(rows['user_data_dir'], '/srv/chrome-profile')
     source.apply(rows['allowed_domains'], 'example.com, docs.pydantic.dev')
     source.apply(rows['block_private_addresses'], 'false')
 
     assert source.current(rows['headless']) == 'false'
     assert source.current(rows['chrome_path']) == '/usr/bin/chromium'
     assert source.current(rows['chrome_sandbox']) == 'false'
+    assert source.current(rows['user_data_dir']) == '/srv/chrome-profile'
     assert source.current(rows['allowed_domains']) == 'example.com, docs.pydantic.dev'
     assert source.current(rows['block_private_addresses']) == 'false'
 
@@ -415,7 +472,7 @@ async def test_permissions_hold_browser_cdp_outside_full(
 
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
-    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode=mode))
+    loaded = await load_prepared(CDPBrowserPlugin, _host(permission_mode=mode))
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         tools = {tool.name for tool in info.function_tools}
@@ -470,7 +527,7 @@ async def test_browser_cdp_held_when_the_run_narrows_full_permissions(
 
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
-    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode='full'))
+    loaded = await load_prepared(CDPBrowserPlugin, _host(permission_mode='full'))
     run_mode: PermissionMode = 'full' if narrowed_by == 'plan_mode' else 'read-only'
     extra: list[AbstractCapability[None]] = []
     if narrowed_by == 'plan_mode':
@@ -508,7 +565,7 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
 
     Not a VCR test: `FunctionModel` drives the run and Chrome is the in-process `FakeChrome`, so nothing is recorded.
     """
-    loaded = load_plugin(CDPBrowserPlugin, _host(permission_mode='auto'))
+    loaded = await load_prepared(CDPBrowserPlugin, _host(permission_mode='auto'))
     seen: list[PermissionRequest] = []
 
     async def approver(request: PermissionRequest) -> PermissionDecision:

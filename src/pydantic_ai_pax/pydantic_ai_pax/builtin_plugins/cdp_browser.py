@@ -1,8 +1,12 @@
 """Drive a local Chrome or Chromium tab with raw Chrome DevTools Protocol commands (`browser_cdp`), loaded on demand.
 
 The built-in `cdp_browser` plugin: harness `CDPBrowser` registered with `defer_loading=True`, so its tool schema
-stays out of context and no browser starts until the model loads the capability and calls `browser_cdp`. If Chrome
+stays out of context and no browser starts until the model loads the capability and calls a browser tool. If Chrome
 or Chromium is unavailable, loading the capability returns a clear, actionable error instead of failing Pax startup.
+
+While `run.decision_model` names a decision model, it also drives pages toward a goal with `browser_drive`. Chrome
+keeps one profile under Pax's state directory, so sign-ins carry over between sessions, and the model may show the
+window or leave Chrome open for the user.
 """
 
 import shutil
@@ -17,21 +21,32 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, f
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, ValidatedToolArgs
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
+from pydantic_ai_pax.models.decision_model import decision_model
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
 from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 from pydantic_ai_pax.ui.menus.field_menu import first_error
+from pydantic_ai_pax.ui.rendering import theme
 
 CAPABILITY_ID = 'cdp_browser'
-_DESCRIPTION = 'Drive a Chrome tab with raw Chrome DevTools Protocol commands (`browser_cdp`).'
+_DESCRIPTION = (
+    'Drive a local Chrome tab: open pages, click, fill forms and read content with `browser_cdp`. '
+    'Load it when a task needs a website.'
+)
+_DESCRIPTION_WITH_DRIVER = (
+    'Drive a local Chrome tab: open pages, click, fill forms and read content with `browser_cdp`, '
+    'and reach a goal on a page step by step with `browser_drive`. Load it when a task needs a website.'
+)
 
 
 class CDPBrowserSettings(BaseModel):
@@ -50,6 +65,10 @@ class CDPBrowserSettings(BaseModel):
         default=True,
         description='Run Chrome with its renderer sandbox. Turn off only where the sandbox cannot start.',
     )
+    user_data_dir: str | None = Field(
+        default=None,
+        description="Chrome profile directory kept across sessions; leave blank for Pax's own under its state directory.",
+    )
     allowed_domains: list[str] | None = Field(
         default=None,
         description=(
@@ -62,14 +81,14 @@ class CDPBrowserSettings(BaseModel):
         description='Refuse loopback, private, and link-local addresses. Turn off to reach a local dev server.',
     )
 
-    @field_validator('chrome_path')
+    @field_validator('chrome_path', 'user_data_dir')
     @classmethod
     def _non_blank_path(cls, value: str | None) -> str | None:
         if value is None:
             return None
         stripped = value.strip()
         if not stripped:
-            raise ValueError('Enter a path to Chrome or Chromium, or reset to auto-detect.')
+            raise ValueError('Enter a path, or reset to use the default.')
         return stripped
 
     @field_validator('allowed_domains')
@@ -155,6 +174,18 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
 class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
     """Deferred `CDPBrowser` capability with a settings menu and load-time Chrome availability check."""
 
+    def __init__(self, host: PluginHost[DepsT], settings: CDPBrowserSettings) -> None:
+        super().__init__(host, settings)
+        self.driver: Model | None = None
+        """The `run.decision_model` model that drives `browser_drive`, read by `prepare`; `None` leaves it out."""
+
+    async def prepare(self) -> None:
+        try:
+            self.driver = await decision_model(self.host)
+        except UserError as exc:
+            # `browser_cdp` works without a driver, so a decision model that cannot be built only turns off `browser_drive`.
+            self.host.console.print(f'Browser driver is off: {exc}', style=theme.color(theme.WARNING), markup=False)
+
     def _permission_mode(self) -> str:
         with suppress(KeyError):
             return str(self.host.setting(PERMISSIONS_SETTING))
@@ -166,13 +197,17 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         return (
             CDPBrowser[DepsT](
                 id=CAPABILITY_ID,
-                description=_DESCRIPTION,
+                description=_DESCRIPTION if self.driver is None else _DESCRIPTION_WITH_DRIVER,
                 defer_loading=True,
                 headless=settings.headless,
+                allow_headless_override=True,
+                allow_keep_open=True,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
+                user_data_dir=settings.user_data_dir or state_dir() / 'chrome-profile',
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
+                driver=self.driver,
             ),
             _CDPBrowserGuard[DepsT](
                 capability_id=CAPABILITY_ID,
@@ -213,6 +248,12 @@ _ROWS: tuple[FieldRow, ...] = (
         allow_custom=False,
     ),
     FieldRow(
+        key='user_data_dir',
+        label='Profile directory',
+        description="Chrome profile directory kept across sessions. Reset to use Pax's own under its state directory.",
+        default='',
+    ),
+    FieldRow(
         key='allowed_domains',
         label='Allowed domains',
         description=(
@@ -233,6 +274,17 @@ _ROWS: tuple[FieldRow, ...] = (
 )
 
 
+_CURRENT: dict[str, Callable[[CDPBrowserSettings], str]] = {
+    'headless': lambda settings: str(settings.headless).lower(),
+    'chrome_path': lambda settings: settings.chrome_path or '',
+    'chrome_sandbox': lambda settings: str(settings.chrome_sandbox).lower(),
+    'user_data_dir': lambda settings: settings.user_data_dir or '',
+    'allowed_domains': lambda settings: ', '.join(settings.allowed_domains or ()),
+    'block_private_addresses': lambda settings: str(settings.block_private_addresses).lower(),
+}
+"""Each row's value as the menu shows it, read field by field so a renamed field fails type checking."""
+
+
 class CDPBrowserSource(Generic[DepsT]):
     """The settings menu's rows, read from and saved straight to the plugin's settings."""
 
@@ -250,12 +302,7 @@ class CDPBrowserSource(Generic[DepsT]):
         return list(_ROWS)
 
     def current(self, row: FieldRow) -> str:
-        settings = self.settings
-        if row.key == 'chrome_path':
-            return settings.chrome_path or ''
-        if row.key == 'allowed_domains':
-            return ', '.join(settings.allowed_domains) if settings.allowed_domains is not None else ''
-        return str(getattr(settings, row.key)).lower()
+        return _CURRENT[row.key](self.settings)
 
     def problem(self, row: FieldRow, text: str) -> str | None:
         try:
