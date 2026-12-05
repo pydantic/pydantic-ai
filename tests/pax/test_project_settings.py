@@ -805,6 +805,7 @@ async def test_a_headless_run_keeps_to_a_stricter_project_mode(
     if declared:
         write(tmp_path, {'permissions': 'read-only'})
     store = SettingsStore(tmp_path / 'config.db')
+    store.set('run.permissions', 'full')  # A chosen mode, so the untrusted `read-only` floor does not apply.
     project = load_project_settings(tmp_path, store=store)
     settings_for = cli._settings_for(store, model=None, request_limit=None, agent_model=True)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.chdir(tmp_path)

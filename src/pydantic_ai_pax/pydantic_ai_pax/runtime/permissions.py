@@ -45,7 +45,9 @@ from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
 from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust
 
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
@@ -63,15 +65,48 @@ _QUESTION_LENGTH = 500
 """What an `ask_user` question may hold; a longer command is cut, so the terminal prints it in full first."""
 
 
-def permissions_command(context: CommandContext, args: list[str]) -> str:
-    """Show this session's permission mode, or set it; a running turn's next tool call follows it."""
+def chose_mode(store: SettingsStore) -> bool:
+    """Whether your settings hold a `run.permissions` mode: what a session starts out knowing about your choice.
+
+    Only a saved mode is a choice: `/permissions`, `/config` and `/set` save it. A project file's `run.permissions`
+    is the repository's, so it is no choice. A running session then tracks its own choice
+    (`CommandContext.chose_permissions`), so a mode another session saves never lifts its floor.
+    """
+    return SETTING in store.overrides()
+
+
+def untrusted_floor(chose: bool, trust: WorkspaceTrust | None) -> bool:
+    """Whether `read-only` applies because the folder is untrusted, undecided or not, and you never chose a mode."""
+    return trust is not None and not trust.trusted and not chose
+
+
+def effective_permissions(context: CommandContext, trust: WorkspaceTrust | None) -> PermissionMode:
+    """The mode a session runs in: its `settings.permissions`, or `read-only` while `untrusted_floor` holds."""
+    return 'read-only' if untrusted_floor(context.chose_permissions, trust) else context.settings.permissions
+
+
+def floor_notice(chose: bool, trust: WorkspaceTrust | None) -> str | None:
+    """One line saying the untrusted folder made this session `read-only`, or `None` when `untrusted_floor` does not hold."""
+    if not untrusted_floor(chose, trust):
+        return None
+    return (
+        'Permissions are read-only here, as this folder is untrusted: file writes and commands ask first '
+        '(a session no one can be asked in denies them). /trust yes or /permissions MODE changes it.'
+    )
+
+
+def permissions_command(
+    context: CommandContext, args: list[str], *, mode: Callable[[], PermissionMode] | None = None
+) -> str:
+    """Show this session's permission mode (`mode()`, else the setting), or set it; a running turn's next call follows it."""
     if len(args) > 1 or (args and args[0] not in PERMISSION_MODES):
         raise ValueError(f'Usage: /permissions [{"|".join(PERMISSION_MODES)}]')
     if args:
         context.set_setting([SETTING, args[0]])
         return f'Permissions: {MODES[context.settings.permissions]}'
     choices = '\n'.join(f'  /permissions {mode}  {text}' for mode, text in MODES.items())
-    return f'Permissions: {MODES[context.settings.permissions]}\n{choices}'
+    current = mode() if mode is not None else context.settings.permissions
+    return f'Permissions: {MODES[current]}\n{choices}'
 
 
 def session_permissions(

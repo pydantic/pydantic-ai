@@ -282,7 +282,8 @@ servers), from the folder up to the repository root. Only names are checked, nev
 - **Yes**: the folder's files are yours. Their text reaches the model as your own
   instructions, and the prompt clears with no follow-up banner.
 - **No** (the default):
-  the agent still reads, edits, and runs code there, as before. Pax gives the folder's files
+  the agent still reads and searches there, and its file writes and commands ask first, as under
+  `/permissions read-only`, unless you chose a mode yourself (see [Permissions](#permissions)). Pax gives the folder's files
   no authority (`authority='none'` on its `LocalWorkspace`), so capabilities that check it send
   their text as the repository's data, not as yours, and prints a one-line notice. Use it to
   look at a repository someone else wrote. Dismissing the prompt with <kbd>Esc</kbd> or
@@ -290,10 +291,11 @@ servers), from the folder up to the repository root. Only names are checked, nev
   answer, so Pax asks again next time.
 
 Starting in a folder you already decided about prints no trust prompt or banner. Trust is not
-a sandbox, and it does not approve anything else in the folder. Project settings still wait for
-`/project approve`, project plugins and hooks for `/plugins enable`, and project MCP files for
-`/mcp trust`, whatever the answer. Settings a project file may apply at once, such as
-`display.*` or a stricter `run.permissions`, still apply.
+a sandbox, though an untrusted folder does start in `read-only` permissions; it does not approve
+anything else in the folder. Project settings still wait for `/project approve`, project plugins
+and hooks for `/plugins enable`, and project MCP files for `/mcp trust`, whatever the answer.
+Settings a project file may apply at once, such as `display.*` or a stricter `run.permissions`,
+still apply.
 
 `/trust` shows the decision and what it covers; `/trust yes` and `/trust no` change it. A change
 applies from the next prompt. What the model has already read stays in the conversation, so
@@ -318,7 +320,8 @@ Where the decision is kept:
 
 `pax -p`, `pax --web`, and sessions the web UI opens never ask: they use the decision you made
 before, and a folder you never decided about stays untrusted. `pax -p` says so on stderr and
-`pax --web` in its terminal. `/trust yes` in the web UI trusts the folder of that session. A
+`pax --web` in its terminal. They also say when the folder made the session `read-only`, which
+for `pax -p` means every file write and command is denied, as no one can be asked. `/trust yes` in the web UI trusts the folder of that session. A
 session that moves to another folder (`/workspace`, or `/resume` of a session saved in another
 folder) takes that folder's decision.
 
@@ -2568,8 +2571,16 @@ shows how to put a different one, a web form for instance, in its place.
 | Mode | File writes | Shell commands |
 |---|---|---|
 | `full` | run | run |
-| `auto` (default) | run | run, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages |
+| `auto` (default; `read-only` in an untrusted folder, below) | run | run, except commands that delete (`rm -rf`), push (`git push`), rewrite history (`git reset --hard`, `git clean`), use `sudo`, reach the network (`curl`, `ssh`, ...), or install packages |
 | `read-only` | ask | ask |
+
+In a folder that is [untrusted](#folder-trust), whether you decided that or never decided, a session starts in
+`read-only` unless you chose a mode yourself, by saving one with `/permissions`, `/config` or `/set`. A
+project file's `run.permissions` is the repository's, so it does not count as your choice. Pax says so when it
+starts, and the footer and `/permissions` show `read-only`. `/trust yes` lifts it from the next tool call, and
+`/permissions MODE` sets your own. A trusted folder keeps your saved mode, `auto` by default. `pax -p` has no one
+to ask, so in an untrusted folder you never chose a mode for, it denies every file write and command; trust the
+folder in `pax`, or choose a mode there, to let them run. `pax acp` is unchanged: it always asks the client.
 
 A held call waits for your answer: the inline picker in the terminal, or an approval card in the web UI,
 showing the command or the file change; the terminal prints the command (or a path too long for the

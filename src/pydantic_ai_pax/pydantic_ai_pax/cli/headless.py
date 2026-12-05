@@ -21,8 +21,9 @@ from pydantic_ai_pax.plugins import SessionEndReason, TurnEnd, TurnStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
 from pydantic_ai_pax.runtime.imported_sessions import ImportSource
 from pydantic_ai_pax.runtime.launch import launch_session_id
+from pydantic_ai_pax.runtime.permissions import chose_mode, floor_notice
 from pydantic_ai_pax.runtime.session_runtime import create_shell
-from pydantic_ai_pax.runtime.workspace_trust import undecided_notice
+from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
 
 @asynccontextmanager
@@ -48,6 +49,13 @@ def _resume_warning(notice: str) -> str | None:
         if line.endswith(('No tools were replayed.', 'may still change files.')):
             return line
     return None
+
+
+def _report_trust(store: SettingsStore, trust: WorkspaceTrust | None) -> None:
+    """Say on stderr what the folder's trust did; nobody is asked in a headless run, so an undecided folder stays untrusted."""
+    for notice in (undecided_notice(trust), floor_notice(chose_mode(store), trust)):
+        if notice is not None:
+            print(notice, file=sys.stderr)
 
 
 async def run_headless(
@@ -103,9 +111,7 @@ async def run_headless(
             only_plugins=only_plugins,
             launch_plugins=launch_plugins,
         )
-        # Nobody is asked in a headless run, so a folder you never decided about stays untrusted.
-        if (notice := undecided_notice(shell.session.trust)) is not None:
-            print(notice, file=sys.stderr)
+        _report_trust(store, shell.session.trust)
         async with agent:
             with shell.screen.bound(no_screen):  # pragma: no branch -- bound never suppresses exceptions.
                 try:
