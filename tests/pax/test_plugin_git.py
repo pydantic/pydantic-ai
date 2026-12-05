@@ -614,6 +614,9 @@ async def test_clone_terminates_git_and_ssh_helper(
             # A helper reparented to init may briefly be a zombie, but it must no longer be running.
             assert all(state.strip().startswith('Z') for state in states.stdout.splitlines())
     finally:
+        if ssh_pid is not None:
+            with suppress(ProcessLookupError):
+                os.kill(ssh_pid, signal.SIGKILL)
         if git_pid is not None:
             with suppress(ProcessLookupError):
                 os.killpg(git_pid, signal.SIGKILL)
@@ -663,6 +666,9 @@ async def test_cancelled_clone_is_not_held_by_a_descendant_when_taskkill_fails(
     finally:
         if watchdog is not None:
             watchdog.cancel()
+        if ssh_pid is not None:
+            with suppress(ProcessLookupError):
+                os.kill(ssh_pid, signal.SIGKILL)
         if git_pid is not None:
             with suppress(ProcessLookupError):
                 os.killpg(git_pid, signal.SIGKILL)

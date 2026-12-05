@@ -4,11 +4,16 @@ import os
 import signal
 import socket
 import sys
+import time
 
 assert os.environ['GIT_TERMINAL_PROMPT'] == '0'
+parent_pid = os.getppid()
 with socket.socket(socket.AF_UNIX) as ready:
     ready.connect(sys.argv[1])
-    ready.sendall(f'{os.getppid()} {os.getpid()}'.encode())
+    ready.sendall(f'{parent_pid} {os.getpid()}'.encode())
 
-while True:
-    signal.pause()
+if hasattr(signal, 'alarm'):
+    signal.alarm(60)
+
+while os.getppid() == parent_pid:
+    time.sleep(0.05)
