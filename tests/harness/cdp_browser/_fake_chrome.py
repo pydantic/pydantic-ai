@@ -16,12 +16,16 @@ import itertools
 import json
 import signal
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeGuard
 
 import anyio
 from websockets.asyncio.server import ServerConnection
+
+CONNECTION: ContextVar[ServerConnection | None] = ContextVar('CONNECTION', default=None)
+"""The connection whose message a task is answering."""
 
 PAGE_TARGET_ID = 'PAGE-TARGET'
 PAGE_SESSION = 'page-session'
@@ -169,16 +173,23 @@ class FakeChrome:
         self.killed_groups.append(pgid)
         process.exit(-signal.SIGKILL)
 
+    @property
+    def ws(self) -> ServerConnection:
+        """The connection the message being answered came on, so runs connected at once each get their own replies."""
+        ws = CONNECTION.get(self._ws)
+        assert ws is not None
+        return ws
+
     async def handle(self, ws: ServerConnection) -> None:
         self._ws = ws
+        CONNECTION.set(ws)
         async with anyio.create_task_group() as tg:
             async for raw in ws:
                 message: dict[str, object] = json.loads(raw)
                 tg.start_soon(self._answer, message)
 
     async def send_raw(self, message: object) -> None:
-        assert self._ws is not None
-        await self._ws.send(json.dumps(message))
+        await self.ws.send(json.dumps(message))
 
     async def _event(self, method: str, params: dict[str, object], session_id: str | None) -> None:
         message: dict[str, object] = {'method': method, 'params': params}
@@ -239,8 +250,7 @@ class FakeChrome:
         if method == 'Target.setAutoAttach':
             await self._reply(message, {})
             if session_id is None and self.close_after_auto_attach:
-                assert self._ws is not None
-                await self._ws.close()
+                await self.ws.close()
             elif session_id is None:
                 for event in self.browser_events:
                     await self.send_raw(event)
@@ -321,8 +331,7 @@ class FakeChrome:
                 # Chrome removes its port file as it exits, so a later run on the profile launches a new one.
                 profile = next(arg for arg in self.launches[-1] if arg.startswith('--user-data-dir=')).split('=', 1)[1]
                 (Path(profile) / 'DevToolsActivePort').unlink(missing_ok=True)
-                assert self._ws is not None
-                await self._ws.close()
+                await self.ws.close()
         else:
             await self._reply(message, {})
 
@@ -381,8 +390,7 @@ class FakeChrome:
             self.hanging.set()
             return
         if expression == 'disconnect':
-            assert self._ws is not None
-            await self._ws.close()
+            await self.ws.close()
             return
         if expression.startswith('{'):
             script: dict[str, object] = json.loads(expression)
@@ -400,4 +408,4 @@ class FakeChrome:
     def _target_type(self, session_id: str | None) -> str:
         if session_id == PAGE_SESSION or session_id in {f'session-{tab}' for tab in self.opened_tabs}:
             return 'page'
-        return next(str(child['type']) for child in self.child_targets if child['sessionId'] == session_id)
+        return next((str(child['type']) for child in self.child_targets if child['sessionId'] == session_id), 'page')

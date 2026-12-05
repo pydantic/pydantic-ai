@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from collections.abc import Sequence
 from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import dataclass, replace
@@ -187,11 +188,14 @@ class AttachedTarget:
 def egress_owner(policy: EgressPolicy) -> str:
     """The egress settings a Chrome on a kept profile is launched under, recorded so only a run with the same attaches.
 
-    A Chrome's WebSocket proxy is the launching run's, so a run with other egress settings must not share it.
+    A Chrome's WebSocket proxy is the launching run's, so a run with other egress settings must not share it. A
+    subclass can refuse on state these fields don't show, so its Chrome is shared only with the same policy object in
+    the same process.
     """
     return json.dumps(
         {
             'class': f'{type(policy).__module__}.{type(policy).__qualname__}',
+            'instance': None if type(policy) is EgressPolicy else f'{os.getpid()}:{id(policy)}',
             'allowed_domains': policy.allowed_domains,
             'blocked_domains': policy.blocked_domains,
             'block_private_addresses': policy.block_private_addresses,
@@ -269,7 +273,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._tab: CDPSession | None = None
         self._first_page: asyncio.Future[CDPSession] | None = None
         self._own_target_id: str | None = None
-        """The tab this run opened in another run's Chrome, closed when the run ends; `None` in a Chrome of its own."""
+        """The tab this run opened, closed when the run ends; `None` on Chrome's first tab, closed with Chrome."""
+        self._popups: set[str] = set()
+        """Pages this run's tab, or a popup of it, opened."""
         self._targets: dict[str, AttachedTarget] = {}
         self._start_lock = anyio.Lock()
         self._tab_lock = anyio.Lock()
@@ -278,6 +284,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         """Whether the running Chrome is headless, which `headless=` on a tool call can change from `headless`."""
         self._keep_open = False
         """Set by `keep_open=True` on a tool call: leave Chrome, and this run's tab, open when the run ends."""
+        self._in_shared_chrome = False
+        """Whether the running Chrome is another run's, which this run cannot restart."""
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
@@ -337,12 +345,15 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,
                     user_data_dir=self.user_data_dir,
-                    owner=egress_owner(self.policy),
+                    # A run attaches only to a Chrome in the mode it would launch, so a headless run never gets a
+                    # window, and the desktop clipboard with it, from a Chrome another run left open.
+                    owner=json.dumps({'egress': egress_owner(self.policy), 'headless': headless}),
                     keep_open=lambda: self._keep_open,
                 )
             )
-            self._running_headless = headless
-            tab = await self._open_tab(self._client, new_tab=attached)
+            self._running_headless, self._in_shared_chrome = headless, attached
+            # On a kept profile, Chrome can also open tabs the profile saved, so the run takes a tab of its own.
+            tab = await self._open_tab(self._client, new_tab=attached or self.user_data_dir is not None)
             if self.overlay and not headless:
                 tab = OverlaySession(tab)
                 stack.push_async_callback(tab.aclose)
@@ -363,7 +374,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             raise RuntimeError('`CDPBrowserToolset` must be entered (by an agent run) before its tool is called')
         async with self._start_lock:
             if self._tab is not None and wanted != self._running_headless:
-                if self._own_target_id is not None:
+                if self._in_shared_chrome:
                     raise ModelRetry(
                         'This run uses a browser another run started, so it cannot switch `headless`: '
                         'leave `headless` out of the call.'
@@ -395,7 +406,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             return
         stack, self._exit_stack = self._exit_stack, None
         if keep_open:
-            self._own_target_id = None
+            self._own_target_id, self._popups = None, set()
         await self._close_own_tab()
         self._client, self._tab = None, None
         self._targets.clear()
@@ -406,17 +417,21 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             self._keep_open = kept
 
     async def _close_own_tab(self) -> None:
-        """Close the tab this run opened in another run's Chrome, if it opened one."""
+        """Close the tab this run opened, and the popups it led to, since they can outlive the run's connection."""
         client, target_id, self._own_target_id = self._client, self._own_target_id, None
-        if client is not None and target_id is not None:
-            with anyio.CancelScope(shield=True), suppress(CDPError, *CLOSED_ERRORS):
-                await client.send('Target.closeTarget', {'targetId': target_id})
+        popups, self._popups = self._popups, set()
+        if client is None or target_id is None:
+            return
+        with anyio.CancelScope(shield=True):
+            for closing in (target_id, *sorted(popups)):
+                with suppress(CDPError, *CLOSED_ERRORS):
+                    await client.send('Target.closeTarget', {'targetId': closing})
 
     async def _open_tab(self, client: CDPClient, *, new_tab: bool = False) -> CDPSession:
         """Guard every target Chrome has or opens, and return the session of this run's tab.
 
-        In a Chrome of its own, that is the tab Chrome started with. In another run's Chrome (`new_tab`), it is a new
-        `about:blank` tab, so runs sharing the Chrome do not drive each other's pages.
+        Without `new_tab`, that is the tab Chrome started with. With it, it is a new `about:blank` tab, so runs sharing
+        a Chrome do not drive each other's pages, and a tab a kept profile restored is not taken for this run's.
         """
         self._first_page = client.session_future()
         client.on('Target.attachedToTarget', self._attached)
@@ -457,6 +472,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             await session.send('Page.addScriptToEvaluateOnNewDocument', {'source': BLOCK_SERVICE_WORKER_REGISTRATION})
         await session.send('Target.setAutoAttach', AUTO_ATTACH)
         await session.send('Runtime.runIfWaitingForDebugger')
+        opener = info.get('openerId')
+        if target.type == 'page' and self._own_target_id is not None and opener in {self._own_target_id, *self._popups}:
+            self._popups.add(target.target_id)
         ours = self._own_target_id is None or target.target_id == self._own_target_id
         if target.type == 'page' and ours and self._first_page is not None and not self._first_page.done():
             self._first_page.set_result(session)
@@ -535,9 +553,11 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
         self._check_window(headless, keep_open)
-        tab = await self._ensure_tab(headless)
-        # Only `browser_drive` needs the tab to itself, so without a driver concurrent calls go through as before.
-        async with self._tab_lock if self.driver is not None else nullcontext():
+        # `browser_drive` needs the tab to itself, and a `headless` switch restarts Chrome under every call using it,
+        # so only without either do concurrent calls go through as before.
+        exclusive = self.driver is not None or self.allow_headless_override
+        async with self._tab_lock if exclusive else nullcontext():
+            tab = await self._ensure_tab(headless)
             result, event_params = await self._send(tab, method, params, wait_for_event, timeout)
         if method == 'Page.captureScreenshot':
             return screenshot_return(result, params)
@@ -598,9 +618,9 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         if url is not None:
             await self._check_navigation(url)
         self._check_window(headless, keep_open)
-        tab = await self._ensure_tab(headless)
-        assert self._client is not None
         async with self._tab_lock:
+            tab = await self._ensure_tab(headless)
+            assert self._client is not None
             runner = PageDriver(config=self.driver, tab=tab, client=self._client, ctx=ctx, goal=goal)
             self._active_driver = runner
             try:

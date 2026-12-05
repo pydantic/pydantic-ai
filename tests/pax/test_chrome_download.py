@@ -35,11 +35,11 @@ from pydantic_ai_pax.builtin_plugins.chrome_download import (
 from pydantic_ai_pax.plugins import PluginHost
 from tests.pax.dialog_script import Back, Finish, ScriptedDialogs
 
-ZIP_URL = 'https://storage.example/chrome-linux64.zip'
+ZIP_URL = 'https://storage.googleapis.com/chrome-for-testing-public/150.0.1/linux64/chrome-linux64.zip'
 
 
-def manifest(platform_name: str = 'linux64', version: str = '150.0.1') -> bytes:
-    downloads = [{'platform': platform_name, 'url': ZIP_URL}]
+def manifest(platform_name: str = 'linux64', version: str = '150.0.1', url: str = ZIP_URL) -> bytes:
+    downloads = [{'platform': platform_name, 'url': url}]
     return json.dumps({'channels': {'Stable': {'version': version, 'downloads': {'chrome': downloads}}}}).encode()
 
 
@@ -56,7 +56,7 @@ def archive(*entries: tuple[str, bytes, int]) -> bytes:
 
 CHROME_ZIP = archive(
     ('chrome-linux64/', b'', stat.S_IFDIR | 0o755),
-    ('chrome-linux64/chrome', b'#!/bin/sh\n', stat.S_IFREG | 0o755),
+    ('chrome-linux64/chrome', b'#!/bin/sh\n', stat.S_IFREG | 0o777),
     ('chrome-linux64/lib.so', b'', 0),
     ('chrome-linux64/chrome-link', b'chrome', stat.S_IFLNK | 0o777),
 )
@@ -108,9 +108,10 @@ async def test_downloads_and_extracts_the_stable_build_once(tmp_path: Path) -> N
     async with client({CFT_MANIFEST_URL: manifest(), ZIP_URL: CHROME_ZIP}, requested) as http:
         binary = await download_chrome_for_testing(tmp_path, client=http, on_status=shown.append)
         assert binary == tmp_path / '150.0.1' / 'chrome-linux64' / 'chrome'
-        assert binary.read_bytes() == b'#!/bin/sh\n' and binary.stat().st_mode & 0o111
+        # Executable, and writable by no one but the owner, whatever mode the archive gave it.
+        assert binary.read_bytes() == b'#!/bin/sh\n' and binary.stat().st_mode & 0o777 == 0o755
         assert (binary.parent / 'chrome-link').is_symlink()
-        assert not (binary.parent.parent / 'chrome-linux64.zip').exists()
+        assert sorted(path.name for path in tmp_path.iterdir()) == ['150.0.1'], 'the archive and staging are gone'
         assert shown == [
             'Checking the current Chrome for Testing (linux64)...',
             'Downloading Chrome for Testing 150.0.1 (linux64)...',
@@ -126,6 +127,14 @@ async def test_downloads_and_extracts_the_stable_build_once(tmp_path: Path) -> N
     [
         ((('../escape', b'x', stat.S_IFREG | 0o644),), "Refusing to extract '../escape'"),
         ((('chrome-linux64/out', b'../../../etc', stat.S_IFLNK | 0o777),), 'a link out of'),
+        (
+            (
+                # Inside the download when extracted, until a later entry makes `next` lead out of it.
+                ('chrome-linux64/out', b'next/x', stat.S_IFLNK | 0o777),
+                ('chrome-linux64/next', b'../../..', stat.S_IFLNK | 0o777),
+            ),
+            'a link out of',
+        ),
         ((('chrome-linux64/other', b'x', stat.S_IFREG | 0o644),), 'has no chrome-linux64/chrome'),
     ],
 )
@@ -136,6 +145,8 @@ async def test_an_archive_that_leaves_its_folder_or_lacks_chrome_is_refused(
         with pytest.raises(RuntimeError, match=error):
             await download_chrome_for_testing(tmp_path / 'dest', client=http)
     assert not (tmp_path / 'escape').exists()
+    # Nothing is left to be taken for a finished install next time.
+    assert list((tmp_path / 'dest').iterdir()) == []
 
 
 @pytest.mark.usefixtures('linux')
@@ -146,6 +157,23 @@ async def test_a_list_without_this_platform_or_unreachable_fails(tmp_path: Path)
     async with client({}) as http:
         with pytest.raises(httpx.HTTPStatusError):
             await download_chrome_for_testing(tmp_path, client=http)
+
+
+@pytest.mark.usefixtures('linux')
+@pytest.mark.parametrize(
+    'listed',
+    [
+        {'version': '../../escape'},
+        {'url': 'http://storage.googleapis.com/chrome-for-testing-public/150.0.1/linux64/chrome-linux64.zip'},
+        {'url': 'https://elsewhere.example/chrome-linux64.zip'},
+    ],
+)
+async def test_a_version_or_download_outside_googles_storage_is_refused(tmp_path: Path, listed: dict[str, str]) -> None:
+    requested: list[str] = []
+    async with client({CFT_MANIFEST_URL: manifest(**listed)}, requested) as http:
+        with pytest.raises(RuntimeError, match='Refusing Chrome for Testing'):
+            await download_chrome_for_testing(tmp_path, client=http)
+    assert requested == [CFT_MANIFEST_URL]
 
 
 def _source(saved: list[dict[str, JsonValue]]) -> CDPBrowserSource[None]:
@@ -193,7 +221,8 @@ async def test_the_menu_row_reports_a_failed_or_cancelled_download(monkeypatch: 
     async def slow(dest: Path, *, on_status: Callable[[str], None]) -> Path:
         on_status('Downloading...')
         await anyio.sleep_forever()
-        raise AssertionError('cancelled before this')  # pragma: no cover - the dialog cancels the wait
+        # The dialog cancels the wait before the download ends.
+        raise AssertionError('cancelled before this')  # pragma: no cover
 
     monkeypatch.setattr(cdp_browser_module, 'download_chrome_for_testing', slow)
     assert await download_chrome(source, ScriptedDialogs([Back()])) == ['Download cancelled.']

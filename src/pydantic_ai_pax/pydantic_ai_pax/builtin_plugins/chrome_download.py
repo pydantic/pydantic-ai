@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import platform
+import re
+import shutil
 import stat
 import sys
+import tempfile
 import zipfile
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -18,6 +21,12 @@ from pydantic import BaseModel
 
 CFT_MANIFEST_URL = 'https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json'
 """Google's list of the current Chrome for Testing version on each channel, with a download per platform."""
+
+DOWNLOADS = 'https://storage.googleapis.com/chrome-for-testing-public/'
+"""Where Google serves Chrome for Testing archives; a download from anywhere else is refused."""
+
+VERSION = re.compile(r'[0-9]+(\.[0-9]+){1,3}')
+"""A Chrome version, which names the install folder, so it cannot name one outside it."""
 
 
 class _Download(BaseModel):
@@ -60,25 +69,26 @@ def _binary_path(plat: str) -> Path:
 
 
 def _extract_zip(archive: Path, dest: Path) -> None:
-    """Extract `archive` into `dest`, keeping symlinks and executable bits, and refusing anything that leaves `dest`."""
+    """Extract `archive` into `dest`, keeping links and executable bits, and refusing anything that leaves `dest`."""
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
             _extract_entry(zf, info, dest)
+    # A link is checked once every entry is in place, since a later entry can change where an earlier one points.
+    root = dest.resolve()
+    for path in dest.rglob('*'):
+        if path.is_symlink() and not path.resolve().is_relative_to(root):
+            raise RuntimeError(f'Refusing {path.relative_to(dest)}, a link out of the download')
 
 
 def _extract_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: Path) -> None:
-    root = dest.resolve()
     target = (dest / info.filename).resolve()
-    if not target.is_relative_to(root):
-        raise RuntimeError(f'Refusing to extract {info.filename!r} outside {dest}')
+    if not target.is_relative_to(dest.resolve()):
+        raise RuntimeError(f'Refusing to extract {info.filename!r} outside the download')
     mode = info.external_attr >> 16
     target.parent.mkdir(parents=True, exist_ok=True)
     if stat.S_ISLNK(mode):
-        link = zf.read(info).decode()
-        if not (target.parent / link).resolve().is_relative_to(root):
-            raise RuntimeError(f'Refusing to extract {info.filename!r}, a link out of {dest}')
         target.unlink(missing_ok=True)
-        os.symlink(link, target)
+        os.symlink(zf.read(info).decode(), target)
     elif info.is_dir():
         target.mkdir(exist_ok=True)
     else:
@@ -86,7 +96,16 @@ def _extract_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest: Path) -> No
             while chunk := src.read(65536):
                 out.write(chunk)
         if mode:
-            target.chmod(mode & 0o777)
+            # Only the owner can replace a file Pax later runs.
+            target.chmod(mode & 0o755)
+
+
+def _publish(staged: Path, install_dir: Path, binary: Path) -> None:
+    """Move a complete download into place, so only a finished install is ever found there."""
+    if not (staged / binary).resolve().is_file():
+        raise RuntimeError(f'The Chrome for Testing download has no {binary}.')
+    shutil.rmtree(install_dir, ignore_errors=True)
+    staged.rename(install_dir)
 
 
 async def download_chrome_for_testing(
@@ -98,13 +117,12 @@ async def download_chrome_for_testing(
 ) -> Path:
     """Download the current stable Chrome for Testing into `dest_root/VERSION`, and return its executable.
 
-    A version already there is not downloaded again.
+    A version already there is not downloaded again. The archive must come from Google's Chrome for Testing storage
+    over HTTPS, without redirects, and is extracted next to its final place and moved there only once complete.
     """
     plat = chrome_for_testing_platform()
     async with (
-        httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(30.0, read=300.0))
-        if client is None
-        else nullcontext(client)
+        httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) if client is None else nullcontext(client)
     ) as http:
         on_status(f'Checking the current Chrome for Testing ({plat})...')
         response = await http.get(manifest_url)
@@ -113,13 +131,15 @@ async def download_chrome_for_testing(
         url = next((entry.url for entry in stable.downloads.chrome if entry.platform == plat), None) if stable else None
         if stable is None or url is None:
             raise RuntimeError(f'The Chrome for Testing list has no stable download for {plat}.')
+        if not VERSION.fullmatch(stable.version) or not url.startswith(DOWNLOADS):
+            raise RuntimeError(f'Refusing Chrome for Testing {stable.version!r} from {url!r}.')
         install_dir = dest_root / stable.version
-        binary = install_dir / _binary_path(plat)
-        if await anyio.Path(binary).is_file():
-            return binary
-        await anyio.Path(install_dir).mkdir(parents=True, exist_ok=True)
-        archive = install_dir / f'chrome-{plat}.zip'
+        if await anyio.Path(install_dir / _binary_path(plat)).is_file():
+            return install_dir / _binary_path(plat)
+        await anyio.Path(dest_root).mkdir(parents=True, exist_ok=True)
+        staging = Path(await anyio.to_thread.run_sync(partial(tempfile.mkdtemp, dir=dest_root, prefix='.download-')))
         try:
+            archive = staging / f'chrome-{plat}.zip'
             on_status(f'Downloading Chrome for Testing {stable.version} ({plat})...')
             async with http.stream('GET', url) as download:
                 download.raise_for_status()
@@ -127,9 +147,8 @@ async def download_chrome_for_testing(
                     async for chunk in download.aiter_bytes(65536):
                         await out.write(chunk)
             on_status(f'Extracting Chrome for Testing {stable.version}...')
-            await anyio.to_thread.run_sync(partial(_extract_zip, archive, install_dir))
+            await anyio.to_thread.run_sync(partial(_extract_zip, archive, staging / 'install'))
+            await anyio.to_thread.run_sync(partial(_publish, staging / 'install', install_dir, _binary_path(plat)))
         finally:
-            await anyio.Path(archive).unlink(missing_ok=True)
-        if not await anyio.Path(binary).is_file():
-            raise RuntimeError(f'The Chrome for Testing download has no {_binary_path(plat)}.')
-        return binary
+            await anyio.to_thread.run_sync(partial(shutil.rmtree, staging, ignore_errors=True))
+        return install_dir / _binary_path(plat)
