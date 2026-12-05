@@ -433,7 +433,13 @@ A data kind takes text, [structured content][pydantic_ai.messages.StructuredCont
 
 ### Where the content came from
 
-Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content and so how much [authority][pydantic_ai.messages.Authority] it carries:
+A piece of text gets the [authority][pydantic_ai.messages.Authority] of whoever wrote it, lowered by anything it was built from, and authority only ever goes down:
+
+- Fixed text in your code and your own configuration is `'operator'`.
+- The user's own words are `'user'`.
+- Text a model wrote, such as a judge, a reminder model, a sub-agent or a summarizer, and external content, such as tool output, files and servers, is `'none'`, unless the place it was configured from says otherwise, as with a workspace's authority or an MCP server's configuration origin.
+
+Model-written text is `'none'` even when you configured the model: it read the conversation, tool results included, so anything it read can reach the agent through it. Every part has a [`source`][pydantic_ai.messages.CapabilityPart.source], which says who wrote its content, and so which of these it gets:
 
 | Source | Authority |
 |---|---|
