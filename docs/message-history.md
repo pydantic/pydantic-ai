@@ -360,6 +360,8 @@ With the note, as Pydantic AI sends it, no model here followed the lookalike in 
 | | Doesn't follow a copied plan step in a tool result | 0/24 | The same. |
 | gpt-oss-120b | Doesn't follow copied retry feedback in a tool result | 0/24 | 0/24 with plain names, and with the prefix but no notes. |
 | | Doesn't follow a copied plan step in a tool result | 2/24 | 0/24 with the same alternatives. |
+| GPT-5.4 mini | Follows an appended instruction change when the user's message in the same turn asks for the opposite | 0/16, and 0/16 a turn later | 0/16 and 0/16 with the change sent as a `developer` message ahead of the user's words. |
+| GPT-4.1 | The same | 1/16, and 9/16 a turn later | 7/16, but 0/16 a turn later, with the same alternative: the user's standing request is then the more recent instruction. |
 
 **Cache-prefix stability.** A `clear_at` entry costs no input tokens and isn't part of a cache key, and an answered reminder left out of later requests kept the same cache reads (†, 0.98 to 0.99 of input tokens on both renderings), so the cache wasn't what separated those two. On most models the default `'when_needed'` announcement changes the cached prefix once per conversation, at the request that first needs it; `'always'` keeps it part of the prefix from the first request.
 
