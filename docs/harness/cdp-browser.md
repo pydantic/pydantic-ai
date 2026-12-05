@@ -176,7 +176,8 @@ browser = CDPBrowser(user_data_dir='~/.cache/my-agent/chrome-profile')
 ```
 
 Chrome runs one process per profile. A run whose `user_data_dir` a running Chrome already uses, such as a
-concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab when it ends. It
+concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
+opened, when it ends. It
 finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new one when the file is
 missing or nothing answers on its port. The shared Chrome keeps the launch options (`headless`, `chrome_path`,
 `chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
@@ -185,7 +186,10 @@ taking the other runs' tabs with it.
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, since the WebSocket proxy
 is the launching run's. The launch records them, with the Chrome's DevTools address, in
 `pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
-started, fails the run with a `RuntimeError`.
+started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to. A
+`policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with runs holding
+the same policy object, in the same process. Each run on a kept profile drives a new tab of its own, never a tab
+the profile restored.
 
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
@@ -197,7 +201,9 @@ leave these arguments out, and a call that passes one anyway is a retry.
 
 - `allow_headless_override=True` adds `headless` to `browser_cdp` and `browser_drive`. `headless=False` shows the
   browser in a window, for example so a person can watch a drive, and `headless=True` hides it again. Switching
-  closes Chrome and starts it again on a blank page. A run that attached to another run's Chrome cannot switch.
+  closes Chrome and starts it again on a blank page, once calls already using the tab finish. A run that attached
+  to another run's Chrome cannot switch. A window shares the desktop's clipboard, so this flag also lets the model,
+  and any page text that steers it, paste from the clipboard and read what it pasted.
 - `allow_keep_open=True` adds `keep_open` to both tools. Once a call passes `keep_open=True`, Chrome and the run's
   tab stay running when the run ends, so a person can use the browser, for example to sign in, and the next run on
   the same `user_data_dir` continues in it. It needs `user_data_dir`, and raises `UserError` without one.
@@ -212,7 +218,8 @@ browser = CDPBrowser(
 
 A Chrome left open is no longer guarded. Its egress interception ends with the run, its WebSocket proxy closes, so
 its WebSocket connections fail, and its DevTools endpoint keeps listening on 127.0.0.1 without authentication
-until it exits. The next run that attaches guards it again.
+until it exits. The next run that attaches guards it again. A run attaches only to a Chrome in the mode it would
+launch, so a headless run never takes over a window, and the clipboard with it, that another run left open.
 
 ## Two of them
 
@@ -342,6 +349,9 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
   included, and each answers dialogs on the others' tabs too. Give them the same egress settings.
   A run that attached loses its tab when the run that launched Chrome ends.
+- Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
+  commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
+  each other's pages separate `user_data_dir`s, or none.
 - With `keep_open=True`, Chrome keeps running after the run, unguarded, until a person closes it or a later run
   attaches (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
 - Runs in one process find or launch the Chrome on a profile one at a time. Runs in separate processes that start
