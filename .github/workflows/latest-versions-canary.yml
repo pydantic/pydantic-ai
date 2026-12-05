@@ -197,7 +197,9 @@ jobs:
       - name: Pin the suspect back
         env:
           VARIANT: ${{ matrix.variant }}
+        timeout-minutes: 5
         run: |
+          uv pip freeze --python .venv/bin/python > "${RUNNER_TEMP}/before-pin.txt"
           case "${VARIANT}" in
             control) ;;
             hatchet-sdk-2.0.1) uv pip install --python .venv/bin/python 'hatchet-sdk==2.0.1' ;;
@@ -206,7 +208,9 @@ jobs:
             no-datamodel-code-generator) uv pip uninstall --python .venv/bin/python datamodel-code-generator typeguard inflect isort genson ;;
             *) echo "unknown variant ${VARIANT}"; exit 1 ;;
           esac
-          uv pip list --python .venv/bin/python | grep -E '^(hatchet-sdk|anthropic|transformers|tokenizers|datamodel-code-generator|typeguard|inflect|isort|genson|temporalio) '
+          uv pip freeze --python .venv/bin/python > "${RUNNER_TEMP}/after-pin.txt"
+          echo 'packages the pin changed:'
+          diff "${RUNNER_TEMP}/before-pin.txt" "${RUNNER_TEMP}/after-pin.txt" || true
 
       # So a red run's log answers "which upgrade did this" without a bisect. The package list
       # is read off the installed metadata for `pydantic-ai-slim`, base requirements and extras
@@ -351,10 +355,16 @@ jobs:
           def pytest_runtest_logfinish(nodeid: str) -> None:
               _record('finish', nodeid)
           PY
-          mapfile -t files < <(grep -rlE 'start_local\(|temporal_env' tests --include='test_*.py' | sort)
+          mapfile -t files < <({
+            find tests/durable_exec/temporal -name 'test_*.py'
+            find tests -name 'test_*temporal*.py'
+            grep -rlE 'start_local\(|temporal_env' tests --include='test_*.py'
+          } | sort -u)
           echo "test files that use a Temporal server: ${#files[@]}"
+          printf '%s\n' "${files[@]}"
+          (( ${#files[@]} > 0 )) || { echo 'no Temporal test files selected'; exit 1; }
           status=0
-          PYTHONPATH="${DIAG_DIR}" timeout --signal=INT --kill-after=60 15m \
+          PYTHONPATH="${DIAG_DIR}" timeout --signal=INT --kill-after=60 20m \
             uv run --no-sync pytest "${files[@]}" -v -p canary_diag --log-cli-level=WARNING --durations=100 -n logical --dist=loadgroup \
             --junit-xml="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml" -o junit_family=xunit1 || status=$?
           shopt -s nullglob
@@ -370,6 +380,7 @@ jobs:
                 END { for (i = 1; i <= n; i++) if (i <= 150 || i > n - 50) print lines[i] }' "${DIAG_DIR}/${worker}.warnings"
             fi
           done
+          cp "${DIAG_DIR}"/*.log "${DIAG_DIR}"/*.warnings "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/" || true
           echo "pytest exit status: ${status}"
           echo "worker logs written: ${#logs[@]}"
           for log in "${logs[@]}"; do
