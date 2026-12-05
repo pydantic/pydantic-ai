@@ -585,7 +585,12 @@ async def test_refusal_while_filling_a_picked_route(allow_model_requests: None, 
 Severity = Annotated[
     Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     WithJsonSchema(
-        {'type': 'integer', 'anyOf': [{'const': level, 'description': f'{level} of 10'} for level in range(11)]}
+        {
+            'type': 'integer',
+            'minimum': 0,
+            'maximum': 10,
+            'anyOf': [{'const': level, 'description': f'{level} of 10'} for level in range(11)],
+        }
     ),
 ]
 
@@ -596,14 +601,35 @@ class Rating(BaseModel):
     severity: Severity = Field(description='How severe is the problem?')
 
 
+class UnmarkedRating(BaseModel):
+    """Rate a support ticket."""
+
+    severity: Annotated[
+        Literal[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        WithJsonSchema(
+            {'type': 'integer', 'anyOf': [{'const': level, 'description': f'{level} of 10'} for level in range(11)]}
+        ),
+    ] = Field(description='How severe is the problem?')
+
+
+async def test_a_rubric_over_the_limit_is_refused(allow_model_requests: None):
+    """The rubric is refused while the request is built, before anything is sent, so there is no exchange to record.
+
+    The transport fails the test if a request is sent anyway.
+    """
+    model = mock_model(lambda _: pytest.fail('a refused rubric must not send a request'))
+    with pytest.raises(UserError, match='is a rubric of 11 levels, and this model scores at most 10'):
+        await Agent(model, output_type=Rating).run('Checkout is down for every customer.')
+
+
 @pytest.mark.vcr
-async def test_rubric_over_the_limit(
+async def test_unmarked_levels_over_the_limit_are_a_pick_one(
     allow_model_requests: None, capture_model: OpenAIDecisionsModel, request_capture: RequestCapture
 ):
-    """Eleven levels are one more than a rubric takes, so they are asked as a pick-one."""
-    result = await Agent(capture_model, output_type=Rating).run('Checkout is down for every customer.')
+    """Eleven levels not marked as a rubric are one more than a rubric takes, so they are asked as a pick-one."""
+    result = await Agent(capture_model, output_type=UnmarkedRating).run('Checkout is down for every customer.')
 
-    assert result.output == snapshot(Rating(severity=10))
+    assert result.output == snapshot(UnmarkedRating(severity=10))
     assert request_capture.body('/decisions')['questions'] == snapshot(
         [
             {
