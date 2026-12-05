@@ -315,6 +315,9 @@ class FakeChrome:
         elif method == 'Browser.close':
             if not self.ignore_close:
                 self.process.exit(0)
+                # Chrome removes its port file as it exits, so a later run on the profile launches a new one.
+                profile = next(arg for arg in self.launches[-1] if arg.startswith('--user-data-dir=')).split('=', 1)[1]
+                (Path(profile) / 'DevToolsActivePort').unlink(missing_ok=True)
                 assert self._ws is not None
                 await self._ws.close()
         else:

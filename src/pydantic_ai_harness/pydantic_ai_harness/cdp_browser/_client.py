@@ -83,6 +83,7 @@ async def launch_chrome(
     chrome_path: str | None = None,
     sandbox: bool = True,
     user_data_dir: str | Path | None = None,
+    keep_open: Callable[[], bool] = lambda: False,
 ) -> AsyncGenerator[CDPClient]:
     """Start Chrome and yield a `CDPClient` connected to it.
 
@@ -92,7 +93,8 @@ async def launch_chrome(
 
     Downloads are denied, since they would write to the host filesystem. On exit Chrome is asked to close, then its
     whole process group is killed, and only then is a throwaway profile removed: removing it while a child process is
-    still writing fails with "Directory not empty".
+    still writing fails with "Directory not empty". When `keep_open()` is true on exit, only the DevTools connection is
+    closed and Chrome keeps running, for a person to use and a later run on the same profile to attach to.
     """
     # The search stats candidate paths, so it runs off the event loop.
     executable = chrome_path or await anyio.to_thread.run_sync(find_chrome)
@@ -103,6 +105,7 @@ async def launch_chrome(
         await anyio.Path(profile).mkdir(parents=True, exist_ok=True)
         with suppress(FileNotFoundError):
             await anyio.Path(profile / 'DevToolsActivePort').unlink()
+    kept = False
     try:
         args = [
             executable,
@@ -127,9 +130,12 @@ async def launch_chrome(
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
-                        await close_browser(client, process)
+                        kept = user_data_dir is not None and keep_open()
+                        if not kept:
+                            await close_browser(client, process)
         finally:
-            await kill_process_group(process)
+            if not kept:
+                await kill_process_group(process)
     finally:
         if user_data_dir is None:
             await remove_profile(profile)
@@ -143,6 +149,7 @@ async def connect_or_launch_chrome(
     chrome_path: str | None = None,
     sandbox: bool = True,
     user_data_dir: str | Path | None = None,
+    keep_open: Callable[[], bool] = lambda: False,
 ) -> AsyncGenerator[tuple[CDPClient, bool]]:
     """Connect to the Chrome already running on `user_data_dir`, or launch one as `launch_chrome` does.
 
@@ -163,7 +170,12 @@ async def connect_or_launch_chrome(
                 yield client, True
             return
     async with launch_chrome(
-        extra_args=extra_args, headless=headless, chrome_path=chrome_path, sandbox=sandbox, user_data_dir=user_data_dir
+        extra_args=extra_args,
+        headless=headless,
+        chrome_path=chrome_path,
+        sandbox=sandbox,
+        user_data_dir=user_data_dir,
+        keep_open=keep_open,
     ) as client:
         yield client, False
 

@@ -91,6 +91,8 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
 - Page dialogs (`alert`, `confirm`, `prompt`) are dismissed as they open, since an open dialog blocks every
   command. A `beforeunload` prompt is accepted, so the navigation that raised it goes through.
 - Downloads are denied.
+- With `allow_headless_override` or `allow_keep_open`, it also takes `headless` or `keep_open` (see
+  [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
 - Results come back whole. Under Code Mode they stay in the script; without it, add
   [Tool Output Limits](../tool_output_limits/) to cap what reaches the model.
 
@@ -101,6 +103,8 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
+| `allow_headless_override` | `False` | Let the model pass `headless` to a tool call to show or hide the window (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)). |
+| `allow_keep_open` | `False` | Let the model pass `keep_open=True` to leave Chrome running when the run ends; needs `user_data_dir`. |
 | `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
 | `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
@@ -183,6 +187,30 @@ taking the other runs' tabs with it.
 
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
+
+## Showing the window and keeping it open
+
+Two options hand a choice about the browser window to the model. Without them, the tools' schemas and instructions
+leave these arguments out, and a call that passes one anyway is a retry.
+
+- `allow_headless_override=True` adds `headless` to `browser_cdp` and `browser_drive`. `headless=False` shows the
+  browser in a window, for example so a person can watch a drive, and `headless=True` hides it again. Switching
+  closes Chrome and starts it again on a blank page. A run that attached to another run's Chrome cannot switch.
+- `allow_keep_open=True` adds `keep_open` to both tools. Once a call passes `keep_open=True`, Chrome and the run's
+  tab stay running when the run ends, so a person can use the browser, for example to sign in, and the next run on
+  the same `user_data_dir` continues in it. It needs `user_data_dir`, and raises `UserError` without one.
+
+```python
+from pydantic_ai_harness.cdp_browser import CDPBrowser
+
+browser = CDPBrowser(
+    user_data_dir='~/.cache/my-agent/chrome-profile', allow_headless_override=True, allow_keep_open=True
+)
+```
+
+A Chrome left open is no longer guarded. Its egress interception ends with the run, its WebSocket proxy closes, so
+its WebSocket connections fail, and its DevTools endpoint keeps listening on 127.0.0.1 without authentication
+until it exits. The next run that attaches guards it again.
 
 ## Two of them
 
@@ -313,3 +341,5 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
   included, and each answers dialogs on the others' tabs too. Give them the same egress settings.
   A run that attached loses its tab when the run that launched Chrome ends.
+- With `keep_open=True`, Chrome keeps running after the run, unguarded, until a person closes it or a later run
+  attaches (see [Showing the window and keeping it open](#showing-the-window-and-keeping-it-open)).
