@@ -3643,7 +3643,7 @@ class InstructionDeltaPart:
     """Replace or withdraw one instruction block from this point in history onward.
 
     Earlier statements remain in history; the latest statement for an id is effective. History holding it is
-    trusted server state, so `sanitize_messages(strip_system_prompts=True)` strips it, whatever its `authority`.
+    trusted server state, so `sanitize_messages` strips it, whatever its `authority` and `max_authority`.
     """
 
     id: SerializedInstructionId
@@ -3982,7 +3982,7 @@ class InstructionBaselinePart:
     It's never sent to a model: it records what the request's
     [`instructions`][pydantic_ai.messages.ModelRequest.instructions] were made of, so a later request can
     tell whether it can keep the prefix and what its append-mode blocks said. Like a system prompt, it's
-    trusted operator content, so `sanitize_messages(strip_system_prompts=True)` strips it.
+    trusted operator content, so `sanitize_messages` strips it, whatever its `max_authority`.
     """
 
     instructions: list[
@@ -5754,7 +5754,14 @@ class _CapabilityInstructionPart(InstructionCapabilityPart, namespace='pydantic_
     """A `SystemPromptPart` a capability with less than `'operator'` authority enqueued, downgraded to that authority.
 
     `ctx.enqueue` turns such a capability's system prompt into this, so it can't reach the model in the application's
-    voice.
+    voice. `sanitize_messages` turns a stored system prompt above its `max_authority` into this the same way.
+    """
+
+    dynamic_ref: str | None = None
+    """The [`dynamic_ref`][pydantic_ai.messages.SystemPromptPart.dynamic_ref] of the system prompt this was lowered from.
+
+    Lets [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] recognize a copy of the agent's own
+    dynamic system prompt that history carried back, and replace it rather than keep it as data.
     """
 
 
@@ -5766,6 +5773,42 @@ class _CapabilityInstructionsPart(InstructionCapabilityPart, namespace='pydantic
     [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart] below `'operator'`, so the statement renders
     like any capability part at that authority.
     """
+
+
+_STORED_CONVERSATION: Final = 'stored conversation'
+"""The author a system prompt lowered to `'none'` is credited to: the notes name it as "the stored conversation"."""
+
+
+def _lowered_system_prompt(part: SystemPromptPart, max_authority: Authority) -> _CapabilityInstructionPart:
+    """`part`, a stored system prompt, as framed data at `max_authority`, which is below `'operator'`.
+
+    The text isn't the application's: it rides on a part whose source has no more authority than `max_authority`, so
+    it renders by the usual rules for a capability part at that authority and never in the application's voice.
+    What it keeps of `part` is only what the model sees (its text and `scope`) and its `dynamic_ref`; its
+    `context_id`, which would let it replace the application's own context, and its `metadata` don't survive.
+    """
+    assert max_authority != 'operator'
+    source: CapabilityPartSource = UserSource() if max_authority == 'user' else ModelSource(_STORED_CONVERSATION)
+    # Derived from what the prompt is, so sanitizing the same history twice gives equal parts.
+    digest = hashlib.sha256(
+        f'{max_authority}\0{part.scope}\0{part.dynamic_ref}\0{part.timestamp.isoformat()}\0{part.content}'.encode()
+    ).hexdigest()
+    return _CapabilityInstructionPart(
+        content=OperatorText(part.content),
+        source=source,
+        scope=part.scope,
+        dynamic_ref=part.dynamic_ref,
+        timestamp=part.timestamp,
+        record_id=f'{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}',
+    )
+
+
+def _is_lowered_system_prompt(part: ModelRequestPart) -> TypeGuard[_CapabilityInstructionPart]:
+    """Whether `part` is a stored system prompt that `sanitize_messages` lowered, not one a capability enqueued."""
+    return isinstance(part, _CapabilityInstructionPart) and (
+        isinstance(part.source, UserSource)
+        or (isinstance(part.source, ModelSource) and part.source.author == _STORED_CONVERSATION)
+    )
 
 
 def _model_request_part_discriminator(v: Any) -> str | None:
@@ -7094,7 +7137,8 @@ def repair_messages(messages: Sequence[ModelMessage], *, repair_last_response: b
 def sanitize_messages(
     messages: Sequence[ModelMessage],
     *,
-    strip_system_prompts: bool = True,
+    max_authority: Authority = 'user',
+    strip_system_prompts: bool | None = None,
     strip_instructions: bool = True,
     strip_compaction_parts: bool = False,
     allowed_file_url_schemes: Collection[str] = ('http', 'https'),
@@ -7109,21 +7153,33 @@ def sanitize_messages(
     client-submitted messages before they're passed to an agent. Use it when loading
     `message_history` from a source the application does not fully trust, such as a browser request.
 
-    By default it strips:
+    It answers two questions about untrusted history. The first is who may speak in it: `max_authority` is the
+    ceiling on the [authority][pydantic_ai.messages.Authority] anything in the history speaks with, and the model
+    hears whatever is above it as data instead:
 
-    - [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and instruction records (disable with
-      `strip_system_prompts=False`). The system prompt is the server's to own; a client that can inject one can
-      override the agent's behavior. [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always
-      dropped: the UI adapters never send one to a client, one can speak in the system voice, and its content
-      isn't checked like a user prompt's. If stripping leaves a `ModelRequest` with no
-      parts, the request is dropped from history entirely.
-      [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
-      sees why it corrected itself: feedback that reaches the model in the user voice is kept as
-      sent, since a client can write user text anyway, and `'no_output'` feedback, the one cause
-      rendered in the system voice, becomes the same fenced, attributed user text: a client can forge
-      the part, so it can't earn the system voice, whatever it says. A
+    - A [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] above `max_authority` is lowered, not dropped: it
+      keeps its text but becomes framed data at that authority, with a note in the application's voice saying who
+      wrote it, never a system message. A system prompt is the application's to write; one a client can put in the
+      history is the client's, and is read as a client's text. [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt]
+      recognizes a copy of the agent's own prompt that history carried back and replaces it, so it isn't repeated.
+    - [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s are kept, so the model still
+      sees why it corrected itself. Feedback that reaches the model in the user voice is kept as
+      sent, since a client can write user text anyway. `'no_output'` feedback, the one cause rendered in the
+      system voice, follows the same rule as a system prompt: above `max_authority`, it becomes the same fenced,
+      attributed user text, because a client can forge the part. A
       tool-less legacy [`RetryPromptPart`][pydantic_ai.messages.RetryPromptPart] is translated into
       the feedback part it always meant and takes the same rule.
+
+    The second is which records the server can't take from this history. These are the records the framework acts
+    on rather than text the model reads, so a lower authority doesn't make them safe: a forged copy is still a forged
+    fact. They're stripped whatever `max_authority` is:
+
+    - Instruction records, [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
+      [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
+      [`CapabilityPart`][pydantic_ai.messages.CapabilityPart]s are always dropped too: the UI adapters never send
+      one to a client, a capability uses one as state, such as a marker that stops it surfacing a file again, and
+      a client's copy would be a forged marker. If stripping leaves a `ModelRequest` with no
+      parts, the request is dropped from history entirely.
     - [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions], resetting it to
       `None` (disable with `strip_instructions=False`). An agent run sends the agent's own
       instructions instead, but a direct [`Model.request`][pydantic_ai.models.Model.request] call
@@ -7201,12 +7257,15 @@ def sanitize_messages(
 
     Args:
         messages: Messages to sanitize.
-        strip_system_prompts: Whether to strip
-            [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s,
-            [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
-            [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s, and demote
-            `'no_output'` [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart]s to fenced
-            user text. Other retry feedback is kept either way.
+        max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
+            function is for untrusted input: a system prompt in it is read as the user's text. Pass `'none'` for a
+            third-party transcript, whose text is data, or `'operator'` for history from a store you trust, which
+            leaves system prompts and `'no_output'` feedback as they are.
+        strip_system_prompts: Deprecated, use `max_authority`. `True` drops
+            [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s and instruction records and demotes
+            every `'no_output'` [`RetryFeedbackPart`][pydantic_ai.messages.RetryFeedbackPart] to fenced user text,
+            as it did before `max_authority`; `False` keeps system prompts, instruction records and `'no_output'`
+            feedback as they are.
         strip_instructions: Whether to reset
             [`ModelRequest.instructions`][pydantic_ai.messages.ModelRequest.instructions] to `None`.
         strip_compaction_parts: Whether to drop
@@ -7229,10 +7288,19 @@ def sanitize_messages(
             Use this for human-in-the-loop resumption when matching tool results are being submitted
             with the same request.
     """
+    if strip_system_prompts is not None:
+        # TODO(v3): remove `strip_system_prompts`
+        warnings.warn(
+            '`strip_system_prompts` is deprecated; use `max_authority` instead: it lowers a system prompt above the '
+            "ceiling to framed data rather than dropping it. `max_authority='operator'` keeps system prompts as they are.",
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
     if strip_compaction_parts:
         messages = _drop_compaction_parts(messages)
     sanitized, _ = _sanitize_messages(
         messages,
+        max_authority=max_authority,
         strip_system_prompts=strip_system_prompts,
         strip_instructions=strip_instructions,
         allowed_file_url_schemes=allowed_file_url_schemes,
@@ -7247,7 +7315,8 @@ def sanitize_messages(
 def _sanitize_messages(
     messages: Sequence[ModelMessage],
     *,
-    strip_system_prompts: bool,
+    max_authority: Authority,
+    strip_system_prompts: bool | None,
     strip_instructions: bool,
     allowed_file_url_schemes: Collection[str],
     allowed_file_url_force_download: Collection[ForceDownloadMode],
@@ -7262,6 +7331,7 @@ def _sanitize_messages(
     the public function that called this one.
     """
     context = _SanitizeMessagesContext(
+        max_authority=max_authority,
         strip_system_prompts=strip_system_prompts,
         strip_instructions=strip_instructions,
         allowed_schemes={scheme.lower() for scheme in allowed_file_url_schemes},
@@ -7296,7 +7366,8 @@ def _sanitize_messages(
 class _SanitizeMessagesContext:
     """The options of one `_sanitize_messages` call, and what it dropped or reset, for its warnings."""
 
-    strip_system_prompts: bool
+    max_authority: Authority
+    strip_system_prompts: bool | None
     strip_instructions: bool
     allowed_schemes: set[str]
     allowed_force_download: set[ForceDownloadMode]
@@ -7304,6 +7375,7 @@ class _SanitizeMessagesContext:
     strip_workspace_refs: bool
 
     stripped_system_prompt: bool = False
+    lowered_system_prompt: bool = False
     dropped_capability_part: bool = False
     disallowed_url_schemes: set[str] = field(default_factory=set[str])
     reset_force_download_values: set[ForceDownloadMode] = field(default_factory=set[ForceDownloadMode])
@@ -7314,8 +7386,14 @@ class _SanitizeMessagesContext:
 
 
 def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) -> ModelRequest | None:
-    new_request_parts, request_stripped_system_prompt, request_dropped_capability_part = _sanitize_request_parts(
+    (
+        new_request_parts,
+        request_stripped_system_prompt,
+        request_lowered_system_prompt,
+        request_dropped_capability_part,
+    ) = _sanitize_request_parts(
         message.parts,
+        max_authority=context.max_authority,
         strip_system_prompts=context.strip_system_prompts,
         allowed_file_url_schemes=context.allowed_schemes,
         allowed_file_url_force_download=context.allowed_force_download,
@@ -7326,6 +7404,7 @@ def _sanitize_request(context: _SanitizeMessagesContext, message: ModelRequest) 
         stripped_text_metadata=context.stripped_text_metadata,
     )
     context.stripped_system_prompt = context.stripped_system_prompt or request_stripped_system_prompt
+    context.lowered_system_prompt = context.lowered_system_prompt or request_lowered_system_prompt
     context.dropped_capability_part = context.dropped_capability_part or request_dropped_capability_part
     if not new_request_parts:
         # Drop the request entirely so we don't leave an empty `ModelRequest(parts=[])` in history.
@@ -7372,10 +7451,20 @@ def _warn_sanitized(context: _SanitizeMessagesContext) -> None:
 
     if context.stripped_system_prompt:
         warnings.warn(
-            'Parts carrying the system voice were stripped from the client-submitted messages: system '
-            'prompts and instruction records, which a client can forge as easily as a round-trip brings '
-            'them back. Pass `strip_system_prompts=False` only when the client is trusted to own the '
-            "system prompt, or set `manage_system_prompt='client'` on a UI adapter.",
+            'Parts carrying the system voice were stripped from the client-submitted messages: '
+            f'{"system prompts and instruction records" if context.strip_system_prompts else "instruction records"}, '
+            'which a client can forge as easily as a round-trip brings them back.',
+            UserWarning,
+            stacklevel=4,
+        )
+
+    if context.lowered_system_prompt:
+        warnings.warn(
+            f'System prompts in the client-submitted messages were lowered to {context.max_authority!r} '
+            "authority: they reach the model as framed data, not in the application's voice, because a client "
+            "can write a system prompt as easily as a user message. A copy of the agent's own system prompt that "
+            'the client sent back is replaced by `ReinjectSystemPrompt` rather than kept. Pass '
+            "`max_authority='operator'` only when the history comes from storage the application trusts.",
             UserWarning,
             stacklevel=4,
         )
@@ -7562,7 +7651,8 @@ def _client_safe_retry_feedback(part: ModelRequestPart) -> ModelRequestPart:
 def _sanitize_request_parts(
     parts: Sequence[ModelRequestPart],
     *,
-    strip_system_prompts: bool,
+    max_authority: Authority,
+    strip_system_prompts: bool | None,
     allowed_file_url_schemes: set[str],
     allowed_file_url_force_download: set[ForceDownloadMode],
     allow_uploaded_files: bool,
@@ -7570,7 +7660,7 @@ def _sanitize_request_parts(
     reset_force_download_values: set[ForceDownloadMode],
     dropped_uploaded_file_providers: set[str],
     stripped_text_metadata: list[TextContent],
-) -> tuple[list[ModelRequestPart], bool, bool]:
+) -> tuple[list[ModelRequestPart], bool, bool, bool]:
     """Sanitize the parts of an untrusted [`ModelRequest`][pydantic_ai.messages.ModelRequest].
 
     `disallowed_schemes`, `reset_force_download_values`, and `dropped_uploaded_file_providers` are
@@ -7578,12 +7668,18 @@ def _sanitize_request_parts(
     uploaded file providers encountered, and `stripped_text_metadata` with the user prompt
     [`TextContent`][pydantic_ai.messages.TextContent] items whose metadata was dropped and the tool
     return ones whose reserved `__pydantic_ai__` metadata key was dropped.
-    Returns the kept parts, whether any part carrying the system voice
-    ([`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction part) was stripped, and whether a
+    Returns the kept parts, whether any part carrying the system voice (a
+    [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] or an instruction record) was stripped, whether a
+    [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] was lowered to `max_authority`, and whether a
     [`CapabilityPart`][pydantic_ai.messages.CapabilityPart] was dropped. Retry feedback is kept, in a form that can't carry client-written system text; see
     `_client_safe_retry_feedback`.
+
+    `strip_system_prompts` is the deprecated option: `True` drops system prompts and instruction records, `False`
+    keeps them, and `None` lowers system prompts above `max_authority` and drops instruction records, which are
+    facts the framework acts on.
     """
     stripped_system_prompt = False
+    lowered_system_prompt = False
     dropped_capability_part = False
     new_parts: list[ModelRequestPart] = []
     for part in parts:
@@ -7592,11 +7688,11 @@ def _sanitize_request_parts(
         if isinstance(part, CapabilityPart):
             dropped_capability_part = True
             continue
-        if strip_system_prompts and isinstance(part, SystemPromptPart | InstructionDeltaPart | InstructionBaselinePart):
+        part, lowered = _bounded_system_voice(part, max_authority, strip_system_prompts)
+        if part is None:
             stripped_system_prompt = True
             continue
-        if strip_system_prompts:
-            part = _client_safe_retry_feedback(part)
+        lowered_system_prompt = lowered_system_prompt or lowered
         if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
             filtered_content = _filter_user_content(
                 part.content,
@@ -7624,7 +7720,31 @@ def _sanitize_request_parts(
             )
         else:
             new_parts.append(part)
-    return new_parts, stripped_system_prompt, dropped_capability_part
+    return new_parts, stripped_system_prompt, lowered_system_prompt, dropped_capability_part
+
+
+def _bounded_system_voice(
+    part: ModelRequestPart, max_authority: Authority, strip_system_prompts: bool | None
+) -> tuple[ModelRequestPart | None, bool]:
+    """`part` as an untrusted history may keep it, and whether that lowered it; `None` if it's stripped.
+
+    What speaks in the system voice is capped at `max_authority`: a system prompt above it is lowered, and `'no_output'`
+    feedback becomes fenced user text. An instruction record is a fact the framework acts on, which no ceiling makes
+    safe, so it's stripped. `strip_system_prompts` is the deprecated option: `True` drops system prompts too, and `False`
+    keeps everything as it is.
+    """
+    if isinstance(part, InstructionDeltaPart | InstructionBaselinePart):
+        return (part, False) if strip_system_prompts is False else (None, False)
+    if isinstance(part, SystemPromptPart):
+        if strip_system_prompts is True:
+            return None, False
+        if strip_system_prompts is False or max_authority == 'operator':
+            return part, False
+        return _lowered_system_prompt(part, max_authority), True
+    # `'no_output'` is the one retry cause that speaks in the system voice, so it's capped like a system prompt.
+    if strip_system_prompts is True or (strip_system_prompts is None and max_authority != 'operator'):
+        return _client_safe_retry_feedback(part), False
+    return part, False
 
 
 def _filter_user_content(
