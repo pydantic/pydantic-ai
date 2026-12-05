@@ -145,9 +145,9 @@ class ApprovalInfo:
     """A tool call `/permissions` holds until the user approves it, which the browser shows as an approval card."""
 
     tool: str
-    action: PermissionAction
+    action: PermissionAction | Literal['tool']
     subject: str
-    """The command, or the path the call writes."""
+    """The command, the path the call writes, or the tool call and its arguments."""
     reason: str
     """Why the session's permission mode asks."""
     diff: Diff | None = None
