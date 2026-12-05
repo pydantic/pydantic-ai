@@ -235,8 +235,9 @@ async def _attach_or_launch(
 def process_alive(pid: int) -> bool:
     """Whether a process with this id is running."""
     if sys.platform == 'win32':  # pragma: no cover
-        # `os.kill` ends the process on Windows rather than probing it.
-        return True
+        # `os.kill` ends the process on Windows rather than probing it, so no process counts as running there, and
+        # runs on Windows never attach to another run's Chrome.
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

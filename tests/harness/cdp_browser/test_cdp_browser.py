@@ -1476,15 +1476,27 @@ class TestCDPBrowserProfile:
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert outside.read_text() == 'untouched'
         record = profile / 'pydantic-ai-cdp-browser.json'
-        assert not record.is_symlink() and 'owner' in record.read_text()
+        assert not record.is_symlink()
+        saved = json.loads(record.read_text())
+        assert sorted(saved) == ['devtools', 'launcher', 'owner'] and saved['launcher'] == os.getpid()
+
+    async def test_the_launch_record_keeps_a_digest_of_extra_args(self, chrome: FakeChrome, tmp_path: Path):
+        """A flag's value can be a secret, so the record, which outlives the run, does not hold the flags."""
+        profile = tmp_path / 'profile'
+        capability = CDPBrowser(user_data_dir=profile, extra_args=['--oauth2-client-secret=hunter2'])
+        await Agent(calls_then_reply(), capabilities=[capability]).run('hi')
+        assert 'hunter2' not in (profile / 'pydantic-ai-cdp-browser.json').read_text()
 
     def test_extra_args_cannot_replace_what_cdp_browser_sets(self):
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-features, --proxy-server'):
             CDPBrowser(extra_args=['--proxy-server=socks5://x', '--disable-features=Translate', '--lang=en'])
         with pytest.raises(UserError, match=r'extra_args cannot set --incognito, --no-sandbox'):
             CDPBrowser(extra_args=['--incognito', '--No-Sandbox '])
-        with pytest.raises(UserError, match=r"extra_args takes only `--` flags, not 'https://internal.example/'"):
-            CDPBrowser(extra_args=['https://internal.example/'])
+        with pytest.raises(UserError, match=r'item 1 is not one') as error:
+            CDPBrowser(extra_args=['--lang=en', 'https://internal.example/?token=secret'])
+        assert 'secret' not in str(error.value)
+        with pytest.raises(UserError, match=r'extra_args cannot set --disable-seccomp-filter-sandbox'):
+            CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
