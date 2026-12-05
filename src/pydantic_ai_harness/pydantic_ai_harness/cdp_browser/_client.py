@@ -290,11 +290,14 @@ def devtools_url(lines: Sequence[str]) -> str | None:
 
 @asynccontextmanager
 async def attach_chrome(ws_url: str) -> AsyncGenerator[CDPClient]:
-    """Connect to a running Chrome and leave it running on exit; downloads are denied, as in `launch_chrome`."""
+    """Connect to a running Chrome and leave it running on exit.
+
+    The download denial is left to the launching connection: Chrome resets it to its default when the connection that
+    set it closes, so an attaching run that set it again would lift it for every other run on leaving.
+    """
     async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
         client = CDPClient(ws)
         async with client.run():
-            await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
             yield client
 
 
