@@ -254,6 +254,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Toolset` | Wraps an `AbstractToolset` | No |
 | `ProcessHistory` | Wraps a history processor function — a thin wrapper over the `before_model_request` hook | No |
 | `ModelFallback` | Attempts other models when a request fails or its response is rejected | Yes |
+| `ModelInstructions` | Adds a block of instructions per model: a mapping of name globs (first match wins, `'*'` for the rest) or a callable; a model switch appends a changed text and drops the block for a model with none; resolved again for each `ModelFallback` attempt | Yes (mapping) |
 | `RetryOnModelErrors` | Retries the same model on rate limits, overloaded or unavailable models, 5xx and connection errors, with backoff | Yes |
 | `Caching` | Prompt caching across providers; several providers cache nothing without it | Yes |
 | `BatchModelRequests` | Sends model requests through the OpenAI, Anthropic or Gemini batch API at batch prices; runs started together share batches | Yes |
@@ -269,6 +270,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Instrumentation` | OpenTelemetry spans for the run, each model request and each tool call | Yes |
 | `XSearch` | Search over X posts; native on xAI models only, so on other models set `fallback_subagent_model` to an xAI model | Yes |
 | `NativeCompaction` | Compacts history on request with the serving model's own compaction API | Yes |
+| `CompactionThreshold` | Requests compaction (reason `'threshold'`) before an attempt whose estimated size passes `fraction` of the serving model's window (default 0.85) or `tokens`; pair it with a handler like `NativeCompaction` | Yes |
 | `OpenAICompaction` / `AnthropicCompaction` | Provider-side compaction when the provider's threshold is crossed (from `pydantic_ai.models.openai` / `.anthropic`) | Via `custom_capability_types` |
 
 ### When to Use Each Agent Method

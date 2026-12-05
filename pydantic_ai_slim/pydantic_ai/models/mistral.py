@@ -70,6 +70,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -77,7 +78,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._tool_choice import resolve_tool_choice
@@ -874,7 +874,7 @@ class MistralModel(Model[Mistral]):
     @staticmethod
     async def _map_image_url(item: ImageUrl) -> MistralImageURLChunk:
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri')
             image_url = MistralImageURL(url=downloaded['data'])
         else:
             image_url = MistralImageURL(url=item.url)
@@ -917,7 +917,7 @@ class MistralModel(Model[Mistral]):
 
     async def _map_document_url(self, item: DocumentUrl) -> MistralContentChunk:
         if _is_text_like_media_type(item.media_type):
-            downloaded_text = await download_item(item, data_format='text')
+            downloaded_text = await _download_item(item, data_format='text')
             return MistralTextChunk(
                 text=self._format_inlined_text_file(
                     downloaded_text['data'],
@@ -927,7 +927,7 @@ class MistralModel(Model[Mistral]):
             )
         elif item.media_type == 'application/pdf':
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri')
+                downloaded = await _download_item(item, data_format='base64_uri')
                 return MistralDocumentURLChunk(document_url=downloaded['data'], type='document_url')
             else:
                 return MistralDocumentURLChunk(document_url=item.url, type='document_url')

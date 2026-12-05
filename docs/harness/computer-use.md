@@ -120,9 +120,15 @@ async def ask_before_acting(ctx, *, call, tool_def, args):
 ```
 
 Gemini can flag an action for a person to approve. `ComputerUse` then asks for approval itself, after your hooks run,
-so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. A Gemini
-agent without a way to resolve the approval fails at the first flagged action; see
+so no hook can skip it. If your own hook already asked and the call was approved, that approval counts.
+A Gemini agent without a way to resolve the approval fails at the first flagged action; see
 [Google](../models/google.md#actions-that-need-approval) for the handler to add.
+
+!!! warning "An `ApprovalReviewer` can confirm flagged actions for you"
+    An [`ApprovalReviewer`](approval-reviewer.md) whose `tools` select the `computer` tool, which the default `'all'`
+    does, also answers the approvals Gemini asked a person for. When its model approves, Gemini is told that the action
+    was confirmed, although no person saw it. When `ComputerUse` runs on Gemini, give the reviewer a `tools` list that
+    leaves `computer` out, so flagged actions still reach a person.
 
 A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
 

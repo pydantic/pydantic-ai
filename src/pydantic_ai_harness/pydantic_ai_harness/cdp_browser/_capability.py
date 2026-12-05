@@ -164,7 +164,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
 
     def get_toolset(self) -> CDPBrowserToolset[AgentDepsT]:
         """Provide the `browser_cdp` tool, and `browser_drive` when `driver` is set."""
-        return CDPBrowserToolset(
+        toolset = CDPBrowserToolset[AgentDepsT](
             headless=self.headless,
             chrome_path=self.chrome_path,
             chrome_sandbox=self.chrome_sandbox,
@@ -174,6 +174,8 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             driver=self._driver,
             id=self.id,
         )
+        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        return toolset
 
     @classmethod
     def from_spec(
