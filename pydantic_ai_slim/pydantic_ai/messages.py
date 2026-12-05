@@ -3851,7 +3851,9 @@ class ToolAvailabilityDeltaPart:
         call something is unreadable without them.
         """
         changes = ', '.join(f'+{name}' for name in self.tools_added)
-        return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3886,7 +3888,9 @@ class CapabilityLoadDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: capability IDs aren't user content, so they're always recorded."""
         changes = ', '.join(f'+{capability_id}' for capability_id in self.loaded)
-        return [_otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}')]
+        return [
+            _otel_messages.TextPart(type='text', content=f'Loaded capabilities changed: {changes}', kind=self.part_kind)
+        ]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
@@ -3921,7 +3925,7 @@ class ModelSettingsDeltaPart:
     def otel_message_parts(self, settings: InstrumentationSettings) -> list[_otel_messages.MessagePart]:
         """Render the change as trace content: it's configuration rather than user content, so it's always recorded."""
         changes = ', '.join(f'{key}={value!r}' for key, value in self.settings.items())
-        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}')]
+        return [_otel_messages.TextPart(type='text', content=f'Model settings changed: {changes}', kind=self.part_kind)]
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 
