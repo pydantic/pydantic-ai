@@ -200,6 +200,32 @@ Without a durability engine, generation runs directly in all three cases, with t
 
 Use `LLMReminder` for a regular, model-written refresher of the goal, and `TrajectoryJudge` to correct a run only when it goes off course. For plain goal re-anchoring with no model call, use `GoalReanchor`.
 
+## Restating changed instructions
+
+An instruction with [`on_change='append'`](../agent.md#appending-instruction-changes) keeps its first value in the cached prefix and delivers each change later in the conversation. Some smaller models, such as Ministral on Mistral's API, keep following the first value after it has changed, because the change arrives as a later system message and the first value is the one at the start. Frontier models generally don't need anything extra.
+
+`RestateChangedInstructions` is an opt-in capability for those models. On each request it compares every appending instruction with the value it had when the conversation's instructions were last opened, and repeats the current text of each one that differs at the tail of the request, as written, in one request-scoped reminder. It repeats nothing before an instruction changes or once it is back to its first value, makes no model call, and is separate from `SystemReminders`. An appending instruction first added later in the conversation has no first value to compare with, so it's repeated on every request until the conversation's instructions are next opened, for example by compaction.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness.system_reminders import RestateChangedInstructions
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    capabilities=[RestateChangedInstructions(names=['mode'])],
+)
+
+
+@agent.instructions(name='mode', on_change='append')
+def mode() -> str:
+    return 'Reply in English.'
+```
+
+`names` limits it to the named instructions (as in `@agent.instructions(name=...)`); by default it covers every one. Only the agent's own and a run's own instructions are repeated, not a capability's or a toolset's, and an instruction with `on_change='rewrite'` has nothing to repeat.
+
+- **Cost:** after a change, one extra request-scoped part per request, at the tail and outside the cached prefix, carrying the instruction's text. It isn't kept in the model's later requests. For an instruction whose text changes on every request, such as one that includes the time, leave it out with `names=`.
+- **When it doesn't help:** if the static instructions contradict the change, the model still has two conflicting statements. Keep a rule that changes out of the static instructions and give it its own instruction function.
+
 ## Observing reminders
 
 Subscribe to `ReminderFiredEvent` to observe reminders after they are appended. Its `text` is what the model is sent: for an `LLMReminder`'s `GeneratedReminder`, the note and the framed text:
