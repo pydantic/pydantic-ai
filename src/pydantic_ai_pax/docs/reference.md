@@ -2584,8 +2584,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
-the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode; other tools, such as MCP servers', run as before. File tools
+the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` and
+`browser_drive` call for approval outside `full` mode; other tools, such as MCP servers', run as before. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
@@ -3999,11 +3999,19 @@ default, `/plugins disable coder` for a chat-only shell. The model can also ask
 you multiple-choice questions mid-run through the built-in `ask_user` plugin;
 see [Questions from the model](#questions-from-the-model). The built-in
 `cdp_browser` plugin is on by default with deferred loading: it exposes harness
-[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`) only when
-the model loads `cdp_browser`, starts no browser until it is used, requires a
-local Chrome or Chromium binary (returning an error on load if unavailable), and
-can be configured with `/plugins configure cdp_browser` or turned off with
-`/plugins disable cdp_browser`. The built-in
+[`CDPBrowser`](../../../docs/harness/cdp-browser.md) (`browser_cdp`, and
+`browser_drive` while `run.decision_model` names a decision model) only when the
+model loads `cdp_browser`, starts no browser until it is used, requires a local
+Chrome or Chromium binary (returning an error on load if unavailable), and can be
+configured with `/plugins configure cdp_browser` or turned off with
+`/plugins disable cdp_browser`. Chrome keeps one profile, `chrome-profile` under
+Pax's state directory unless **Profile directory** names another, so sites you
+sign in to stay signed in across sessions, and anyone who can read that directory
+can use those sign-ins. The model may show the browser window (`headless=False`)
+and leave Chrome running after its turn (`keep_open=True`), for example so you can
+sign in; until the next turn attaches to it, that Chrome has no egress guard and
+its DevTools port on 127.0.0.1 takes no authentication. A decision model that
+cannot be built prints `Browser driver is off` and leaves `browser_cdp`. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
