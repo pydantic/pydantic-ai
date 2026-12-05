@@ -11,6 +11,7 @@ import asyncio
 import copy
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, cast
 
 import anyio
@@ -29,9 +30,12 @@ from pydantic_ai.durable_exec._operation_names import JournalOperationNamer
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     ToolConfig,
+    record_child_workflow_usage,
     record_tool_call_result,
     tool_call_side_effects,
+    tool_call_usage_delta,
     unwrap_tool_call_result,
+    wrap_tool_call_result,
 )
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.messages import (
@@ -922,3 +926,77 @@ async def test_durable_model_request_hook_enqueue_keeps_the_hook_authority(capab
     assert isinstance(source, CapabilitySource) and source.authority == 'user'
     assert delivered(first.all_messages()) == delivered(plain.all_messages())
     assert delivered(replayed.all_messages()) == delivered(plain.all_messages())
+
+
+async def test_child_workflow_without_a_carried_usage_records_none() -> None:
+    """A custom run context may leave `usage` out, and its child workflow tools still run.
+
+    Not a workflow test: it pins what the child records, which no engine behavior changes.
+    """
+
+    async def tool() -> str:
+        return 'done'
+
+    result = await record_child_workflow_usage(DurableRunContext(deps=None), wrap_tool_call_result(tool()))
+
+    assert unwrap_tool_call_result(result) == 'done'
+    assert tool_call_usage_delta(result) is None
+
+
+async def _child_result_adding(usage: RunUsage, error: ModelRetry | None) -> CallToolResult:
+    """What a child workflow records for a tool that adds `usage`, then returns or raises `error`."""
+    ctx = DurableRunContext(deps=None, usage=RunUsage())
+
+    async def tool() -> str:
+        ctx.usage.incr(usage)
+        if error is not None:
+            raise error
+        return 'done'
+
+    return await record_child_workflow_usage(ctx, wrap_tool_call_result(tool()))
+
+
+_EVERY_USAGE_FIELD = RunUsage(
+    requests=1,
+    tool_calls=2,
+    input_tokens=3,
+    cache_write_tokens=4,
+    cache_write_1h_tokens=11,
+    cache_read_tokens=5,
+    output_tokens=6,
+    output_reasoning_tokens=7,
+    input_audio_tokens=8,
+    cache_audio_read_tokens=9,
+    output_audio_tokens=10,
+    audio_seconds=1.5,
+    details={'reasoning_tokens': 7},
+    cost=Decimal('0.000123'),
+    unmeasured_requests=1,
+)
+
+
+@pytest.mark.parametrize('error', [None, ModelRetry('Try again.')], ids=['returned', 'retry'])
+async def test_child_workflow_usage_delta_round_trips_through_the_recorded_result(error: ModelRetry | None) -> None:
+    """Every `RunUsage` field survives the JSON an engine records the child's result as.
+
+    Not a workflow test: the engine tests compare a few counters, and a run doesn't set every field.
+    """
+    result = await _child_result_adding(_EVERY_USAGE_FIELD, error)
+
+    restored = JSON_CODEC.load(CallToolResult, JSON_CODEC.dump(CallToolResult, result))
+
+    assert tool_call_usage_delta(restored) == _EVERY_USAGE_FIELD
+
+
+@pytest.mark.parametrize('error', [None, ModelRetry('Try again.')], ids=['returned', 'retry'])
+async def test_temporal_payload_converter_round_trips_child_workflow_usage(error: ModelRetry | None) -> None:
+    """Temporal serializes a child workflow's result without its type, and decodes it with the declared one."""
+    temporal_converter = pytest.importorskip('temporalio.converter')
+    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
+
+    converter = temporal_converter.DataConverter(payload_converter_class=PydanticAIPayloadConverter)
+    payloads = await converter.encode([await _child_result_adding(_EVERY_USAGE_FIELD, error)])
+
+    [decoded] = await converter.decode(payloads, [CallToolResult])
+
+    assert tool_call_usage_delta(decoded) == _EVERY_USAGE_FIELD
