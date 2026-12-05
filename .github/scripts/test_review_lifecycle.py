@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import NotRequired
@@ -446,8 +448,17 @@ def evaluate_expression(expression: str, values: dict[str, str | bool | int]) ->
     expression = expression.strip().removeprefix('${{').removesuffix('}}')
     for name in sorted(values, key=len, reverse=True):
         expression = expression.replace(name, repr(values[name]))
+    expression = re.sub(r'!(?!=)', ' not ', expression.replace('&&', ' and ').replace('||', ' or '))
     return eval(
-        expression.replace('&&', ' and ').replace('||', ' or ').strip(), {'__builtins__': {}, 'format': str.format}
+        f'({expression.strip()})',
+        {
+            '__builtins__': {},
+            'format': str.format,
+            'cancelled': lambda: False,
+            'contains': operator.contains,
+            'fromJSON': json.loads,
+            'startsWith': str.startswith,
+        },
     )
 
 
@@ -523,6 +534,107 @@ def test_review_gate_wake_ups_collapse_per_head(
     # group's wake-up always evaluates, in a group of its own.
     evaluates = 'merge_group' in (event, run_event) or group != 'run-456'
     assert evaluate_expression(TypeAdapter(str).validate_python(jobs['review-target']['if']), values) == evaluates
+
+
+DOCS_NAVIGATION = '.github/workflows/docs-navigation.yml'
+CI_DURATION_REPORT = '.github/workflows/ci-duration-report.yml'
+AT_CLAUDE = '.github/workflows/at-claude.yml'
+ACTION_UPDATE_BRANCH = 'dependabot/github_actions/github-actions-0123456789'
+LABELED: dict[str, str | bool | int] = {'github.event_name': 'pull_request', 'github.event.action': 'labeled'}
+
+
+@pytest.mark.parametrize(
+    ('path', 'job', 'event'),
+    [
+        (BOTS, 'size-label', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
+        (BOTS, 'category-classify', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
+        (BOTS, 'prior-findings', {**LABELED, 'github.event.label.name': 'douwebot'}),
+        (BOTS, 'review', {**LABELED, 'github.event.label.name': 'douwebot'}),
+        (BOTS, 'review', {**LABELED, 'github.event.label.name': 'douwebot:review-agent-config'}),
+        (REVIEW_CHECKS, 'gate', {**LABELED, 'github.event.label.name': 'trusted:ci-run'}),
+        (REVIEW_CHECKS, 'gate', {**LABELED, 'github.event.label.name': 'pr-review-checks:accepted'}),
+        (DOCS_NAVIGATION, 'dispatch', {**LABELED, 'github.event.label.name': 'trigger:docs-preview'}),
+        (CI_DURATION_REPORT, 'report', {**LABELED, 'github.event.label.name': 'trigger:ci-duration-report'}),
+        (
+            AT_CLAUDE,
+            'get-pr-info',
+            {
+                'github.event_name': 'pull_request_review',
+                'github.event.review.body': '@claude look at this',
+                'github.event.review.author_association': 'MEMBER',
+            },
+        ),
+        (
+            AT_CLAUDE,
+            'get-pr-info',
+            {
+                'github.event_name': 'pull_request_review_comment',
+                'github.event.comment.body': '@claude look at this',
+                'github.event.comment.author_association': 'MEMBER',
+            },
+        ),
+    ],
+    ids=[
+        'size-label',
+        'category-classify',
+        'prior-findings',
+        'douwebot',
+        'douwebot-review-agent-config',
+        'pr-review-checks-run',
+        'pr-review-checks-accepted',
+        'docs-preview',
+        'ci-duration-report',
+        'at-claude-review',
+        'at-claude-review-comment',
+    ],
+)
+@pytest.mark.parametrize(
+    ('author', 'branch', 'runs'),
+    [
+        ('dependabot[bot]', ACTION_UPDATE_BRANCH, False),
+        ('dependabot[bot]', 'dependabot/uv/python-packages-0123456789', True),
+        ('maintainer', ACTION_UPDATE_BRANCH, True),
+    ],
+    ids=['dependabot-github-actions', 'dependabot-uv', 'maintainer'],
+)
+def test_maintainer_started_jobs_skip_dependabot_github_actions_updates(
+    path: str, job: str, event: dict[str, str | bool | int], author: str, branch: str, runs: bool
+):
+    """A maintainer's label or `@claude` review mention starts these jobs unless Dependabot opened the PR to update GitHub Actions."""
+    workflow = TypeAdapter(dict[str | bool, object]).validate_python(yaml.safe_load((ROOT / path).read_text()))
+    jobs = TypeAdapter(dict[str, dict[str, object]]).validate_python(workflow['jobs'])
+    values: dict[str, str | bool | int] = {
+        'github.event.label.name': '',
+        'github.event.changes.base': False,
+        'github.event.comment.body': '',
+        'github.event.review.body': '',
+        'github.event.issue.body': '',
+        'github.event.issue.title': '',
+        'github.event.issue.labels.*.name': '',
+        'github.event.comment.author_association': '',
+        'github.event.review.author_association': '',
+        'github.event.issue.author_association': '',
+        'github.event.pull_request.head.repo.full_name': 'pydantic/pydantic-ai',
+        'github.repository': 'pydantic/pydantic-ai',
+        'github.actor': 'maintainer',
+        'github.event.pull_request.user.login': author,
+        'github.event.pull_request.head.ref': branch,
+        'needs.trust.outputs.trusted': 'true',
+        'needs.prior-findings.outputs.review_url': '',
+        **event,
+    }
+    assert evaluate_expression(TypeAdapter(str).validate_python(jobs[job]['if']), values) == runs
+
+
+def test_dependabot_github_actions_updates_keep_their_branch_prefix_and_category():
+    """The jobs above match Dependabot's default branch names, and `Package Label` needs `chore` on these PRs."""
+    config = TypeAdapter(dict[str, object]).validate_python(
+        yaml.safe_load((ROOT / '.github/dependabot.yml').read_text())
+    )
+    updates = TypeAdapter(list[dict[str, object]]).validate_python(config['updates'])
+    (actions,) = [update for update in updates if update['package-ecosystem'] == 'github-actions']
+    assert 'pull-request-branch-name' not in actions
+    assert 'chore' in TypeAdapter(list[str]).validate_python(actions['labels'])
 
 
 @pytest.mark.parametrize(

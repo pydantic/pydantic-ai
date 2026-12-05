@@ -4,6 +4,7 @@ name: PR Bots
 # Only same-repository pull requests: a fork's run holds no secrets and a read-only token.
 # The labelling jobs run on a pull request whose author has write access, or once such a
 # user applies `trusted:ci-run`; the review labels are requests from such a user.
+# Of these jobs, only the durable-exec label runs on a Dependabot GitHub Actions update.
 on:
   pull_request:
     types: [opened, synchronize, edited, labeled, unlabeled]
@@ -56,7 +57,9 @@ jobs:
   size-label:
     name: Size Label
     needs: trust
-    if: needs.trust.outputs.trusted == 'true'
+    if: >-
+      needs.trust.outputs.trusted == 'true'
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -179,7 +182,9 @@ jobs:
   category-classify:
     name: Category Classify
     needs: trust
-    if: needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'
+    if: >-
+      needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -374,6 +379,7 @@ jobs:
     name: Earlier douwebot findings on this head
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
       && github.event.action == 'labeled' && (github.event.label.name == 'douwebot' || github.event.label.name == 'douwebot:review-agent-config')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -431,6 +437,7 @@ jobs:
     if: >-
       !cancelled() && needs.prior-findings.outputs.review_url == ''
       && github.event.pull_request.head.repo.full_name == github.repository
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
       && github.event.action == 'labeled' && (github.event.label.name == 'douwebot' || github.event.label.name == 'douwebot:review-agent-config')
     runs-on: ubuntu-24.04
     timeout-minutes: 60

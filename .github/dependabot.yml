@@ -55,10 +55,12 @@ updates:
       - "*"
   ignore:
   - dependency-name: "github/gh-aw-actions/**" # Managed by gh aw compile. Version-locked to the gh-aw compiler; do not bump.
+  # `chore` is the category the `Package Label` check requires of a `github-actions` PR.
   labels:
   - dependencies
   - github-actions
   - pkg:core
+  - chore
   package-ecosystem: github-actions
   schedule:
     interval: monthly

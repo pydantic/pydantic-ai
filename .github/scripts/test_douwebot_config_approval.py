@@ -289,10 +289,15 @@ def test_workflow_routes_events_and_cancellation_without_relying_on_label_presen
         "|| github.event.label.name == 'douwebot:review-agent-config')"
     )
     same_repository = 'github.event.pull_request.head.repo.full_name == github.repository'
-    assert jobs['prior-findings']['if'] == f'{same_repository} && {review_requested}'
+    not_action_update = (
+        "!(github.event.pull_request.user.login == 'dependabot[bot]' "
+        "&& startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))"
+    )
+    assert jobs['prior-findings']['if'] == f'{same_repository} && {not_action_update} && {review_requested}'
     assert review['needs'] == 'prior-findings'
     assert review['if'] == (
-        f"!cancelled() && needs.prior-findings.outputs.review_url == '' && {same_repository} && {review_requested}"
+        f"!cancelled() && needs.prior-findings.outputs.review_url == '' && {same_repository} "
+        f'&& {not_action_update} && {review_requested}'
     )
     assert jobs['trust']['if'] == (
         f"{same_repository} && github.actor != 'dependabot[bot]' "
@@ -301,10 +306,12 @@ def test_workflow_routes_events_and_cancellation_without_relying_on_label_presen
         "|| (github.event.action == 'labeled' && github.event.label.name == 'trusted:ci-run'))"
     )
     assert jobs['size-label']['needs'] == 'trust'
-    assert jobs['size-label']['if'] == "needs.trust.outputs.trusted == 'true'"
+    assert jobs['size-label']['if'] == f"needs.trust.outputs.trusted == 'true' && {not_action_update}"
+    labelling = "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
     for name in ('category-classify', 'durable-exec-label'):
         assert jobs[name]['needs'] == 'trust'
-        assert jobs[name]['if'] == "needs.trust.outputs.trusted == 'true' && github.event.action != 'edited'"
+    assert jobs['durable-exec-label']['if'] == labelling
+    assert jobs['category-classify']['if'] == f'{labelling} && {not_action_update}'
     assert workflow['concurrency']['group'] == (
         "pr-bots-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && '-size' "
         "|| ((github.event.action == 'labeled' "

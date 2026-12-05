@@ -143,8 +143,10 @@ A `pull_request` run uses the PR's own copy of the workflow file. Who can change
 what a same-repository run may trust:
 
 - An author who can push `.github/workflows/` may change it: a user with write access, or an app
-  with the `workflows` permission, such as Dependabot. That author can already run any workflow
-  with the repository's secrets through a `push` trigger.
+  with the `workflows` permission, such as Dependabot. A user with write access can already run any
+  workflow with the repository's secrets through a `push` trigger. A run that Dependabot triggers,
+  `push` included, gets only the Dependabot secrets; see
+  [`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request) for its pull requests.
 - `pydanty[bot]` lacks the `workflows` permission, so it cannot change a workflow file.
 - `pydanty[bot]` can push `.github/scripts/`, `.github/actions/` and the root `scripts/`. So every
   privileged job checks out the default branch, or fetches each script from it.
@@ -196,9 +198,20 @@ carry outside text. The label stays valid across pushes; the check reads who app
 Both workflows run default-branch `publish_pr_review_checks.py` for this: `trusted` in PR Bots,
 `gate` in `PR Review Checks`. Keep them on that one check, so both trust the same users.
 
-A run that Dependabot starts gets Dependabot's secrets, not the Actions secrets these jobs use, so
-the labelling jobs and `PR Review Checks` skip it. After each Dependabot push, a maintainer removes
-and reapplies `trusted:ci-run`. Until then the head has no `PR Review Checks` status.
+A run that Dependabot triggers gets the Dependabot secrets and a read-only token, not the Actions
+secrets these jobs use, and a re-run keeps those privileges. So the labelling jobs and
+`PR Review Checks` skip it. After each Dependabot push, a maintainer removes and reapplies
+`trusted:ci-run`. Until then the head has no `PR Review Checks` status.
+
+A Dependabot GitHub Actions update is a PR whose author is `dependabot[bot]` and whose head branch
+starts with `dependabot/github_actions/`. Neither changes after Dependabot opens the PR. On such a
+PR, of the jobs that a specific label or an `@claude` mention starts, only the `Trusted Pull Request`
+check, `durable-exec-label` and `CI Review` run. A new job that a label or mention starts skips these
+updates by default. `dependabot.yml` gives them the `chore` category. A maintainer adds the size
+label that `Gate: clean douwebot approval` names. On an update of size M or larger, that status keeps
+failing, and a maintainer's review takes douwebot's place. `CI` and the other `Gate:` statuses still
+report on these updates. The match relies on Dependabot's default branch names, so `dependabot.yml`
+sets no `pull-request-branch-name`.
 
 The review and report labels check their own sender instead. `douwebot`,
 `douwebot:review-agent-config`, `trigger:docs-preview` and `trigger:ci-duration-report` each require
@@ -1067,9 +1080,9 @@ workflow or task incident like other typed failures. Keep these outcomes local t
   next run starts a fresh count. Z.AI never saw the refused request, so the host record
   runs no Z.ai check for it.
 - A gate on a `pull_request`, `pull_request_review` or `pull_request_review_comment` event
-  that ran without `ZAI_API_KEY` (diagnostic `missing_api_key`). GitHub withholds secrets
-  from these events on fork and Dependabot pull requests. Gates on other events, and the
-  scheduled check, still open an incident for a missing key.
+  that ran without `ZAI_API_KEY` (diagnostic `missing_api_key`). GitHub withholds the Actions
+  secrets from these events on fork pull requests and when Dependabot triggers them. Gates on
+  other events, and the scheduled check, still open an incident for a missing key.
 
 Before the gate passes or incident reuse creates an issue, re-read a list that returned no
 readable incident. During a GitHub Issues degradation the labeled list returned HTTP 200 with

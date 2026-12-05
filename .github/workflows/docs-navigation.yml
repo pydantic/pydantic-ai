@@ -3,7 +3,7 @@ name: Docs Navigation Check
 
 # Adding `trigger:docs-preview` requests navigation validation and a rendered
 # preview for same-repository PRs. Fork PRs receive neither: their runs hold no
-# DOCS_APP credentials.
+# DOCS_APP credentials. Neither do Dependabot GitHub Actions updates.
 #
 # This workflow only dispatches; validation, rendering, and final reports run in
 # unified-docs. It never checks out or executes PR content. The label is removed
@@ -24,7 +24,9 @@ concurrency:
 jobs:
   dispatch:
     name: Dispatch Docs Navigation Check
-    if: github.event.label.name == 'trigger:docs-preview' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.label.name == 'trigger:docs-preview' && github.event.pull_request.head.repo.full_name == github.repository
+      && !(github.event.pull_request.user.login == 'dependabot[bot]' && startsWith(github.event.pull_request.head.ref, 'dependabot/github_actions/'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
