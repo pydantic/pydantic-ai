@@ -299,11 +299,13 @@ class FunctionParam:
     type: TypeExpr
     default: str | None = None
     description: str | None = None
-    kind: Literal['param'] = 'param'
+    kind: Literal['param', 'variadic'] = 'param'
 
     def __str__(self) -> str:
         """Render this parameter as a function parameter string."""
         type_str = str(self.type)
+        if self.kind == 'variadic':
+            return f'**{self.name}: {type_str}'
         if self.default is not None:
             return f'{self.name}: {type_str} = {self.default}'
         return f'{self.name}: {type_str}'
@@ -691,33 +693,67 @@ def _build_params_from_schema(
     optional_params: dict[str, FunctionParam] = {}
 
     for prop_name, prop_schema_raw in properties.items():
-        prop_schema = _normalize_schema_node(prop_schema_raw)
-        type_expr = _schema_to_type_expr(prop_schema, defs, referenced_types, tool_name, prop_name)
-        description = prop_schema.get('description', '') or None
-        param_name = param_names[prop_name]
-
-        if 'default' in prop_schema:
-            default_str = repr(prop_schema['default'])
-            optional_params[prop_name] = FunctionParam(
-                name=param_name, type=type_expr, default=default_str, description=description
-            )
-        elif prop_name in required:
-            required_params[prop_name] = FunctionParam(
-                name=param_name, type=type_expr, default=None, description=description
-            )
+        param = _param_for_property(
+            prop_name=prop_name,
+            prop_schema_raw=prop_schema_raw,
+            defs=defs,
+            referenced_types=referenced_types,
+            tool_name=tool_name,
+            param_names=param_names,
+            required=required,
+        )
+        if param.default is None:
+            required_params[prop_name] = param
         else:
-            # Optional without default — add | None
-            if _schema_allows_null(prop_schema):
-                optional_params[prop_name] = FunctionParam(
-                    name=param_name, type=type_expr, default='None', description=description
-                )
-            else:
-                nullable_expr = UnionTypeExpr(members=[type_expr, _NONE])
-                optional_params[prop_name] = FunctionParam(
-                    name=param_name, type=nullable_expr, default='None', description=description
-                )
+            optional_params[prop_name] = param
 
-    return {**required_params, **optional_params}
+    additional_properties = schema.get('additionalProperties')
+    if additional_properties is None or additional_properties is False:
+        return {**required_params, **optional_params}
+
+    if additional_properties is True or additional_properties == {}:
+        kwargs_type: TypeExpr = SimpleTypeExpr(name='Any', kind='simple')
+    else:
+        kwargs_type = _schema_to_type_expr(
+            _normalize_schema_node(additional_properties), defs, referenced_types, tool_name, 'additionalProperties'
+        )
+
+    taken_names = {param.name for params in (required_params, optional_params) for param in params.values()}
+    kwargs_name = 'kwargs' if 'kwargs' not in taken_names else 'kwargs_'
+    return {
+        **required_params,
+        **optional_params,
+        kwargs_name: FunctionParam(name=kwargs_name, type=kwargs_type, kind='variadic'),
+    }
+
+
+def _param_for_property(
+    prop_name: str,
+    prop_schema_raw: Any,
+    defs: dict[str, dict[str, Any]],
+    referenced_types: dict[str, TypeSignature],
+    tool_name: str,
+    param_names: dict[str, str],
+    required: set[str],
+) -> FunctionParam:
+    """Build the FunctionParam for a single schema property."""
+    prop_schema = _normalize_schema_node(prop_schema_raw)
+    type_expr = _schema_to_type_expr(prop_schema, defs, referenced_types, tool_name, prop_name)
+    description = prop_schema.get('description', '') or None
+    param_name = param_names[prop_name]
+
+    if 'default' in prop_schema:
+        return FunctionParam(
+            name=param_name, type=type_expr, default=repr(prop_schema['default']), description=description
+        )
+    if prop_name in required:
+        return FunctionParam(name=param_name, type=type_expr, default=None, description=description)
+    # Optional without default — add | None
+    if _schema_allows_null(prop_schema):
+        return FunctionParam(name=param_name, type=type_expr, default='None', description=description)
+    return FunctionParam(
+        name=param_name, type=UnionTypeExpr(members=[type_expr, _NONE]), default='None', description=description
+    )
 
 
 def _python_param_names(property_names: Iterable[str]) -> dict[str, str]:
