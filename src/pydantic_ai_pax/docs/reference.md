@@ -4011,7 +4011,11 @@ can use those sign-ins. The model may show the browser window (`headless=False`)
 and leave Chrome running after its turn (`keep_open=True`), for example so you can
 sign in; until the next turn attaches to it, that Chrome has no egress guard and
 its DevTools port on 127.0.0.1 takes no authentication. A decision model that
-cannot be built prints `Browser driver is off` and leaves `browser_cdp`. The built-in
+cannot be built prints `Browser driver is off` and leaves `browser_cdp`. Without a
+local Chrome, **Download Chrome** in `/plugins configure cdp_browser` downloads
+Google's [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
+for your system over HTTPS into Pax's state directory, with no checksum to verify
+since Google publishes none, and saves it as the Chrome path. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
