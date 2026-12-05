@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import os
 import shutil
 import socket
 import sys
@@ -1199,7 +1200,7 @@ class TestCDPBrowserProfile:
         monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('first')
         chrome.received.clear()
-        capability = CDPBrowser(user_data_dir=profile, extra_args=['--ignored-when-attaching'])
+        capability = CDPBrowser(user_data_dir=profile)
         result = await Agent(calls_then_reply(evaluate('document.title')), capabilities=[capability]).run('hi')
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert len(chrome.launches) == 1
@@ -1320,6 +1321,17 @@ class TestCDPBrowserProfile:
         assert len(chrome.launches) == 1
         assert commands(chrome, None).count('Target.createTarget') == 2
 
+    async def test_a_run_does_not_attach_to_a_chrome_launched_with_other_flags(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        chrome.ignore_close = True
+        monkeypatch.setattr(client_module, 'SHUTDOWN_GRACE_SECONDS', 0.05)
+        weakened = CDPBrowser(user_data_dir=profile, extra_args=['--disable-web-security'])
+        await Agent(calls_then_reply(), capabilities=[weakened]).run('first')
+        with pytest.raises(RuntimeError, match='did not start with these settings'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
     async def test_a_sandboxed_run_does_not_attach_to_an_unsandboxed_chrome(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
@@ -1380,6 +1392,33 @@ class TestCDPBrowserProfile:
         with pytest.raises(RuntimeError, match='owned by another user or writable by others'):
             await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert chrome.launches == []
+
+    async def test_a_profile_another_user_owns_is_refused(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        profile = tmp_path / 'shared'
+        profile.mkdir(mode=0o700)
+        monkeypatch.setattr(os, 'getuid', lambda: profile.stat().st_uid + 1)
+        with pytest.raises(RuntimeError, match='owned by another user or writable by others'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
+
+    async def test_a_profile_under_a_directory_others_can_change_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """Another user who can rename entries above the profile could swap it for their own."""
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        (shared / 'profile').mkdir(mode=0o700)
+        with pytest.raises(RuntimeError, match='can be changed by another user'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'profile')]).run('hi')
+        shared.chmod(0o1777)
+        await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=shared / 'profile')]).run('hi')
+
+    async def test_a_launch_handed_over_to_another_chrome_is_refused(self, chrome: FakeChrome, tmp_path: Path):
+        """The port file is then the other Chrome's, so this launch's settings must not be recorded for it."""
+        chrome.browser_pid = 4321
+        with pytest.raises(RuntimeError, match='Another Chrome took over the profile'):
+            await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=tmp_path / 'profile')]).run('hi')
+        assert not (tmp_path / 'profile' / 'pydantic-ai-cdp-browser.json').exists()
 
     async def test_the_launch_record_replaces_a_link_instead_of_writing_through_it(
         self, chrome: FakeChrome, tmp_path: Path
