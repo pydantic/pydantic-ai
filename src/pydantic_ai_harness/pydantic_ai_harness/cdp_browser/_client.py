@@ -71,6 +71,8 @@ DEVTOOLS_PATH = re.compile(r'/devtools/browser/[0-9A-Za-z-]+')
 """The two lines Chrome writes to `DevToolsActivePort`; anything else is not trusted as a DevTools address."""
 
 OWNER_FILE = 'pydantic-ai-cdp-browser.json'
+KEPT_OPEN = 'kept_open'
+"""The `launcher` of a Chrome a run left open with `keep_open`, which a later run may attach to."""
 """Written to a kept profile at launch: the Chrome's DevTools address, and who launched it with which settings."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
@@ -139,9 +141,10 @@ async def launch_chrome(
             async with connect(ws_url, max_size=MAX_MESSAGE_SIZE) as ws:
                 client = CDPClient(ws)
                 async with client.run():
+                    if user_data_dir is not None:
+                        # Before the `try`, so a refused port is never sent `Browser.close`: it is another Chrome's.
+                        await check_own_browser(client, process)
                     try:
-                        if user_data_dir is not None:
-                            await check_own_browser(client, process)
                         await client.send('Browser.setDownloadBehavior', {'behavior': 'deny'})
                         yield client
                     finally:
@@ -207,6 +210,14 @@ async def connect_or_launch_chrome(
             raise
     async with stack:
         yield client, attached
+    if not attached and keep_open():
+        # The launching process is gone, so the record says the Chrome was left open on purpose, for a later run.
+        await anyio.to_thread.run_sync(_mark_kept_open, profile)
+
+
+def _mark_kept_open(profile: Path) -> None:
+    record = json.loads((profile / OWNER_FILE).read_text())
+    write_replacing(profile / OWNER_FILE, json.dumps({**record, 'launcher': KEPT_OPEN}))
 
 
 async def _attach_or_launch(
@@ -215,8 +226,9 @@ async def _attach_or_launch(
     owner: str,
     launch: Callable[[], AbstractAsyncContextManager[CDPClient]],
 ) -> tuple[CDPClient, bool]:
-    if await anyio.Path(profile).exists():
-        await anyio.to_thread.run_sync(check_private, profile)
+    # Created first, so a profile this run creates is checked too.
+    await anyio.Path(profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+    await anyio.to_thread.run_sync(check_private, profile)
     if (ws_url := await existing_devtools_url(profile)) is not None:
         attach = AsyncExitStack()
         try:
@@ -233,9 +245,23 @@ async def _attach_or_launch(
                 )
             return client, True
     client = await stack.enter_async_context(launch())
-    record = json.dumps({'devtools': await existing_devtools_url(profile), 'owner': owner})
+    record = json.dumps({'devtools': await existing_devtools_url(profile), 'owner': owner, 'launcher': os.getpid()})
     await anyio.to_thread.run_sync(write_replacing, profile / OWNER_FILE, record)
     return client, False
+
+
+def process_alive(pid: int) -> bool:
+    """Whether a process with this id is running."""
+    if sys.platform == 'win32':  # pragma: no cover
+        # `os.kill` ends the process on Windows rather than probing it.
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover
+        return True
+    return True
 
 
 def check_private(profile: Path) -> None:
@@ -297,6 +323,11 @@ async def _recorded_owner(profile: Path, ws_url: str) -> str | None:
     except (OSError, ValueError):
         return None
     if not is_str_keyed_dict(record) or record.get('devtools') != ws_url:
+        return None
+    # The Chrome's WebSocket proxy and download denial live in the launching process, so a Chrome that outlived it
+    # has neither.
+    launcher = record.get('launcher')
+    if launcher != KEPT_OPEN and (not isinstance(launcher, int) or not process_alive(launcher)):
         return None
     owner = record.get('owner')
     return owner if isinstance(owner, str) else None
