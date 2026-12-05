@@ -50,6 +50,8 @@ _INTERACTIONS_TOOL_RETURN_MIME_TYPES: tuple[tuple[str, tuple[str, ...]], ...] = 
     # Verified live 2026-11-27 on the Gemini API: MP3 and MP4 `function_result` items are read natively.
     ('gemini-4-neon', _INTERACTIONS_NATIVE_TOOL_RETURN_MIME_TYPES),
 )
+_INTERACTIONS_SYSTEM_INPUT_MODELS = frozenset({'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'})
+"""The models whose Interactions API takes a `system_input` step, directly before a `user_input` step."""
 
 _SCHEMA_VALUED_KEYWORDS = frozenset({'items', 'additionalProperties'})
 _SCHEMA_LIST_KEYWORDS = frozenset({'anyOf'})
@@ -461,6 +463,8 @@ def google_interactions_model_profile(model_name: str) -> GoogleModelProfile:
     """Profile overrides for Google's Interactions API, independent of GenerateContent."""
     profile = GoogleModelProfile(supports_tool_return_schema=False)
     model_name = model_name.rsplit('/', 1)[-1]
+    if model_name in _INTERACTIONS_SYSTEM_INPUT_MODELS:
+        profile['supports_system_prompts_before_user_turn'] = True
     mime_types = next(
         (types for prefix, types in _INTERACTIONS_TOOL_RETURN_MIME_TYPES if model_name.startswith(prefix)), None
     )

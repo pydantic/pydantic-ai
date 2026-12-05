@@ -296,6 +296,14 @@ For native audio or video output, configure
 [`FilePart`][pydantic_ai.messages.FilePart]s through the [direct model API](../direct.md).
 The typed generation configuration also exposes voice selection, transcription and video task controls.
 
+### Interactions mid-conversation system prompts
+
+On Gemini 4 Carbon, Gemini 4 Neon and Gemini 4 Hydrogen, [`GoogleInteractionsModel`][pydantic_ai.models.google_interactions.GoogleInteractionsModel] sends a [mid-conversation system prompt](../message-history.md#mid-conversation-system-prompts) that comes right before the user's message as a native `system_input` step. The standing system prompt and instructions stay in `system_instruction`, and the step carries the change, with no `<system>` block and no announcement for it, so the prompt cache holds.
+
+A system prompt that comes next to a tool result goes out as a `<system>` block with the usual announcement and notes, and applies from the next model call. This is decided by the model's [`supports_system_prompts_before_user_turn`][pydantic_ai.profiles.ModelProfile.supports_system_prompts_before_user_turn] profile flag, so you don't need to do anything.
+
+Measured 2026-12-04 on gemini-4-hydrogen and gemini-4-neon (n=16 per case): no worse than `<system>` blocks on user-typed and tool-result lookalikes and on steering after a tool result; sending native steps keeps the prompt cache.
+
 ### Interactions file inputs and outputs
 
 Video inputs support YouTube URLs, `vendor_metadata` keys `start_offset`, `end_offset` and `fps`, and
