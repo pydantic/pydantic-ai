@@ -353,6 +353,10 @@ The `client` field is not spec-serializable; spec-loaded
 instances always build the default client from `YDC_API_KEY`. In specs,
 `output_schema` takes the JSON-schema dict form.
 
+## Telemetry
+
+`YouSearch` and `YouResearch` emit no spans of their own. Each search, page read, or research call is an ordinary tool call in core's tool spans, and the HTTP request to You.com happens inside it. A search result's `search_uuid` and `latency` are kept in the result's metadata, for tracing.
+
 ## Further reading
 
 - [You.com is now a Pydantic AI capability](https://pydantic.dev/articles/youdotcom-pydantic-ai-harness) (Pydantic)

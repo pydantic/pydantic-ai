@@ -105,3 +105,7 @@ the capability shares its one toolset, so Temporal and Prefect accept it.
 
 Earlier releases declared no default `id`, so two always failed on the tool name when the run
 started. Two identical ones now become one, and two that differ fail when the agent is built.
+
+## Telemetry
+
+`PydanticAIDocs` emits no spans of its own. Each `read_pyai_docs` call is an ordinary tool call in core's tool spans. When the page isn't in the local checkout, the call fetches it from GitHub over HTTP inside that call, and the fetch is not traced separately.

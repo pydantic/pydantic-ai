@@ -32,7 +32,8 @@ Each capability package should normally have:
   docs with relative `.md` links (`../toolsets.md`), links its
   source module, and -- where the capability exposes a public class -- may end
   with a `::: pydantic_ai_harness.<Class>` autodoc block. The README and this
-  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)).
+  page are kept in sync (see [Semantic Parity](docs-conventions.md#semantic-parity)),
+  and each has a `## Telemetry` section (see [Telemetry](#telemetry)).
 - an entry in the `pydantic-ai-harness` agent skill
   (`src/pydantic_ai_harness/pydantic_ai_harness/.agents/skills/pydantic-ai-harness/`): a row in the
   `SKILL.md` routing tables and a section in the matching `references/` file
@@ -367,8 +368,14 @@ The house pattern:
 - Put anything that could quote user content, a prompt, tool arguments, or a
   tenant or user id behind `ctx.trace_include_content`. A trace has a wider
   audience than the application that produced it.
-- Document the spans and their attributes in both the capability README and the
-  docs page, and cover them in tests like any other public behavior.
+- Document the spans and their attributes in a `## Telemetry` section of both the
+  capability README and the docs page, and cover them in tests like any other
+  public behavior. List the spans, span attributes (and which need
+  `include_content`), decisions, `execute_tool` attributes, events and callbacks,
+  and extra model or network calls. A capability that adds nothing says so in the
+  section and why, for example "its work is ordinary tool calls, which the core
+  `execute_tool` spans show". `tests/harness/test_docs_parity.py` requires the
+  heading.
 
 ## CI And Dependency Footprint
 

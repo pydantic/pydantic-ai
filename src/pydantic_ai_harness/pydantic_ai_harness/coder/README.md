@@ -460,3 +460,9 @@ See the [Terminal-Bench 2.1 playbook](TERMINAL_BENCH.md) for running Coder
 inside Harbor, pinning the adapter and harness, and inspecting trial results.
 
 See the [source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/coder/).
+
+## Telemetry
+
+`Coder` emits no spans of its own. The capabilities it bundles record theirs: see the Telemetry sections of [FileSystem](https://pydantic.dev/docs/ai/harness/filesystem/#telemetry), [Shell](https://pydantic.dev/docs/ai/harness/shell/#telemetry), [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#telemetry), [Subagents](https://pydantic.dev/docs/ai/harness/subagents/), [Tool Output Limits](https://pydantic.dev/docs/ai/harness/tool-output-limits/), and [Repair Tool Arguments](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/#telemetry). Its own work is a retry guard that turns an exhausted retry budget into a failed tool call with steering, which shows in core's tool spans, and a `UserWarning` when it is used with a `FallbackModel`.
+
+`BenchmarkInstructions` adds no spans either: on an instrumented run its guidance appears with the other instructions.

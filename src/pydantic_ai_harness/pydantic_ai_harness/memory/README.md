@@ -437,6 +437,19 @@ The scan runs outside the durable operations `Memory` routes its tools through, 
 
 Files that `FileSystem`'s `read_file` reads in place of `read_memory`, or that other tools open, are not scanned. The scan is pattern matching: it misses paraphrased instructions and can flag a note that quotes an attack, so treat it as one layer next to `inject_memory=False` for less-trusted writers.
 
+## Telemetry
+
+`Memory` records a span for each memory operation, with no memory content in its attributes:
+
+| Span | Covers |
+| --- | --- |
+| `memory.inject` | loading the store's snapshot before a run's first model request |
+| `memory.write`, `memory.read`, `memory.delete`, `memory.search` | the matching tool call, nested under core's tool span |
+
+Every span has `memory.backend` (the store class name), `memory.scope_hash` (a hash of the resolved scope), and `memory.outcome`; a failure adds `memory.exception_type`. Injection also records counts and flags such as `memory.files`, `memory.injected_chars`, and `memory.appended`, and the tool spans record sizes such as `memory.chars` and whether a call was a `memory.replayed` replay.
+
+With an `ArtifactScanner`, each flagged artifact adds a zero-duration `artifact_scan flagged` span, and `memory.inject` gains `memory.main_withheld` (see [Security and provenance](#security-and-provenance)). `Memory` emits no events or callbacks and makes no model or network calls of its own. Store problems such as an invalid operation journal are logged through `logging`, and `FileMemoryStore` warns with a `HarnessDeprecationWarning` when given an absolute path.
+
 ## API reference
 
 - [`pydantic_ai_harness.memory` source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/memory/)

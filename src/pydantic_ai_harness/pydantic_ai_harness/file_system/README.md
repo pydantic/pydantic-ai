@@ -219,7 +219,11 @@ and `read_file` refuses the files. To keep the dedicated reader, give `ToolOutpu
 own, and for `RepoContext` keep the asset roots readable or use an asset root outside the working
 directory.
 
-## Events
+## Telemetry
+
+`FileSystem` emits no spans of its own. Each operation is a tool call, and core's tool span records it and its result. The typed events below carry what a trace would not, such as the diff of a change, and `FileChangeRequestedEvent` lets a listener veto a change before it is applied. Reads, searches, and writes run through the run's workspace, so they are not traced separately.
+
+### Events
 
 `FileSystem` emits typed capability events in the `file_system` namespace so a
 host can show what the agent did to the workspace, or veto a change before it
@@ -307,10 +311,6 @@ Other capabilities subscribe with `@on_event` on a method, the way
 `FileWrittenEvent`. A host with its own file tools can emit the same event types
 by importing them from `pydantic_ai_harness.file_system`, which lets subscribers
 react without depending on tool names or raw model arguments.
-
-`FileSystem` emits no OpenTelemetry spans of its own: the core tool-call span
-already records each operation and its result, and the events above carry the
-diff a trace would not.
 
 Tool errors the model can correct are returned as
 [`ModelRetry`](https://ai.pydantic.dev/agents/#reflection-and-self-correction),

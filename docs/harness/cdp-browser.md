@@ -217,19 +217,6 @@ An agent with a durability capability (such as [Temporal](../durable_execution/t
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
 
-`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and
-result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its
-event stream outside any tool call, and a refused navigation already shows in its tool result as
-`net::ERR_BLOCKED_BY_CLIENT`.
-
-Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the
-steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal
-(`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`,
-`cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the
-instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`,
-since they read page text and write field values. A run without instrumentation leaves them untraced, whatever
-`Agent.instrument_all()` says.
-
 ## Choosing a browser capability
 
 | Capability | What the model gets | Best with |
@@ -277,6 +264,14 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
 - It cannot attach to a browser that is already running; that is tracked in
   [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+
+## Telemetry
+
+`browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused navigation already shows in its tool result as `net::ERR_BLOCKED_BY_CLIENT`.
+
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
+
+Chrome launches when the run starts, even when the run never calls its tools, and closes when the run ends (see [Lifecycle](#lifecycle)). That launch is not traced.
 
 ## API reference
 
