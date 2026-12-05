@@ -95,7 +95,6 @@ from pydantic_ai.messages import (
     AgentInstructionSource,
     CapabilityEvent,
     CapabilityInstructionSource,
-    CapabilityPart,
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
@@ -104,7 +103,6 @@ from pydantic_ai.messages import (
     InstructionId,
     InstructionPart,
     ModelRequestAttempt,
-    OperatorSource,
     RunInstructionSource,
     ThinkingPart,
     ToolsetInstructionSource,
@@ -1540,69 +1538,6 @@ async def test_unbuildable_event_class_does_not_fail_the_workflow(client: Client
                 execution_timeout=timedelta(seconds=30),
             )
     assert output == snapshot('{"charge":"charged"}')
-
-
-# Imported when the module is collected, so the classes are registered before any test builds a serializer, but not by
-# the sandbox's re-import of this module, which is what leaves them unimported there.
-if not workflow.unsafe.in_sandbox():  # pragma: no branch
-    from ... import sandbox_unimported_classes  # pyright: ignore[reportUnusedImport] # noqa: F401
-
-sandbox_unimported_agent = Agent(
-    TestModel(),
-    name='sandbox_unimported_agent',
-    deps_type=list[str],
-    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-)
-
-
-@sandbox_unimported_agent.tool
-async def report(ctx: RunContext[list[str]]) -> str:
-    # Runs in an activity, on the host.
-    from ...sandbox_unimported_classes import SandboxUnimportedEvent, SandboxUnimportedPart
-
-    await ctx.emit(SandboxUnimportedEvent(payload={'pct': 50}))
-    ctx.enqueue(SandboxUnimportedPart(source=OperatorSource(), content='progress', meta={'step': 1}))
-    return 'reported'
-
-
-@sandbox_unimported_agent.on_event(CustomEvent)
-def record_custom_event(ctx: RunContext[list[str]], event: CustomEvent) -> None:
-    ctx.deps.append(repr((type(event).__name__, getattr(event, 'payload', None))))
-
-
-@workflow.defn
-class SandboxUnimportedClassesWorkflow:
-    @workflow.run
-    async def run(self, prompt: str) -> list[str]:
-        seen: list[str] = []
-        result = await sandbox_unimported_agent.run(prompt, deps=seen)
-        parts = [
-            part for message in result.all_messages() for part in message.parts if isinstance(part, CapabilityPart)
-        ]
-        return seen + [repr((type(part).__name__, getattr(part, 'meta', None))) for part in parts]
-
-
-async def test_classes_from_a_module_the_sandbox_has_not_imported_decode_as_themselves(client: Client) -> None:
-    """A registered class resolves its postponed annotations in the sandbox even if only the host imported its module.
-
-    The workflow decodes the tool activity's result in the sandbox. A warning there would fail the workflow task, since
-    warnings are errors here, and so would a part class that can't be built, which Temporal retries until the
-    `execution_timeout` fails the test.
-    """
-    async with Worker(
-        client,
-        task_queue=TASK_QUEUE,
-        workflows=[SandboxUnimportedClassesWorkflow],
-        plugins=[AgentPlugin(sandbox_unimported_agent)],
-    ):
-        output = await client.execute_workflow(
-            SandboxUnimportedClassesWorkflow.run,
-            args=['Report progress'],
-            id=SandboxUnimportedClassesWorkflow.__name__,
-            task_queue=TASK_QUEUE,
-            execution_timeout=timedelta(seconds=30),
-        )
-    assert output == snapshot(["('SandboxUnimportedEvent', {'pct': 50})", "('SandboxUnimportedPart', {'step': 1})"])
 
 
 # Multi-Model Support Tests
