@@ -394,3 +394,5 @@ async def chat(request: Request) -> Response:
         request, agent=agent, manage_system_prompt='client'
     )
 ```
+
+On a model without a mid-conversation system role, set [`framing_announcement='always'`](../message-history.md#when-the-announcement-is-sent) if your app sends mid-conversation system prompts or uses append-on-change instructions: Vercel AI frontends don't send those back, so with the default `'when_needed'` the announcement can drop out of the system prompt and change the cached prefix on later turns.
