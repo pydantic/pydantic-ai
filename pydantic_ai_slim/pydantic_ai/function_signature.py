@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, assert_never, cast
 
+from ._utils import _decode_json_pointer_token
+
 # Set during rendering and consulted by `TypeSignature.display_name`. A type uses the name `get_conflicting_type_names`
 # gave it when rendering with the set that call returned. The mapping (e.g. {'User': 'tool_a_User'}) covers the types
 # such a set has no name for, and all of them when rendering with any other set.
@@ -802,7 +804,12 @@ def _ref_to_expr(
     path: str,
 ) -> TypeExpr:
     """Convert a `$ref` to a TypeExpr."""
-    ref_name = ref.split('/')[-1]
+    local_ref_name = ref.removeprefix('#/$defs/')
+    ref_name = (
+        _decode_json_pointer_token(local_ref_name)
+        if ref.startswith('#/$defs/') and '/' not in local_ref_name
+        else ref.split('/')[-1]
+    )
     # Ensure referenced def generates TypeSignature if needed
     if ref_name in defs and ref_name not in referenced_types:
         ref_schema = _normalize_schema_node(defs[ref_name])
