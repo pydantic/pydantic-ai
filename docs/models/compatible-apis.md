@@ -545,7 +545,29 @@ agent = Agent(model)
 
 WaveSpeed names models `<vendor>/<model>`, so each model gets the profile of its family, as [Other endpoints](#other-endpoints) explains. `GET https://llm.wavespeed.ai/v1/models` [lists the current model IDs](https://wavespeed.ai/docs/supported-llm-models) without an API key.
 
-## Non-standard finish reasons
+### AssetFeed {#assetfeed}
+
+[AssetFeed](https://assetfeed.com/models/embeddings?utm_source=pydantic-pydantic-ai&utm_medium=integration) serves the embedding model `assetfeed/assetfeed-embed-v1` through an OpenAI-format embeddings endpoint at `https://api.assetfeed.com/api/v1/models/embeddings`. Use it with [`OpenAIEmbeddingModel`][pydantic_ai.embeddings.openai.OpenAIEmbeddingModel] and pass an [API key](https://assetfeed.com/api-keys?utm_source=pydantic-pydantic-ai&utm_medium=integration) as `api_key`:
+
+```python
+from pydantic_ai import Embedder
+from pydantic_ai.embeddings import EmbeddingSettings
+from pydantic_ai.embeddings.openai import OpenAIEmbeddingModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'assetfeed',
+    base_url='https://api.assetfeed.com/api/v1/models',
+    api_key='your-assetfeed-api-key',
+)
+model = OpenAIEmbeddingModel('assetfeed/assetfeed-embed-v1', provider=provider)
+embedder = Embedder(
+    model,
+    settings=EmbeddingSettings(dimensions=512, extra_body={'input_type': 'query'}),
+)
+```
+
+The model returns 1024, 512 or 256 dimensions, set with `dimensions`, and takes up to 64 inputs per request. The optional `input_type` is `'query'` or `'document'`; pass it in `extra_body` as above.
 
 When an OpenAI-compatible API returns a `finish_reason` outside the five that OpenAI defines, `OpenAIChatModel` keeps the response, gives it a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `None`, and keeps the raw value in [`provider_details['finish_reason']`][pydantic_ai.messages.ModelResponse.provider_details].
 
