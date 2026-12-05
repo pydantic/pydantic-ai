@@ -321,7 +321,10 @@ jobs:
             uv run --no-sync pytest -v -p canary_diag --durations=100 -n logical --dist=loadgroup \
             --junit-xml="${RUNNER_TEMP}/canary-report/${REPORT_NAME}/junit.xml" -o junit_family=xunit1 || status=$?
           echo "pytest exit status: ${status}"
-          for log in "${DIAG_DIR}"/*.log; do
+          shopt -s nullglob
+          logs=("${DIAG_DIR}"/*.log)
+          echo "worker logs written: ${#logs[@]}"
+          for log in "${logs[@]}"; do
             echo "== unfinished tests on $(basename "${log}" .log)"
             awk '{ event = $1; sub(/^[a-z]+ /, ""); if (event == "start") open[$0] = 1; else delete open[$0] }
               END { for (test in open) print test }' "${log}"
