@@ -7,6 +7,7 @@ a child.
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 
 from pydantic_ai import Agent, FunctionToolset, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
@@ -16,16 +17,23 @@ from pydantic_ai.messages import ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 
-ROLL_UP_CASES: list[tuple[int | None, str]] = [
-    (None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
+ROLL_UP_CASES: list[tuple[int | None, Decimal | None, str]] = [
+    (None, None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
     # Raised as soon as the child's usage is added, before the parent's next request.
     (
         50,
+        None,
         'Exceeded the total_tokens_limit of 50 (total_tokens=116). Consider raising the limit, or see the docs on '
         'usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
     ),
+    (
+        None,
+        Decimal('0.25'),
+        "Exceeded the `cost_limit` of 0.25 (`usage.cost`=Decimal('0.51')). Consider raising the limit, or see the docs "
+        'on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
+    ),
 ]
-"""`(total_tokens_limit, outcome)` of the `'delegate once'` prompt."""
+"""`(total_tokens_limit, cost_limit, outcome)` of the `'delegate once'` prompt."""
 
 PARALLEL_OUTCOME = (
     'child saw requests=2 input_tokens=105; child saw requests=2 input_tokens=105; '
@@ -35,7 +43,9 @@ PARALLEL_OUTCOME = (
 
 
 def _delegate_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    return ModelResponse(parts=[TextPart('delegated')], usage=RequestUsage(input_tokens=100, output_tokens=10))
+    return ModelResponse(
+        parts=[TextPart('delegated')], usage=RequestUsage(input_tokens=100, output_tokens=10, cost=Decimal('0.5'))
+    )
 
 
 def _lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -50,7 +60,7 @@ def _lead_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         # `'delegate once'`, or `'fail <n>'` to fail the child's first `n` attempts after it delegated.
         failing_attempts = int(prompt.removeprefix('fail ')) if prompt.startswith('fail ') else 0
         response = [ToolCallPart('delegate_usage', {'failing_attempts': failing_attempts})]
-    return ModelResponse(parts=response, usage=RequestUsage(input_tokens=5, output_tokens=1))
+    return ModelResponse(parts=response, usage=RequestUsage(input_tokens=5, output_tokens=1, cost=Decimal('0.01')))
 
 
 def usage_agents(
@@ -83,11 +93,14 @@ def usage_agents(
     return delegate, lead
 
 
-async def run_lead(lead: Agent[None, str], prompt: str, total_tokens_limit: int | None) -> str:
+async def run_lead(
+    lead: Agent[None, str], prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None
+) -> str:
     """Run the lead and describe how it ended, with what the children saw for `'delegate twice'`."""
     usage = RunUsage()
     try:
-        result = await lead.run(prompt, usage=usage, usage_limits=UsageLimits(total_tokens_limit=total_tokens_limit))
+        limits = UsageLimits(total_tokens_limit=total_tokens_limit, cost_limit=cost_limit)
+        result = await lead.run(prompt, usage=usage, usage_limits=limits)
     except UsageLimitExceeded as e:
         return str(e)
     except Exception as e:

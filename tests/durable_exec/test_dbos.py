@@ -8040,8 +8040,8 @@ _child_usage_crash_armed = threading.Event()
 
 
 @DBOS.workflow()
-async def child_usage_workflow(prompt: str, total_tokens_limit: int | None) -> str:
-    outcome = await run_lead(usage_lead_agent, prompt, total_tokens_limit)
+async def child_usage_workflow(prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None) -> str:
+    outcome = await run_lead(usage_lead_agent, prompt, total_tokens_limit, cost_limit)
     if _child_usage_crash_armed.is_set():
         _child_usage_crash_armed.clear()
         raise _ProcessCrash
@@ -8049,25 +8049,26 @@ async def child_usage_workflow(prompt: str, total_tokens_limit: int | None) -> s
 
 
 @pytest.mark.parametrize(
-    ('prompt', 'total_tokens_limit', 'expected'),
+    ('prompt', 'total_tokens_limit', 'cost_limit', 'expected'),
     [
-        *[('delegate once', limit, outcome) for limit, outcome in ROLL_UP_CASES],
-        ('delegate twice', None, PARALLEL_OUTCOME),
+        *[('delegate once', tokens, cost, outcome) for tokens, cost, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, None, PARALLEL_OUTCOME),
         (
             'fail 1',
+            None,
             None,
             'RuntimeError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
         ),
     ],
 )
 async def test_dbos_child_workflow_usage_rolls_up_into_the_parent(
-    dbos: DBOS, prompt: str, total_tokens_limit: int | None, expected: str
+    dbos: DBOS, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None, expected: str
 ) -> None:
     """The recovered parent adds the same usage from each child's recorded result, without running a child again."""
     workflow_id = str(uuid.uuid4())
     _child_usage_crash_armed.set()
     with SetWorkflowID(workflow_id), pytest.raises(_ProcessCrash):
-        await child_usage_workflow(prompt, total_tokens_limit)
+        await child_usage_workflow(prompt, total_tokens_limit, cost_limit)
     children = [w.workflow_id for w in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-')]
     assert len(children) == (2 if prompt == 'delegate twice' else 1)
     steps = await dbos.list_workflow_steps_async(workflow_id)

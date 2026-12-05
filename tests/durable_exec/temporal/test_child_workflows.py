@@ -4,6 +4,7 @@ import asyncio
 import re
 from collections.abc import Callable
 from datetime import timedelta
+from decimal import Decimal
 from typing import Protocol
 
 import anyio
@@ -1137,31 +1138,32 @@ class ChildUsageWorkflow:
     __pydantic_ai_agents__ = [usage_lead_agent, usage_delegate_agent]
 
     @workflow.run
-    async def run(self, prompt: str, total_tokens_limit: int | None) -> str:
-        return await run_lead(usage_lead_agent, prompt, total_tokens_limit)
+    async def run(self, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None = None) -> str:
+        return await run_lead(usage_lead_agent, prompt, total_tokens_limit, cost_limit)
 
 
 @pytest.mark.parametrize(
-    ('prompt', 'total_tokens_limit', 'expected'),
+    ('prompt', 'total_tokens_limit', 'cost_limit', 'expected'),
     [
-        *[('delegate once', limit, outcome) for limit, outcome in ROLL_UP_CASES],
-        ('delegate twice', None, PARALLEL_OUTCOME),
+        *[('delegate once', tokens, cost, outcome) for tokens, cost, outcome in ROLL_UP_CASES],
+        ('delegate twice', None, None, PARALLEL_OUTCOME),
         # Only the attempt that succeeded adds its usage.
-        ('fail 1', None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
+        ('fail 1', None, None, 'usage.requests=3 usage.input_tokens=110 usage.output_tokens=12 usage.tool_calls=1'),
         (
             'fail 2',
+            None,
             None,
             'ChildWorkflowError: usage.requests=1 usage.input_tokens=5 usage.output_tokens=1 usage.tool_calls=0',
         ),
     ],
 )
 async def test_child_workflow_usage_rolls_up_into_the_parent(
-    client: Client, prompt: str, total_tokens_limit: int | None, expected: str
+    client: Client, prompt: str, total_tokens_limit: int | None, cost_limit: Decimal | None, expected: str
 ) -> None:
-    workflow_id = f'test_child_workflow_usage_rolls_up_{prompt}_{total_tokens_limit}'.replace(' ', '_')
+    workflow_id = f'test_child_workflow_usage_rolls_up_{prompt}_{total_tokens_limit}_{cost_limit}'.replace(' ', '_')
     async with Worker(client, task_queue=TASK_QUEUE, workflows=[ChildUsageWorkflow]):
         result = await client.execute_workflow(
-            ChildUsageWorkflow.run, args=[prompt, total_tokens_limit], id=workflow_id, task_queue=TASK_QUEUE
+            ChildUsageWorkflow.run, args=[prompt, total_tokens_limit, cost_limit], id=workflow_id, task_queue=TASK_QUEUE
         )
 
     assert result == expected
