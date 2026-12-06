@@ -329,7 +329,7 @@ queue cannot be read, when no entry matches the group, when the chain does not r
 through an entry that lacks its pull request or base commit, when a carried pull request cannot be read or is closed
 without merging, or when any carried pull request fails the
 rule. A carried pull request that merged while the run read the queue counts as judged: it reached `main` through
-its own group's gate. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
+a merge group whose gate judged it. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
 requirements are enforced before admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or

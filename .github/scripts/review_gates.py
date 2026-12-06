@@ -720,7 +720,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             queued = github.for_pull(number)
             pull = queued.pull_request()
             if pull.merged:
-                # The queue merged the entry ahead while this ran; it reached `main` through its own group's gate.
+                # The queue merged this pull request while this ran; it reached `main` through a merge group whose gate judged it.
                 verdict.summary.append(f'#{number}: already merged.')
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
