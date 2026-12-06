@@ -224,6 +224,24 @@ def test_a_command_that_imports_the_agent_differently_from_another_folder_is_lef
     assert ('Resume this session' in capsys.readouterr().out) is printed
 
 
+def test_a_spec_file_agent_keeps_its_command_in_another_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A spec file is resolved to an absolute path at launch, so it reads the same from any folder."""
+    spec = tmp_path / 'agent.yml'
+    spec.write_text('model: test\n')
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    database = tmp_path / 'config.db'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database), '--agent', 'agent.yml'])
+    ending_in(monkeypatch, elsewhere)
+    cli.run()
+    assert capsys.readouterr().out.endswith(
+        f'Resume this session from {elsewhere} with:\npax --resume abc --database {database} --agent {spec.resolve()}\n'
+    )
+
+
 def test_a_removed_folder_still_gets_the_browser_command_with_a_local_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], local_agent: str
 ) -> None:
