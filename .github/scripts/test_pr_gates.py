@@ -1131,7 +1131,7 @@ def queued_pull(
         author_permission=author_permission,
         files=[ChangedFile(filename=name) for name in files or [SCRIPT]],
         pushes=pushes,
-        trees=trees or {OLD_HEAD: {}, AHEAD_GROUP: {}, GROUP: {}},
+        trees={OLD_HEAD: {}, AHEAD_GROUP: {}, GROUP: {}, HEAD: {}} | (trees or {}),
         closed=closed,
         merged=merged,
     )
@@ -1191,6 +1191,7 @@ def test_merge_group_counts_a_carried_pull_request_that_merged_as_judged(tmp_pat
             base_head=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7), queue_entry(AHEAD_GROUP, OLD_HEAD, 8)]
         ),
         queued={7: queued_pull(), 8: queued_pull(merged=True)},
+        ancestors={AHEAD_GROUP},
     )
     summary = tmp_path / 'summary.md'
     env = {**ENV, 'MERGE_GROUP_SHA': GROUP, 'GITHUB_STEP_SUMMARY': str(summary)}
@@ -1231,10 +1232,11 @@ MOVED = '.github/workflows/moved.yml'
         (['scripts/moved.yml'], {OLD_HEAD: {}, GROUP: {MOVED: '100644 1'}}, 'failure'),
         (['scripts/moved.yml'], {OLD_HEAD: {MOVED: '100644 1'}, GROUP: {}}, 'failure'),
         (['scripts/moved.yml'], {OLD_HEAD: {MOVED: '100644 1'}, GROUP: {MOVED: '100755 1'}}, 'failure'),
-        ([MOVED], {OLD_HEAD: {}, GROUP: {MOVED: '100644 1'}}, 'success'),
+        ([MOVED], {OLD_HEAD: {}, GROUP: {MOVED: '100644 1'}, HEAD: {MOVED: '100644 1'}}, 'success'),
         (['scripts/moved.yml'], {OLD_HEAD: {MOVED: '100644 1'}, GROUP: {MOVED: '100644 1'}}, 'success'),
+        ([MOVED], {OLD_HEAD: {}, GROUP: {MOVED: '100644 1'}, HEAD: {MOVED: '100644 2'}}, 'failure'),
     ],
-    ids=['carried-in', 'carried-out', 'carried-mode', 'own-diff', 'unchanged'],
+    ids=['carried-in', 'carried-out', 'carried-mode', 'own-diff', 'unchanged', 'stale-revision'],
 )
 def test_merge_group_fails_a_protected_change_the_pull_request_does_not_make(
     files: list[str], trees: dict[str, dict[str, str]], state: str
@@ -1259,7 +1261,7 @@ def test_merge_group_reads_the_changed_files_of_a_carried_pull_request_once():
         author=(MAINTAINER.login, 'User'),
         author_permission='write',
         files=[ChangedFile(filename=SCRIPT)],
-        trees={OLD_HEAD: {}, GROUP: {}},
+        trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
     )
     github = ReviewGitHub(
         queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
@@ -1268,6 +1270,40 @@ def test_merge_group_reads_the_changed_files_of_a_carried_pull_request_once():
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert carried.reads == 1
+
+
+@pytest.mark.parametrize(
+    ('ancestors', 'returned', 'state'),
+    [(None, 1, 'failure'), (set[str](), 0, 'failure')],
+    ids=['unreadable-comparison', 'not-in-main'],
+)
+def test_merge_group_fails_a_merged_pull_request_whose_group_commit_is_not_in_main(
+    ancestors: set[str] | None, returned: int, state: str
+):
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(
+            base_head=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7), queue_entry(AHEAD_GROUP, OLD_HEAD, 8)]
+        ),
+        queued={7: queued_pull(), 8: queued_pull(merged=True)},
+        ancestors=ancestors,
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == returned
+    assert merge_group_statuses(github)['github-dir'] == state
+
+
+def test_merge_group_passes_a_path_the_pull_request_renamed_away():
+    renamed = ReviewGitHub(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename='scripts/moved.yml', previous_filename=MOVED)],
+        trees={OLD_HEAD: {MOVED: '100644 1'}, GROUP: {}, HEAD: {}},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: renamed},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'success'
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():

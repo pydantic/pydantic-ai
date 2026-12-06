@@ -739,7 +739,10 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
             pull = queued.pull_request()
             if pull.merged:
                 # The queue merged this pull request while this ran; it reached `main` through a merge group whose gate judged it.
-                verdict.summary.append(f'#{number}: already merged.')
+                if github.is_ancestor(head, QUEUE_BASE):
+                    verdict.summary.append(f'#{number}: already merged.')
+                else:
+                    verdict.failures.append(f'#{number} merged, but its group commit is not in `{QUEUE_BASE}`.')
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
             else:
@@ -749,10 +752,16 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 own = protected_paths(files)
                 before, after = queued.protected_files(base), queued.protected_files(head)
+                live = queued.protected_files(pull.head.sha)
                 verdict.failures += [
                     f"#{number}: the group commit changes {path}, which #{number}'s own diff does not change."
                     for path in sorted(before.keys() | after.keys())
                     if before.get(path) != after.get(path) and path not in own
+                ]
+                verdict.failures += [
+                    f"#{number}: the group commit's {path} differs from the pull request's head."
+                    for path in sorted(own)
+                    if after.get(path) != live.get(path)
                 ]
     except (GateError, ValidationError, OSError) as error:
         failed = True
