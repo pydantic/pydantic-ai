@@ -185,7 +185,8 @@ def batch_decode(model: AnthropicModel, result: BatchResult, request: BatchReque
         assert result.body is not None
         # The error is the body the Messages API would have answered the request with, read without validation so an
         # error type added later still raises an error.
-        body = json.loads(result.body).get('error')
+        parsed_body = json.loads(result.body)
+        body = parsed_body.get('error') if is_str_dict(parsed_body) else None
         error = body.get('error') if is_str_dict(body) else None
         error_type, message = (error.get('type'), error.get('message')) if is_str_dict(error) else (None, None)
         raise api_error(
