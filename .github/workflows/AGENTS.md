@@ -318,8 +318,17 @@ gate fails. It applies at every size.
 The status fails until exactly one size label matches the shared PR Bots calculation; changing a label cannot
 lower the computed bar. PR Bots recalculates on open, push and PR edits, including base-branch changes.
 PR Bots labels only a trusted pull request; see
-[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment. Merge groups receive success without reevaluating queue
-members because the review requirements are enforced before admission.
+[`trusted:ci-run`](#trustedci-run-activates-an-apps-pull-request). On size S the douwebot approval remains a manual policy judgment.
+
+In a merge group, `Gate: .github changes by a maintainer` judges every pull request that the group commit carries,
+with the same rule as at admission, against `main`. The run reads the merge queue's entries over GraphQL and matches
+the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds each group commit on the group commit
+of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
+`baseCommit` to the head of `main`, and judges the pull request of every entry on the way. The gate fails when the
+queue cannot be read, when no entry matches the group, when the chain does not reach the head of `main`, when a
+carried pull request cannot be read, is closed or targets another base, or when any carried pull request fails the
+rule. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
+requirements are enforced before admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the

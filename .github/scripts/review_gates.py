@@ -39,6 +39,8 @@ PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
+# The branch whose merge queue the gates judge.
+QUEUE_BASE = 'main'
 # The `before` of the push that created a branch.
 NO_COMMIT = '0' * 40
 # The douwebot prompt in `bots.yml` asks for this prefix on every optional finding.
@@ -192,6 +194,59 @@ class _ThreadsPage(BaseModel):
     data: _ThreadsData
 
 
+class _PageInfo(BaseModel):
+    hasNextPage: bool
+
+
+class _QueueCommit(BaseModel):
+    oid: str
+
+
+class _QueuedPull(BaseModel):
+    number: int
+
+
+class QueueEntry(BaseModel):
+    """One merge queue entry: the group commit it builds, the commit it builds on, and its pull request."""
+
+    headCommit: _QueueCommit
+    baseCommit: _QueueCommit
+    pullRequest: _QueuedPull
+
+
+class MergeQueue(BaseModel):
+    """What the merge queue holds for a branch, and the commit that branch points at."""
+
+    base: str
+    entries: list[QueueEntry]
+
+
+class _Entries(BaseModel):
+    nodes: list[QueueEntry]
+    pageInfo: _PageInfo
+
+
+class _Queue(BaseModel):
+    entries: _Entries
+
+
+class _QueueRef(BaseModel):
+    target: _QueueCommit
+
+
+class _QueueRepository(BaseModel):
+    ref: _QueueRef
+    mergeQueue: _Queue
+
+
+class _QueueData(BaseModel):
+    repository: _QueueRepository
+
+
+class _QueueResponse(BaseModel):
+    data: _QueueData
+
+
 class _SizedFile(ChangedFile):
     additions: int = Field(ge=0)
     deletions: int = Field(ge=0)
@@ -206,6 +261,8 @@ class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
     def pull_request(self) -> ReviewPullRequest: ...
+    def for_pull(self, number: int) -> ReviewGitHub: ...
+    def merge_queue(self, branch: str) -> MergeQueue: ...
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
@@ -573,9 +630,7 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
     """Serialize externally, read live state, and replace the statuses on that exact head."""
     url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}'
     if group := env.get('MERGE_GROUP_SHA'):
-        for gate in REVIEW_CONTEXTS:
-            github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
-        return 0
+        return reconcile_merge_group(github, group, env, url)
     expected_head = env['EXPECTED_HEAD_SHA']
     expected_repository = int(env['EXPECTED_HEAD_REPOSITORY_ID'])
     head = ''
@@ -619,6 +674,66 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
             print(f'Cannot read live PR: {type(error).__name__}: {error}')
             return 1
         verdicts = {gate: Verdict(failures=[f'{type(error).__name__}: {error}']) for gate in REVIEW_CONTEXTS}
+    publish_verdicts(github, head, verdicts, env, url)
+    return int(failed)
+
+
+def carried_pulls(queue: MergeQueue, group: str) -> list[int]:
+    """The pull requests that the merge group commit `group` carries, its own first.
+
+    The queue builds each group commit on the group commit of the entry ahead of it, and can merge the whole chain on
+    the last commit's checks. The chain runs through `baseCommit` to the head of the base branch. A group the queue
+    does not list, a break in the chain, or a loop is an error.
+    """
+    by_head = {entry.headCommit.oid: entry for entry in queue.entries}
+    numbers: list[int] = []
+    commit = group
+    while commit != queue.base:
+        if commit not in by_head or len(numbers) == len(by_head):
+            raise GateError(f'The merge queue has no chain of entries from {group} to the head of the base branch.')
+        entry = by_head[commit]
+        numbers.append(entry.pullRequest.number)
+        commit = entry.baseCommit.oid
+    if not numbers:
+        raise GateError(f'The merge queue has no entry for {group}.')
+    return numbers
+
+
+def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
+    """Judge the `.github/` changes of every pull request that the merge group commit carries.
+
+    Each pull request is judged with the rule at admission, against the base branch the queue merges into. The other
+    review requirements are enforced before admission.
+    """
+    for gate in ('douwebot', 'dispositions'):
+        github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
+    verdict = Verdict()
+    failed = False
+    try:
+        for number in carried_pulls(github.merge_queue(QUEUE_BASE), group):
+            queued = github.for_pull(number)
+            pull = queued.pull_request()
+            if pull.state != 'open' or pull.base.ref != QUEUE_BASE:
+                verdict.failures.append(f'#{number} is not an open pull request into `{QUEUE_BASE}`.')
+            elif shared := queued.pulls_sharing_head(pull):
+                verdict.failures.append(
+                    f'#{number} shares its head commit with {", ".join(f"#{other}" for other in shared)}.'
+                )
+            else:
+                result = github_dir_change(queued, pull)
+                verdict.summary += [f'#{number}: {line}' for line in result.summary]
+                verdict.failures += [f'#{number}: {line}' for line in result.failures]
+    except (GateError, ValidationError, OSError) as error:
+        failed = True
+        verdict.failures.append(f'{type(error).__name__}: {error}')
+    publish_verdicts(github, group, {'github-dir': verdict}, env, url)
+    return int(failed)
+
+
+def publish_verdicts(
+    github: ReviewGitHub, head: str, verdicts: Mapping[ReviewGate, Verdict], env: Mapping[str, str], url: str
+) -> None:
+    """Post each verdict as its `Gate:` status, and report it in the log and the step summary."""
     for gate, verdict in verdicts.items():
         state = 'failure' if verdict.failures else 'success'
         description = verdict.failures[0] if verdict.failures else 'Review requirement satisfied.'
@@ -628,7 +743,6 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
         if summary_path := env.get('GITHUB_STEP_SUMMARY'):
             with open(summary_path, 'a', encoding='utf-8') as summary:
                 summary.write(report + '\n')
-    return int(failed)
 
 
 class _Permission(BaseModel):
@@ -685,6 +799,22 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 """
 
 
+_QUEUE_RESPONSE = TypeAdapter(_QueueResponse)
+_QUEUE_QUERY = """
+query($owner: String!, $name: String!, $branch: String!, $ref: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $ref) { target { oid } }
+    mergeQueue(branch: $branch) {
+      entries(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { headCommit { oid } baseCommit { oid } pullRequest { number } }
+      }
+    }
+  }
+}
+"""
+
+
 class ReviewGhCli(GhCli):
     """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
@@ -697,6 +827,32 @@ class ReviewGhCli(GhCli):
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
+
+    def for_pull(self, number: int) -> ReviewGhCli:
+        """The same reads and status token, for another pull request."""
+        return ReviewGhCli(f'{self._owner}/{self._name}', number, self._status_token)
+
+    def merge_queue(self, branch: str) -> MergeQueue:
+        """Read the queue's entries and the branch head in one query, so the chain is judged on one snapshot."""
+        response = _QUEUE_RESPONSE.validate_json(
+            self._api(
+                '-f',
+                f'owner={self._owner}',
+                '-f',
+                f'name={self._name}',
+                '-f',
+                f'branch={branch}',
+                '-f',
+                f'ref=refs/heads/{branch}',
+                '-f',
+                f'query={_QUEUE_QUERY}',
+                'graphql',
+            )
+        )
+        repository = response.data.repository
+        if repository.mergeQueue.entries.pageInfo.hasNextPage:
+            raise GateError('The merge queue holds more entries than one page.')
+        return MergeQueue(base=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
 
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
         """The other open PRs whose head is this PR's head.

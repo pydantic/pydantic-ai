@@ -264,7 +264,7 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         'pull-requests': 'read',
     }
     assert publisher.environment == _Environment(name='review-gates', deployment='false')
-    token, pending, *rest, queue_log = publisher.steps
+    token, pending, *rest = publisher.steps
     assert re.fullmatch(r'actions/create-github-app-token@[0-9a-f]{40}', token.uses)
     assert token.settings == {
         'client-id': '${{ vars.REVIEW_GATES_APP_CLIENT_ID }}',
@@ -284,16 +284,7 @@ def test_review_workflow_uses_only_trusted_code_and_pinned_status_targets():
         assert step.env['EXPECTED_HEAD_SHA'] == '${{ needs.review-target.outputs.head }}'
         assert step.env['EXPECTED_HEAD_REPOSITORY_ID'] == '${{ needs.review-target.outputs.repository }}'
     assert all(context in pending.settings['script'] for context in review_gates.REVIEW_CONTEXTS.values())
-    # The merge queue log runs last, reads with the job's token, and cannot fail the job.
-    assert queue_log.name == "Log the merge queue's entries"
-    assert queue_log.condition == "needs.review-target.outputs.group != ''"
-    assert queue_log.continue_on_error == 'true'
-    assert not queue_log.env and set(queue_log.settings) == {'script'}
-    query = queue_log.settings['script']
-    assert 'mergeQueue(branch: "main")' in query
-    # It logs each entry whole, so the selection is all it logs.
-    assert 'nodes { position headCommit { oid } baseCommit { oid } pullRequest { number } }' in query
-    assert 'createCommitStatus' not in query
+    assert 'Log the merge queue' not in REVIEW_WORKFLOW.read_text()
     checkout = next(step for step in publisher.steps if step.uses.startswith('actions/checkout@'))
     assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     for job in workflow.jobs.values():
@@ -601,54 +592,6 @@ console.log(JSON.stringify(results));
             assert output['writes'] == []
 
 
-@pytest.mark.skipif(shutil.which('node') is None, reason='Node.js is required to execute the workflow JavaScript')
-def test_merge_queue_log_lists_each_entry():
-    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
-    script = workflow.jobs['review-statuses'].steps[-1].settings['script']
-    harness = (
-        """
-const results = [];
-for (const queue of JSON.parse(process.argv[1])) {
-  const logs = [];
-  const calls = [];
-  const core = {info: line => logs.push(line)};
-  const context = {repo: {owner: 'pydantic', repo: 'pydantic-ai'}};
-  const github = {graphql: async (query, variables) => {
-    calls.push(variables);
-    return {repository: {mergeQueue: queue}};
-  }};
-  async function log() {
-"""
-        + script
-        + """
-  }
-  try {
-    await log();
-    results.push({logs, calls});
-  } catch (error) {
-    results.push({logs, calls, error: error.message});
-  }
-}
-console.log(JSON.stringify(results));
-"""
-    )
-    entries: list[dict[str, object]] = [
-        {'position': 1, 'headCommit': {'oid': HEAD}, 'baseCommit': {'oid': OLD_HEAD}, 'pullRequest': {'number': 8}},
-        {'position': 2, 'headCommit': None, 'baseCommit': None, 'pullRequest': None},
-    ]
-    queues: list[dict[str, object] | None] = [{'entries': {'nodes': entries}}, {'entries': {'nodes': []}}, None]
-    result = subprocess.run(
-        ['node', '--input-type=module', '-e', harness, json.dumps(queues)], capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stderr
-    calls = [{'owner': 'pydantic', 'name': 'pydantic-ai'}]
-    assert json.loads(result.stdout) == [
-        {'logs': [json.dumps(entry, separators=(',', ':')) for entry in entries], 'calls': calls},
-        {'logs': [], 'calls': calls},
-        {'logs': [], 'calls': calls, 'error': 'No merge queue returned for main'},
-    ]
-
-
 HEAD = 'a' * 40
 OLD_HEAD = 'b' * 40
 BOT = review_gates.ReviewUser(id=1, login='github-actions[bot]', type='Bot')
@@ -693,6 +636,7 @@ class ReviewGitHub:
     head: str = HEAD
     repository: int = 888
     closed: bool = False
+    base_ref: str = 'main'
     author: tuple[str, str] = (CONTRIBUTOR.login, 'User')
     author_permission: str = 'read'
     files: list[ChangedFile] = field(
@@ -707,6 +651,9 @@ class ReviewGitHub:
     )
     # The other open PRs at the head.
     shared: list[int] = field(default_factory=list[int])
+    # `None`: the queue cannot be read.
+    queue: review_gates.MergeQueue | None = None
+    queued: dict[int, ReviewGitHub] = field(default_factory=dict[int, 'ReviewGitHub'])
 
     def pull_request(self) -> review_gates.ReviewPullRequest:
         return review_gates.ReviewPullRequest.model_validate(
@@ -716,13 +663,24 @@ class ReviewGitHub:
                 'html_url': 'https://github.com/o/r/pull/7',
                 'user': {'id': 5, 'login': self.author[0], 'type': self.author[1]},
                 'head': {'sha': self.head, 'ref': 'feature', 'repo': {'id': self.repository, 'full_name': 'head/r'}},
-                'base': {'sha': OLD_HEAD, 'ref': 'main', 'repo': {'id': 888, 'full_name': 'o/r'}},
+                'base': {'sha': OLD_HEAD, 'ref': self.base_ref, 'repo': {'id': 888, 'full_name': 'o/r'}},
                 'changed_files': 1,
                 'labels': [{'name': label} for label in self.labels if label]
                 if self.labels is not None
                 else [{'name': self.size_label}],
             }
         )
+
+    def for_pull(self, number: int) -> ReviewGitHub:
+        if number not in self.queued:
+            raise GateError(f'#{number} cannot be read')
+        return self.queued[number]
+
+    def merge_queue(self, branch: str) -> review_gates.MergeQueue:
+        assert branch == 'main'
+        if self.queue is None:
+            raise GateError('The merge queue cannot be read')
+        return self.queue
 
     def changed_files(self) -> list[ChangedFile]:
         return self.files.copy()
@@ -1136,18 +1094,160 @@ def test_no_snapshot_cannot_write_to_an_unverified_environment_head():
     assert github.statuses == []
 
 
-def test_merge_group_skips_metadata_and_reports_every_gate():
-    class NoMetadata(ReviewGitHub):
-        def pull_request(self) -> review_gates.ReviewPullRequest:
-            raise AssertionError('Merge groups do not inspect queue members')
+SCRIPT = '.github/scripts/pr_gates.py'
+BRANCHED = 'c' * 40
+APP = review_gates.ReviewUser(id=9, login='helper[bot]', type='Bot')
+NO_COMMIT = review_gates.NO_COMMIT
+GROUP = '1' * 40
+AHEAD_GROUP = '2' * 40
 
-    github = NoMetadata()
-    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': OLD_HEAD}) == 0
-    assert github.statuses == [
-        (OLD_HEAD, 'douwebot', 'success'),
-        (OLD_HEAD, 'github-dir', 'success'),
-        (OLD_HEAD, 'dispositions', 'success'),
-    ]
+
+def queue_entry(group: str, base: str, number: int) -> review_gates.QueueEntry:
+    return review_gates.QueueEntry.model_validate(
+        {'headCommit': {'oid': group}, 'baseCommit': {'oid': base}, 'pullRequest': {'number': number}}
+    )
+
+
+def queued_pull(
+    *,
+    author: tuple[str, str] = (MAINTAINER.login, 'User'),
+    author_permission: str = 'write',
+    pushes: list[review_gates.Push] | None = None,
+    trees: dict[str, dict[str, str]] | None = None,
+    shared: list[int] | None = None,
+    closed: bool = False,
+    base_ref: str = 'main',
+) -> ReviewGitHub:
+    return ReviewGitHub(
+        author=author,
+        author_permission=author_permission,
+        files=[ChangedFile(filename=SCRIPT)],
+        pushes=pushes,
+        trees=trees or {},
+        shared=shared or [],
+        closed=closed,
+        base_ref=base_ref,
+    )
+
+
+def merge_group_statuses(github: ReviewGitHub) -> dict[review_gates.ReviewGate, review_gates.CommitStatus]:
+    assert {head for head, _, _ in github.statuses} == {GROUP}
+    return {gate: state for _, gate, state in github.statuses}
+
+
+def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries():
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: queued_pull()},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'success'}
+
+
+@pytest.mark.parametrize(
+    'carried',
+    [
+        queued_pull(author=(CONTRIBUTOR.login, 'User'), author_permission='read'),
+        queued_pull(
+            pushes=[push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
+            trees={BRANCHED: {SCRIPT: 'v1'}, HEAD: {SCRIPT: 'v2'}},
+        ),
+        queued_pull(shared=[9]),
+        queued_pull(closed=True),
+    ],
+    ids=['author', 'pusher', 'admission-rule', 'closed'],
+)
+def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_fails(carried: ReviewGitHub):
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github) == {'douwebot': 'success', 'dispositions': 'success', 'github-dir': 'failure'}
+
+
+@pytest.mark.parametrize('failing', [7, 8])
+def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
+    failed = queued_pull(author=(CONTRIBUTOR.login, 'User'), author_permission='read')
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(
+            base=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7), queue_entry(AHEAD_GROUP, OLD_HEAD, 8)]
+        ),
+        queued={7: failed if failing == 7 else queued_pull(), 8: failed if failing == 8 else queued_pull()},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+@pytest.mark.parametrize(
+    'github',
+    [
+        ReviewGitHub(queue=None),
+        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[])),
+        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(AHEAD_GROUP, OLD_HEAD, 8)])),
+        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7)])),
+        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, GROUP, 7)])),
+        ReviewGitHub(
+            queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]), queued={}
+        ),
+        ReviewGitHub(
+            queue=review_gates.MergeQueue(base=BRANCHED, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+            queued={7: queued_pull()},
+        ),
+    ],
+    ids=['unreadable', 'empty', 'no-entry-for-group', 'broken-chain', 'loop', 'unreadable-pull', 'stale-base'],
+)
+def test_merge_group_fails_closed(github: ReviewGitHub):
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+def test_merge_group_fails_a_carried_pull_request_into_another_base():
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: queued_pull(base_ref='v1')},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+def test_gh_cli_reads_the_merge_queue_in_one_query():
+    calls: list[tuple[str, ...]] = []
+    responses = {
+        'one page': {
+            'data': {
+                'repository': {
+                    'ref': {'target': {'oid': OLD_HEAD}},
+                    'mergeQueue': {
+                        'entries': {
+                            'pageInfo': {'hasNextPage': False},
+                            'nodes': [queue_entry(GROUP, OLD_HEAD, 7).model_dump()],
+                        }
+                    },
+                }
+            }
+        }
+    }
+    responses['more'] = json.loads(json.dumps(responses['one page']))
+    responses['more']['data']['repository']['mergeQueue']['entries']['pageInfo']['hasNextPage'] = True
+
+    class Queue(review_gates.ReviewGhCli):
+        response = 'one page'
+
+        def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
+            calls.append(args)
+            return json.dumps(responses[self.response])
+
+    github = Queue('o/r', 7, 'status-token')
+    assert github.merge_queue('main') == review_gates.MergeQueue(
+        base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]
+    )
+    assert calls[0][-1] == 'graphql'
+    assert 'ref=refs/heads/main' in calls[0]
+    github.response = 'more'
+    with pytest.raises(GateError, match='more entries'):
+        github.merge_queue('main')
+    assert github.for_pull(9)._number == 9  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize('opened', ['before', 'during'])
@@ -1597,15 +1697,11 @@ def test_a_rename_out_of_the_github_directory_needs_a_maintainer() -> None:
     ]
 
 
-SCRIPT = '.github/scripts/pr_gates.py'
 CI = '.github/workflows/ci.yml'
-BRANCHED = 'c' * 40
 PUSHED = 'd' * 40
 NEWER = 'e' * 40
-APP = review_gates.ReviewUser(id=9, login='helper[bot]', type='Bot')
 DEPENDABOT = review_gates.ReviewUser(id=11, login='dependabot[bot]', type='Bot')
 WRITER = review_gates.ReviewUser(id=13, login='writer', type='User')
-NO_COMMIT = review_gates.NO_COMMIT
 APP_PUSHED = 'Only a maintainer may change `.github/`, `SECURITY.md` or `THREAT_MODEL.md`; @helper[bot] pushed .github/scripts/pr_gates.py.'
 
 
