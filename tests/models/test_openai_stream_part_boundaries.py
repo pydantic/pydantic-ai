@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, Citation, MarkerCitationAnchor, WebCitationSource
 from pydantic_ai.messages import (
     ModelRequest,
     ModelResponsePart,
@@ -207,7 +207,12 @@ async def test_annotations_see_text_held_back_at_the_end_of_the_stream(allow_mod
         'test',
         provider=OpenAIProvider(
             openai_client=MockOpenAI.create_mock_stream(
-                [chunk([ChoiceDelta(content='<thi', role='assistant', annotations=[annotation])], finish_reason='stop')]  # type: ignore[call-arg]
+                [
+                    chunk(
+                        [ChoiceDelta.model_construct(content='<thi', role='assistant', annotations=[annotation])],
+                        finish_reason='stop',
+                    )
+                ]
             )
         ),
         profile=OpenAIModelProfile(thinking_tags=('<think>', '</think>')),
@@ -220,12 +225,44 @@ async def test_annotations_see_text_held_back_at_the_end_of_the_stream(allow_mod
         async for _ in response:
             pass
 
-    [part] = response.get().parts
-    assert isinstance(part, TextPart)
-    assert part.content == '<thi'
-    assert part.provider_details is not None
-    assert part.provider_details['annotations'] == [annotation]
-    assert part.citations
+    assert response.get().parts == snapshot(
+        [
+            TextPart(
+                content='<thi',
+                provider_name='openai',
+                provider_details={
+                    'annotations': [
+                        {
+                            'type': 'url_citation',
+                            'url_citation': {
+                                'end_index': 4,
+                                'start_index': 0,
+                                'title': 'Example',
+                                'url': 'https://example.com',
+                            },
+                        }
+                    ],
+                    'citations': [
+                        {
+                            'type': 'url_citation',
+                            'url_citation': {
+                                'end_index': 4,
+                                'start_index': 0,
+                                'title': 'Example',
+                                'url': 'https://example.com',
+                            },
+                        }
+                    ],
+                },
+                citations=[
+                    Citation(
+                        sources=[WebCitationSource(url='https://example.com', title='Example')],
+                        anchor=MarkerCitationAnchor(start=0, end=4),
+                    )
+                ],
+            )
+        ]
+    )
 
 
 @pytest.mark.skipif(not ag_ui_imports_successful(), reason='ag-ui-protocol not installed')

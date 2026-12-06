@@ -210,7 +210,6 @@ class TextTagScanner:
     def __init__(self, specs: Iterable[TagSpec], *, skip_code: bool = False) -> None:
         self._specs = tuple(specs)
         self._skip_code = skip_code
-        self._all_start_only = all(spec.start_only for spec in self._specs)
         self._open_re = re.compile('[' + re.escape(''.join({spec.open_trigger for spec in self._specs})) + ']')
         self._buf = ''
         self._active: TagSpec | None = None
@@ -337,8 +336,7 @@ class TextTagScanner:
     def _scan_text(self, buf: str, pos: int, final: bool, out: list[Segment]) -> tuple[int, bool]:
         """Scan text outside any tag, up to where a tag starts (or the text is held back)."""
         while pos < len(buf):
-            # Once text has been seen, no `start_only` tag can open, so the rest is one run of text.
-            m = None if self._all_start_only and self._text_seen else self._open_re.search(buf, pos)
+            m = self._open_re.search(buf, pos)
             if m is None:
                 self._emit_text(out, buf[pos:])
                 return len(buf), False

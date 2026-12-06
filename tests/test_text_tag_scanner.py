@@ -366,19 +366,6 @@ def test_skips_inline_code():
     ]
 
 
-def test_start_only_specs_stop_matching_triggers_once_text_has_been_seen(monkeypatch: pytest.MonkeyPatch):
-    matched: list[int] = []
-    match_open = TextTagScanner._match_open  # pyright: ignore[reportPrivateUsage]
-
-    def counting(self: TextTagScanner, buf: str, start: int, final: bool):
-        matched.append(start)
-        return match_open(self, buf, start, final)
-
-    monkeypatch.setattr(TextTagScanner, '_match_open', counting)
-    assert scan([START_THINK], 'a' + '<' * 1000) == [Text('a' + '<' * 1000)]
-    assert matched == [1]
-
-
 def test_skips_code_fences():
     text = md('a\n~~~xml\n<stage>{}</stage>\n~~ <stage>{}</stage>\n~~~\n<stage>{}</stage>')
     assert scan([STAGE], text, skip_code=True) == [
