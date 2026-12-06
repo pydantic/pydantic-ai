@@ -2370,9 +2370,22 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     assert done_idx < err_idx
 
     # 5. Re-entering `'speaking'` while an earlier hung segment's deadline is armed closes Turn 1 cleanly
-    #    and does not leave the old deadline armed to split Turn 2.
+    #    and does not leave the old deadline armed to split Turn 2 when the clock advances past grace.
     t_reenter = FakeLiveKitTransport()
     conn_reenter = FishAudioAgentsRealtimeConnection(t_reenter, session_id='sess_reenter')
+    reenter_orig_next = t_reenter.next_event
+    reenter_audio_count = 0
+
+    async def _reenter_clocked_next() -> _TransportEvent:
+        nonlocal now, reenter_audio_count
+        ev = await reenter_orig_next()
+        if isinstance(ev, _AudioChunkEvent):
+            reenter_audio_count += 1
+            if reenter_audio_count == 2:
+                now += 1.5
+        return ev
+
+    t_reenter.next_event = _reenter_clocked_next
     t_reenter.push(_AgentStateEvent(state='speaking'))
     t_reenter.push(_AudioChunkEvent(data=PCM_CHUNK))
     t_reenter.push(
@@ -2403,6 +2416,68 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     t_reenter.push(_AgentStateEvent(state='listening'))
     t_reenter.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
     flat_reenter = [ev for frame in [f async for f in conn_reenter.frames()] for ev in frame]
-    reenter_dones = [ev for ev in flat_reenter if isinstance(ev, rt_fish.ResponseDone)]
+    reenter_done_indices = [i for i, ev in enumerate(flat_reenter) if isinstance(ev, rt_fish.ResponseDone)]
+    reenter_dones = [flat_reenter[i] for i in reenter_done_indices]
     assert len(reenter_dones) == 2
-    assert all(not d.interrupted and d.provider_details == {'session_id': 'sess_reenter'} for d in reenter_dones)
+    assert all(
+        isinstance(d, rt_fish.ResponseDone)
+        and not d.interrupted
+        and d.provider_details == {'session_id': 'sess_reenter'}
+        for d in reenter_dones
+    )
+    t2_transcript_idx = next(
+        i for i, ev in enumerate(flat_reenter) if isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Turn 2'
+    )
+    assert reenter_done_indices[0] < t2_transcript_idx < reenter_done_indices[1]
+
+    # 6. In text_output=True mode, direct `speaking` (open hung segment) -> `thinking` finalizes Turn 1
+    #    immediately instead of arming a tail deadline into Turn 2.
+    t_text_direct = FakeLiveKitTransport()
+    conn_text_direct = FishAudioAgentsRealtimeConnection(
+        t_text_direct,
+        session_id='sess_text_direct',
+        text_output=True,
+    )
+    td_orig_next = t_text_direct.next_event
+
+    async def _td_clocked_next() -> _TransportEvent:
+        nonlocal now
+        ev = await td_orig_next()
+        if isinstance(ev, _DataEvent) and b'future.ping' in ev.payload:
+            now += 1.5
+        return ev
+
+    t_text_direct.next_event = _td_clocked_next
+    t_text_direct.push(_AgentStateEvent(state='speaking'))
+    t_text_direct.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_greeting_hung',
+            text='Greeting',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    t_text_direct.push(_AgentStateEvent(state='thinking'))
+    t_text_direct.push_agent_event({'type': 'future.ping'})
+    t_text_direct.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_t2_text',
+            text='Text reply',
+            is_final=True,
+            is_delta=False,
+            stream_started=True,
+            stream_closed=True,
+        )
+    )
+    t_text_direct.push(_AgentStateEvent(state='listening'))
+    t_text_direct.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    flat_td = [ev for frame in [f async for f in conn_text_direct.frames()] for ev in frame]
+    td_done_indices = [i for i, ev in enumerate(flat_td) if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(td_done_indices) == 2
+    td_t2_idx = next(
+        i for i, ev in enumerate(flat_td) if isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Text reply'
+    )
+    assert td_done_indices[0] < td_t2_idx < td_done_indices[1]

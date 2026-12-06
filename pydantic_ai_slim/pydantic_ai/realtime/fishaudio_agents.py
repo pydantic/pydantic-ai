@@ -2048,9 +2048,10 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             self._active_agent_segments.clear()
             ended.extend(self._finalize_response(interrupted=self._turn_interrupted))
         if self._response_open and self._finished_reply(previous, event.state):
-            if self._active_agent_segments:
+            if self._active_agent_segments and not self._starting_new_reply(event.state):
                 self._transcript_tail_deadline = asyncio.get_running_loop().time() + _TRANSCRIPT_TAIL_GRACE
                 return self._frame(ended) if ended else []
+            self._active_agent_segments.clear()
             ended.extend(self._finalize_response(interrupted=self._turn_interrupted))
         return self._frame(ended) if ended else []
 
