@@ -1176,6 +1176,16 @@ def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
     assert merge_group_statuses(github)['github-dir'] == 'failure'
 
 
+def test_merge_group_ignores_an_entry_the_queue_has_not_built():
+    unbuilt = review_gates.QueueEntry.model_validate({'headCommit': None, 'baseCommit': None, 'pullRequest': None})
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7), unbuilt]),
+        queued={7: queued_pull()},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'success'
+
+
 @pytest.mark.parametrize(
     'github',
     [
@@ -1190,11 +1200,30 @@ def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
             queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]), queued={}
         ),
         ReviewGitHub(
+            queue=review_gates.MergeQueue(
+                base_head=OLD_HEAD,
+                entries=[
+                    review_gates.QueueEntry.model_validate(
+                        {'headCommit': {'oid': GROUP}, 'baseCommit': None, 'pullRequest': None}
+                    )
+                ],
+            )
+        ),
+        ReviewGitHub(
             queue=review_gates.MergeQueue(base_head=BRANCHED, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
             queued={7: queued_pull()},
         ),
     ],
-    ids=['unreadable', 'empty', 'no-entry-for-group', 'broken-chain', 'loop', 'unreadable-pull', 'stale-base'],
+    ids=[
+        'unreadable',
+        'empty',
+        'no-entry-for-group',
+        'broken-chain',
+        'loop',
+        'unreadable-pull',
+        'half-built-entry',
+        'stale-base',
+    ],
 )
 def test_merge_group_fails_closed(github: ReviewGitHub):
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1

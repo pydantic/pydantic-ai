@@ -207,11 +207,14 @@ class _QueuedPull(BaseModel):
 
 
 class QueueEntry(BaseModel):
-    """One merge queue entry: the group commit it builds, the commit it builds on, and its pull request."""
+    """One merge queue entry: the group commit it builds, the commit it builds on, and its pull request.
 
-    headCommit: _QueueCommit
-    baseCommit: _QueueCommit
-    pullRequest: _QueuedPull
+    An entry the queue has not built yet has none of them.
+    """
+
+    headCommit: _QueueCommit | None
+    baseCommit: _QueueCommit | None
+    pullRequest: _QueuedPull | None
 
 
 class MergeQueue(BaseModel):
@@ -685,13 +688,15 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[int]:
     the last commit's checks. The chain runs through `baseCommit` to the head of the base branch. A group the queue
     does not list, a break in the chain, or a loop is an error.
     """
-    by_head = {entry.headCommit.oid: entry for entry in queue.entries}
+    by_head = {entry.headCommit.oid: entry for entry in queue.entries if entry.headCommit}
     numbers: list[int] = []
     commit = group
     while commit != queue.base_head:
         if commit not in by_head or len(numbers) == len(by_head):
             raise GateError(f'The merge queue has no chain of entries from {group} to the head of the base branch.')
         entry = by_head[commit]
+        if not (entry.pullRequest and entry.baseCommit):
+            raise GateError(f'The merge queue entry for {commit} lacks its pull request or its base commit.')
         numbers.append(entry.pullRequest.number)
         commit = entry.baseCommit.oid
     if not numbers:
