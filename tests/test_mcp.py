@@ -2744,6 +2744,96 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             assert toolset.capabilities.tools_list_changed
             assert [tool.name for tool in await toolset.list_tools()] == ['echo']
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='`subscriptions/listen` is MCP SDK v2 (2026-07-28 protocol) only')
+    async def test_list_changes_lost_when_server_ends_listen_stream(self, monkeypatch: pytest.MonkeyPatch):
+        """A server may end a `subscriptions/listen` stream mid-session (shedding subscribers, a proxy's idle
+        timeout). No `list_changed` can arrive after that, so the toolset drops its caches and stops caching."""
+        from mcp.server import MCPServer
+        from mcp.server.context import CallNext as ServerCallNext, HandlerResult, ServerRequestContext
+
+        server = MCPServer('ending_listen_server')
+        listen_scope = anyio.CancelScope()
+
+        async def end_listen_on_demand(ctx: ServerRequestContext[Any, Any], call_next: ServerCallNext) -> HandlerResult:
+            if ctx.method != 'subscriptions/listen':
+                return await call_next(ctx)
+            # Cancelling the handler and answering the request is the spec's graceful close of the stream.
+            with listen_scope:
+                return await call_next(ctx)
+            return {}
+
+        server.middleware.append(end_listen_on_demand)
+
+        @server.tool()
+        def first_tool() -> str:
+            return 'first'
+
+        def second_tool() -> str:
+            return 'second'
+
+        def third_tool() -> str:
+            return 'third'
+
+        lost = anyio.Event()
+        lose_list_changes = MCPToolset._lose_list_changes  # pyright: ignore[reportPrivateUsage]
+
+        def record_lost(toolset: MCPToolset[Any]) -> None:
+            lose_list_changes(toolset)
+            lost.set()
+
+        monkeypatch.setattr(MCPToolset, '_lose_list_changes', record_lost)
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool']
+            listen_scope.cancel()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await lost.wait()
+            server.add_tool(second_tool)
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool', 'second_tool']
+            server.add_tool(third_tool)
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool', 'second_tool', 'third_tool']
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='`subscriptions/listen` is MCP SDK v2 (2026-07-28 protocol) only')
+    @pytest.mark.parametrize('answer', ['error', 'no_answer'])
+    async def test_refused_listen_stream_connects_and_warns(
+        self, answer: Literal['error', 'no_answer'], monkeypatch: pytest.MonkeyPatch
+    ):
+        """A server that advertises `listChanged` but rejects `subscriptions/listen`, or never acknowledges it,
+        still connects. The toolset warns, and caches as it would without the stream."""
+        from mcp.server import MCPServer
+        from mcp.server.context import CallNext as ServerCallNext, HandlerResult, ServerRequestContext
+        from mcp.shared.exceptions import MCPError as SDKMCPError
+
+        server = MCPServer('refusing_listen_server')
+
+        async def refuse_listen(ctx: ServerRequestContext[Any, Any], call_next: ServerCallNext) -> HandlerResult:
+            if ctx.method != 'subscriptions/listen':
+                return await call_next(ctx)
+            if answer == 'error':
+                raise SDKMCPError(code=mcp_types.INTERNAL_ERROR, message='Subscription limit reached')
+            await anyio.sleep_forever()
+
+        server.middleware.append(refuse_listen)
+        monkeypatch.setattr(mcp_module, '_LISTEN_ACK_TIMEOUT_SECONDS', 0)
+
+        @server.tool()
+        def first_tool() -> str:
+            return 'first'
+
+        def second_tool() -> str:
+            return 'second'
+
+        toolset = MCPToolset(server)
+        with pytest.warns(UserWarning, match='did not open a `subscriptions/listen` stream'):
+            await toolset.__aenter__()
+        try:
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool']
+            server.add_tool(second_tool)
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool']
+        finally:
+            await toolset.__aexit__(None, None, None)
+
     @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
     async def test_agent_sampling_model_outlives_entered_agent(
         self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch

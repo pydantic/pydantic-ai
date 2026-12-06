@@ -10,7 +10,7 @@ import warnings
 import weakref
 from abc import ABC
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -683,6 +683,11 @@ TOOL_SCHEMA_VALIDATOR = pydantic_core.SchemaValidator(
 _ENV_VAR_PATTERN = re.compile(r'\$\{([^}:]+)(:-([^}]*))?(\}?)')
 
 
+_LISTEN_ACK_TIMEOUT_SECONDS = 5
+"""How long `__aenter__` waits for a server to acknowledge the `subscriptions/listen` stream that keeps the
+list caches fresh. A server that doesn't answer in time is treated like one that refused the stream."""
+
+
 _SHUTDOWN_GRACE_SECONDS = 3
 """How long to wait for the session task to wind down at each shutdown phase
 (graceful stop in `__aexit__`, force-cancel in either `__aenter__` cancel cleanup
@@ -865,7 +870,8 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     On the 2026-07-28 MCP protocol (FastMCP 4's default), the toolset opens a `subscriptions/listen`
     stream for the lists it caches whose `listChanged` capability the server advertises, so the server
     can send that notification at any time. A server that advertises none, like FastMCP before 4.2.5,
-    can only send it while it handles a request.
+    or refuses the stream, can only send it while it handles a request. If the server ends the stream,
+    the toolset stops caching until it reconnects.
 
     Set to `False` for servers that change tools dynamically without sending notifications, or when
     passing a pre-built FastMCP Client (the cache-invalidation message handler isn't installed in
@@ -964,6 +970,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     # Bumped by each tools `list_changed` notification, so a `tools/list` response that was in flight
     # when it arrived isn't cached.
     _tools_cache_generation: int = 0
+    # Set when this session's `subscriptions/listen` stream ends early: `list_changed` can't arrive any more,
+    # so nothing is cached until the toolset reconnects.
+    _list_changes_lost: bool = False
     # The tool list given as `tools=`: `get_tools` builds from it without connecting, and the session opens at
     # the first request that needs it. Defaulted at class level for the same reason as `_client_source`.
     _kept_tools: list[mcp_types.Tool] | None = None
@@ -1540,21 +1549,53 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         if not (tools or resources or prompts):
             return
         # Modern sessions only exist on MCP SDK v2, which has `subscriptions/listen`.
-        from mcp.client.subscriptions import listen
+        from mcp.client.subscriptions import SubscriptionLost, listen
 
+        session = self.client.session
         try:
-            await exit_stack.enter_async_context(
-                listen(
-                    self.client.session,
-                    tools_list_changed=tools,
-                    resources_list_changed=resources,
-                    prompts_list_changed=prompts,
+            with anyio.fail_after(_LISTEN_ACK_TIMEOUT_SECONDS):
+                subscription = await exit_stack.enter_async_context(
+                    listen(
+                        session,
+                        tools_list_changed=tools,
+                        resources_list_changed=resources,
+                        prompts_list_changed=prompts,
+                    )
                 )
-            )
-        except McpError:
-            # A server without `subscriptions/listen` (e.g. FastMCP before 4.2.5) answers "Method not found";
-            # it can still send `list_changed` while it handles a request.
-            pass
+        except (McpError, SubscriptionLost, TimeoutError) as e:
+            # Any refusal leaves the caches as they are without the stream: invalidated only by a
+            # `list_changed` the server sends while it handles a request. A server without the method says so.
+            if not (isinstance(e, McpError) and e.error.code == mcp_types.METHOD_NOT_FOUND):
+                warnings.warn(
+                    f'{self.label} did not open a `subscriptions/listen` stream ({e!r}), so cached tools, resources '
+                    'and prompts are refreshed only by `list_changed` notifications sent during a request.',
+                    UserWarning,
+                    stacklevel=4,
+                )
+            return
+
+        # Held weakly for the same reason as in `_build_message_handler`: the session's task group can outlive the toolset.
+        toolset_ref = weakref.ref(self)
+
+        async def watch_subscription() -> None:
+            with suppress(SubscriptionLost):
+                async for _ in subscription:
+                    pass
+            # Gone only once a dropped kept-alive stdio toolset has stopped its server.
+            if (toolset := toolset_ref()) is not None:  # pragma: no branch
+                toolset._lose_list_changes()
+
+        # The session's task group already drives the stream, and lives exactly as long as the session.
+        task_group = session._task_group  # pyright: ignore[reportPrivateUsage]
+        assert task_group is not None
+        task_group.start_soon(watch_subscription)
+
+    def _lose_list_changes(self) -> None:
+        """Stop caching once the `subscriptions/listen` stream has ended and `list_changed` can no longer arrive."""
+        self._list_changes_lost = True
+        self._invalidate_tools_cache()
+        self._invalidate_resources_cache()
+        self._invalidate_prompts_cache()
 
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:
@@ -1576,6 +1617,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                     self._cached_tools = None
                     self._cached_resources = None
                     self._cached_prompts = None
+                    self._list_changes_lost = False
         return None
 
     async def get_instructions(self, ctx: RunContext[AgentDepsT]) -> messages.InstructionPart | None:
@@ -1607,7 +1649,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             generation = self._tools_cache_generation
             tools = await self.client.list_tools()
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
-            if self.cache_tools and generation == self._tools_cache_generation:
+            if self.cache_tools and not self._list_changes_lost and generation == self._tools_cache_generation:
                 self._cached_tools = tools
             return tools
 
@@ -1906,7 +1948,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts:
+            if self.cache_prompts and not self._list_changes_lost:
                 self._cached_prompts = prompts
             return prompts
 
@@ -1961,7 +2003,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources:
+            if self.cache_resources and not self._list_changes_lost:
                 self._cached_resources = resources
             return resources
 
