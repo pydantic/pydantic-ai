@@ -242,6 +242,31 @@ def test_a_spec_file_agent_keeps_its_command_in_another_folder(
     )
 
 
+@pytest.mark.parametrize(
+    ('platform', 'argument', 'printed'),
+    [
+        ('linux', '-a.b', "'-a.b'"),
+        ('linux', '--a.b', '--a.b'),
+        ('linux', '--%', None),
+        ('linux', '~/x', "'~/x'"),
+        ('linux', '=ls', "'=ls'"),
+        ('linux', '@a', "'@a'"),
+        ('linux', '#a', "'#a'"),
+        ('linux', 'my_pkg.agents:agent', 'my_pkg.agents:agent'),
+        ('win32', 'C:\\dir\\', None),
+        ('win32', 'C:\\x\\a.db', 'C:\\x\\a.db'),
+        ('win32', '-a.b', '"-a.b"'),
+        ('win32', '~\\x', '"~\\x"'),
+    ],
+)
+def test_the_quoting_of_one_argument(
+    monkeypatch: pytest.MonkeyPatch, platform: str, argument: str, printed: str | None
+) -> None:
+    """`run()` builds only flags, UUIDs, absolute paths and `MODULE:ATTR`, so these shapes cannot reach it through `run()`."""
+    monkeypatch.setattr(sys, 'platform', platform)
+    assert cli._shell_command([argument]) == printed  # pyright: ignore[reportPrivateUsage]
+
+
 def test_a_removed_folder_still_gets_the_browser_command_with_a_local_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], local_agent: str
 ) -> None:
@@ -276,6 +301,16 @@ def test_an_agent_module_in_an_environment_inside_the_launch_folder_counts_as_in
 @pytest.mark.parametrize(
     ('platform', 'name', 'quoted'),
     [
+        ('linux', 'plain', '{}'),
+        ('linux', "o'brien", None),
+        ('linux', 'OneDrive - Contoso, Ltd', "'{}'"),
+        ('linux', 'R&D (x86); $HOME `x` #1 @a ~b =c %d', "'{}'"),
+        ('linux', 'say\u201cit\u201d', "'{}'"),
+        ('linux', 'jos\u00e9', "'{}'"),
+        ('win32', 'jos\u00e9', '"{}"'),
+        ('win32', 'PROGRA~1', '"{}"'),
+        ('win32', "O'Brien", '"{}"'),
+        ('win32', 'OneDrive - Contoso, Ltd', '"{}"'),
         ('win32', 'R&D', '"{}"'),
         ('win32', 'plain', '{}'),
         ('win32', '100%', None),

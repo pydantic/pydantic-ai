@@ -6,7 +6,6 @@ import difflib
 import gc
 import os
 import re
-import shlex
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
@@ -45,21 +44,23 @@ _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 
 _CURLY_SINGLE_QUOTES = frozenset('\u2018\u2019\u201a\u201b')
 """PowerShell's curly single quotes, the other `single-quote-character` productions of its language specification."""
-_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'") | _CURLY_SINGLE_QUOTES
-"""Characters cmd or PowerShell reads as syntax outside double quotes."""
-_EXPANDED_IN_QUOTES = frozenset('"%$`!\u201c\u201d\u201e')
-"""Characters cmd or PowerShell still interprets inside double quotes.
+_MISREAD_IN_SINGLE_QUOTES = frozenset("'\\!") | _CURLY_SINGLE_QUOTES
+"""Characters that still mean something to bash, zsh, POSIX sh, fish, tcsh or PowerShell inside single quotes.
+
+An apostrophe ends the string, fish reads a backslash before one as an escape, tcsh runs history substitution on
+`!`, and PowerShell closes the string at a curly single quote. Every other character is literal there.
+"""
+_MISREAD_IN_DOUBLE_QUOTES = frozenset('"%$`!\u201c\u201d\u201e')
+"""Characters that still mean something to cmd or PowerShell inside double quotes.
 
 The last three are PowerShell's curly double quotes, the other `double-quote-character` productions of its
 language specification beside the ASCII one: each closes a string an ASCII `"` opened.
 """
-_MISREAD_BY_SOME_POSIX_SHELL = frozenset('\\!') | _CURLY_SINGLE_QUOTES
-"""Characters `shlex.join` leaves inside ASCII single quotes that bash, zsh, fish, PowerShell or tcsh reads specially.
+_BARE_ARGUMENT = re.compile(r'(?!-(?!-))[\w./:\\-]+', re.ASCII)
+"""Arguments no target shell treats specially: ASCII letters, digits and `_ . / : \\ -`, not starting with a single `-`.
 
-The shell the line is pasted into is unknown, so the command is left out when one of these shells would misread it:
-fish takes a backslash before an apostrophe as an escape, PowerShell closes the string at a curly single quote, and
-tcsh runs history substitution on `!`, which only a backslash stops. Together with POSIX quoting, the set covers
-every character those five shells read specially inside single quotes; other shells are out of scope.
+`shlex.join`'s wider set does not hold: zsh expands a leading `=`, and PowerShell splats `@`, makes an array from `,`
+and splits a word such as `-a.b` at its dot.
 """
 
 
@@ -422,18 +423,26 @@ def _print_resume_commands(
 
 
 def _shell_command(argv: 'Sequence[str]') -> str | None:
-    """`argv` as a line to paste into this platform's shell; `None` when no quoting carries an argument intact."""
-    if not all(argument.isprintable() for argument in argv):
-        return None
-    posix = sys.platform != 'win32'
-    refused = _MISREAD_BY_SOME_POSIX_SHELL if posix else _EXPANDED_IN_QUOTES
-    if any(character in refused for argument in argv for character in argument):
-        return None
-    if posix:
-        return shlex.join(argv)
-    return ' '.join(
-        f'"{argument}"' if any(c.isspace() or c in _WINDOWS_SHELL_SYNTAX for c in argument) else argument
+    """`argv` as a line to paste into this platform's shell; `None` when no quoting carries an argument intact.
+
+    Off Windows the line goes to bash, zsh, POSIX sh, fish, tcsh or PowerShell 7.3 or later, on Windows to cmd or
+    PowerShell. An argument that is not bare is wrapped in single quotes, or double quotes on Windows. PowerShell drops
+    `--%` however it is quoted, and on Windows a closing `"` after a backslash is read as a literal quote ("Parsing C
+    command-line arguments" in Microsoft's documentation).
+    """
+    windows = sys.platform == 'win32'
+    refused = _MISREAD_IN_DOUBLE_QUOTES if windows else _MISREAD_IN_SINGLE_QUOTES
+    if any(
+        not argument.isprintable()
+        or argument == '--%'
+        or argument.endswith('\\')
+        or any(character in refused for character in argument)
         for argument in argv
+    ):
+        return None
+    quote = '"' if windows else "'"
+    return ' '.join(
+        argument if _BARE_ARGUMENT.fullmatch(argument) else f'{quote}{argument}{quote}' for argument in argv
     )
 
 

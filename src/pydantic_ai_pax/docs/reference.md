@@ -3231,11 +3231,11 @@ pax --resume SESSION-ID
 ```
 
 The command repeats `--database`, when it is not the default, and `--agent`. It leaves out `-m`,
-`--minimal`, `-x`, and `--request-limit`; add them again if you want them. It prints nothing when an
-argument holds a non-printable character; off Windows, a backslash, `!`, or a curly single quote (U+2018
-to U+201B); or, on Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C to U+201E).
-On Windows, whitespace, a cmd or PowerShell syntax character, or a curly single quote gets the
-argument wrapped in double quotes. It prints nothing for a session in another folder when
+`--minimal`, `-x`, and `--request-limit`; add them again if you want them. An argument made of anything but ASCII letters, digits, `_ . / : -`, or starting with a single `-`, is wrapped
+in single quotes, or double quotes on Windows. No command prints when an argument holds a non-printable
+character; off Windows, an apostrophe, a backslash, `!`, or a curly single quote (U+2018 to U+201B), or is
+`--%`; on Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C to U+201E), or ends in a
+backslash. It prints nothing for a session in another folder when
 `--agent MODULE:ATTR` names a module only the launch folder provides. `--resume SESSION-ID` works
 only from the session's folder, so Pax names that folder when it is not the one you launched from.
 When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
