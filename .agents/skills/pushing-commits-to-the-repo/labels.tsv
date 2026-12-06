@@ -15,7 +15,6 @@ area:conversation-store	Stored conversations: `Conversation`, `ConversationStore
 area:dbos	DBOS durable execution integration
 area:deferred-tools	Approvals and external tools: DeferredToolRequests, DeferredToolResults, human-in-the-loop.
 area:delegation	Harness delegation: sub-agents, peers, dynamic workflows, advisor, Coder, Researcher.
-area:durable
 area:durable-exec	Durable execution: `durable_exec`, `@durable_operation`, replay, every engine in core or Harness.
 area:embeddings	Embedder, EmbeddingModel, and embedding backends.
 area:gh-aw	GitHub Agentic Workflows integration and engine, including its runner, recorder, and parser.
@@ -77,7 +76,6 @@ dependency
 digest:considered	Surfaced in a weekly feature digest; the digest will not surface it again
 docs	Improvements or additions to documentation
 docs-drift
-documentation
 douwebot	reviews the PR that gets labeled and removes the label at the end
 douwebot:review-agent-config	One-head, one-run maintainer request to review protected agent-config changes.
 duplicate	This issue or pull request already exists
