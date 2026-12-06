@@ -170,6 +170,17 @@ def test_the_command_is_quoted_for_the_platform(
     assert f'pax --resume abc --database {quote}{database}{quote}\n' in capsys.readouterr().out
 
 
+def test_the_command_names_the_legacy_clai2_command_in_a_pydantic_clai2_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'prefix', str(tmp_path / 'tools' / 'pydantic-clai2'))
+    monkeypatch.setattr('sys.argv', ['clai2'])
+    ending_in(monkeypatch, tmp_path)
+    cli.run()
+    assert capsys.readouterr().out.endswith('Resume this session with:\nclai2 --resume abc\n')
+
+
 @pytest.mark.parametrize(
     ('platform', 'name', 'quoted'),
     [
