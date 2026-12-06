@@ -66,6 +66,7 @@ _ATTRIBUTE_VALUE_CHANGED = ': Attribute value was changed: '
 # One file per waiver, so PRs that each add one never conflict.
 WAIVERS = '.github/api-compatibility-waivers'
 _WAIVER_FILE_RE = re.compile(r'(?P<fingerprint>[0-9a-f]{64})\.json')
+_RELEASE_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
 
 
 class Waiver(BaseModel):
@@ -194,11 +195,7 @@ def main() -> None:
             # A waiver against an older release that the `--against` release doesn't hold is new since that release, as
             # when its PR waited in the merge queue across it. One the release holds shipped with its change, so the
             # finding firing again is a new change that needs a new waiver.
-            unreleased = (
-                waiver is not None
-                and release_version(waiver.against) < release_version(args.against)
-                and not is_released(args.against, path)
-            )
+            unreleased = waiver is not None and is_unreleased_waiver(waiver, args.against, path)
             if waiver is None or (waiver.against != args.against and not unreleased):
                 failed = True
                 message = (
@@ -219,8 +216,20 @@ def main() -> None:
                     finding,
                     f'{finding.message} Allowed by {waiver.pull_request}: {waiver.reason}',
                 )
+                if unreleased:
+                    emit_annotation(
+                        'notice',
+                        finding,
+                        f'{finding.symbol}: waiver against {waiver.against} accepted for a change the '
+                        f'{args.against} release does not hold; consider re-pinning it against {args.against}.',
+                    )
 
-    current_waivers = {fingerprint for fingerprint, waiver in waivers.items() if waiver.against == args.against}
+    current_waivers = {
+        fingerprint
+        for fingerprint, waiver in waivers.items()
+        if waiver.against == args.against
+        or is_unreleased_waiver(waiver, args.against, args.waivers / f'{fingerprint}.json')
+    }
     for fingerprint in sorted(current_waivers - used_waivers):
         failed = True
         print(f'::error::Unused API compatibility waiver for {args.against}: {fingerprint}')
@@ -235,6 +244,13 @@ def is_released(against: str, path: PurePath) -> bool:
     `ls-tree` reads only the release's trees, so a checkout without the release's file contents still answers. A
     release Git can't read fails the check, so it never reads as a release without `path`.
     """
+    if path.is_absolute():
+        try:
+            path = path.relative_to(Path.cwd())
+        except ValueError:
+            raise SystemExit(
+                f'`{path}` is outside the current repository; `--waivers` must name a directory inside it.'
+            ) from None
     result = subprocess.run(
         ['git', 'ls-tree', '--name-only', against, '--', path.as_posix()], check=False, capture_output=True, text=True
     )
@@ -243,9 +259,34 @@ def is_released(against: str, path: PurePath) -> bool:
     return bool(result.stdout)
 
 
-def release_version(tag: str) -> tuple[int, ...]:
-    """The version numbers of a `vX.Y.Z` release tag, compared as CI picks the latest release."""
-    return tuple(int(number) for number in tag.removeprefix('v').split('.'))
+def release_version(tag: str) -> tuple[int, int, int] | None:
+    """The version numbers of a `vX.Y.Z` release tag, compared as CI picks the latest release.
+
+    `None` for anything else (a branch name, a prerelease tag), so callers fail closed instead of crashing on
+    `int()` conversion of an unvalidated `--against` argument.
+    """
+    match = _RELEASE_TAG_RE.fullmatch(tag)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def is_unreleased_waiver(waiver: Waiver, against: str, path: PurePath) -> bool:
+    """Whether `waiver` approves a change the `against` release does not hold.
+
+    True only for a waiver pinned to an older release whose file is absent from that release's tree: its change
+    has not shipped yet, so the approval still describes the same pending change. A waiver whose file the release
+    holds shipped with its change, so a matching finding is new and needs a new waiver. A non-release `against`
+    is never unreleased.
+    """
+    against_version = release_version(against)
+    waiver_version = release_version(waiver.against)
+    return (
+        against_version is not None
+        and waiver_version is not None
+        and waiver_version < against_version
+        and not is_released(against, path)
+    )
 
 
 def is_excluded(finding: Finding, search_path: str) -> bool:

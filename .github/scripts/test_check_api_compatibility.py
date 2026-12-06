@@ -17,6 +17,7 @@ from check_api_compatibility import (
     load_allowlist,
     load_waivers,
     parse_findings,
+    release_version,
     run_griffe,
 )
 
@@ -165,6 +166,28 @@ def test_is_released_reads_a_release_without_its_file_contents(tmp_path: Path, m
 
     assert is_released('v1', Path('released.json'))
     assert not is_released('v1', Path('missing.json'))
+
+
+def test_is_released_resolves_an_absolute_path_inside_the_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'released.json').write_text('{}', encoding='utf-8')
+    _release(source, 'v1')
+    monkeypatch.chdir(source)
+
+    assert is_released('v1', source / 'released.json')
+    assert not is_released('v1', source / 'missing.json')
+
+    with pytest.raises(SystemExit, match='outside the current repository'):
+        is_released('v1', tmp_path / 'outside.json')
+
+
+def test_release_version_only_accepts_release_tags():
+    assert release_version('v2.32.1') == (2, 32, 1)
+    # An unvalidated `--against` must fail closed, not crash on `int()` conversion.
+    assert release_version('main') is None
+    assert release_version('v2.32.1rc1') is None
+    assert release_version('2.32.1') is None
 
 
 def test_load_waivers_treats_a_missing_directory_as_empty(tmp_path: Path):
@@ -500,6 +523,10 @@ def test_main_checks_the_waiver_against_the_baseline_release(
     if allowed:
         assert '::warning file=messages.py,line=12::' in output
         assert 'Allowed by https://github.com/pydantic/pydantic-ai/pull/123' in output
+        # A waiver accepted only because its change is unreleased gets a notice suggesting the re-pin.
+        assert ('consider re-pinning it against v2.32.1' in output) is (
+            waived_against is not None and waived_against != 'v2.32.1'
+        )
     else:
         assert '::error file=messages.py,line=12::' in output
         assert f'with a waiver in `{directory}/{finding.fingerprint}.json`' in output
@@ -567,10 +594,15 @@ def test_main_scopes_pax_to_public_plugin_and_app_modules(
 def test_main_rejects_unused_waiver_for_current_baseline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
-    # A waiver against an older release is kept but not required.
+    # Both waivers were written after the release, so neither is in its tree: the current-baseline waiver is
+    # unused, and the older-against waiver counts as unreleased and is checked the same way. An older waiver the
+    # baseline release already holds shipped with its change and is kept without being required.
+    _write_allowlist(tmp_path)
+    _release(tmp_path, 'v2.32.1')
     config = _config(
         tmp_path, waivers={f'{"0" * 64}.json': WAIVER, f'{"1" * 64}.json': {**WAIVER, 'against': 'v2.31.0'}}
     )
+    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr(check_api_compatibility, 'PACKAGES', {})
     monkeypatch.setattr('sys.argv', ['check_api_compatibility.py', '--against', 'v2.32.1', *config])
@@ -578,7 +610,9 @@ def test_main_rejects_unused_waiver_for_current_baseline(
     with pytest.raises(SystemExit, match='1'):
         check_api_compatibility.main()
 
-    assert '::error::Unused API compatibility waiver for v2.32.1' in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f'::error::Unused API compatibility waiver for v2.32.1: {"0" * 64}' in output
+    assert f'::error::Unused API compatibility waiver for v2.32.1: {"1" * 64}' in output
 
 
 _FINGERPRINT = 'a' * 64
