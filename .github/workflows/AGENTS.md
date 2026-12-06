@@ -327,21 +327,25 @@ of the entry ahead of it, and can merge the whole chain on the last commit's che
 `baseCommit` to the head of `main`, and judges the pull request of every entry on the way. It also compares the
 protected files of each entry's `baseCommit` and `headCommit`: every protected path that differs must be one the pull
 request's own diff changes. When one is not, update the branch from `main`, so the pull request's own diff shows the
-path and the rule judges it. Each path the pull request's own diff changes must also match, in mode and blob, the pull
-request's current head. When it does not, or when `main` changed the same protected file since the merge base, update
-the branch from `main`.
+path and the rule judges it.
+
+The run also merges each pull request's current head onto the entry's `baseCommit`, with `git merge-tree` and the merge
+base the compare API reports, and every protected path the pull request's own diff changes must have the same mode and
+blob in the group commit as in that merge. It fetches objects only, into a bare repository with no checkout, and takes
+no hooks, config, merge driver or attributes from fetched content. A conflict, a missing object or any git error fails
+the gate.
 
 The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
 of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
 read or is closed without merging, when a protected path differs that the pull request's own diff does not change,
-when a path the pull request's own diff changes differs from its current head, or when any carried pull request fails
-the rule. A carried pull request that merged while the run read the queue counts as judged only when its group commit
-is in `main`, read fresh: it reached `main` through a merge group whose gate judged it. Otherwise the gate fails. A
-run for a group commit that `main` already holds and the queue no longer lists reports success on all three `Gate:`
-statuses with the description "Already in `main`; merge-group evaluation skipped.", because nothing waits on it and
-the pending statuses would otherwise stay; any other answer from the comparison fails the gate. No verdict reads a
-branch name. The other two `Gate:` statuses report success on the group commit, because their requirements are
-enforced before admission.
+when a path the pull request's own diff changes is not the pull request's head merged onto the entry's base commit, or
+when any carried pull request fails the rule. A carried pull request that merged while the run read the queue counts
+as judged only when its group commit is in `main`, read fresh: it reached `main` through a merge group whose gate
+judged it. Otherwise the gate fails. A run for a group commit that `main` already holds and the queue no longer lists
+reports success on all three `Gate:` statuses with the description "Already in `main`; merge-group evaluation
+skipped.", because nothing waits on it and the pending statuses would otherwise stay; any other answer from the
+comparison fails the gate. No verdict reads a branch name. The other two `Gate:` statuses report success on the group
+commit, because their requirements are enforced before admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the

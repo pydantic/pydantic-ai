@@ -8,6 +8,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -268,6 +269,7 @@ class ReviewGitHub(Protocol):
     def pull_request(self) -> ReviewPullRequest: ...
     def for_pull(self, number: int) -> ReviewGitHub: ...
     def merge_queue(self, branch: str) -> MergeQueue: ...
+    def expected_protected_files(self, pull: ReviewPullRequest, before: str) -> dict[str, str]: ...
     def is_ancestor(self, commit: str, descendant: str) -> bool: ...
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
@@ -758,16 +760,16 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 own = protected_paths(files)
                 before, after = queued.protected_files(base), queued.protected_files(head)
-                live = queued.protected_files(pull.head.sha)
+                expected = queued.expected_protected_files(pull, base)
                 verdict.failures += [
                     f"#{number}: the group commit changes {path}, which #{number}'s own diff does not change."
                     for path in sorted(before.keys() | after.keys())
                     if before.get(path) != after.get(path) and path not in own
                 ]
                 verdict.failures += [
-                    f"#{number}: the group commit's {path} differs from the pull request's head."
+                    f"#{number}: the group commit's {path} is not the pull request's head merged onto the commit before it."
                     for path in sorted(own)
-                    if after.get(path) != live.get(path)
+                    if after.get(path) != expected.get(path)
                 ]
     except (GateError, ValidationError, OSError) as error:
         failed = True
@@ -873,10 +875,72 @@ class ReviewGhCli(GhCli):
         self._owner, self._name = repo.split('/')
         self._number = number
         self._status_token = status_token
+        self._git_remote = f'https://github.com/{repo}'
 
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
+
+    def expected_protected_files(self, pull: ReviewPullRequest, before: str) -> dict[str, str]:
+        """The mode and blob of each protected file in the pull request's head merged onto `before`.
+
+        It fetches objects only, into a bare repository with no checkout and no hooks, config or attributes from
+        fetched content, and merges with `git merge-tree` against the merge base the compare API reports. A conflict,
+        a missing object or any git failure raises.
+        """
+        merge_base = self.merge_base(before, pull.head.sha)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'}
+        } | {
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': os.devnull,
+            'GIT_TERMINAL_PROMPT': '0',
+        }
+        with tempfile.TemporaryDirectory() as directory:
+
+            def git(*args: str) -> str:
+                result = subprocess.run(
+                    ['git', '-c', f'core.hooksPath={os.devnull}', '-c', f'core.attributesFile={os.devnull}', *args],
+                    cwd=directory,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if result.returncode:
+                    raise GateError(f'`git {args[0]}` failed: {result.stderr.strip()}')
+                return result.stdout
+
+            git('init', '--bare', '--quiet')
+            git('remote', 'add', 'origin', self._git_remote)
+            git('config', 'remote.origin.promisor', 'true')
+            git('config', 'remote.origin.partialclonefilter', 'blob:none')
+            git('config', 'extensions.partialClone', 'origin')
+            git(
+                'fetch',
+                '--no-tags',
+                '--filter=blob:none',
+                '--depth=1',
+                'origin',
+                before,
+                merge_base,
+                f'+refs/pull/{pull.number}/head:refs/tmp/head',
+            )
+            head = git('rev-parse', 'refs/tmp/head').strip()
+            if head != pull.head.sha:
+                raise GateError(f'The pull request head moved from {pull.head.sha} to {head}.')
+            tree = git('merge-tree', '--write-tree', f'--merge-base={merge_base}', before, head).splitlines()[0]
+            listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_ROOT_FILES))
+            files: dict[str, str] = {}
+            for line in listing.split('\0'):
+                if line:
+                    info, path = line.split('\t', 1)
+                    mode, _, blob = info.split(' ')
+                    if is_protected(path):
+                        files[path] = f'{mode} {blob}'
+            return files
 
     def for_pull(self, number: int) -> ReviewGhCli:
         """The same reads and status token, for another pull request."""
