@@ -114,6 +114,8 @@ class Spawn(Plugin):
 
     scope = 'process'  # Only such a plugin gets `host.live`.
     entered: ClassVar[list[str | BaseException]]
+    folder: ClassVar[Path | None] = None
+    spawned: ClassVar[list[str]] = []
 
     def get_commands(self) -> Sequence[Command]:
         return (Command(name='spawn', description='Open another session', handler=self.spawn),)
@@ -121,9 +123,10 @@ class Spawn(Plugin):
     async def spawn(self, args: list[str]) -> str:
         live = self.host.live
         assert live is not None
-        session = await live.new()
+        session = await live.new(workspace=self.folder)
         session.send_input('go')
         await until(live, lambda: bool(session.conversation.messages) and not session.running)
+        self.spawned.append(session.conversation.conversation_id)
         self.entered.insert(0, f'/resume {session.conversation.conversation_id}')
         return ''
 
@@ -135,17 +138,20 @@ async def test_a_shown_session_that_fails_alone_is_reported_once(
     values: list[str | BaseException] = ['/spawn', RuntimeError('the shown session broke')]
     Spawn.entered = values
     inputs(monkeypatch, values)
-    resumable: list[str] = []
+    resumable: list[tuple[str, Path]] = []
+    folder = tmp_path / 'elsewhere'
+    folder.mkdir()
+    Spawn.folder = folder
     await chat(
         Agent(TestModel()),
         deps=None,
         console=Console(file=StringIO()),
         store=SettingsStore(tmp_path / 'config.db'),
         builtin_plugins=[PluginSettings(id='spawn', factory='tests.pax.test_resume_command:Spawn')],
-        on_resumable_exit=lambda session_id, folder: resumable.append(session_id),
+        on_resumable_exit=lambda session_id, session_folder: resumable.append((session_id, session_folder)),
     )
     assert values == []
-    assert len(resumable) == 1
+    assert resumable == [(Spawn.spawned[-1], folder)]
 
 
 def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
