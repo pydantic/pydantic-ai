@@ -679,7 +679,7 @@ async def test_openai_multiple_languages_uses_first_entry_on_single_language_mod
 
     with pytest.warns(
         UnsupportedSettingWarning,
-        match=r"Model 'whisper-1' only accepts a single language hint; using 'de' and ignoring \['en'\]\.",
+        match=r"Model 'whisper-1' only accepts a single language hint; using the first entry and ignoring the rest\.",
     ):
         await model.transcribe(AUDIO, settings={'languages': ['de', 'en']})
 

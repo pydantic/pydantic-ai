@@ -326,9 +326,9 @@ def _language_params(model_name: str, languages: list[str] | None) -> tuple[str 
     if model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
         return OMIT, list(languages)
     if len(languages) > 1:
+        # Fixed message per model so Python's default warning registry stays bounded and warns once per model.
         warnings.warn(
-            f'Model {model_name!r} only accepts a single language hint; '
-            f'using {languages[0]!r} and ignoring {list(languages[1:])!r}.',
+            f'Model {model_name!r} only accepts a single language hint; using the first entry and ignoring the rest.',
             UnsupportedSettingWarning,
             stacklevel=2,
         )
