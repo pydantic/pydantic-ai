@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from decimal import Decimal
 from email import policy
 from email.parser import BytesParser
@@ -316,8 +317,11 @@ async def test_wrapper_transcription_model_delegates(env: TestEnv):
     assert wrapper.base_url is None
     # Attributes the wrapper doesn't define are read from the wrapped model.
     assert wrapper.last_settings == {'languages': ['en']}
-    with pytest.raises(AttributeError):
-        wrapper.__getattr__('wrapped')
+    copied = deepcopy(wrapper)
+    assert copied.wrapped is not wrapper.wrapped
+    assert copied.model_name == 'my-model'
+    assert copied.settings == {'languages': ['en']}
+    assert copied.last_settings == {'languages': ['en']}
 
 
 def test_instrument_transcription_model_wraps_once():
@@ -611,21 +615,24 @@ async def test_openai_token_billed_transcription():
 
 @requires_openai
 @pytest.mark.parametrize(
-    'languages,expected_wire',
+    'model_name,languages,expected_wire',
     [
-        (['en'], 'en'),
-        (['fr', 'en'], ['fr', 'en']),
+        ('gpt-transcribe', ['en'], 'en'),
+        ('gpt-transcribe', ['fr', 'en'], ['fr', 'en']),
+        ('gpt-transcribe-2026-01-01', ['fr', 'en'], ['fr', 'en']),
     ],
 )
-async def test_openai_multiple_languages_forwards_languages_field(languages: list[str], expected_wire: str | list[str]):
-    """Pins the outbound `languages[]` field on `gpt-transcribe` for both single- and multi-entry hints.
+async def test_openai_multiple_languages_forwards_languages_field(
+    model_name: str, languages: list[str], expected_wire: str | list[str]
+):
+    """Pins the outbound `languages[]` field on `gpt-transcribe` (and dated snapshots) for single- and multi-entry hints.
 
     Uses `MockTransport` rather than a VCR cassette because the claim is about the exact multipart field name on the
     wire, which method+URI cassette matching would not detect if renamed or dropped.
     """
     requests: list[httpx2.Request] = []
     model = _openai_model(
-        'gpt-transcribe',
+        model_name,
         _json_response(
             {
                 'text': 'Bonjour, hello.',
@@ -639,7 +646,7 @@ async def test_openai_multiple_languages_forwards_languages_field(languages: lis
     result = await model.transcribe(AUDIO, settings={'languages': languages})
 
     assert _form(requests[0]) == {
-        'model': 'gpt-transcribe',
+        'model': model_name,
         'languages[]': expected_wire,
         'response_format': 'json',
         'file': 'audio.ogg (audio/ogg, 14 bytes)',

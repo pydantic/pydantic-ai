@@ -51,11 +51,12 @@ See the [OpenAI speech-to-text guide](https://developers.openai.com/api/docs/gui
 for available models.
 """
 
-_MULTI_LANGUAGE_MODELS = frozenset({'gpt-transcribe'})
-"""OpenAI transcription models that accept the multi-language `languages` request parameter.
+_MULTI_LANGUAGE_MODEL_PREFIXES = ('gpt-transcribe',)
+"""OpenAI transcription model name prefixes that accept the multi-language `languages` request parameter.
 
-Other OpenAI models (`whisper-1`, `gpt-4o-*`) and OpenAI-compatible backends accept only the single
-`language` parameter and receive `languages[0]` instead.
+Matches `gpt-transcribe` and dated snapshots such as `gpt-transcribe-YYYY-MM-DD`. Other OpenAI models
+(`whisper-1`, `gpt-4o-*`) and OpenAI-compatible backends accept only the single `language` parameter and
+receive `languages[0]` instead.
 """
 
 _FILE_EXTENSIONS: dict[str, str] = {
@@ -210,7 +211,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
         language_param: str | Omit = OMIT
         languages_param: list[str] | Omit = OMIT
         if languages:
-            if self.model_name in _MULTI_LANGUAGE_MODELS:
+            if self.model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
                 languages_param = list(languages)
             else:
                 language_param = languages[0]

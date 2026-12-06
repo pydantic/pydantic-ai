@@ -255,8 +255,9 @@ Each call opens a span named `transcription {model}` carrying `gen_ai.operation.
 `gen_ai.output.type='text'`, with the model identity, usage, cost, and `timestamp_count`. `transcription` is a custom
 operation name: the OpenTelemetry GenAI conventions enumerate no value for speech-to-text. When
 [`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled, the transcript is omitted and
-only known content-free settings (`languages`, `openai_temperature`, `openai_response_format`) are recorded. The audio
-itself, audio URLs, and the `extra_headers` and `extra_body` request escape hatches are never recorded.
+only known content-free settings (`languages`, `openai_temperature`, `openai_response_format`) are recorded. The
+transcription span never records audio bytes, request URLs, `extra_headers`, or `extra_body` as span attributes; an
+uncaught error's message (such as a failed URL download) is recorded only when `include_content` is enabled.
 
 See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
 
