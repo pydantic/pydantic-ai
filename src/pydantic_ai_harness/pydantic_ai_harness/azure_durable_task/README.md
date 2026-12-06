@@ -153,6 +153,9 @@ completed results from history. This shapes how you write agents for it:
   orchestrator as `durabletask.task.TaskFailedError`. `UserError` keeps its type.
 - **Activities on a worker share one event loop.** A blocking call in an async tool or event handler
   stalls every other activity on that worker.
+- **In-flight work restarts each dispatch.** Work started with `ctx.in_flight` in orchestrator code
+  is started again by each replay and stopped at the end of each dispatch, so a `finally` in it runs
+  once per dispatch. See [Work that outlives a step](https://pydantic.dev/docs/ai/capabilities/custom/#in-flight-work).
 
 ## Dependencies
 
@@ -198,7 +201,8 @@ def support(
 ```
 
 Inside activities, live run fields such as `ctx.messages` and `ctx.prompt` are unavailable and raise
-`UserError`, and tools cannot emit run events.
+`UserError`. An event a tool emits reaches the run's event stream when its activity completes, except one
+dispatched immediately, which raises `UserError`.
 
 ## Tool arguments
 
@@ -345,8 +349,15 @@ durability = AzureDurableTaskDurability(
 ```
 
 `event_options` and `capability_options` cover event handler activities and other capabilities'
-`@durable_operation` methods. `ModelRetry` and deferred calls
-are agent control flow, not activity failures. `UserError` and serialization failures are not retried.
+`@durable_operation` methods. `ModelRetry` and deferred calls are agent control flow, not activity
+failures. Serialization failures and errors a retry can't fix
+(`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as `UserError` or `UsageLimitExceeded`) are
+not retried: a `RetryPolicy` retries every activity failure, so the activity completes with the
+error instead, and the orchestration raises it again: its class, or the listed class it subclasses,
+with its message. A `FallbackExceptionGroup` whose every error is one of these, an
+`UnsupportedSettingWarning` raised for a `fallback_on` that names it, a `PydanticUserError` or a
+`WorkspaceOutputLimitError` comes back as a `UserError` that names it, and other attributes of the
+error are dropped.
 
 When `model_options` allows retries (`max_number_of_attempts > 1`) and a model error includes a
 `retry_after` delay (such as from a provider's `Retry-After` header), the orchestration waits on a

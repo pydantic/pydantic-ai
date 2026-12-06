@@ -8,7 +8,7 @@ from pydantic_ai import Agent
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 
 from ...conftest import try_import
-from ..sub_agents._delegation import delegate_once, worker
+from ..sub_agents._delegation import delegate_each, delegate_once, worker
 
 with try_import() as imports_successful:
     from absurd_sdk import AsyncAbsurd
@@ -64,4 +64,34 @@ async def test_delegation_to_self_replays_the_child_requests(absurd: AsyncAbsurd
     calls.clear()
     async with reenter_running_task(absurd, ctx.task_id):
         assert (await agent.run('go')).output == 'lead got: from the child'
+    assert calls == []
+
+
+async def test_delegation_to_self_alongside_other_agents(absurd: AsyncAbsurd) -> None:
+    """With `include_self=True` next to other delegates, `worker` checkpoints in `delegate` and `self` runs in the task."""
+    calls: list[str] = []
+    agent = Agent(
+        delegate_each(('worker', 'self'), calls),
+        name='lead',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(worker(calls))], include_self=True, agent_folders=None),
+            AbsurdDurability[None](),
+        ],
+    )
+
+    async with running_task_context(absurd) as ctx:
+        assert (await agent.run('go')).output == 'lead got: from the worker, from the child'
+    assert list(await checkpoints(absurd, ctx.task_id)) == [
+        'lead__model.request',
+        'lead__capability__sub_agents.delegate',
+        'lead__model.request#2',
+        'lead__model.request#3',
+        'lead__model.request#4',
+    ]
+    assert calls == ['lead', 'worker', 'lead', 'child', 'lead']
+
+    calls.clear()
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert (await agent.run('go')).output == 'lead got: from the worker, from the child'
     assert calls == []
