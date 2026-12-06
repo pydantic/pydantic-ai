@@ -8,6 +8,7 @@ import textwrap
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any, ClassVar
 
 import anyio
@@ -671,6 +672,31 @@ def test_replay_isolation_canonicalizes_an_init_false_field():
     finally:
         set_replay_isolation_guard(lambda: False)
         CUSTOM_EVENT_TYPES.pop('init_false', None)
+
+
+def test_class_first_registered_in_a_sandbox_keeps_no_module(monkeypatch: pytest.MonkeyPatch):
+    """A class first registered under a replay isolation guard doesn't leave its module to resolve annotations with."""
+    module = ModuleType('sandbox_only_module')
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = textwrap.dedent("""
+        from __future__ import annotations
+        from dataclasses import dataclass
+        from typing import Any
+        from pydantic_ai.messages import CustomEvent
+
+        @dataclass(kw_only=True)
+        class SandboxOnlyEvent(CustomEvent, name='sandbox_only'):
+            payload: Any = None
+    """)
+    set_replay_isolation_guard(lambda: True)
+    try:
+        exec(source, module.__dict__)
+        monkeypatch.delitem(sys.modules, module.__name__)
+        with pytest.warns(UserWarning, match="SandboxOnlyEvent .* can't be built"):
+            pydantic.TypeAdapter(CustomEvent)
+    finally:
+        set_replay_isolation_guard(lambda: False)
+        CUSTOM_EVENT_TYPES.pop('sandbox_only', None)
 
 
 def test_base_from_a_module_stand_in_that_takes_no_weak_reference(monkeypatch: pytest.MonkeyPatch):
