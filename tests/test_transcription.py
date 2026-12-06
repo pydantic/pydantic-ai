@@ -812,7 +812,7 @@ async def test_openai_verbose_json_without_timestamps_or_duration():
 @pytest.mark.parametrize(
     'usage,expected',
     [
-        pytest.param(None, RequestUsage(), id='no_usage'),
+        pytest.param(None, RequestUsage(unmeasured_requests=1), id='no_usage'),
         pytest.param(
             {'type': 'tokens', 'input_tokens': 10, 'output_tokens': 2, 'total_tokens': 12},
             RequestUsage(input_tokens=10, output_tokens=2),
@@ -1047,7 +1047,7 @@ def test_openai_model_infers_string_provider(env: TestEnv):
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @requires_openai
 async def test_instrumentation_records_duration_and_cost(capfire: CaptureLogfire):
-    """A duration-billed model's span carries `audio_seconds` and the cost genai-prices derives from it."""
+    """A duration-billed model's span carries `gen_ai.usage.details.audio_seconds` and the cost genai-prices derives from it."""
     model = _openai_model(
         'whisper-1', _json_response({'text': 'Hi.', 'usage': {'type': 'duration', 'seconds': 36}}), []
     )
@@ -1071,13 +1071,54 @@ async def test_instrumentation_records_duration_and_cost(capfire: CaptureLogfire
             'logfire.msg': 'transcription whisper-1',
             'gen_ai.response.model': 'whisper-1',
             'timestamp_count': 0,
-            'audio_seconds': 36.0,
+            'gen_ai.usage.details.audio_seconds': 36.0,
             'operation.cost': 0.0036,
             'transcript': 'Hi.',
         }
     )
     metrics = capfire.get_collected_metrics()
     assert [metric['name'] for metric in metrics] == snapshot(['operation.cost'])
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+@requires_openai
+async def test_instrumentation_omits_cost_when_usage_is_unmeasured(capfire: CaptureLogfire):
+    """When usage and duration are omitted on a priced model, cost is unknown (omitted), not `$0`."""
+    model = _openai_model('whisper-1', _json_response({'text': 'Hi.'}), [])
+
+    result = await Transcriber(model, instrument=True).transcribe(AUDIO)
+
+    assert result.usage == RequestUsage(unmeasured_requests=1)
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    span = next(span for span in spans if 'transcription' in span['name'])
+    assert 'operation.cost' not in span['attributes']
+    assert capfire.metrics_reader.get_metrics_data() is None
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_instrumentation_falls_back_to_request_model_when_result_model_name_is_empty(capfire: CaptureLogfire):
+    """An empty `TranscriptionResult.model_name` falls back to the request model on `gen_ai.response.model`."""
+
+    class EmptyModelNameModel(TestTranscriptionModel):
+        async def transcribe(
+            self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
+        ) -> TranscriptionResult:
+            return TranscriptionResult(
+                'Hi.',
+                model_name='',
+                provider_name=self.system,
+                usage=RequestUsage(output_tokens=2),
+            )
+
+    await Transcriber(EmptyModelNameModel(model_name='custom-stt'), instrument=True).transcribe(AUDIO)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    span = next(span for span in spans if 'transcription' in span['name'])
+    assert span['attributes']['gen_ai.request.model'] == 'custom-stt'
+    assert span['attributes']['gen_ai.response.model'] == 'custom-stt'
+    metrics = capfire.get_collected_metrics()
+    token_metric = next(metric for metric in metrics if metric['name'] == 'gen_ai.client.token.usage')
+    assert token_metric['data']['data_points'][0]['attributes']['gen_ai.response.model'] == 'custom-stt'
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -1108,7 +1149,14 @@ async def test_instrumentation_records_token_metrics(capfire: CaptureLogfire):
 async def test_openai_gpt_transcribe_vcr(openai_api_key: str, audio_content: BinaryContent):
     model = OpenAITranscriptionModel('gpt-transcribe', provider=OpenAIProvider(api_key=openai_api_key))
 
-    result = await Transcriber(model).transcribe(audio_content, settings={'languages': ['en', 'pt']})
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=OpenAITranscriptionSettings(
+            languages=['en', 'pt'],
+            openai_prompt='Marcelo',
+            openai_temperature=0,
+        ),
+    )
 
     assert result.text == 'Hello, my name is Marcelo.'
     assert result.model_name == 'gpt-transcribe'

@@ -68,6 +68,7 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
     async def transcribe(
         self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
     ) -> TranscriptionResult:
+        """Transcribe the given audio while recording OpenTelemetry spans and metrics."""
         settings = self.prepare_transcribe(audio, settings)
         with self._instrument(settings) as finish:
             result = await super().transcribe(audio, settings=settings)
@@ -118,7 +119,16 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
                     provider_name = str(attributes[GEN_AI_PROVIDER_NAME_ATTRIBUTE])
                     request_model = str(attributes[GEN_AI_REQUEST_MODEL_ATTRIBUTE])
                     response_model = result.model_name or request_model
-                    cost = _transcription_cost(result)
+                    cost = result.usage.cost
+                    if cost is None:
+                        price_calculation = best_effort_price(
+                            result.usage,
+                            model_name=result.model_name,
+                            provider_api_url=result.provider_url,
+                            provider_name=result.provider_name,
+                            genai_request_timestamp=result.timestamp,
+                        )
+                        cost = price_calculation.total_price if price_calculation is not None else None
                     nonlocal record_metrics
                     record_metrics = self._metric_recorder(
                         operation, provider_name, request_model, response_model, result, cost
@@ -183,7 +193,7 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
         }
 
         if result.usage.audio_seconds:
-            attributes['audio_seconds'] = result.usage.audio_seconds
+            attributes['gen_ai.usage.details.audio_seconds'] = result.usage.audio_seconds
 
         if cost is not None:
             attributes['operation.cost'] = float(cost)
@@ -195,6 +205,7 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
 
     @staticmethod
     def model_attributes(model: TranscriptionModel) -> dict[str, AttributeValue]:
+        """Return OpenTelemetry span attributes identifying the transcription model and server."""
         return {
             GEN_AI_PROVIDER_NAME_ATTRIBUTE: model.system,
             GEN_AI_REQUEST_MODEL_ATTRIBUTE: model.model_name,
@@ -210,17 +221,3 @@ def _recorded_settings(settings: TranscriptionSettings, *, include_content: bool
     # When `include_content=False`, allowlist only known content-free settings so prompts or custom
     # provider vocabulary hints are never leaked.
     return {key: value for key, value in settings.items() if key in _NON_CONTENT_SETTINGS}
-
-
-def _transcription_cost(result: TranscriptionResult) -> Decimal | None:
-    """Return the usage-reported cost (e.g. from the Gateway) or a best-effort genai-prices estimate."""
-    if result.usage.cost is not None:
-        return result.usage.cost
-    price_calculation = best_effort_price(
-        result.usage,
-        model_name=result.model_name,
-        provider_api_url=result.provider_url,
-        provider_name=result.provider_name,
-        genai_request_timestamp=result.timestamp,
-    )
-    return price_calculation.total_price if price_calculation is not None else None

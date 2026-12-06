@@ -203,18 +203,34 @@ class OpenAITranscriptionModel(TranscriptionModel):
     ) -> TranscriptionResult:
         check_allow_model_requests()
         settings = cast(OpenAITranscriptionSettings, self.prepare_transcribe(audio, settings))
-        file = await _map_audio(audio)
+        if isinstance(audio, (AudioUrl, VideoUrl)):
+            downloaded = await _download_item(audio, data_format='bytes')
+            data, media_type = downloaded['data'], downloaded['data_type']
+        elif isinstance(audio, BinaryContent):
+            data, media_type = audio.data, audio.media_type
+        else:
+            assert_never(audio)
+
+        # Strip MIME parameters like `; codecs=opus` (common on browser MediaRecorder / voice-note uploads)
+        # and normalize case before resolving the extension.
+        base_media_type = media_type.split(';', 1)[0].strip().lower()
+        extension = _FILE_EXTENSIONS.get(base_media_type)
+        if extension is None:
+            raise UserError(
+                'OpenAI transcription supports FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM audio, '
+                f'got media type {media_type!r}'
+            )
+        file = f'audio.{extension}', data, base_media_type
 
         # Multi-language models (`gpt-transcribe`) accept `languages[]`; single-language models
         # (`whisper-1`, `gpt-4o-*`, OpenAI-compatible backends) take only `language`, using the first entry.
         languages = settings.get('languages')
         language_param: str | Omit = OMIT
         languages_param: list[str] | Omit = OMIT
-        if languages:
-            if self.model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
-                languages_param = list(languages)
-            else:
-                language_param = languages[0]
+        if languages and self.model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
+            languages_param = list(languages)
+        elif languages:
+            language_param = languages[0]
 
         prompt = settings.get('openai_prompt')
         params = _CreateParams(
@@ -310,28 +326,6 @@ class OpenAITranscriptionModel(TranscriptionModel):
         )
 
 
-async def _map_audio(audio: TranscriptionInput) -> tuple[str, bytes, str]:
-    """Map the audio to the `(filename, content, media type)` file tuple the SDK uploads."""
-    if isinstance(audio, (AudioUrl, VideoUrl)):
-        downloaded = await _download_item(audio, data_format='bytes')
-        data, media_type = downloaded['data'], downloaded['data_type']
-    elif isinstance(audio, BinaryContent):
-        data, media_type = audio.data, audio.media_type
-    else:
-        assert_never(audio)
-
-    # Strip MIME parameters like `; codecs=opus` (common on browser MediaRecorder / voice-note uploads)
-    # and normalize case before resolving the extension.
-    base_media_type = media_type.split(';', 1)[0].strip().lower()
-    extension = _FILE_EXTENSIONS.get(base_media_type)
-    if extension is None:
-        raise UserError(
-            'OpenAI transcription supports FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM audio, '
-            f'got media type {media_type!r}'
-        )
-    return f'audio.{extension}', data, base_media_type
-
-
 class _CreateParams(TypedDict):
     """The arguments shared by every `audio.transcriptions.create` overload this model calls."""
 
@@ -364,7 +358,7 @@ def _map_usage(
         )
     elif usage is not None:
         return RequestUsage(audio_seconds=usage.seconds, cost=cost)
-    elif duration is not None and duration > 0:
-        return RequestUsage(audio_seconds=duration)
+    elif duration is not None:
+        return RequestUsage(audio_seconds=duration) if duration > 0 else RequestUsage()
     else:
-        return RequestUsage()
+        return RequestUsage(unmeasured_requests=1)

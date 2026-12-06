@@ -93,6 +93,7 @@ class TestTranscriptionModel(TranscriptionModel):
     async def transcribe(
         self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
     ) -> TranscriptionResult:
+        """Return the configured fixed transcript and record `last_audio` and `last_settings`."""
         settings = self.prepare_transcribe(audio, settings)
         self.last_audio = audio
         self.last_settings = settings

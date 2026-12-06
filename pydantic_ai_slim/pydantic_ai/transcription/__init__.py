@@ -240,7 +240,13 @@ class Transcriber:
         Raises:
             UserError: If the audio input isn't supported by the model.
         """
-        model = self._get_model()
+        if (some_model := self._override_model.get()) is not None:
+            model = some_model
+        else:
+            model = self._model = infer_transcription_model(self.model)
+
+        instrument = self._instrument_default if self.instrument is None else self.instrument
+        model = instrument_transcription_model(model, instrument)
         settings = merge_transcription_settings(self._settings, settings)
         return await model.transcribe(audio, settings=settings)
 
@@ -249,21 +255,3 @@ class Transcriber:
     ) -> TranscriptionResult:
         """Synchronous version of [`transcribe()`][pydantic_ai.transcription.Transcriber.transcribe]."""
         return _utils.run_until_complete(self.transcribe(audio, settings=settings))
-
-    def _get_model(self) -> TranscriptionModel:
-        """Create a model configured for this transcriber.
-
-        Returns:
-            The transcription model to use, with instrumentation applied if configured.
-        """
-        model_: TranscriptionModel
-        if (some_model := self._override_model.get()) is not None:
-            model_ = some_model
-        else:
-            model_ = self._model = infer_transcription_model(self.model)
-
-        instrument = self.instrument
-        if instrument is None:
-            instrument = self._instrument_default
-
-        return instrument_transcription_model(model_, instrument)

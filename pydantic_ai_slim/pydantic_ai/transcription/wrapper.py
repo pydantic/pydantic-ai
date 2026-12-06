@@ -38,14 +38,17 @@ class WrapperTranscriptionModel(TranscriptionModel):
     async def transcribe(
         self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
     ) -> TranscriptionResult:
+        """Transcribe the given audio by delegating to the wrapped model."""
         return await self.wrapped.transcribe(audio, settings=settings)
 
     @property
     def model_name(self) -> str:
+        """The name of the wrapped transcription model."""
         return self.wrapped.model_name
 
     @property
     def system(self) -> str:
+        """The provider/system identifier of the wrapped transcription model."""
         return self.wrapped.system
 
     @property
@@ -55,6 +58,7 @@ class WrapperTranscriptionModel(TranscriptionModel):
 
     @property
     def base_url(self) -> str | None:
+        """The base URL of the wrapped transcription model's provider API, if available."""
         return self.wrapped.base_url
 
     def __getattr__(self, item: str):
