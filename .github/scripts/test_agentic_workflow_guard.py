@@ -3389,3 +3389,17 @@ def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, re
     (violation,) = check_at_claude_setup_checkout(workflows)
     assert violation.check == 'at-claude-setup-checkout'
     assert violation.message.endswith(f'Jobs: {jobs}.')
+
+
+def test_at_claude_setup_checkout_matches_the_action_name_in_any_case(tmp_path: Path):
+    """A checkout is checked however its action name is spelled."""
+    source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(
+        workflows / 'at-claude.yml',
+        source.replace('actions/checkout@', 'Actions/Checkout@', 1).replace(
+            'ref: ${{ github.event.repository.default_branch }}', 'ref: ${{ github.sha }}', 1
+        ),
+    )
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
