@@ -1945,9 +1945,9 @@ def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[
     for name, raw_job in jobs.items():
         steps = _as_mapping(raw_job).get('steps')
         for step in map(_as_mapping, steps if _is_object_sequence(steps) else ()):
-            if (
-                str(step.get('uses', '')).partition('@')[0] == 'actions/checkout'
-                and _as_mapping(step.get('with')).get('ref') != DEFAULT_BRANCH_REF
+            inputs = _as_mapping(step.get('with'))
+            if str(step.get('uses', '')).partition('@')[0] == 'actions/checkout' and (
+                inputs.get('ref') != DEFAULT_BRANCH_REF or inputs.keys() & {'repository', 'github-server-url'}
             ):
                 offending.append(name)
                 break
@@ -1957,8 +1957,8 @@ def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[
         Violation(
             str(source),
             'at-claude-setup-checkout',
-            f'Every `actions/checkout` step must set `ref: {DEFAULT_BRANCH_REF}`, so the setup steps after it run '
-            "the default branch's code; `claude-code-action` checks out the pull request itself. Jobs: "
+            f'Every `actions/checkout` step must set `ref: {DEFAULT_BRANCH_REF}`, without `repository` or '
+            "`github-server-url`, so the setup steps after it run this repository's default branch; `claude-code-action` checks out the pull request itself. Jobs: "
             f'{", ".join(f"`{name}`" for name in offending)}.',
         )
     ]
