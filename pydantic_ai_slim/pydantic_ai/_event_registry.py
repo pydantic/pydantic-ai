@@ -36,7 +36,7 @@ RESERVED_EVENT_TAGS = frozenset({_UNKNOWN_TAG})
 _registry_version = 0
 
 _host_modules: weakref.WeakValueDictionary[str, ModuleType] = weakref.WeakValueDictionary()
-"""The modules that classes registered on the host, and their bases, were defined in: see `_class_schema`.
+"""The modules that classes registered on the host, and their bases, were defined in: see `_canonicalizing_schema`.
 
 Held weakly, so a module whose classes are registered and then dropped, as capability creation does, isn't kept alive.
 """
@@ -434,27 +434,17 @@ def _canonicalizing_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: ty
     while the registry keeps the host's. The copy is the same class by every meaning that matters
     here — same module, same qualname, same fields — so serializing it as the registered one is
     exact, and it's what lets both sides use the class they imported.
-    """
-
-    def serialize(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
-        return serializer(_canonicalize(value, event_cls))
-
-    return pydantic_core.core_schema.no_info_before_validator_function(
-        lambda value: value,
-        _class_schema(handler, event_cls),
-        serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize),
-    )
-
-
-def _class_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) -> Any:
-    """The class's own schema, also on the isolated side of a `set_replay_isolation_guard`.
 
     That side may not have imported the class's module at all. Pydantic resolves postponed annotations against
     `sys.modules`, so when they don't resolve there, the schema is built again with the host's module put there.
     A class that builds without it is left alone: its module can bind a name differently, such as a shadowed builtin.
     """
+
+    def serialize(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
+        return serializer(_canonicalize(value, event_cls))
+
     try:
-        return handler.generate_schema(event_cls)
+        schema = handler.generate_schema(event_cls)
     except pydantic.PydanticUndefinedAnnotation:
         if not keeps_canonical_registration():
             raise
@@ -465,14 +455,19 @@ def _class_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) 
         }
         if not missing:
             raise
-    sys.modules.update(missing)
-    try:
-        return handler.generate_schema(event_cls)
-    finally:
-        for name, module in missing.items():
-            # Defensive: leave an entry something else put there during the build.
-            if sys.modules.get(name) is module:  # pragma: no branch
-                del sys.modules[name]
+        sys.modules.update(missing)
+        try:
+            schema = handler.generate_schema(event_cls)
+        finally:
+            for name, module in missing.items():
+                # Defensive: leave an entry something else put there during the build.
+                if sys.modules.get(name) is module:  # pragma: no branch
+                    del sys.modules[name]
+    return pydantic_core.core_schema.no_info_before_validator_function(
+        lambda value: value,
+        schema,
+        serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize),
+    )
 
 
 def _gather_unknown_payload(
