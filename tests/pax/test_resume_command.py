@@ -25,6 +25,8 @@ from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin
+from pydantic_ai_pax.runtime import worktrees
+from pydantic_ai_pax.runtime.session_runtime import SessionRuntime
 
 from .test_app_edges import inputs
 from .test_live_runtimes import until
@@ -155,6 +157,29 @@ async def test_a_shown_session_that_fails_alone_is_reported_once(
     assert resumable == [(Spawn.spawned[-1], folder)]
 
 
+def test_a_reload_still_reports_the_session_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def rebuild(build: Callable[[], SessionRuntime[None, str]]) -> SessionRuntime[None, str]:
+        return build()  # Without reloading Pax's modules.
+
+    monkeypatch.setattr(app, 'reload_clai', rebuild)
+    inputs(monkeypatch, ['hello', '/reload', '/exit'])
+    resumable: list[tuple[str, Path]] = []
+    asyncio.run(
+        chat(
+            Agent(TestModel()),
+            deps=None,
+            console=Console(file=StringIO()),
+            store=SettingsStore(tmp_path / 'config.db'),
+            builtin_plugins=[],
+            on_resumable_exit=lambda session_id, folder: resumable.append((session_id, folder)),
+        )
+    )
+    [session_id] = saved_ids(tmp_path)
+    assert resumable == [(session_id, tmp_path)]
+
+
 def ending_in(monkeypatch: pytest.MonkeyPatch, folder: Path, *, platform: str = sys.platform) -> None:
     """Replace `chat` with one that ends a saved session `abc` working in `folder`, then runs on `platform`."""
 
@@ -222,6 +247,26 @@ def test_a_command_that_imports_the_agent_differently_from_another_folder_is_lef
     ending_in(monkeypatch, folder)
     cli.run()
     assert ('Resume this session' in capsys.readouterr().out) is printed
+
+
+def test_a_folder_the_worktree_cleanup_removes_gets_the_browser_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / 'worktree'
+    folder.mkdir()
+    database = tmp_path / 'config.db'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database)])
+
+    def remove_folder(**kwargs: object) -> None:
+        folder.rmdir()
+
+    monkeypatch.setattr(worktrees, 'offer_worktree_cleanup', remove_folder)
+    ending_in(monkeypatch, folder)
+    cli.run()
+    assert capsys.readouterr().out.endswith(
+        f'was removed. Select the session in the browser:\npax --resume --database {database}\n'
+    )
 
 
 def test_a_spec_file_agent_keeps_its_command_in_another_folder(
