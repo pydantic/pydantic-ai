@@ -542,33 +542,23 @@ async def test_no_delta(allow_model_requests: None):
         assert result.is_complete
 
 
-@pytest.mark.parametrize(
-    'executed_tool, expected_tool_part',
-    [
-        pytest.param(
-            ExecutedTool(arguments='{"query": "x"}', index=0, type='search'),
-            NativeToolCallPart(tool_name='web_search', args={'query': 'x'}, tool_call_id=IsStr(), provider_name='groq'),
-            id='call',
-        ),
-        pytest.param(
-            ExecutedTool(arguments='{"query": "x"}', index=0, type='search', output='result'),
-            NativeToolReturnPart(
-                tool_name='web_search',
-                content='result',
-                tool_call_id=IsStr(),
-                timestamp=IsDatetime(),
-                provider_name='groq',
-            ),
-            id='return',
-        ),
-    ],
-)
-async def test_stream_releases_held_text_before_an_executed_tool(
-    allow_model_requests: None,
-    executed_tool: ExecutedTool,
-    expected_tool_part: NativeToolCallPart | NativeToolReturnPart,
-):
+@pytest.mark.parametrize('returns', [False, True], ids=['call', 'return'])
+async def test_stream_releases_held_text_before_an_executed_tool(allow_model_requests: None, returns: bool):
     """Groq can't be made to end a content chunk on a partial thinking tag just before an executed tool, so the chunks are synthesized."""
+    executed_tool = ExecutedTool(
+        arguments='{"query": "x"}', index=0, type='search', output='result' if returns else None
+    )
+    expected_tool_part = (
+        NativeToolReturnPart(
+            tool_name='web_search',
+            content='result',
+            tool_call_id=IsStr(),
+            timestamp=IsDatetime(),
+            provider_name='groq',
+        )
+        if returns
+        else NativeToolCallPart(tool_name='web_search', args={'query': 'x'}, tool_call_id=IsStr(), provider_name='groq')
+    )
     stream = text_chunk('<thi'), chunk([ChoiceDelta(executed_tools=[executed_tool])]), chunk([])
     mock_client = MockGroq.create_mock_stream(stream)
     m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
