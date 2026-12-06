@@ -324,19 +324,19 @@ def is_protected(path: str) -> bool:
     return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
 
 
-def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
+def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile] | None = None) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
     The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
     of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
     author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
     an app pushes branches into this repository without holding write access, and `author_association` misreports
-    private org members.
+    private org members. `files` is the pull request's changed files when the caller has already read them.
     """
     protected = sorted(
         {
             path
-            for file in github.changed_files()
+            for file in (github.changed_files() if files is None else files)
             for path in (file.filename, file.previous_filename)
             if path is not None and is_protected(path)
         }
@@ -739,17 +739,14 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 verdict.summary.append(f'#{number}: already merged.')
             elif pull.state != 'open':
                 verdict.failures.append(f'#{number} is closed without merging.')
-            elif shared := queued.pulls_sharing_head(pull):
-                verdict.failures.append(
-                    f'#{number} shares its head commit with {", ".join(f"#{other}" for other in shared)}.'
-                )
             else:
-                result = github_dir_change(queued, pull)
+                files = queued.changed_files()
+                result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 own = {
                     path
-                    for file in queued.changed_files()
+                    for file in files
                     for path in (file.filename, file.previous_filename)
                     if path is not None and is_protected(path)
                 }

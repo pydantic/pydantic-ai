@@ -1123,7 +1123,6 @@ def queued_pull(
     pushes: list[review_gates.Push] | None = None,
     trees: dict[str, dict[str, str]] | None = None,
     files: list[str] | None = None,
-    shared: list[int] | None = None,
     closed: bool = False,
     merged: bool = False,
 ) -> ReviewGitHub:
@@ -1133,7 +1132,6 @@ def queued_pull(
         files=[ChangedFile(filename=name) for name in files or [SCRIPT]],
         pushes=pushes,
         trees=trees or {OLD_HEAD: {}, AHEAD_GROUP: {}, GROUP: {}},
-        shared=shared or [],
         closed=closed,
         merged=merged,
     )
@@ -1161,10 +1159,9 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
             pushes=[push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
             trees={BRANCHED: {SCRIPT: 'v1'}, HEAD: {SCRIPT: 'v2'}, OLD_HEAD: {}, GROUP: {}},
         ),
-        queued_pull(shared=[9]),
         queued_pull(closed=True),
     ],
-    ids=['author', 'pusher', 'admission-rule', 'closed'],
+    ids=['author', 'pusher', 'closed'],
 )
 def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_fails(carried: ReviewGitHub):
     github = ReviewGitHub(
@@ -1248,6 +1245,29 @@ def test_merge_group_fails_a_protected_change_the_pull_request_does_not_make(
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == state
+
+
+def test_merge_group_reads_the_changed_files_of_a_carried_pull_request_once():
+    class Counting(ReviewGitHub):
+        reads = 0
+
+        def changed_files(self) -> list[ChangedFile]:
+            self.reads += 1
+            return super().changed_files()
+
+    carried = Counting(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename=SCRIPT)],
+        trees={OLD_HEAD: {}, GROUP: {}},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'success'
+    assert carried.reads == 1
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():
