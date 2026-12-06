@@ -1404,6 +1404,11 @@ class _RecordsContentFiles:
         outer_digests = _dumped_file_digests.get()
         token = _dumped_file_digests.set(record.digests)
         try:
+            if info.mode_is_json:
+                # The model-facing text of a tool return is always dumped with aliases (see
+                # `_tool_return_text`); dump the stored form the same way so a history round trip
+                # reloads content whose keys match the text resumed runs send.
+                return tool_return_ta.dump_python(value, mode='json', by_alias=True)
             return handler(value)
         finally:
             _dumped_file_digests.reset(token)
