@@ -7084,3 +7084,103 @@ async def test_an_approved_call_that_asks_a_question_stays_pending_as_one() -> N
     assert isinstance(result.output, DeferredToolRequests)
     assert [call.tool_call_id for call in result.output.calls] == ['external', 'approval']
     assert result.output.kind('approval') == 'question'
+
+
+def test_tool_return_aliases_survive_history_json_roundtrip():
+    """A history JSON round trip reloads tool-return content with alias keys, so resumed runs
+    send the same tool-result text as the original run.
+
+    Regression test for https://github.com/pydantic/pydantic-ai/issues/16346.
+    """
+    import json
+
+    from pydantic import BaseModel, ConfigDict
+    from pydantic.alias_generators import to_camel
+
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import (
+        ModelMessage,
+        ModelMessagesTypeAdapter,
+        ModelRequest,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+    )
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    class Order(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
+        order_id: int
+        customer_name: str
+
+    def get_order(order_id: int) -> Order:
+        return Order(order_id=order_id, customer_name='Ann')
+
+    def get_note() -> dict[str, int]:
+        return {'control_value': 1}
+
+    def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = [
+            part
+            for message in messages
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if not returns:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(tool_name='get_order', args={'order_id': 1}, tool_call_id='c1'),
+                    ToolCallPart(tool_name='get_note', args={}, tool_call_id='c2'),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content=returns[-1].model_response_str())])
+
+    agent = Agent(FunctionModel(model_func), tools=[get_order, get_note])
+    run = agent.run_sync('get order 1 and its note')
+    original_text = run.output
+    assert json.loads(original_text) == {'control_value': 1}
+    aliased_return_parts = [
+        part
+        for message in run.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'get_order'
+    ]
+    assert json.loads(aliased_return_parts[0].model_response_str()) == {'orderId': 1, 'customerName': 'Ann'}
+
+    history_json = run.all_messages_json()
+    dumped = json.loads(history_json)
+    tool_return_parts = [
+        part
+        for message in dumped
+        if message['kind'] == 'request'
+        for part in message['parts']
+        if part['part_kind'] == 'tool-return' and part['tool_name'] == 'get_order'
+    ]
+    assert len(tool_return_parts) == 1
+    content = tool_return_parts[0]['content']
+    assert content == {'orderId': 1, 'customerName': 'Ann'}
+    assert 'order_id' not in content
+
+    restored = ModelMessagesTypeAdapter.validate_json(history_json)
+    restored_parts = [
+        part
+        for message in restored
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'get_order'
+    ]
+    assert len(restored_parts) == 1
+    assert json.loads(restored_parts[0].model_response_str()) == {'orderId': 1, 'customerName': 'Ann'}
+    assert 'order_id' not in restored_parts[0].model_response_str()
+
+    control_parts = [
+        part
+        for message in restored
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'get_note'
+    ]
+    assert json.loads(control_parts[0].model_response_str()) == {'control_value': 1}
