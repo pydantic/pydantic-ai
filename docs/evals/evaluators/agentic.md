@@ -7,18 +7,20 @@ description: "Evaluate AI agent tool calls with Pydantic Evals: check the agent 
 Deterministic, span-based evaluators that grade an agent's *trajectory* — the sequence and arguments of tool calls — rather than just its final output.
 
 !!! note "Requires the logfire SDK"
-    These evaluators read the OpenTelemetry span tree captured during the run, so the
+    These evaluators generally read the OpenTelemetry span tree captured during the run, so the
     [`logfire`](../how-to/logfire-integration.md) SDK must be installed and configured. No Pydantic Logfire
-    account is needed: the SDK captures spans locally.
+    account is needed: the SDK captures spans locally. `MaxModelRequests` can instead use a
+    `requests` metric recorded during the task and does not require span-tree instrumentation
+    when that metric is available.
 
     ```bash
     pip install 'pydantic-evals[logfire]'
     ```
 
-    If spans aren't available, each evaluator returns a failing result
-    (`False` for the boolean evaluators, `0.0` for `TrajectoryMatch`) with
-    a reason pointing at logfire configuration, rather than raising.
-
+    Without a span tree, span-tree-based evaluators return a failing result
+    (`False` for the boolean evaluators, `0.0` for `TrajectoryMatch`) with a
+    reason pointing at logfire configuration. `MaxModelRequests` only returns this
+    failure when no valid `requests` metric or span tree is available.
 !!! warning "Locally-executed tools only"
     These evaluators see tools whose execution produces a local OpenTelemetry
     span — i.e. tools that Pydantic AI invokes itself. Native tools
@@ -243,7 +245,8 @@ dataset = Dataset(
 **Parameters:**
 
 - `MaxToolCalls`: `max_calls` (`int`) — maximum allowed locally-executed tool calls. `include_failed` (`bool`, default `True`) controls whether attempts that ended in an error count against the budget (by default they do — they still consumed time and tokens).
-- `MaxModelRequests`: `max_requests` (`int`) — maximum allowed model (chat) requests. Prefers the `requests` value from `ctx.metrics` when available, otherwise counts LLM request spans directly (both use the same criteria).
+- `MaxModelRequests`: `max_requests` (`int`) — maximum allowed model (chat) requests. Prefers the `requests` value from `ctx.metrics` when available, otherwise counts LLM request spans directly (both use the same criteria). Unlike the other evaluators on this page, it can evaluate the metric alone without instrumentation when no span tree was
+  captured.
 - Both accept `evaluation_name` (`str | None`) to customize the name in reports — useful when the same budget check appears at both the dataset and case level.
 
 **Returns:** [`EvaluationReason`][pydantic_evals.evaluators.EvaluationReason] with a `bool` value. The `reason` includes the observed count and the budget.
