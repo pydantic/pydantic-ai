@@ -17,9 +17,8 @@ TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | VideoUrl | B
 (including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) holding the audio bytes.
 
 Video containers like MP4 and WebM are accepted too, as long as the provider supports them, since their
-audio track is what gets transcribed. Providers that accept remote URLs directly may forward `AudioUrl`
-or `VideoUrl` without downloading client-side unless `force_download=True` is set; providers that require
-uploaded bytes download the URL within Pydantic AI's per-request download budget.
+audio track is what gets transcribed. `AudioUrl` and `VideoUrl` inputs are downloaded within Pydantic AI's
+per-request download budget.
 """
 
 

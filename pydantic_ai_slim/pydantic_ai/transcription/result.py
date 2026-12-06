@@ -46,10 +46,9 @@ class TranscriptionResult:
     timestamps: Sequence[SpeechTimestamp] = field(default_factory=list[SpeechTimestamp])
     """Timed spans of the transcript, if the provider returned them.
 
-    Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets,
-    a `'segment'` or `'word'` granularity, and an optional `speaker` identifier when diarization is enabled.
-    Empty when the provider or the requested response format doesn't include timestamps; see the provider's
-    settings for how to request them.
+    Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets
+    and a `'segment'` or `'word'` granularity. Empty when the provider or the requested response format
+    doesn't include timestamps; see the provider's settings for how to request them.
     """
 
     timestamp: datetime = field(default_factory=_now_utc)

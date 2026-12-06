@@ -25,8 +25,8 @@ from .wrapper import WrapperTranscriptionModel
 
 __all__ = 'InstrumentedTranscriptionModel', 'instrument_transcription_model'
 
-_CONTENT_SETTINGS = frozenset({'openai_prompt'})
-"""Setting keys that carry user/transcript content and are redacted when `include_content=False`."""
+_NON_CONTENT_SETTINGS = frozenset({'languages', 'openai_temperature', 'openai_response_format'})
+"""Setting keys known to carry no user/transcript content, recorded even when `include_content=False`."""
 
 
 def instrument_transcription_model(
@@ -82,16 +82,13 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
         }
 
         include_content = self.instrumentation_settings.include_content
-        recorded_settings: dict[str, object] | None = None
-        if self.instrumentation_settings.include_model_request_parameters:
-            # `extra_headers` and `extra_body` can carry credentials, so they are never recorded.
-            excluded = {'extra_headers', 'extra_body'}
-            if not include_content:
-                # Prompts can hold the transcript of a previous audio segment.
-                excluded |= _CONTENT_SETTINGS
-            recorded_settings = {key: value for key, value in settings.items() if key not in excluded}
-            if recorded_settings:
-                attributes['transcription_settings'] = json.dumps(serialize_any(recorded_settings))
+        recorded_settings = (
+            _recorded_settings(settings, include_content=include_content)
+            if self.instrumentation_settings.include_model_request_parameters
+            else None
+        )
+        if recorded_settings:
+            attributes['transcription_settings'] = json.dumps(serialize_any(recorded_settings))
 
         attributes['logfire.json_schema'] = json.dumps(
             {
@@ -199,6 +196,16 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
             GEN_AI_REQUEST_MODEL_ATTRIBUTE: model.model_name,
             **server_attributes(model.base_url),
         }
+
+
+def _recorded_settings(settings: TranscriptionSettings, *, include_content: bool) -> dict[str, object]:
+    """Filter transcription settings for span recording, excluding credentials and (when disabled) content."""
+    if include_content:
+        # `extra_headers` and `extra_body` can carry credentials, so they are never recorded.
+        return {key: value for key, value in settings.items() if key not in {'extra_headers', 'extra_body'}}
+    # When `include_content=False`, allowlist only known content-free settings so prompts or custom
+    # provider vocabulary hints are never leaked.
+    return {key: value for key, value in settings.items() if key in _NON_CONTENT_SETTINGS}
 
 
 def _transcription_cost(result: TranscriptionResult) -> Decimal | None:

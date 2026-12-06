@@ -110,18 +110,6 @@ def test_transcription_result_cost_requires_model_name():
         result.cost()
 
 
-def test_speech_timestamp_speaker_field():
-    without_speaker = SpeechTimestamp(text='hello', start_ms=0, duration_ms=500, granularity='segment')
-    with_speaker = SpeechTimestamp(
-        text='hello', start_ms=0, duration_ms=500, granularity='segment', speaker='speaker_0'
-    )
-
-    assert without_speaker.speaker is None
-    assert 'speaker' not in repr(without_speaker)
-    assert with_speaker.speaker == 'speaker_0'
-    assert "speaker='speaker_0'" in repr(with_speaker)
-
-
 async def test_settings_merge_model_then_transcriber_then_call():
     """Per-call settings override the transcriber's, which override the model's own defaults."""
     test_model = TestTranscriptionModel(settings={'languages': ['fr'], 'extra_body': {'tier': 'base'}})
@@ -426,20 +414,36 @@ async def test_instrumentation_respects_content_and_request_parameter_flags(capf
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
 @requires_openai
 @pytest.mark.parametrize('include_content', [True, False])
-async def test_instrumentation_records_prompt_only_with_content(capfire: CaptureLogfire, include_content: bool):
-    """`openai_prompt` is content, like the transcript, so request parameters alone don't record it."""
+async def test_instrumentation_records_non_content_settings_only_when_content_disabled(
+    capfire: CaptureLogfire, include_content: bool
+):
+    """When `include_content=False`, only allowlisted content-free settings are recorded (dropping prompts and custom keys)."""
     transcriber = Transcriber(
         TestTranscriptionModel(),
         instrument=InstrumentationSettings(include_content=include_content, include_model_request_parameters=True),
     )
 
-    await transcriber.transcribe(
-        AUDIO, settings=OpenAITranscriptionSettings(languages=['en'], openai_prompt='Pydantic')
+    custom_settings = cast(
+        TranscriptionSettings,
+        {
+            **OpenAITranscriptionSettings(languages=['en'], openai_temperature=0.2, openai_prompt='Pydantic'),
+            'custom_provider_prompt': 'prior transcript',
+        },
     )
+    await transcriber.transcribe(AUDIO, settings=custom_settings)
 
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     span = next(span for span in spans if 'transcription' in span['name'])
-    expected = {'languages': ['en'], 'openai_prompt': 'Pydantic'} if include_content else {'languages': ['en']}
+    expected = (
+        {
+            'languages': ['en'],
+            'openai_temperature': 0.2,
+            'openai_prompt': 'Pydantic',
+            'custom_provider_prompt': 'prior transcript',
+        }
+        if include_content
+        else {'languages': ['en'], 'openai_temperature': 0.2}
+    )
     assert span['attributes']['transcription_settings'] == expected
 
 

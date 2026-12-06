@@ -53,9 +53,7 @@ holding the audio bytes, such as a voice message received by your application or
 audio is encoded, so it must be an audio type, or a video type for containers like MP4 and WebM whose audio track is
 transcribed.
 
-Providers that accept remote URLs directly may forward `AudioUrl` or `VideoUrl` without downloading client-side unless
-`force_download=True` is set; providers that require uploaded bytes (including OpenAI) download the URL within
-Pydantic AI's per-request download budget (50 MiB per file).
+`AudioUrl` and `VideoUrl` inputs are downloaded within Pydantic AI's per-request download budget (50 MiB per file).
 
 OpenAI accepts FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM, up to 25 MB per file. Any other media type raises
 [`UserError`][pydantic_ai.exceptions.UserError] before a request is made.
@@ -255,10 +253,10 @@ Transcriber.instrument_all()
 
 Each call opens a span named `transcription {model}` carrying `gen_ai.operation.name='transcription'` and
 `gen_ai.output.type='text'`, with the model identity, usage, cost, and `timestamp_count`. `transcription` is a custom
-operation name: the OpenTelemetry GenAI conventions enumerate no value for speech-to-text. The transcript and the
-`openai_prompt` setting are recorded unless
-[`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled. The audio itself, audio
-URLs, and the `extra_headers` and `extra_body` request escape hatches are never recorded.
+operation name: the OpenTelemetry GenAI conventions enumerate no value for speech-to-text. When
+[`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled, the transcript is omitted and
+only known content-free settings (`languages`, `openai_temperature`, `openai_response_format`) are recorded. The audio
+itself, audio URLs, and the `extra_headers` and `extra_body` request escape hatches are never recorded.
 
 See the [Debugging and Monitoring guide](logfire.md) for more details on using Logfire with Pydantic AI.
 

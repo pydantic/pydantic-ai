@@ -4453,9 +4453,6 @@ class SpeechTimestamp:
     granularity: SpeechTimestampGranularity = 'word'
     """How much text this timestamp covers: a single `'word'`, or a `'segment'` of one or more words."""
 
-    speaker: str | None = None
-    """Speaker identifier for this span when the provider performs speaker diarization, else `None`."""
-
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
