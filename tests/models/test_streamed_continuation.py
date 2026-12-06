@@ -1781,11 +1781,16 @@ async def test_live_token_reads_match_the_response_snapshot(shape: str, resumed:
     assert context_sizes[0] == 3
 
 
-async def test_live_token_reads_of_a_replayed_response_match_its_snapshot() -> None:
+@pytest.mark.parametrize('resumed', [False, True])
+async def test_live_token_reads_of_a_replayed_response_match_its_snapshot(resumed: bool) -> None:
     response = ModelResponse(parts=[TextPart('a'), TextPart('b')], usage=RequestUsage(input_tokens=9, output_tokens=2))
     mark_context_input_tokens(response, 4)
 
-    context_sizes = await _assert_token_reads_match_the_snapshot(_ReplayedModel(responses=[response]), user_prompt='go')
+    kwargs: dict[str, Any] = {'user_prompt': 'go'}
+    if resumed:
+        kwargs = {'message_history': (await _walk_away())[0]}
+
+    context_sizes = await _assert_token_reads_match_the_snapshot(_ReplayedModel(responses=[response]), **kwargs)
 
     assert set(context_sizes) == {4}
 
