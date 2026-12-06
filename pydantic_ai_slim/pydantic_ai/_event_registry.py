@@ -66,7 +66,8 @@ class EventRegistry(dict[str, _EventClassT], Generic[_EventClassT]):
         # A class first registered inside a sandbox belongs to that sandbox's module, which mustn't outlive it here.
         if not keeps_canonical_registration():
             for base in event_cls.__mro__:
-                if module := sys.modules.get(base.__module__):
+                # Some packages put a stand-in object in `sys.modules`, which may not take a weak reference.
+                if isinstance(module := sys.modules.get(base.__module__), ModuleType):
                     _host_modules[base.__module__] = module
         _bump_registry_version()
 

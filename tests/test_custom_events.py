@@ -673,6 +673,30 @@ def test_replay_isolation_canonicalizes_an_init_false_field():
         CUSTOM_EVENT_TYPES.pop('init_false', None)
 
 
+def test_base_from_a_module_stand_in_that_takes_no_weak_reference(monkeypatch: pytest.MonkeyPatch):
+    """A class registers when a base's `__module__` names a `sys.modules` entry that isn't a module."""
+
+    class StandIn:
+        # Leaves out `__weakref__`.
+        __slots__ = ('__dict__',)
+
+    monkeypatch.setitem(sys.__dict__['modules'], 'stand_in_module', StandIn())
+
+    class Mixin:
+        pass
+
+    Mixin.__module__ = 'stand_in_module'
+    try:
+
+        @dataclass(kw_only=True)
+        class MixedInEvent(CustomEvent, Mixin, name='mixed_in'):
+            done: int = 0
+
+        assert CUSTOM_EVENT_TYPES['mixed_in'] is MixedInEvent
+    finally:
+        CUSTOM_EVENT_TYPES.pop('mixed_in', None)
+
+
 async def test_event_delivered_while_tool_still_running():
     """An emitted event reaches stream consumers while the emitting tool is still executing.
 
