@@ -233,17 +233,18 @@ To add a package a script needs, add it to `.github/scripts/requirements.in`, re
 
 # `Protect .github` keeps external changes out of this directory
 
-`protect-github-dir.yml` fails a PR that changes anything under `.github/` unless its
-author is trusted. Everything here executes with repository credentials, so an edit from
-outside the org is a supply-chain change rather than an ordinary code review — a
-maintainer carries legitimate ones forward in their own PR (#7024 is the case that
-prompted the guard).
+`protect-github-dir.yml` fails a PR that changes anything under `.github/`, or the root
+`SECURITY.md` or `THREAT_MODEL.md`, unless its author is trusted. Everything under `.github/`
+executes with repository credentials, so an edit from outside the org is a supply-chain change
+rather than an ordinary code review — a maintainer carries legitimate ones forward in their own PR
+(#7024 is the case that prompted the guard). The security policy and threat model get the same rule
+because they define what counts as a vulnerability and how one is reported.
 
 **`Gate: .github changes by a maintainer` is the merge gate for `.github/`.** `PR Review Gates`
 publishes that commit status from default-branch `review_gates.py`. It applies this guard's author
 rule and also checks who pushed each change; see
-[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). It blocks only
-once the `main` ruleset lists it as a required status check; until then it is advisory. The guard
+[PR metadata gates enforce the merge bar](#pr-metadata-gates-enforce-the-merge-bar). The
+`pydantic-ai-review-gates` app posts it, and the `main` ruleset requires it from that app. The guard
 job, `.github Directory Guard`, reports the author verdict early and posts the explanation, but the
 PR's own copy runs it.
 
@@ -294,19 +295,21 @@ holds for approval, `PR Review Gates` does not wake, and the `Gate:` status stay
 
 `pr-gates.yml` checks that a PR adding an API compatibility waiver has the `compatibility impact` label.
 It runs the PR's copy of `pr_gates.py` with a read-only token. The separate `pr-review-gates.yml`
-workflow runs default-branch `review_gates.py` with permission to publish commit statuses, so it
-never executes contribution code with a write token. The workflows have distinct job names because
-GitHub matches required checks by job name, even across workflows and event types.
+workflow runs default-branch `review_gates.py`, which posts commit statuses as the
+`pydantic-ai-review-gates` app, so it never executes contribution code with a write token. The
+workflows have distinct job names because GitHub matches required checks by job name, even across
+workflows and event types.
 
-`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, or renames
-one out of it, unless its author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
+`Gate: .github changes by a maintainer` fails a PR that changes a file under `.github/`, the root
+`SECURITY.md` or `THREAT_MODEL.md` (`PROTECTED_ROOT_FILES`), or renames one of them away, unless its
+author is a `User` with `write` or `admin` permission, or `dependabot[bot]`.
 It also fails when the head still carries such a change from a push by any other account. The
 repository activity log names the account behind each push, whether it came from `git push` or the
 API; a commit's author and committer name only whoever wrote the commit. A push counts for a file only
 when it changed the file and the head still differs from the file before that push. A merge of the
 base branch that changes only other files, or a push a later push reverts, does not count. A merge
 that combines the base branch's change to a file with the pull request's own change to that file
-does count. Once an account that may not change `.github/` pushes a change to a file there, the gate
+does count. Once an account that may not change protected files pushes a change to one, the gate
 fails while the head's copy of that file differs from its content before that push: to keep the
 change, move it to a branch a maintainer pushes, and restoring the file also clears the failure.
 The log must trace the branch back to its creation or to a commit on its base, or the
@@ -357,13 +360,12 @@ review-thread trigger, so resolving an optional finding's thread updates the sta
 `PR Review Gates`, which also runs on PR Bots and `PR Review Checks` completion. These
 cover writes by `GITHUB_TOKEN`, which cannot trigger the observer. Do not add a `pull_request_target` trigger to `PR Review Gates`:
 GitHub blocks that event by default in public repositories (#12961). The publisher binds each
-pull request wake-up to the unique open PR GitHub reports for its exact head SHA and repository. A review or
+pull request wake-up to an open PR GitHub reports for its exact head SHA and repository. A review or
 inline-comment run reports the base repository as its head repository, even for a fork PR, so that
-wake-up binds to the unique open PR at its exact head SHA and branch, from any repository. It ignores
-titles and artifacts, and a stale or ambiguous event cannot write statuses to another head. Fork
+wake-up binds to an open PR at its exact head SHA and branch, from any repository. It ignores
+titles and artifacts, and a stale event cannot write statuses to another head. Fork
 observers may need contributor approval. A completed `PR Review Checks` run on one of `main`'s merge
-groups, whatever its conclusion, reports the merge group's statuses on that run's head SHA. The
-`merge_group` trigger reports them too.
+groups, whatever its conclusion, reports the merge group's statuses on that run's head SHA.
 
 The `Gate: …` commit statuses carry the review verdict. The publisher job succeeds after publishing
 those statuses, including a failing verdict for an unmet requirement. The job fails on publisher errors.
@@ -374,6 +376,22 @@ default-branch `PR Review Gates` run to recover from an API failure or delayed o
 branch-selectable dispatch to this privileged workflow. Do not rerun a run whose `Resolve review gate target` job
 was skipped. That run woke on a cancelled run or a skipped `PR Review Checks` run, outside merge groups, and its rerun
 skips again.
+
+The publisher job posts every `Gate:` status with a token from the `pydantic-ai-review-gates` app,
+which holds only the commit statuses permission. Its key, `REVIEW_GATES_APP_PRIVATE_KEY`, and
+`REVIEW_GATES_APP_CLIENT_ID` live in the `review-gates` environment. That environment admits only
+`main`, the branch of the job's `workflow_run` runs, and no other job uses it. The job sets
+`deployment: false`, so its runs create no deployment records; a custom deployment protection rule on
+the environment would fail the job.
+Every read uses `GITHUB_TOKEN`, which holds no statuses permission. A run that cannot create the app
+token therefore writes no status, and the head keeps its earlier `Gate:` statuses until a run
+creates the token.
+
+Commit statuses belong to the head commit, so open PRs at one head share them. When another open PR
+has the same head, every `Gate:` status on that head fails. Close the other PRs, or push a new commit
+to one of them. A PR left alone on the old head keeps its failed statuses until its own
+`PR Review Gates` run for that head is rerun.
+
 Workflows and scripts remain owned in `.github/CODEOWNERS`.
 
 # `PR Review Checks` reviews every same-repository pull request head
@@ -722,9 +740,9 @@ This value runs the chain above, then falls back to Hy4 Flash on Go, then to Hy4
 # A copy of the repository picks the `CI` Linux runner
 
 The `CI_LINUX_RUNNER` repository variable sets the runner label of `check` and of every Linux job
-it depends on, including the jobs of `clai2-web.yml`. It also sets the label of the
+it depends on, including the jobs of `pax-web.yml`. It also sets the label of the
 `latest-versions-canary.yml` jobs that `ci.yml` runs on tags. Those two reusable workflows read
-it wherever they run, so it also moves the build that `clai2-bleeding.yml` publishes and the
+it wherever they run, so it also moves the build that `pax-bleeding.yml` publishes and the
 scheduled canary of `latest-versions-canary-nightly.yml`. A fork or other copy sets it when
 GitHub's standard runners are too small or unavailable for those jobs.
 Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback label,
@@ -736,7 +754,7 @@ Leave it unset in pydantic/pydantic-ai: unset, each job runs on its fallback lab
   for the embedded Hatchet engine, and several harness integration jobs start Docker containers.
 - GitHub passes no configuration variables to a run for a pull request from a fork. Those runs
   use the fallback labels.
-- The Linux leg of `test-clai2-clipboard` reads the variable. Its macOS and Windows legs stay on
+- The Linux leg of `test-pax-clipboard` reads the variable. Its macOS and Windows legs stay on
   GitHub's runners.
 
 The release and docs-deploy jobs run only in pydantic/pydantic-ai, so a tag pushed to a copy

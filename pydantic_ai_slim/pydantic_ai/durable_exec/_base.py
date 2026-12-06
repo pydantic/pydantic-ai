@@ -89,6 +89,7 @@ from pydantic_ai.workspaces import Workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .. import _usage_attribution
+from .._context_size import mark_context_window
 from .._model_request_attempts import AttemptStart, AttemptTiming, mark_attempt_timing
 from .._run_context import durable_unit_scope, in_durable_unit
 from ..models.wrapper import serving_wrapper_scope
@@ -108,6 +109,7 @@ from ._capability_operation import (
     collect_capability_operations,
     recover_capability,
 )
+from ._engine_support import dump_function_call_args
 from ._operation import (
     CacheIdentity,
     CapabilityOperationId,
@@ -1785,6 +1787,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> Any:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await call_tool(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -1799,6 +1802,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             tool: ToolsetTool[AgentDepsT],
             config: Any,
         ) -> None:
+            tool_args = dump_function_call_args(backend.parameter_transports, toolset, tool, tool_args)
             with self._tool_call_payload_errors(name), unit_bodies_run_here() as run_here:
                 payload = await validate_args(
                     ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=tool), config=config
@@ -2327,6 +2331,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         try:
             async with self._durable_model_scope(params.model_id, params.run_context, serving=True) as (model, _):
                 response = await model.request(params.messages, params.model_settings, params.model_request_parameters)
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit. An engine that runs a
@@ -2381,6 +2386,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     response = streamed.get()
                 # Read again, for what closing the stream filled in.
                 response = streamed.get()
+                mark_context_window(response, model.model_name, model.context_window)
         except BaseException as error:
             if isinstance(error, Exception):
                 # Timed here, as a replay raises the recorded error without running the unit.
