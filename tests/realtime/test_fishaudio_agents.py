@@ -13,7 +13,6 @@ import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
-from opentelemetry.sdk.trace import TracerProvider
 from pydantic import BaseModel
 
 from pydantic_ai import Agent
@@ -39,8 +38,8 @@ from pydantic_ai.messages import (
     ToolCallPart,
     ToolReturnPart,
 )
+from pydantic_ai.providers import Provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
-from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.realtime import RealtimeError
 from pydantic_ai.realtime.codec import (
     CommitAudio,
@@ -54,6 +53,7 @@ from ..conftest import try_import
 with try_import() as imports_successful:
     from livekit import rtc
     from livekit.rtc.participant import PublishDataError, PublishTrackError
+    from opentelemetry.sdk.trace import TracerProvider
 
     from pydantic_ai.realtime import fishaudio_agents as rt_fish
     from pydantic_ai.realtime.fishaudio_agents import (
@@ -96,10 +96,11 @@ class FakeLiveKitTransport:
     published_data: list[tuple[str, dict[str, Any]]] = field(default_factory=list[tuple[str, dict[str, Any]]])
     sent_audio: list[bytes] = field(default_factory=list[bytes])
     closed: bool = False
-    _queue: asyncio.Queue[_TransportEvent | Exception] = field(
-        default_factory=asyncio.Queue[_TransportEvent | Exception]
-    )
+    _queue: asyncio.Queue[_TransportEvent | Exception] = field(init=False)
     _published_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __post_init__(self) -> None:
+        self._queue = asyncio.Queue()
 
     @property
     def is_connected(self) -> bool:
@@ -360,11 +361,21 @@ def test_profile_flags_are_honest() -> None:
 
 
 def test_model_rejects_foreign_provider() -> None:
+    class _ForeignProvider(Provider[Any]):
+        @property
+        def name(self) -> str:
+            return 'foreign'
+
+        @property
+        def base_url(self) -> str:
+            raise NotImplementedError
+
+        @property
+        def client(self) -> Any:
+            raise NotImplementedError
+
     with pytest.raises(UserError, match='requires a `FishAudioProvider`'):
-        FishAudioAgentsRealtimeModel(
-            AGENT_ID,
-            provider=OpenAIProvider(api_key='k'),  # pyright: ignore[reportArgumentType]
-        )
+        FishAudioAgentsRealtimeModel(AGENT_ID, provider=_ForeignProvider())
 
 
 # --- Preflight, settings, overrides, transport validation ----------------------------------------
@@ -598,10 +609,13 @@ async def test_unsupported_settings_warnings() -> None:
             'reconnect': {'max_attempts': 2},
         },
     )
-    with pytest.warns(UnsupportedSettingWarning):
+    with pytest.warns(UnsupportedSettingWarning) as record:
         async with agent.realtime(model).session() as session:
             transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
             _ = [e async for e in session]
+    warning_messages = [str(w.message) for w in record]
+    assert any('parallel_tool_calls' in msg for msg in warning_messages)
+    assert any('reconnect' in msg for msg in warning_messages)
 
 
 # --- Tool sync & draft/publish safety -------------------------------------------------------------
@@ -2199,3 +2213,124 @@ async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(mo
     tool_usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
     assert len(tool_usages) == 1
     assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']
+
+
+async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover `const: null` comparison, `_deep_merge` immutability, concurrent draft edit guard, and tail deadline."""
+    # 1. `const: null` is preserved during schema comparison (never dropped as absent).
+    assert not rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
+        {'type': 'object', 'properties': {'x': {'const': None}}},
+        {'type': 'object', 'properties': {'x': {}}},
+    )
+    assert rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
+        {'type': 'object', 'properties': {'x': {'const': None, 'title': 'NullOnly'}}},
+        {'type': 'object', 'properties': {'x': {'const': None}}},
+    )
+
+    # 2. `_deep_merge` does not mutate shared `model.settings` dicts across sessions.
+    shared_fallback: dict[str, Any] = {'mode': 'manual', 'models': [{'provider': 'openai'}]}
+    shared_settings = FishAudioAgentsRealtimeModelSettings(
+        fishaudio_agents_tool_sync='off',
+        fishaudio_agents_llm_fallback=shared_fallback,
+    )
+    rest = FakeFishRest()
+    agent = Agent()
+    t1 = FakeLiveKitTransport()
+    model1 = _make_model(rest, t1, settings=shared_settings)
+    async with agent.realtime(
+        model1,
+        model_settings=FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_overrides={'llm': {'fallback': {'api_key': 'tenant_1_secret'}}}
+        ),
+    ).session() as session:
+        t1.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    assert 'api_key' not in shared_fallback
+
+    # 3. Concurrent draft edits made while patching an attached tool fail loudly before publishing.
+    agent_sync = Agent()
+
+    @agent_sync.tool_plain
+    async def owned() -> str:
+        """Updated description."""
+        raise NotImplementedError
+
+    config_fetches = 0
+
+    def _concurrent_draft(request: httpx2.Request) -> httpx2.Response | None:
+        nonlocal config_fetches
+        if request.method == 'GET' and request.url.path == f'/v1/agent/agents/{AGENT_ID}/config':
+            config_fetches += 1
+            if config_fetches == 1:
+                return httpx2.Response(
+                    200,
+                    json={
+                        'agent_id': AGENT_ID,
+                        'config_hash': 'sha256:live_v2',
+                        'prompt': {'system_prompt': 'Original'},
+                        'tools': {'enabled': True, 'tool_ids': ['t1']},
+                    },
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    'agent_id': AGENT_ID,
+                    'config_hash': 'sha256:live_v2_concurrent',
+                    'prompt': {'system_prompt': 'Edited concurrently'},
+                    'tools': {'enabled': True, 'tool_ids': ['t1']},
+                },
+            )
+        return None
+
+    rest_race = FakeFishRest(
+        live_tool_ids=['t1'],
+        draft_tool_ids=['t1'],
+        tools={
+            't1': {
+                'tool_id': 't1',
+                'name': 'owned',
+                'description': 'Old description.',
+                'tool_type': 'client',
+                'parameters': {'additionalProperties': False, 'type': 'object', 'properties': {}},
+                'expects_response': True,
+            }
+        },
+        tool_dependents={'t1': [{'agent_id': AGENT_ID}]},
+        custom_handler=_concurrent_draft,
+    )
+    model_race = _make_model(
+        rest_race,
+        FakeLiveKitTransport(),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='sync'),
+    )
+    with pytest.raises(UserError, match='draft changed during tool sync'):
+        async with agent_sync.realtime(model_race).session():
+            pass  # pragma: no cover
+    assert not any(path.endswith('/publish') for _, path, _, _ in rest_race.requests)
+
+    # 4. Transcript tail deadline expires even under a stream of unrelated transport events.
+    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 0.0)
+    t_deadline = FakeLiveKitTransport()
+    conn_deadline = FishAudioAgentsRealtimeConnection(t_deadline, session_id='sess_deadline')
+    t_deadline.push(_AgentStateEvent(state='speaking'))
+    t_deadline.push(_AudioChunkEvent(data=PCM_CHUNK))
+    t_deadline.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_hung',
+            text='Never closes',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    t_deadline.push(_AgentStateEvent(state='listening'))
+    # Push unrelated unknown events immediately after: deadline <= 0 must still fire before draining them.
+    t_deadline.push_agent_event({'type': 'future.ping'})
+    t_deadline.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    frames = [frame async for frame in conn_deadline.frames()]
+    flat = [ev for frame in frames for ev in frame]
+    assert any(isinstance(ev, rt_fish.ResponseDone) and not ev.interrupted for ev in flat)

@@ -266,6 +266,11 @@ class _AgentDraftConfig(BaseModel):
     def tool_ids(self) -> list[str]:
         return list(self.tools.tool_ids) if self.tools is not None else []
 
+    @property
+    def config_snapshot(self) -> dict[str, Any]:
+        """All draft fields except volatile hash/timestamp metadata, to detect concurrent edits."""
+        return self.model_dump(exclude={'config_hash', 'updated_at'})
+
 
 class _AgentVersionSummary(BaseModel):
     model_config = ConfigDict(extra='allow')
@@ -868,7 +873,9 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
     for key, value in override.items():
         existing = base.get(key)
         if isinstance(value, dict) and isinstance(existing, dict):
-            _deep_merge(cast('dict[str, Any]', existing), cast('dict[str, Any]', value))
+            merged = dict(cast('dict[str, Any]', existing))
+            _deep_merge(merged, cast('dict[str, Any]', value))
+            base[key] = merged
         else:
             base[key] = value
 
@@ -894,9 +901,11 @@ def _normalize_schema_for_compare(schema: dict[str, Any]) -> dict[str, Any]:
     """Normalize harmless server/client JSON Schema defaults for tool comparison."""
     normalized: dict[str, Any] = {}
     for key, value in schema.items():
-        if key in ('title', '$schema') or value is None:
+        if key in ('title', '$schema') or (value is None and key != 'const'):
             continue
-        if (entry := _normalize_schema_value(key, value)) is not None:
+        if key == 'const' and value is None:
+            normalized[key] = None
+        elif (entry := _normalize_schema_value(key, value)) is not None:
             normalized[key] = entry
     return normalized
 
@@ -1443,12 +1452,23 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 patched_attached = True
             target_tool_ids.append(existing_id)
 
-        expected_hash = (await self._fetch_draft_config()).config_hash if patched_attached else draft.config_hash
+        expected_hash = await self._resolve_publish_hash(draft, patched_attached=patched_attached)
         await self._publish_tools(
             expected_config_hash=expected_hash,
             target_tool_ids=target_tool_ids,
             draft_tool_ids=draft_tool_ids,
         )
+
+    async def _resolve_publish_hash(self, draft: _AgentDraftConfig, *, patched_attached: bool) -> str:
+        if not patched_attached:
+            return draft.config_hash
+        refreshed = await self._fetch_draft_config()
+        if refreshed.config_snapshot != draft.config_snapshot:
+            raise UserError(
+                f'Cannot sync tools for Fish Audio agent {self.agent_id!r}: the agent draft changed during '
+                'tool sync. Publish or revert those concurrent draft edits before retrying.'
+            )
+        return refreshed.config_hash
 
     async def _adopt_or_create_tool(
         self,
@@ -1589,7 +1609,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._active_agent_segments: set[str] = set()
         self._interrupted_segments: set[str] = set()
         self._suppress_interrupted_audio = False
-        self._state_ended_pending_transcript = False
+        self._transcript_tail_deadline: float | None = None
         self._session_ended = False
         self._end_reason: str | None = None
 
@@ -1708,6 +1728,9 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
                 if read is None:
                     read = asyncio.create_task(self._transport.next_event())
                 timeout = self._next_timeout()
+                if timeout is not None and timeout <= 0.0:
+                    yield self._frame(self._on_timeout())
+                    continue
                 done, _ = await asyncio.wait({read}, timeout=timeout)
                 if not done:
                     yield self._frame(self._on_timeout())
@@ -1730,14 +1753,14 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _next_timeout(self) -> float | None:
         if self._calls_open:
             return _TOOL_CALL_BATCH_WINDOW
-        if self._state_ended_pending_transcript:
-            return _TRANSCRIPT_TAIL_GRACE
+        if self._transcript_tail_deadline is not None:
+            return max(0.0, self._transcript_tail_deadline - asyncio.get_running_loop().time())
         return None
 
     def _on_timeout(self) -> list[RealtimeCodecEvent]:
         if self._calls_open:
             return self._end_calls()
-        self._state_ended_pending_transcript = False
+        self._transcript_tail_deadline = None
         self._active_agent_segments.clear()
         return self._finalize_response(interrupted=self._turn_interrupted)
 
@@ -1848,7 +1871,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._response_open = False
         self._turn_interrupted = False
         self._suppress_interrupted_audio = False
-        self._state_ended_pending_transcript = False
+        self._transcript_tail_deadline = None
         if not call.expects_response:
             self._fire_and_forget_tool_call_ids.add(call.call_id)
         args = call.params if isinstance(call.params, str) else to_json(call.params or {}).decode()
@@ -1979,8 +2002,8 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
 
     def _map_agent_transcript_end(self, event: _TranscriptionEvent) -> list[RealtimeCodecEvent]:
         if not event.is_final:
-            if event.stream_closed and self._state_ended_pending_transcript and not self._active_agent_segments:
-                self._state_ended_pending_transcript = False
+            if event.stream_closed and self._transcript_tail_deadline is not None and not self._active_agent_segments:
+                self._transcript_tail_deadline = None
                 return self._finalize_response(interrupted=self._turn_interrupted)
             return []
         events: list[RealtimeCodecEvent] = []
@@ -1996,10 +2019,12 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
                 )
             )
         should_finalize = not self._active_agent_segments and (
-            self._text_output or self._state_ended_pending_transcript or self._agent_state in ('listening', 'idle')
+            self._text_output
+            or self._transcript_tail_deadline is not None
+            or self._agent_state in ('listening', 'idle')
         )
         if should_finalize:
-            self._state_ended_pending_transcript = False
+            self._transcript_tail_deadline = None
             events.extend(self._finalize_response(interrupted=self._turn_interrupted))
         return events
 
@@ -2013,7 +2038,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         finished_text_turn = self._text_output and previous == 'thinking' and event.state in ('listening', 'idle')
         if self._response_open and (finished_speaking or finished_text_turn):
             if self._active_agent_segments:
-                self._state_ended_pending_transcript = True
+                self._transcript_tail_deadline = asyncio.get_running_loop().time() + _TRANSCRIPT_TAIL_GRACE
                 return self._frame(ended) if ended else []
             ended.extend(self._finalize_response(interrupted=self._turn_interrupted))
         return self._frame(ended) if ended else []
@@ -2053,7 +2078,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self, *, interrupted: bool, provider_details: dict[str, Any] | None = None
     ) -> list[RealtimeCodecEvent]:
         self._turn_interrupted = False
-        self._state_ended_pending_transcript = False
+        self._transcript_tail_deadline = None
         if not self._response_open:
             return []
         self._response_open = False
@@ -2067,7 +2092,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._response_open = False
         self._calls_open = False
         self._turn_interrupted = False
-        self._state_ended_pending_transcript = False
+        self._transcript_tail_deadline = None
         self._active_agent_segments.clear()
         self._interrupted_segments.clear()
         self._suppress_interrupted_audio = False
