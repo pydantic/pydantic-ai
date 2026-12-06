@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -18,7 +19,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import app, chat
-from pydantic_ai_pax.cli import cli
+from pydantic_ai_pax.cli import agent_import, cli, install
 from pydantic_ai_pax.cli.self_update import Relaunch
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PluginSettings
@@ -180,7 +181,7 @@ def test_the_command_names_the_legacy_clai2_command_in_a_pydantic_clai2_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, 'prefix', str(tmp_path / 'tools' / 'pydantic-clai2'))
+    monkeypatch.setattr(install, 'tool_distribution', lambda: install.LEGACY_DISTRIBUTION)
     monkeypatch.setattr('sys.argv', ['clai2'])
     ending_in(monkeypatch, tmp_path)
     cli.run()
@@ -244,7 +245,8 @@ def test_an_agent_module_in_an_environment_inside_the_launch_folder_counts_as_in
     elsewhere.mkdir()
     database = tmp_path / 'config.db'
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, 'prefix', str(tmp_path))
+    # A patched `sys.prefix` makes `sysconfig` rebuild its variables, which races with other threads reading them.
+    monkeypatch.setattr(agent_import, 'sys', SimpleNamespace(modules=sys.modules, path=sys.path, prefix=str(tmp_path)))
     monkeypatch.setattr('sys.argv', ['pax', '--database', str(database), '--agent', local_agent])
     ending_in(monkeypatch, elsewhere)
     cli.run()
