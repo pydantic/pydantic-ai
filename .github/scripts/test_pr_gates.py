@@ -219,6 +219,7 @@ class _Job(BaseModel):
     name: str = ''
     condition: str = Field(default='', alias='if')
     environment: str | _Environment = ''
+    needs: str | list[str] = ''
     permissions: dict[str, str] = Field(default_factory=dict[str, str])
     steps: list[_Step]
 
@@ -299,6 +300,27 @@ class _EnvironmentJob(BaseModel):
 
 class _EnvironmentWorkflow(BaseModel):
     jobs: dict[str, _EnvironmentJob]
+
+
+def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_permissions():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    verify = workflow.jobs['merge-group-verify']
+    assert verify.environment == ''
+    assert verify.permissions == {'contents': 'read', 'pull-requests': 'read'}
+    assert verify.condition == "needs.review-target.outputs.group != ''"
+    assert verify.needs == 'review-target'
+    for step in verify.steps:
+        assert 'secrets.' not in step.model_dump_json() and 'status-token' not in step.model_dump_json()
+        assert 'GATE_STATUS_TOKEN' not in step.model_dump()['env']
+    checkout = next(step for step in verify.steps if step.uses.startswith('actions/checkout@'))
+    assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
+    assert checkout.settings['persist-credentials'] == 'false'
+    publisher = workflow.jobs['review-statuses']
+    assert publisher.needs == ['review-target', 'merge-group-verify']
+    assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
+    evaluate = publisher.steps[-1].model_dump()['env']
+    assert evaluate['MERGE_VERIFICATION'] == '${{ needs.merge-group-verify.outputs.merges }}'
+    assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
 
 
 def test_the_review_gates_environment_has_one_user():
@@ -1448,14 +1470,8 @@ def _commit_lines(directory: Path, lines: list[str], message: str) -> str:
     return _git(directory, 'rev-parse', 'HEAD')
 
 
-class _LocalRemote(review_gates.ReviewGhCli):
-    def __init__(self, remote: Path) -> None:
-        super().__init__('o/r', 7, 'status-token')
-        self._git_remote = str(remote)
-
-
 @pytest.mark.parametrize('edit', ['other-hunk', 'same-hunk'])
-def test_gh_cli_merges_the_head_onto_the_commit_before_the_group_with_git(tmp_path: Path, edit: str):
+def test_merging_the_head_onto_the_commit_before_the_group_uses_git(tmp_path: Path, edit: str):
     remote = tmp_path / 'remote'
     remote.mkdir()
     _git(remote, 'init', '-q', '-b', 'main')
@@ -1468,24 +1484,23 @@ def test_gh_cli_merges_the_head_onto_the_commit_before_the_group_with_git(tmp_pa
     head_lines = ['changed in head', *lines[1:]] if edit == 'same-hunk' else [*lines[:-1], 'changed in head']
     head = _commit_lines(remote, head_lines, 'head')
     _git(remote, 'update-ref', 'refs/pull/7/head', head)
-    pull = ReviewGitHub(head=head).pull_request()
-    github = _LocalRemote(remote)
     if edit == 'same-hunk':
         with pytest.raises(GateError, match='merge-tree'):
-            github.expected_protected_files(pull, before, merge_base)
+            review_gates.merge_protected_files(str(remote), 7, head, before, merge_base)
         return
     merged = [*'changed ahead'.splitlines(), *lines[1:-1], 'changed in head']
     (remote / '.github' / 'f.yml').write_text('\n'.join(merged) + '\n')
     blob = _git(remote, 'hash-object', '.github/f.yml')
-    assert github.expected_protected_files(pull, before, merge_base) == {'.github/f.yml': f'100644 {blob}'}
-    moved = ReviewGitHub(head=before).pull_request()
+    assert review_gates.merge_protected_files(str(remote), 7, head, before, merge_base) == {
+        '.github/f.yml': f'100644 {blob}'
+    }
     with pytest.raises(GateError, match='head moved'):
-        github.expected_protected_files(moved, before, merge_base)
+        review_gates.merge_protected_files(str(remote), 7, before, before, merge_base)
 
 
-def test_gh_cli_gives_git_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_git_gets_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'):
-        monkeypatch.setenv(name, 'secret')
+        monkeypatch.setenv(name, 'placeholder')
     environments: list[dict[str, str]] = []
     real_run = subprocess.run
 
@@ -1496,19 +1511,169 @@ def test_gh_cli_gives_git_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         return real_run(command, cwd=cwd, env=env, capture_output=capture_output, text=text, check=check)
 
     monkeypatch.setattr(review_gates.subprocess, 'run', recording_run)
-    github = _LocalRemote(tmp_path / 'missing')
     with pytest.raises(GateError):
-        github.expected_protected_files(ReviewGitHub().pull_request(), OLD_HEAD, 'b' * 40)
+        review_gates.merge_protected_files(str(tmp_path / 'missing'), 7, HEAD, OLD_HEAD, 'b' * 40)
     assert environments
     for environment in environments:
         assert not {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'} & environment.keys()
         assert environment['GIT_TERMINAL_PROMPT'] == '0'
 
 
-def test_gh_cli_fails_closed_when_the_objects_cannot_be_fetched(tmp_path: Path):
-    github = _LocalRemote(tmp_path / 'missing')
+def test_merging_fails_closed_when_the_objects_cannot_be_fetched(tmp_path: Path):
     with pytest.raises(GateError, match='git fetch'):
-        github.expected_protected_files(ReviewGitHub().pull_request(), OLD_HEAD, 'b' * 40)
+        review_gates.merge_protected_files(str(tmp_path / 'missing'), 7, HEAD, OLD_HEAD, 'b' * 40)
+
+
+def verified_merge(**fields: str | dict[str, str]) -> review_gates.VerifiedMerge:
+    return review_gates.VerifiedMerge.model_validate(
+        {'base': OLD_HEAD, 'head_sha': HEAD, 'merge_base': AHEAD_GROUP, 'files': {MOVED: '100644 1'}} | fields
+    )
+
+
+@pytest.mark.parametrize(
+    ('verified', 'problem'),
+    [
+        (None, 'did not succeed'),
+        ({}, 'has no merge'),
+        ({7: verified_merge(error='conflict')}, 'could not merge'),
+        ({7: verified_merge(base=GROUP)}, 'changed since'),
+        ({7: verified_merge(head_sha=GROUP)}, 'changed since'),
+        ({7: verified_merge(merge_base=GROUP)}, 'changed since'),
+    ],
+    ids=['verification-failed', 'missing-entry', 'merge-error', 'other-base', 'other-head', 'other-merge-base'],
+)
+def test_the_publisher_uses_the_verification_only_for_the_revisions_it_reads(
+    verified: dict[int, review_gates.VerifiedMerge] | None, problem: str
+):
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token', verified)
+    pull = ReviewGitHub().pull_request()
+    with pytest.raises(GateError, match=problem):
+        github.expected_protected_files(pull, OLD_HEAD, AHEAD_GROUP)
+
+
+def test_the_publisher_returns_the_verified_merge_when_every_revision_matches():
+    github = review_gates.ReviewGhCli('o/r', 7, 'status-token', {7: verified_merge()})
+    pull = ReviewGitHub().pull_request()
+    assert github.expected_protected_files(pull, OLD_HEAD, AHEAD_GROUP) == {MOVED: '100644 1'}
+    assert github.for_pull(7).expected_protected_files(pull, OLD_HEAD, AHEAD_GROUP) == {MOVED: '100644 1'}
+
+
+def test_the_verification_merges_each_open_unmerged_carried_pull_request_that_changes_a_protected_path():
+    calls: list[tuple[int, str, str, str]] = []
+
+    def merge(number: int, head: str, before: str, merge_base: str) -> dict[str, str]:
+        calls.append((number, head, before, merge_base))
+        if number == 8:
+            raise GateError('conflict')
+        return {MOVED: '100644 1'}
+
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(
+            base_head=OLD_HEAD,
+            entries=[
+                queue_entry(GROUP, AHEAD_GROUP, 7),
+                queue_entry(AHEAD_GROUP, BRANCHED, 8),
+                queue_entry(BRANCHED, PUSHED, 9),
+                queue_entry(PUSHED, OLD_HEAD, 10),
+            ],
+        ),
+        queued={
+            7: queued_pull(),
+            8: queued_pull(),
+            9: queued_pull(merged=True),
+            10: queued_pull(files=['docs/unrelated.md']),
+        },
+    )
+    verified = review_gates.verify_merge_group(github, GROUP, merge)
+    assert sorted(verified) == [7, 8]
+    assert verified[7].files == {MOVED: '100644 1'} and not verified[7].error
+    assert verified[8].error == 'conflict' and not verified[8].files
+    assert [call[0] for call in calls] == [7, 8]
+
+
+def test_the_verification_is_empty_for_a_group_the_queue_does_not_list():
+    github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[]))
+    assert review_gates.verify_merge_group(github, GROUP, lambda number, head, before, base: {}) == {}
+
+
+@pytest.mark.parametrize(
+    ('files', 'state', 'merges'),
+    [(['docs/unrelated.md'], 'success', 0), ([SCRIPT], 'failure', 1)],
+    ids=['no-protected-change', 'protected-change'],
+)
+def test_a_missing_verification_fails_only_a_group_that_needs_a_merge(files: list[str], state: str, merges: int):
+    calls: list[int] = []
+
+    class Unverified(ReviewGitHub):
+        def expected_protected_files(
+            self, pull: review_gates.ReviewPullRequest, before: str, merge_base: str
+        ) -> dict[str, str]:
+            calls.append(pull.number)
+            return review_gates.ReviewGhCli('o/r', 7, 'status-token', None).expected_protected_files(
+                pull, before, merge_base
+            )
+
+    carried = Unverified(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename=name) for name in files],
+        trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == (1 if merges else 0)
+    assert merge_group_statuses(github)['github-dir'] == state
+    assert len(calls) == merges
+
+
+def test_a_verification_that_leaves_out_a_pull_request_that_needs_a_merge_fails_closed():
+    class Selected(ReviewGitHub):
+        def expected_protected_files(
+            self, pull: review_gates.ReviewPullRequest, before: str, merge_base: str
+        ) -> dict[str, str]:
+            return review_gates.ReviewGhCli('o/r', 7, 'status-token', {}).expected_protected_files(
+                pull, before, merge_base
+            )
+
+    carried = Selected(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename=SCRIPT)],
+        trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+def test_a_carried_pull_request_with_no_protected_change_makes_no_merge_call():
+    class Counting(ReviewGitHub):
+        merges = 0
+
+        def expected_protected_files(
+            self, pull: review_gates.ReviewPullRequest, before: str, merge_base: str
+        ) -> dict[str, str]:
+            self.merges += 1
+            return {}
+
+    carried = Counting(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename='docs/unrelated.md')],
+        trees={OLD_HEAD: {}, GROUP: {}, HEAD: {}},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'success'
+    assert carried.merges == 0
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():

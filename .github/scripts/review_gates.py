@@ -9,7 +9,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol
@@ -218,6 +218,19 @@ class QueueEntry(BaseModel):
     headCommit: _QueueCommit | None
     baseCommit: _QueueCommit | None
     pullRequest: _QueuedPull | None
+
+
+class VerifiedMerge(BaseModel):
+    """What the verification job computed for one carried pull request: the revisions it merged, and the result."""
+
+    base: str
+    head_sha: str
+    merge_base: str
+    files: dict[str, str] = Field(default_factory=dict[str, str])
+    error: str = ''
+
+
+_VERIFIED_MERGES = TypeAdapter(dict[int, VerifiedMerge])
 
 
 class MergeQueue(BaseModel):
@@ -760,27 +773,31 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
                 own = protected_paths(files)
                 before, after = queued.protected_files(base), queued.protected_files(head)
-                merge_base = queued.merge_base(base, pull.head.sha)
-                at_merge_base = queued.protected_files(merge_base)
-                live = queued.protected_files(pull.head.sha)
-                expected = queued.expected_protected_files(pull, base, merge_base)
-                verdict.failures += [
+                carried_over = [
                     f"#{number}: the group commit changes {path}, which #{number}'s own diff does not change."
                     for path in sorted(before.keys() | after.keys())
                     if before.get(path) != after.get(path) and path not in own
                 ]
-                for path in sorted(own):
-                    if path not in at_merge_base:
-                        # Content a merge carries into a path the merge base lacks never passed the protected rule.
-                        if after.get(path) != live.get(path):
+                verdict.failures += carried_over
+                # Only a pull request that changes a protected path, and has not already failed, needs the merge. The
+                # decision comes from this run's own read of the files, never from the verification job's selection.
+                if own and not result.failures and not carried_over:
+                    merge_base = queued.merge_base(base, pull.head.sha)
+                    at_merge_base = queued.protected_files(merge_base)
+                    live = queued.protected_files(pull.head.sha)
+                    expected = queued.expected_protected_files(pull, base, merge_base)
+                    for path in sorted(own):
+                        if path not in at_merge_base:
+                            # Content a merge carries into a path the merge base lacks never passed the protected rule.
+                            if after.get(path) != live.get(path):
+                                verdict.failures.append(
+                                    f"#{number}: the group commit's {path} is not the pull request's head. "
+                                    'Update the pull request from `main` once the earlier change has merged.'
+                                )
+                        elif after.get(path) != expected.get(path):
                             verdict.failures.append(
-                                f"#{number}: the group commit's {path} is not the pull request's head. "
-                                'Update the pull request from `main` once the earlier change has merged.'
+                                f"#{number}: the group commit's {path} is not the pull request's head merged onto the commit before it."
                             )
-                    elif after.get(path) != expected.get(path):
-                        verdict.failures.append(
-                            f"#{number}: the group commit's {path} is not the pull request's head merged onto the commit before it."
-                        )
     except (GateError, ValidationError, OSError) as error:
         failed = True
         verdict.failures.append(f'{type(error).__name__}: {error}')
@@ -877,83 +894,97 @@ query($owner: String!, $name: String!, $branch: String!, $ref: String!) {
 """
 
 
+def merge_protected_files(remote: str, number: int, head_sha: str, before: str, merge_base: str) -> dict[str, str]:
+    """The mode and blob of each protected file in the pull request's head merged onto `before`.
+
+    It fetches objects only, into a bare repository with no checkout and no hooks, config or attributes from fetched
+    content, and merges with `git merge-tree` against `merge_base`, the one the compare API reports. A conflict, a
+    missing object or any git failure raises. The job that runs it holds no secret.
+    """
+    env = {
+        key: value for key, value in os.environ.items() if key not in {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'}
+    } | {
+        'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_GLOBAL': os.devnull,
+        'GIT_TERMINAL_PROMPT': '0',
+    }
+    with tempfile.TemporaryDirectory() as directory:
+
+        def git(*args: str) -> str:
+            result = subprocess.run(
+                ['git', '-c', f'core.hooksPath={os.devnull}', '-c', f'core.attributesFile={os.devnull}', *args],
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                raise GateError(f'`git {args[0]}` failed: {result.stderr.strip()}')
+            return result.stdout
+
+        git('init', '--bare', '--quiet')
+        git('remote', 'add', 'origin', remote)
+        git('config', 'remote.origin.promisor', 'true')
+        git('config', 'remote.origin.partialclonefilter', 'blob:none')
+        git('config', 'extensions.partialClone', 'origin')
+        git(
+            'fetch',
+            '--no-tags',
+            '--filter=blob:none',
+            '--depth=1',
+            'origin',
+            before,
+            merge_base,
+            f'+refs/pull/{number}/head:refs/tmp/head',
+        )
+        head = git('rev-parse', 'refs/tmp/head').strip()
+        if head != head_sha:
+            raise GateError(f'The pull request head moved from {head_sha} to {head}.')
+        tree = git('merge-tree', '--write-tree', f'--merge-base={merge_base}', before, head).splitlines()[0]
+        listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_ROOT_FILES))
+        files: dict[str, str] = {}
+        for line in listing.split('\0'):
+            if line:
+                info, path = line.split('\t', 1)
+                mode, _, blob = info.split(' ')
+                if is_protected(path):
+                    files[path] = f'{mode} {blob}'
+        return files
+
+
 class ReviewGhCli(GhCli):
     """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
-    def __init__(self, repo: str, number: int, status_token: str) -> None:
+    def __init__(
+        self, repo: str, number: int, status_token: str, verified: dict[int, VerifiedMerge] | None = None
+    ) -> None:
         super().__init__(repo, number)
         self._owner, self._name = repo.split('/')
+        self._verified = verified
         self._number = number
         self._status_token = status_token
-        self._git_remote = f'https://github.com/{repo}'
 
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
 
     def expected_protected_files(self, pull: ReviewPullRequest, before: str, merge_base: str) -> dict[str, str]:
-        """The mode and blob of each protected file in the pull request's head merged onto `before`.
-
-        It fetches objects only, into a bare repository with no checkout and no hooks, config or attributes from
-        fetched content, and merges with `git merge-tree` against `merge_base`, the one the compare API reports. A
-        conflict, a missing object or any git failure raises.
-        """
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'}
-        } | {
-            'GIT_CONFIG_NOSYSTEM': '1',
-            'GIT_CONFIG_GLOBAL': os.devnull,
-            'GIT_TERMINAL_PROMPT': '0',
-        }
-        with tempfile.TemporaryDirectory() as directory:
-
-            def git(*args: str) -> str:
-                result = subprocess.run(
-                    ['git', '-c', f'core.hooksPath={os.devnull}', '-c', f'core.attributesFile={os.devnull}', *args],
-                    cwd=directory,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if result.returncode:
-                    raise GateError(f'`git {args[0]}` failed: {result.stderr.strip()}')
-                return result.stdout
-
-            git('init', '--bare', '--quiet')
-            git('remote', 'add', 'origin', self._git_remote)
-            git('config', 'remote.origin.promisor', 'true')
-            git('config', 'remote.origin.partialclonefilter', 'blob:none')
-            git('config', 'extensions.partialClone', 'origin')
-            git(
-                'fetch',
-                '--no-tags',
-                '--filter=blob:none',
-                '--depth=1',
-                'origin',
-                before,
-                merge_base,
-                f'+refs/pull/{pull.number}/head:refs/tmp/head',
-            )
-            head = git('rev-parse', 'refs/tmp/head').strip()
-            if head != pull.head.sha:
-                raise GateError(f'The pull request head moved from {pull.head.sha} to {head}.')
-            tree = git('merge-tree', '--write-tree', f'--merge-base={merge_base}', before, head).splitlines()[0]
-            listing = git('ls-tree', '-r', '-z', tree, '--', '.github', *sorted(PROTECTED_ROOT_FILES))
-            files: dict[str, str] = {}
-            for line in listing.split('\0'):
-                if line:
-                    info, path = line.split('\t', 1)
-                    mode, _, blob = info.split(' ')
-                    if is_protected(path):
-                        files[path] = f'{mode} {blob}'
-            return files
+        """The verification job's merge of the pull request's head onto `before`, when it still matches."""
+        if self._verified is None:
+            raise GateError('The merge verification job did not succeed.')
+        verified = self._verified.get(pull.number)
+        if verified is None:
+            raise GateError(f'The merge verification job has no merge for #{pull.number}.')
+        if verified.error:
+            raise GateError(f'The merge verification job could not merge #{pull.number}: {verified.error}')
+        if (verified.base, verified.head_sha, verified.merge_base) != (before, pull.head.sha, merge_base):
+            raise GateError(f'#{pull.number} changed since the merge verification job merged it.')
+        return verified.files
 
     def for_pull(self, number: int) -> ReviewGhCli:
         """The same reads and status token, for another pull request."""
-        return ReviewGhCli(f'{self._owner}/{self._name}', number, self._status_token)
+        return ReviewGhCli(f'{self._owner}/{self._name}', number, self._status_token, self._verified)
 
     def merge_queue(self, branch: str) -> MergeQueue:
         """Read the queue's entries and the branch head in one query, so the chain is judged on one snapshot."""
@@ -1169,10 +1200,66 @@ class ReviewGhCli(GhCli):
         )
 
 
+def verify_merge_group(
+    github: ReviewGitHub, group: str, merge: Callable[[int, str, str, str], dict[str, str]]
+) -> dict[int, VerifiedMerge]:
+    """Merge the head of each open, unmerged carried pull request that changes a protected path onto its entry's base.
+
+    This runs in a job with no secret, since `merge` hands contributor-controlled objects to git. A group the queue
+    does not list yields nothing, and the publisher then fails closed on its own read of the queue.
+    """
+    try:
+        carried = carried_pulls(github.merge_queue(QUEUE_BASE), group)
+    except GateError:
+        return {}
+    verified: dict[int, VerifiedMerge] = {}
+    for number, base, _ in carried:
+        queued = github.for_pull(number)
+        pull = queued.pull_request()
+        if pull.merged or pull.state != 'open' or not protected_paths(queued.changed_files()):
+            continue
+        merge_base = queued.merge_base(base, pull.head.sha)
+        try:
+            files = merge(number, pull.head.sha, base, merge_base)
+        except GateError as error:
+            verified[number] = VerifiedMerge(
+                base=base, head_sha=pull.head.sha, merge_base=merge_base, error=str(error)[:300]
+            )
+        else:
+            verified[number] = VerifiedMerge(base=base, head_sha=pull.head.sha, merge_base=merge_base, files=files)
+    return verified
+
+
+# A job output holds at most 1 MB.
+MAX_VERIFICATION_BYTES = 900_000
+
+
 def main() -> int:
-    """Evaluate the verified PR or merge group pinned by the workflow."""
+    """Evaluate the verified PR or merge group pinned by the workflow, or merge a group's pull requests."""
     env = os.environ
-    github = ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'])
+    repo = env['GITHUB_REPOSITORY']
+    if sys.argv[1:] == ['verify']:
+        github = ReviewGhCli(repo, 0, '')
+        remote = f'https://github.com/{repo}'
+        verified = verify_merge_group(
+            github,
+            env['MERGE_GROUP_SHA'],
+            lambda number, head, before, merge_base: merge_protected_files(remote, number, head, before, merge_base),
+        )
+        merges = _VERIFIED_MERGES.dump_json(verified).decode()
+        if len(merges) > MAX_VERIFICATION_BYTES:
+            print('The merged files of the group do not fit in a job output.')
+            return 1
+        with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f'merges={merges}\n')
+        return 0
+    verified = None
+    if env.get('MERGE_GROUP_SHA') and env.get('VERIFY_RESULT') == 'success':
+        try:
+            verified = _VERIFIED_MERGES.validate_json(env['MERGE_VERIFICATION'])
+        except ValidationError as error:
+            print(f'Unreadable merge verification: {error.error_count()} errors.')
+    github = ReviewGhCli(repo, int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'], verified)
     return reconcile_reviews(github, env)
 
 
