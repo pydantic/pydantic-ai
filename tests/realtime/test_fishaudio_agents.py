@@ -1439,6 +1439,7 @@ class _FakeAudioStream:
         return _FakeFrameEvent(self._chunks.pop(0))
 
     async def aclose(self) -> None:
+        await anyio.lowlevel.checkpoint()
         self.closed = True
 
 
@@ -1456,6 +1457,7 @@ class _FakeAudioSource:
         self.frames.append(frame)
 
     async def aclose(self) -> None:
+        await anyio.lowlevel.checkpoint()
         self.closed = True
 
 
@@ -1842,6 +1844,7 @@ class _ControllableAudioStream:
         raise StopAsyncIteration  # pragma: no cover
 
     async def aclose(self) -> None:
+        await anyio.lowlevel.checkpoint()
         self.closed = True
 
 
@@ -2004,16 +2007,29 @@ async def test_livekit_transport_dedup_tracks_lazy_identity_and_shielded_close(m
     agent_participant = _FakeParticipant('agent_1', attributes={'lk.agent.state': 'listening'}, tracks=[audio_track])
     from_track_calls = 0
     stream_started = asyncio.Event()
+    transcription_read = asyncio.Event()
+
+    class _SignalingReader(_FakeReader):
+        async def read_all(self) -> str:
+            text = await super().read_all()
+            transcription_read.set()
+            return text
 
     class _ConnectCallbackRoom(_FakeRoom):
         async def connect(self, url: str, token: str, options: Any = None) -> None:
-            # Simulate LiveKit auto-subscribing the existing track AND firing local callbacks during connect().
+            # Fire `lk.transcription` BEFORE any attribute callback and wait for `_pump_transcription_stream`
+            # to finish while `_local_identity` is still `''` (forcing lazy identity lookup in `_pump_transcription_stream`).
             self.handlers['track_subscribed'](audio_track, None, agent_participant)
-            self.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, self.local_participant)
             self.text_handlers['lk.transcription'](
-                _FakeReader(['during connect'], {'lk.segment_id': 'u_conn'}, {'lk.transcription_final': 'true'}),
+                _SignalingReader(['during connect'], {'lk.segment_id': 'u_conn'}, {'lk.transcription_final': 'true'}),
                 'user_1',
             )
+            await transcription_read.wait()
+            self.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, self.local_participant)
+
+        async def disconnect(self) -> None:
+            await anyio.lowlevel.checkpoint()
+            await super().disconnect()
 
     room = _ConnectCallbackRoom(remote_participants={'agent_1': agent_participant})
 
@@ -2038,12 +2054,21 @@ async def test_livekit_transport_dedup_tracks_lazy_identity_and_shielded_close(m
     # Both `_on_track_subscribed` and `_seed_existing_participants` saw `TR_audio_1`, but only one stream started.
     assert from_track_calls == 1
 
-    # Local attribute change during `connect()` was ignored; user transcription during `connect()` was recognized.
+    # Local attribute change during `connect()` was ignored (only remote `'listening'` arrived);
+    # user transcription during `connect()` took the user path (`is_delta=False`, `is_final=True`).
     ev1 = await transport.next_event()
     ev2 = await transport.next_event()
     assert {type(ev1), type(ev2)} == {_AgentStateEvent, _TranscriptionEvent}
+    state_ev = ev1 if isinstance(ev1, _AgentStateEvent) else ev2
     tx = ev1 if isinstance(ev1, _TranscriptionEvent) else ev2
-    assert isinstance(tx, _TranscriptionEvent) and tx.participant_identity == 'user_1' and tx.text == 'during connect'
+    assert isinstance(state_ev, _AgentStateEvent) and state_ev.state == 'listening'
+    assert (
+        isinstance(tx, _TranscriptionEvent)
+        and tx.participant_identity == 'user_1'
+        and tx.text == 'during connect'
+        and tx.is_delta is False
+        and tx.is_final is True
+    )
 
     # Closing inside an already-cancelled `anyio.CancelScope` still completes full async teardown.
     audio_source = transport._audio_source  # pyright: ignore[reportPrivateUsage]
@@ -2141,13 +2166,16 @@ async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(mo
             stream_closed=True,
         )
     )
-    # Parallel client tool calls with interleaved `tool.started (toolSource: 'client')` and a straggler from `seg_cut`:
-    # both calls must remain in ONE `ModelResponse` (neither closed prematurely!).
+    # Parallel client tool calls with interleaved `tool.started (toolSource: 'client')`, followed by a
+    # straggler from `seg_cut` AFTER the last call: neither may close or drop `_calls_open`.
     transport.push_agent_event(
         {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
     )
     transport.push_agent_event(
         {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
+    )
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
     )
     transport.push(
         _TranscriptionEvent(
@@ -2158,9 +2186,6 @@ async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(mo
             is_delta=False,
             stream_closed=True,
         )
-    )
-    transport.push_agent_event(
-        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
     )
     transport.push(_AgentStateEvent(state='listening'))
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
