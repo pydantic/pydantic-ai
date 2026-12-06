@@ -1743,27 +1743,27 @@ class _ReplayedModel(_ScriptedModel):
         )
 
 
-async def _assert_token_reads_match_the_snapshot(model: Model, **kwargs: Any) -> None:
+async def _assert_token_reads_match_the_snapshot(model: Model, **kwargs: Any) -> list[int]:
     """After every event, what token limits read equals what the full response snapshot holds.
 
     This reads private state because the claim is that two internal ways of reading it agree.
     """
-    events = 0
+    context_sizes: list[int] = []
     async with Agent(model).iter(**kwargs) as run:
         node = run.next_node
         while not isinstance(node, End):
             if Agent.is_model_request_node(node):
                 async with node.stream(run.ctx) as stream:
                     async for _ in stream:
-                        events += 1
                         raw = stream._raw_stream_response  # pyright: ignore[reportPrivateUsage]
                         assert isinstance(raw, _ContinuationStreamedResponse)
                         full = raw.get()
                         assert raw.usage == billed_beyond(full, raw.initial_suspended_response).usage
                         partless = raw._response_without_parts()  # pyright: ignore[reportPrivateUsage]
                         assert context_input_tokens(partless) == context_input_tokens(full)
+                        context_sizes.append(context_input_tokens(partless))
             node = await run.next(node)
-    assert events
+    return context_sizes
 
 
 @pytest.mark.parametrize('resumed', [False, True])
@@ -1775,14 +1775,19 @@ async def test_live_token_reads_match_the_response_snapshot(shape: str, resumed:
     if resumed:
         kwargs = {'message_history': (await _walk_away())[0]}
 
-    await _assert_token_reads_match_the_snapshot(model, **kwargs)
+    context_sizes = await _assert_token_reads_match_the_snapshot(model, **kwargs)
+
+    # The first segment's mark, not its input tokens, is what was read.
+    assert context_sizes[0] == 3
 
 
 async def test_live_token_reads_of_a_replayed_response_match_its_snapshot() -> None:
     response = ModelResponse(parts=[TextPart('a'), TextPart('b')], usage=RequestUsage(input_tokens=9, output_tokens=2))
     mark_context_input_tokens(response, 4)
 
-    await _assert_token_reads_match_the_snapshot(_ReplayedModel(responses=[response]), user_prompt='go')
+    context_sizes = await _assert_token_reads_match_the_snapshot(_ReplayedModel(responses=[response]), user_prompt='go')
+
+    assert set(context_sizes) == {4}
 
 
 def test_usage_beyond_subtracts_every_counter() -> None:

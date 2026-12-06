@@ -3658,7 +3658,7 @@ class StreamedResponse(ABC):
         )
 
     def _response_without_parts(self) -> ModelResponse:
-        """What `get()` would return, with only the fields token accounting reads and no parts.
+        """The fields of `get()` that token accounting reads, without building any parts; ignore its other fields.
 
         Token limits are checked after every stream event, so this must not cost more as the response grows.
         """
