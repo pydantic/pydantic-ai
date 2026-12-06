@@ -256,6 +256,8 @@ def test_a_spec_file_agent_keeps_its_command_in_another_folder(
         ('win32', 'C:\\dir\\', None),
         ('win32', 'C:\\x\\a.db', 'C:\\x\\a.db'),
         ('win32', '-a.b', '"-a.b"'),
+        ('win32', 'a"b', None),
+        ('linux', 'a"b', "'a\"b'"),
         ('win32', '~\\x', '"~\\x"'),
     ],
 )
