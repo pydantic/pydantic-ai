@@ -179,6 +179,8 @@ def test_the_command_is_quoted_for_the_platform(
         ('win32', 'a$b', None),
         ('win32', 'wow!', None),
         ('linux', 'new\nline', None),
+        ('linux', "a\\'b; echo hi #", None),
+        ('linux', 'back\\slash', None),
         ('win32', 'esc\x1b', None),
     ],
 )

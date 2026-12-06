@@ -406,6 +406,10 @@ def _shell_command(argv: 'Sequence[str]') -> str | None:
     if not all(argument.isprintable() for argument in argv):
         return None
     if sys.platform != 'win32':
+        # fish reads a backslash before an apostrophe inside single quotes as an escape, which `shlex.join` does not
+        # expect, and the shell the line is pasted into is unknown.
+        if any('\\' in argument for argument in argv):
+            return None
         return shlex.join(argv)
     # The line is pasted into cmd or PowerShell. Inside double quotes, one of the two still expands these.
     if any(character in _EXPANDED_IN_QUOTES for argument in argv for character in argument):
