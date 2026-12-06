@@ -500,6 +500,48 @@ RESUMED_CONTENT_CASES = [
         profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
     ),
     ResumedContentCase(
+        id='whitespace-held-after-reasoning-is-prepended-to-held-text-released-by-a-tool-call',
+        stream=lambda: [
+            _reasoning_chunk('Think.'),
+            text_chunk('Answer.'),
+            _reasoning_chunk('Again.'),
+            text_chunk('\n\n'),
+            text_chunk('<'),
+            struc_chunk('lookup', '{}'),
+            chunk([ChoiceDelta()], finish_reason='tool_calls'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='Think.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='Answer.'),
+                ThinkingPart(content='Again.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='\n\n<'),
+                ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
+            ]
+        ),
+        profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+    ),
+    ResumedContentCase(
+        id='whitespace-held-after-reasoning-is-prepended-to-held-text-flushed-at-the-end-of-the-stream',
+        stream=lambda: [
+            _reasoning_chunk('Think.'),
+            text_chunk('Answer.'),
+            _reasoning_chunk('Again.'),
+            text_chunk('\n\n'),
+            text_chunk('<'),
+            chunk([ChoiceDelta()], finish_reason='stop'),
+        ],
+        expected_parts=snapshot(
+            [
+                ThinkingPart(content='Think.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='Answer.'),
+                ThinkingPart(content='Again.', id='reasoning_content', provider_name='openai'),
+                TextPart(content='\n\n<'),
+            ]
+        ),
+        profile=OpenAIModelProfile(ignore_streamed_leading_whitespace=True),
+    ),
+    ResumedContentCase(
         id='text-after-tool-drops-leading-whitespace',
         stream=lambda: [
             text_chunk('Checking now.'),
