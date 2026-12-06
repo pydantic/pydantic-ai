@@ -43,10 +43,18 @@ _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 """The directory Pax was launched in, kept when `/update` restarts it in another one."""
 
-_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'")
-"""Characters cmd or PowerShell reads as syntax outside double quotes."""
-_EXPANDED_IN_QUOTES = frozenset('"%$`!')
-"""Characters cmd or PowerShell still interprets inside double quotes."""
+_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'\u2018\u2019\u201a\u201b")
+"""Characters cmd or PowerShell reads as syntax outside double quotes.
+
+The last four are PowerShell's curly single quotes, the other `single-quote-character` productions of its
+language specification beside the ASCII one.
+"""
+_EXPANDED_IN_QUOTES = frozenset('"%$`!\u201c\u201d\u201e')
+"""Characters cmd or PowerShell still interprets inside double quotes.
+
+The last three are PowerShell's curly double quotes, the other `double-quote-character` productions of its
+language specification beside the ASCII one: each closes a string an ASCII `"` opened.
+"""
 
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
 _LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'

@@ -3233,7 +3233,9 @@ pax --resume SESSION-ID
 The command repeats `--database`, when it is not the default, and `--agent`. It leaves out `-m`,
 `--minimal`, `-x`, and `--request-limit`; add them again if you want them. It prints nothing when
 an argument of the command holds a non-printable character or, off Windows, a backslash, or, on
-Windows, `"`, `%`, `$`, `!`, or a backtick. It also prints nothing for a session in another folder
+Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C, U+201D, U+201E). On Windows,
+an argument holding whitespace, a cmd or PowerShell syntax character, or a curly single quote (U+2018,
+U+2019, U+201A, U+201B) is wrapped in double quotes. It also prints nothing for a session in another folder
 when `--agent MODULE:ATTR` names a module that only the folder you launched from provides, since
 the command would import a different module, or none, from the session's folder. `--resume SESSION-ID`
 works only from the session's folder, so Pax names that folder when it is not the one you launched
