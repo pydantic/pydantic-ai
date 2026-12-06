@@ -675,7 +675,10 @@ def test_replay_isolation_canonicalizes_an_init_false_field():
 
 
 def test_class_first_registered_in_a_sandbox_keeps_no_module(monkeypatch: pytest.MonkeyPatch):
-    """A class first registered under a replay isolation guard doesn't leave its module to resolve annotations with."""
+    """A class first registered under a replay isolation guard doesn't leave its module to resolve annotations with.
+
+    Not a VCR test: it's about class registration and schema building, and makes no model request.
+    """
     module = ModuleType('sandbox_only_module')
     monkeypatch.setitem(sys.modules, module.__name__, module)
     source = textwrap.dedent("""
@@ -700,7 +703,10 @@ def test_class_first_registered_in_a_sandbox_keeps_no_module(monkeypatch: pytest
 
 
 def test_base_from_a_module_stand_in_that_takes_no_weak_reference(monkeypatch: pytest.MonkeyPatch):
-    """A class registers when a base's `__module__` names a `sys.modules` entry that isn't a module."""
+    """A class registers when a base's `__module__` names a `sys.modules` entry that isn't a module.
+
+    Not a VCR test: it's about class registration, and makes no model request.
+    """
 
     class StandIn:
         # Leaves out `__weakref__`.
