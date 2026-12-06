@@ -689,7 +689,9 @@ class ReviewGitHub:
             raise GateError('The merge queue cannot be read')
         return self.queue
 
-    def expected_protected_files(self, pull: review_gates.ReviewPullRequest, before: str) -> dict[str, str]:
+    def expected_protected_files(
+        self, pull: review_gates.ReviewPullRequest, before: str, merge_base: str
+    ) -> dict[str, str]:
         if self.merge_failure:
             raise GateError('`git merge-tree` failed: conflict')
         return self.trees[pull.head.sha] if self.expected is None else self.expected
@@ -1386,6 +1388,36 @@ def test_the_report_prints_inside_a_command_stopping_wrapper(capsys: pytest.Capt
     assert len([line for line in wrapped if line in forged]) == len(forged)
 
 
+@pytest.mark.parametrize(
+    ('previous', 'group_blob', 'state'),
+    [
+        ('scripts/task.py', '100644 9', 'failure'),
+        ('scripts/task.py', '100644 1', 'success'),
+        (None, '100644 1', 'success'),
+        (None, '100644 9', 'failure'),
+    ],
+    ids=['rename-carrying-an-earlier-change', 'plain-rename', 'added-file', 'add-that-git-pairs-as-a-rename'],
+)
+def test_merge_group_holds_a_path_the_merge_base_lacks_to_the_pull_request_head(
+    previous: str | None, group_blob: str, state: str
+):
+    # The merge reproduces the group commit, so only the head itself shows a carried change.
+    trees = {OLD_HEAD: {}, GROUP: {MOVED: group_blob}, HEAD: {MOVED: '100644 1'}}
+    carried = ReviewGitHub(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename=MOVED, previous_filename=previous)],
+        trees=trees,
+        expected={MOVED: group_blob},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == state
+
+
 def test_merge_group_fails_closed_when_the_merge_cannot_be_computed():
     github = ReviewGitHub(
         queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
@@ -1417,13 +1449,9 @@ def _commit_lines(directory: Path, lines: list[str], message: str) -> str:
 
 
 class _LocalRemote(review_gates.ReviewGhCli):
-    def __init__(self, remote: Path, merge_base: str) -> None:
+    def __init__(self, remote: Path) -> None:
         super().__init__('o/r', 7, 'status-token')
         self._git_remote = str(remote)
-        self._known_merge_base = merge_base
-
-    def merge_base(self, base: str, head: str) -> str:
-        return self._known_merge_base
 
 
 @pytest.mark.parametrize('edit', ['other-hunk', 'same-hunk'])
@@ -1441,18 +1469,18 @@ def test_gh_cli_merges_the_head_onto_the_commit_before_the_group_with_git(tmp_pa
     head = _commit_lines(remote, head_lines, 'head')
     _git(remote, 'update-ref', 'refs/pull/7/head', head)
     pull = ReviewGitHub(head=head).pull_request()
-    github = _LocalRemote(remote, merge_base)
+    github = _LocalRemote(remote)
     if edit == 'same-hunk':
         with pytest.raises(GateError, match='merge-tree'):
-            github.expected_protected_files(pull, before)
+            github.expected_protected_files(pull, before, merge_base)
         return
     merged = [*'changed ahead'.splitlines(), *lines[1:-1], 'changed in head']
     (remote / '.github' / 'f.yml').write_text('\n'.join(merged) + '\n')
     blob = _git(remote, 'hash-object', '.github/f.yml')
-    assert github.expected_protected_files(pull, before) == {'.github/f.yml': f'100644 {blob}'}
+    assert github.expected_protected_files(pull, before, merge_base) == {'.github/f.yml': f'100644 {blob}'}
     moved = ReviewGitHub(head=before).pull_request()
     with pytest.raises(GateError, match='head moved'):
-        github.expected_protected_files(moved, before)
+        github.expected_protected_files(moved, before, merge_base)
 
 
 def test_gh_cli_gives_git_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1468,9 +1496,9 @@ def test_gh_cli_gives_git_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         return real_run(command, cwd=cwd, env=env, capture_output=capture_output, text=text, check=check)
 
     monkeypatch.setattr(review_gates.subprocess, 'run', recording_run)
-    github = _LocalRemote(tmp_path / 'missing', 'b' * 40)
+    github = _LocalRemote(tmp_path / 'missing')
     with pytest.raises(GateError):
-        github.expected_protected_files(ReviewGitHub().pull_request(), OLD_HEAD)
+        github.expected_protected_files(ReviewGitHub().pull_request(), OLD_HEAD, 'b' * 40)
     assert environments
     for environment in environments:
         assert not {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'} & environment.keys()
@@ -1478,9 +1506,9 @@ def test_gh_cli_gives_git_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_gh_cli_fails_closed_when_the_objects_cannot_be_fetched(tmp_path: Path):
-    github = _LocalRemote(tmp_path / 'missing', 'b' * 40)
+    github = _LocalRemote(tmp_path / 'missing')
     with pytest.raises(GateError, match='git fetch'):
-        github.expected_protected_files(ReviewGitHub().pull_request(), OLD_HEAD)
+        github.expected_protected_files(ReviewGitHub().pull_request(), OLD_HEAD, 'b' * 40)
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():
