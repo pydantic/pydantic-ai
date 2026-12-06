@@ -3348,16 +3348,28 @@ jobs:
         pytest.param('${{ github.event.pull_request.head.sha }}', 1, '`at-claude`', id='pr-head'),
         pytest.param(None, -1, '`at-claude`, `at-claude-fork`', id='both-jobs'),
         pytest.param(
-            '${{ github.event.repository.default_branch }}\n          Repository: other/repo',
+            '${{ github.event.repository.default_branch }}\n          repository: other/repo',
             1,
             '`at-claude`',
             id='other-repository',
         ),
         pytest.param(
-            '${{ github.event.repository.default_branch }}\n          GITHUB-SERVER-URL: https://example.com',
+            '${{ github.event.repository.default_branch }}\n          Repository: other/repo',
+            1,
+            '`at-claude`',
+            id='other-repository-case',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          github-server-url: https://example.com',
             1,
             '`at-claude`',
             id='other-server',
+        ),
+        pytest.param(
+            '${{ github.event.repository.default_branch }}\n          GITHUB-SERVER-URL: https://example.com',
+            1,
+            '`at-claude`',
+            id='other-server-case',
         ),
     ],
 )
