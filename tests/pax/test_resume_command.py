@@ -223,6 +223,36 @@ def test_a_command_that_imports_the_agent_differently_from_another_folder_is_lef
     assert ('Resume this session' in capsys.readouterr().out) is printed
 
 
+def test_a_removed_folder_still_gets_the_browser_command_with_a_local_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], local_agent: str
+) -> None:
+    database = tmp_path / 'config.db'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database), '--agent', local_agent])
+    ending_in(monkeypatch, tmp_path / 'gone')
+    cli.run()
+    assert capsys.readouterr().out.endswith(
+        f'was removed. Select the session in the browser:\npax --resume --database {database} --agent {local_agent}\n'
+    )
+
+
+def test_an_agent_module_in_an_environment_inside_the_launch_folder_counts_as_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], local_agent: str
+) -> None:
+    """A virtual environment inside the project holds installed modules, which import from any folder."""
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    database = tmp_path / 'config.db'
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, 'prefix', str(tmp_path))
+    monkeypatch.setattr('sys.argv', ['pax', '--database', str(database), '--agent', local_agent])
+    ending_in(monkeypatch, elsewhere)
+    cli.run()
+    assert capsys.readouterr().out.endswith(
+        f'Resume this session from {elsewhere} with:\npax --resume abc --database {database} --agent {local_agent}\n'
+    )
+
+
 @pytest.mark.parametrize(
     ('platform', 'name', 'quoted'),
     [
