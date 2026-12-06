@@ -15413,6 +15413,11 @@ def test_approval_responded_is_read_beside_an_output_in_another_message(approval
     adapter = VercelAIAdapter(agent, SubmitMessage(id='chat', messages=messages), sdk_version=6)
 
     assert adapter.deferred_tool_results == DeferredToolResults(approvals={'del-1': True})
+    assert conversation_view(adapter.messages) == (
+        snapshot(['user-prompt: delete a.txt', 'call del-1', 'call del-1', 'return del-1: Deleted a.txt'])
+        if approval_first
+        else snapshot(['user-prompt: delete a.txt', 'call del-1', 'return del-1: Deleted a.txt', 'call del-1'])
+    )
 
 
 async def test_server_message_history_ignores_an_approval_responded_beside_its_output():
