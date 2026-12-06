@@ -110,11 +110,11 @@ parked:no-user-report	Real, found by the team, fix scoped or ready; held until a
 partner: Vstorm
 performance
 pkg:clai	clai, the original CLI (clai/)
-pkg:clai2	pydantic-ai-pax (src/pydantic_ai_pax)
 pkg:core	pydantic-ai-slim, pydantic-ai and examples (pydantic_ai_slim/, examples/)
 pkg:evals	pydantic-evals (pydantic_evals/)
 pkg:graph	pydantic-graph (pydantic_graph/)
 pkg:harness	pydantic-ai-harness (src/pydantic_ai_harness)
+pkg:pax	pydantic-ai-pax (src/pydantic_ai_pax)
 pr-review-checks:accepted	Maintainer override: pass PR Review Checks on the current head despite blocking findings
 probable-spam	Likely spam or package-promotion issue; needs maintainer review before engagement.
 provider-mapping-sweep

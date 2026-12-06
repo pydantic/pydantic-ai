@@ -104,6 +104,14 @@ result = await agent.run('Open https://example.com and tell me the page title.')
 | `handle_next_dialog` | `(accept, prompt_text=None)` | a confirmation of how the next `alert`/`confirm`/`prompt` will be answered |
 | `network_requests` | `(url_contains=None, errors_only=False)` | requests the page made with their status, including ones the egress policy refused |
 
+Tools that change page or session state (`navigate`, `click`, `type_text`,
+`press_key`, `select_option`, `hover`, `scroll`, `go_back`, `go_forward`,
+`execute_js`, `tabs`, `handle_next_dialog`) are registered as
+[sequential tools](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency),
+so batched calls in one response run in the order the model emitted them, while
+read-only tools (`snapshot`, `get_text`, `screenshot`, `wait_for`,
+`console_messages`, `network_requests`) stay concurrent.
+
 Every page action accepts an optional `timeout_ms` to override both defaults for
 that one call. An override has to be greater than 0: `0` disables the deadline
 entirely, which stays available as a capability default but not as an argument
@@ -302,8 +310,13 @@ one while attached, the session stops using it and returns a tool error. Extensi
 their UI as a non-web frame, so use a profile whose extensions do not. A frame
 injected during a call (such as an extension's autofill menu) can still be
 captured by that call's `snapshot` or `screenshot_on_navigate`, but in the
-default CDP context is left out of the page text a tool returns; the next call
-drops the tab.
+default CDP context is left out of what tools report and act on: page text,
+`wait_for` and `network_requests` leave it out, and while a tab holds it, that
+tab's console messages, page errors and dialogs are left out of
+`console_messages` and its `alert`, `confirm` and `prompt` dialogs are
+dismissed. Selectors that switch frames (`internal:control`) are refused in this
+mode, and a selector that uses an `aria-ref` has to be the handle alone, as
+`snapshot` issues it. The next call drops the tab.
 
 While attached, the session refuses new service-worker registrations and leaves
 the browser's download and emulation settings unchanged. Playwright routes
@@ -416,9 +429,12 @@ three places:
   `hover` or `get_text` resolves inside that frame, which is the one handle that
   reaches embedded content.
 
-With `cdp_context='default'`, page text and the child-frame waits of `wait_for`
-leave out a frame outside the web, as
-[Reusing the default context](#reusing-the-default-context) describes.
+With `cdp_context='default'`, page text, the child-frame waits of `wait_for` and
+the browser event logs leave out a frame outside the web, and a selector that
+switches frames itself (`internal:control`, which Playwright's frame locators
+produce) is refused, so a `snapshot` ref, passed on its own, is the way into a
+frame there, as [Reusing the default context](#reusing-the-default-context)
+describes.
 
 The sweep over child frames is bounded, so one unresponsive embed cannot consume
 the action's deadline; whatever the other frames returned is kept.
