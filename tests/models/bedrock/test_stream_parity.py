@@ -49,15 +49,6 @@ def _has_stream(path: Path) -> bool:
     return b'/converse-stream' in path.read_bytes()
 
 
-def _bedrock_cassettes() -> list[Path]:
-    # Every pytest-xdist worker of every job collects this module, so only the cassettes named for Bedrock are read.
-    return [
-        path
-        for path in sorted(_TESTS_DIR.rglob('*.yaml'))
-        if 'bedrock' in str(path.relative_to(_TESTS_DIR)) and _has_stream(path)
-    ]
-
-
 def _recorded_streams(path: Path) -> dict[str, HttpInteraction]:
     streams: dict[str, HttpInteraction] = {}
     # cassetter reads both its own format and the vcrpy one older cassettes were recorded in.
@@ -70,7 +61,16 @@ def _recorded_streams(path: Path) -> dict[str, HttpInteraction]:
     return streams
 
 
-_BEDROCK_CASSETTES = _bedrock_cassettes() if imports_successful() else []
+# Every pytest-xdist worker of every job collects this module, so only the cassettes named for Bedrock are read.
+_BEDROCK_CASSETTES = (
+    [
+        path
+        for path in sorted(_TESTS_DIR.rglob('*.yaml'))
+        if 'bedrock' in str(path.relative_to(_TESTS_DIR)) and _has_stream(path)
+    ]
+    if imports_successful()
+    else []
+)
 # A cassette that holds only error responses has no stream to compare, so it gets no case.
 _STREAM_CASSETTES = [path for path in _BEDROCK_CASSETTES if _recorded_streams(path)]
 
