@@ -45,16 +45,17 @@ pytestmark = [
 _TESTS_DIR = Path(__file__).parents[2]
 
 
-def _stream_cassettes() -> list[Path]:
+def _has_stream(path: Path) -> bool:
+    return b'/converse-stream' in path.read_bytes()
+
+
+def _bedrock_cassettes() -> list[Path]:
     # Every pytest-xdist worker of every job collects this module, so only the cassettes named for Bedrock are read.
     return [
         path
         for path in sorted(_TESTS_DIR.rglob('*.yaml'))
-        if 'bedrock' in str(path.relative_to(_TESTS_DIR)) and b'/converse-stream' in path.read_bytes()
+        if 'bedrock' in str(path.relative_to(_TESTS_DIR)) and _has_stream(path)
     ]
-
-
-_STREAM_CASSETTES = _stream_cassettes() if imports_successful() else []
 
 
 def _recorded_streams(path: Path) -> dict[str, HttpInteraction]:
@@ -67,6 +68,11 @@ def _recorded_streams(path: Path) -> dict[str, HttpInteraction]:
         if interaction.request.uri.endswith('/converse-stream') and interaction.response.status == 200:
             streams[f'{path.relative_to(_TESTS_DIR)}#{index}'] = interaction
     return streams
+
+
+_BEDROCK_CASSETTES = _bedrock_cassettes() if imports_successful() else []
+# A cassette that holds only error responses has no stream to compare, so it gets no case.
+_STREAM_CASSETTES = [path for path in _BEDROCK_CASSETTES if _recorded_streams(path)]
 
 
 class _RecordedBody:
@@ -211,6 +217,9 @@ async def _streamed_and_complete(
 def test_stream_cassettes_are_found() -> None:
     # Guards against a cassette format change silently leaving nothing to compare.
     assert sum(len(_recorded_streams(path)) for path in _STREAM_CASSETTES) > 10
+    # The one test that scans every cassette, so that a Bedrock stream recorded under a path that does not name
+    # Bedrock cannot go uncompared.
+    assert [path for path in sorted(_TESTS_DIR.rglob('*.yaml')) if _has_stream(path)] == _BEDROCK_CASSETTES
 
 
 @pytest.mark.parametrize('path', _STREAM_CASSETTES, ids=lambda path: str(path.relative_to(_TESTS_DIR)))
