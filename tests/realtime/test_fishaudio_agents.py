@@ -40,7 +40,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.providers import Provider
 from pydantic_ai.providers.fishaudio import FishAudioProvider
-from pydantic_ai.realtime import RealtimeError
+from pydantic_ai.realtime import RealtimeError, RealtimeModelProfileSpec
 from pydantic_ai.realtime.codec import (
     CommitAudio,
     TextContext,
@@ -292,7 +292,7 @@ def _make_model(
     transport: FakeLiveKitTransport,
     *,
     settings: FishAudioAgentsRealtimeModelSettings | None = None,
-    profile: dict[str, Any] | None = None,
+    profile: RealtimeModelProfileSpec | None = None,
     connect_error: Exception | None = None,
 ) -> FishAudioAgentsRealtimeModel:
     provider = FishAudioProvider(api_key='fish-test-key', http_client=rest.make_client())
@@ -300,7 +300,7 @@ def _make_model(
         AGENT_ID,
         provider=provider,
         settings=settings,
-        profile=profile,  # pyright: ignore[reportArgumentType]
+        profile=profile,
     )
 
     @asynccontextmanager
@@ -2482,7 +2482,10 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     )
     assert td_done_indices[0] < td_t2_idx < td_done_indices[1]
 
-    # 7. Invalid `agent_id` values with path/query/fragment characters are rejected before any REST call.
+
+async def test_agent_id_validation_redaction_and_tls_livekit_url() -> None:
+    """Verify agent_id path validation, token/key redaction on errors/spans, and wss:// enforcement."""
+    # 1. Invalid `agent_id` values with path/query/fragment characters are rejected before any REST call.
     for bad_id in ('', '.', '..', '../other', 'a/b', 'a\\b', 'a?b=1', 'a#frag', 'a%2fb', 'has space'):
         with pytest.raises(UserError, match='Invalid Fish Audio `agent_id`'):
             FishAudioAgentsRealtimeModel(bad_id, provider=FishAudioProvider(api_key='fish-test-key'))
@@ -2508,3 +2511,47 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     assert 'eyJ_secret_jwt_token' not in str(exc_info.value)
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__suppress_context__ is True
+
+    # 9. Dataclass/non-dict nested `fishaudio_agents_overrides['llm']` still scrubs `fallback` in recorded settings.
+    @dataclass
+    class _LlmOverride:
+        temperature: float
+        fallback: dict[str, Any]
+
+    scrubbed = model_malformed._recorded_model_settings(  # pyright: ignore[reportPrivateUsage]
+        FishAudioAgentsRealtimeModelSettings(
+            fishaudio_agents_overrides={'llm': _LlmOverride(temperature=0.3, fallback={'api_key': 'secret_dc_key'})}
+        )
+    )
+    assert scrubbed == {'fishaudio_agents_overrides': {'llm': {'temperature': 0.3}}}
+
+    # 10. REST transport failures do not leak sensitive header details into `RealtimeError`.
+    with pytest.raises(RealtimeError, match='Could not reach the Fish Audio API \\(ConnectError\\)\\.') as rest_exc:
+        with rt_fish._map_rest_errors(AGENT_ID):  # pyright: ignore[reportPrivateUsage]
+            raise httpx2.ConnectError('Illegal header value b"Bearer fish-secret-token\\n"')
+    assert 'fish-secret-token' not in str(rest_exc.value)
+    assert rest_exc.value.__cause__ is None
+    assert rest_exc.value.__suppress_context__ is True
+
+    # 11. Non-TLS `livekit_url` (`ws://`) is rejected before handing credentials to the LiveKit SDK.
+    def _plaintext_url(request: httpx2.Request) -> httpx2.Response | None:
+        if request.method == 'POST' and request.url.path == '/v1/agent/sessions':
+            return httpx2.Response(
+                200,
+                json={
+                    'session_id': 'sess_plain',
+                    'transport': 'livekit',
+                    'livekit_url': 'ws://livekit.fish.test',
+                    'token': 'tok',
+                },
+            )
+        return None
+
+    model_plain = _make_model(
+        FakeFishRest(custom_handler=_plaintext_url),
+        FakeLiveKitTransport(),
+        settings={'fishaudio_agents_tool_sync': 'off'},
+    )
+    with pytest.raises(RealtimeError, match='non-TLS `livekit_url`'):
+        async with Agent().realtime(model_plain).session():
+            pass  # pragma: no cover

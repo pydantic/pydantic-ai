@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 import anyio
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from pydantic_core import to_json
+from pydantic_core import to_json, to_jsonable_python
 from typing_extensions import TypeAliasType, TypedDict
 
 try:
@@ -860,7 +860,10 @@ def _map_rest_errors(model_name: str) -> Generator[None]:
     try:
         yield
     except _REST_TRANSPORT_ERRORS as e:
-        raise RealtimeError(model_name=model_name, message=f'Could not reach the Fish Audio API: {e}') from e
+        raise RealtimeError(
+            model_name=model_name,
+            message=f'Could not reach the Fish Audio API ({type(e).__name__}).',
+        ) from None
 
 
 def _raise_for_status(response: httpx.Response | httpx2.Response, model_name: str) -> None:
@@ -1075,7 +1078,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         raw_overrides = recorded.get('fishaudio_agents_overrides')
         if not isinstance(raw_overrides, dict):
             return recorded
-        llm_section = raw_overrides.get('llm')
+        llm_section = to_jsonable_python(raw_overrides.get('llm'), fallback=str)
         if not isinstance(llm_section, dict) or 'fallback' not in llm_section:
             return recorded
         cleaned_overrides = dict(raw_overrides)
@@ -1278,6 +1281,11 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
             raise RealtimeError(
                 model_name=self.agent_id,
                 message="Fish Audio Agents session response for transport 'livekit' is missing `livekit_url` or `token`.",
+            )
+        if not session.livekit_url.lower().startswith('wss://'):
+            raise RealtimeError(
+                model_name=self.agent_id,
+                message='Fish Audio Agents session response returned a non-TLS `livekit_url`; expected a `wss://` URL.',
             )
         return session
 
