@@ -325,9 +325,11 @@ with the same rule as at admission, against `main`. The run reads the merge queu
 the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds each group commit on the group commit
 of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
 `baseCommit` to the head of `main`, and judges the pull request of every entry on the way. The gate fails when the
-queue cannot be read, when no entry matches the group, when the chain does not reach the head of `main`, when a
-carried pull request cannot be read or is closed, or when any carried pull request fails the
-rule. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
+queue cannot be read, when no entry matches the group, when the chain does not reach the head of `main` or runs
+through an entry that lacks its pull request or base commit, when a carried pull request cannot be read or is closed
+without merging, or when any carried pull request fails the
+rule. A carried pull request that merged while the run read the queue counts as judged: it reached `main` through
+its own group's gate. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
 requirements are enforced before admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or

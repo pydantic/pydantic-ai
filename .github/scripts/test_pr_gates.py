@@ -636,6 +636,7 @@ class ReviewGitHub:
     head: str = HEAD
     repository: int = 888
     closed: bool = False
+    merged: bool = False
     author: tuple[str, str] = (CONTRIBUTOR.login, 'User')
     author_permission: str = 'read'
     files: list[ChangedFile] = field(
@@ -657,7 +658,8 @@ class ReviewGitHub:
     def pull_request(self) -> review_gates.ReviewPullRequest:
         return review_gates.ReviewPullRequest.model_validate(
             {
-                'state': 'closed' if self.closed else 'open',
+                'state': 'closed' if self.closed or self.merged else 'open',
+                'merged': self.merged,
                 'number': 7,
                 'html_url': 'https://github.com/o/r/pull/7',
                 'user': {'id': 5, 'login': self.author[0], 'type': self.author[1]},
@@ -1115,6 +1117,7 @@ def queued_pull(
     trees: dict[str, dict[str, str]] | None = None,
     shared: list[int] | None = None,
     closed: bool = False,
+    merged: bool = False,
 ) -> ReviewGitHub:
     return ReviewGitHub(
         author=author,
@@ -1124,6 +1127,7 @@ def queued_pull(
         trees=trees or {},
         shared=shared or [],
         closed=closed,
+        merged=merged,
     )
 
 
@@ -1174,6 +1178,20 @@ def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+def test_merge_group_counts_a_carried_pull_request_that_merged_as_judged(tmp_path: Path):
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(
+            base_head=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7), queue_entry(AHEAD_GROUP, OLD_HEAD, 8)]
+        ),
+        queued={7: queued_pull(), 8: queued_pull(merged=True)},
+    )
+    summary = tmp_path / 'summary.md'
+    env = {**ENV, 'MERGE_GROUP_SHA': GROUP, 'GITHUB_STEP_SUMMARY': str(summary)}
+    assert review_gates.reconcile_reviews(github, env) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'success'
+    assert '#8: already merged.' in summary.read_text()
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():

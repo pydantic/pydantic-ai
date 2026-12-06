@@ -98,6 +98,7 @@ class ReviewPullRequest(BaseModel):
     """The live head, base, and labels that determine the review bar."""
 
     state: Literal['open', 'closed']
+    merged: bool = False
     number: int
     html_url: str
     user: ReviewUser
@@ -718,8 +719,11 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
         for number in carried_pulls(github.merge_queue(QUEUE_BASE), group):
             queued = github.for_pull(number)
             pull = queued.pull_request()
-            if pull.state != 'open':
-                verdict.failures.append(f'#{number} is not open.')
+            if pull.merged:
+                # The queue merged the entry ahead while this ran; it reached `main` through its own group's gate.
+                verdict.summary.append(f'#{number}: already merged.')
+            elif pull.state != 'open':
+                verdict.failures.append(f'#{number} is closed without merging.')
             elif shared := queued.pulls_sharing_head(pull):
                 verdict.failures.append(
                     f'#{number} shares its head commit with {", ".join(f"#{other}" for other in shared)}.'
