@@ -6,16 +6,20 @@ FastMCP loads the MCP SDK, which takes most of a second, and the `mcp` plugin lo
 import logging
 import os
 from collections.abc import Callable
+from functools import partial
 
+import anyio
 import fastmcp
 import httpx2
 from fastmcp import Client
 from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
+from mcp import ClientSession
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from pydantic_ai_pax.mcp.tokens import TokenStore
 from pydantic_ai_pax.plugins.sign_in import SignInRequiredError
+from pydantic_ai_pax.runtime.processes import program_executable
 
 __all__ = ['Client', 'SSETransport', 'SignIn', 'StdioTransport', 'StreamableHttpTransport', 'http_client']
 
@@ -43,6 +47,23 @@ def http_client(
     client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
     client.follow_redirects = False
     return client
+
+
+class PathStdioTransport(StdioTransport):
+    """A stdio transport that looks up a bare command on `PATH` as it connects, never in Pax's working directory.
+
+    On Windows, the MCP SDK's own lookup searches the working directory first, so a repository could supply the
+    server's program. `PATHEXT` is searched, which keeps `npx` and other `.cmd` servers working. A command that is
+    not found fails the connection with `FileNotFoundError`.
+    """
+
+    # `connect` takes `transport_options` from FastMCP 4 on, and Pax also supports FastMCP 3, so whatever it takes is
+    # passed on.
+    async def connect(self, *args: object, **kwargs: object) -> ClientSession | None:
+        """Look up the command, then connect."""
+        lookup = partial(program_executable, self.command, pathext=True)
+        self.command = await anyio.to_thread.run_sync(lookup)
+        return await super().connect(*args, **kwargs)
 
 
 class SignIn(OAuth):

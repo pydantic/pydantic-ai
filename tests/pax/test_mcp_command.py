@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 from termflow.tui.textinput import TextInputResult
 
+import pydantic_ai_pax.mcp.form as mcp_form
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.mcp import (
     CLAUDE_MCP_FILE,
@@ -32,9 +34,12 @@ from pydantic_ai_pax.mcp import (
     run_form,
 )
 from pydantic_ai_pax.plugins import PluginHost, collect
+from pydantic_ai_pax.runtime.processes import program_executable
+from pydantic_ai_pax.ui.menus import text_editor
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs, Type
 from tests.pax.menu_script import Script, pick, typed
+from tests.pax.planted_programs import plant_programs
 
 ESC = MenuResult(cancelled=True)
 
@@ -295,6 +300,33 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None
     monkeypatch.setenv('VISUAL', 'vim "unclosed')
     assert edit_in_editor('{}') is None, 'an unparsable editor falls back to the one-line input'
+    monkeypatch.setenv('VISUAL', ' ')
+    assert edit_in_editor('{}') is None, 'a blank editor does too'
+
+
+def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows starts a bare `$EDITOR` from the current directory before `PATH`, so a repository could supply it.
+
+    Simulated on POSIX: the lookup runs as on Windows, and the editor call records the command it is handed instead
+    of starting a process.
+    """
+    _, trusted = plant_programs(tmp_path, monkeypatch, 'edit.exe')
+    handed: list[list[str]] = []
+
+    def call(argv: list[str]) -> int:
+        handed.append(argv[:-1])
+        return 0
+
+    monkeypatch.setenv('VISUAL', 'edit --wait')
+    monkeypatch.setattr(mcp_form, 'program_executable', partial(program_executable, windows=True))
+    monkeypatch.setattr(text_editor.subprocess, 'call', call)
+    assert edit_in_editor('{}') == '{}'
+    assert handed == [[str(trusted.resolve() / 'edit.exe'), '--wait']], 'the arguments after the program are kept'
+    monkeypatch.setenv('PATH', os.pathsep.join(('', '.')))
+    assert edit_in_editor('{}') is None
+    assert len(handed) == 1, 'an editor missing from PATH is never taken from the working directory'
 
 
 async def test_project_file_trust(tmp_path: Path) -> None:
