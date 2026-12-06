@@ -350,7 +350,33 @@ def test_skips_inline_code():
         TagBody(STAGE, '{}'),
         TagEnd(STAGE, '</stage>', closed=True),
     ]
-    assert len(scan([STAGE], text)) > 3
+    assert scan([STAGE], text) == [
+        Text(md('use ~')),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+        Text(md('~ or ~~a ')),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+        Text(md(' b~~ then ')),
+        TagStart(STAGE, '<stage>'),
+        TagBody(STAGE, '{}'),
+        TagEnd(STAGE, '</stage>', closed=True),
+    ]
+
+
+def test_start_only_specs_stop_matching_triggers_once_text_has_been_seen(monkeypatch: pytest.MonkeyPatch):
+    matched: list[int] = []
+    match_open = TextTagScanner._match_open  # pyright: ignore[reportPrivateUsage]
+
+    def counting(self: TextTagScanner, buf: str, start: int, final: bool):
+        matched.append(start)
+        return match_open(self, buf, start, final)
+
+    monkeypatch.setattr(TextTagScanner, '_match_open', counting)
+    assert scan([START_THINK], 'a' + '<' * 1000) == [Text('a' + '<' * 1000)]
+    assert matched == [1]
 
 
 def test_skips_code_fences():

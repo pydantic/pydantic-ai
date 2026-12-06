@@ -36,7 +36,7 @@ with try_import() as imports_successful:
     from openai.types.chat import ChatCompletionChunk
     from openai.types.chat.chat_completion_chunk import ChoiceDelta
 
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter
     from pydantic_ai.ui.vercel_ai.request_types import SubmitMessage, TextUIPart, UIMessage
@@ -196,6 +196,36 @@ async def test_thinking_tags_split_across_chunks(
             pass
 
     assert response.get().parts == expected_parts
+
+
+async def test_annotations_see_text_held_back_at_the_end_of_the_stream(allow_model_requests: None):
+    annotation = {
+        'type': 'url_citation',
+        'url_citation': {'url': 'https://example.com', 'title': 'Example', 'start_index': 0, 'end_index': 4},
+    }
+    model = OpenAIChatModel(
+        'test',
+        provider=OpenAIProvider(
+            openai_client=MockOpenAI.create_mock_stream(
+                [chunk([ChoiceDelta(content='<thi', role='assistant', annotations=[annotation])], finish_reason='stop')]  # type: ignore[call-arg]
+            )
+        ),
+        profile=OpenAIModelProfile(thinking_tags=('<think>', '</think>')),
+    )
+    async with model.request_stream(
+        [ModelRequest(parts=[UserPromptPart('Hi.')])],
+        OpenAIChatModelSettings(openai_include_raw_annotations=True),
+        ModelRequestParameters(),
+    ) as response:
+        async for _ in response:
+            pass
+
+    [part] = response.get().parts
+    assert isinstance(part, TextPart)
+    assert part.content == '<thi'
+    assert part.provider_details is not None
+    assert part.provider_details['annotations'] == [annotation]
+    assert part.citations
 
 
 @pytest.mark.skipif(not ag_ui_imports_successful(), reason='ag-ui-protocol not installed')
