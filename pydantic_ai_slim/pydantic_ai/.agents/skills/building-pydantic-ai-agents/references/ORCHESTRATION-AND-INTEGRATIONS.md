@@ -286,12 +286,12 @@ from pathlib import Path
 
 from pydantic_ai import BinaryContent, Transcriber
 
-transcriber = Transcriber('openai:gpt-transcribe', settings={'language': 'en'})
+transcriber = Transcriber('openai:gpt-transcribe', settings={'languages': ['en']})
 result = transcriber.transcribe_sync(BinaryContent.from_path(Path('voice-message.ogg')))
 text = result.text
 ```
 
-Use `await transcriber.transcribe(...)` from async code. The audio is an `AudioUrl` or `BinaryContent` with an audio (or video container) media type. Pass `language` whenever it's known: models detect it otherwise and can guess wrong on short clips. `TranscriptionSettings` carries `language`, `temperature`, `extra_headers`, and `extra_body`; OpenAI-only options (`openai_prompt`, and `openai_response_format='verbose_json'` for `whisper-1` segments) are on `OpenAITranscriptionSettings`. `result.usage` holds tokens or `audio_seconds` depending on how the model is billed, and `result.cost()` prices either. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
+Use `await transcriber.transcribe(...)` from async code. The audio is an `AudioUrl`, `VideoUrl`, or `BinaryContent` (including `BinaryAudio`) with an audio or video container media type. Pass `languages` whenever the spoken language is known: models detect it otherwise and can guess wrong on short clips. `TranscriptionSettings` carries `languages`, `extra_headers`, and `extra_body`; OpenAI-only options (`openai_prompt`, `openai_temperature`, and `openai_response_format='verbose_json'` for `whisper-1` `SpeechTimestamp` entries in `result.timestamps`) are on `OpenAITranscriptionSettings`. `result.usage` holds tokens or `audio_seconds` depending on how the model is billed, and `result.cost()` prices either. Use `TestTranscriptionModel` with `transcriber.override(model=...)` in tests.
 
 ## Use LangChain Tools
 

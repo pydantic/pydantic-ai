@@ -22,7 +22,7 @@ from ..conftest import try_import
 
 with try_import() as imports_successful:
     from anthropic.types import ModelParam
-    from openai.types import AllModels, EmbeddingModel, ImageModel
+    from openai.types import AllModels, AudioModel, EmbeddingModel, ImageModel
     from xai_sdk.types import ImageGenerationModel
     from xai_sdk.types.model import ChatModel
 
@@ -52,12 +52,14 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.deepseek import DeepSeekModelName
     from pydantic_ai.providers.meta import MetaModelName
     from pydantic_ai.providers.moonshotai import MoonshotAIModelName
+    from pydantic_ai.transcription.openai import LatestOpenAITranscriptionModelNames
 
 if not imports_successful():  # pragma: lax no cover
     CloudflareChatModelName = str
     # Define placeholders so the module can be loaded for test collection
-    ModelParam = AllModels = EmbeddingModel = ImageModel = ImageGenerationModel = ChatModel = None
+    ModelParam = AllModels = AudioModel = EmbeddingModel = ImageModel = ImageGenerationModel = ChatModel = None
     LatestOpenAIEmbeddingModelNames = LatestOpenAIImageModelNames = LatestXaiImageGenerationModelNames = None
+    LatestOpenAITranscriptionModelNames = None
     AnthropicModelName = BedrockModelName = BedrockMantleModelName = CerebrasModelName = CohereModelName = None
     GoogleModelName = GroqModelName = HuggingFaceModelName = MistralModelName = OpenAIModelName = None
     OpenAIDecisionsModelName = GoogleDecisionsModelName = None
@@ -237,6 +239,7 @@ SDK_MODEL_LITERALS = [
     SdkModelLiteral('openai', 'openai', AllModels, OpenAIModelName, frozenset({'gpt-6.2-sol', 'gpt-6.2-astra'})),
     SdkModelLiteral('openai-image', 'openai', ImageModel, LatestOpenAIImageModelNames),
     SdkModelLiteral('openai-embedding', 'openai', EmbeddingModel, LatestOpenAIEmbeddingModelNames),
+    SdkModelLiteral('openai-transcription', 'openai', AudioModel, LatestOpenAITranscriptionModelNames),
     SdkModelLiteral('anthropic', 'anthropic', ModelParam, AnthropicModelName, frozenset({'claude-fable-5-2'})),
     SdkModelLiteral('xai', 'xai-sdk', ChatModel, XaiModelName, frozenset({'grok-4.7'})),
     SdkModelLiteral('xai-image', 'xai-sdk', ImageGenerationModel, LatestXaiImageGenerationModelNames),
@@ -378,6 +381,16 @@ SDK_MODEL_IDS: dict[str, list[str]] = {
         ]
     ),
     'openai-embedding': snapshot(['text-embedding-3-large', 'text-embedding-3-small', 'text-embedding-ada-002']),
+    'openai-transcription': snapshot(
+        [
+            'gpt-4o-mini-transcribe',
+            'gpt-4o-mini-transcribe-2025-12-15',
+            'gpt-4o-transcribe',
+            'gpt-4o-transcribe-diarize',
+            'gpt-transcribe',
+            'whisper-1',
+        ]
+    ),
     'anthropic': snapshot(
         [
             'claude-fable-5',

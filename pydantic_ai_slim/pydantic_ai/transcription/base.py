@@ -1,19 +1,25 @@
+import inspect
 from abc import ABC, abstractmethod
+from typing import Any
 
 from typing_extensions import TypeAliasType
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent
+from pydantic_ai.messages import AudioUrl, BinaryContent, VideoUrl
+from pydantic_ai.models import _within_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings, merge_transcription_settings
 
-TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | BinaryContent)
-"""The audio to transcribe: an [`AudioUrl`][pydantic_ai.messages.AudioUrl] to download, or
-[`BinaryContent`][pydantic_ai.messages.BinaryContent] holding the audio itself.
+TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | VideoUrl | BinaryContent)
+"""The audio to transcribe: an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a
+[`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`BinaryContent`][pydantic_ai.messages.BinaryContent]
+(including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) holding the audio bytes.
 
 Video containers like MP4 and WebM are accepted too, as long as the provider supports them, since their
-audio track is what gets transcribed.
+audio track is what gets transcribed. Providers that accept remote URLs directly may forward `AudioUrl`
+or `VideoUrl` without downloading client-side unless `force_download=True` is set; providers that require
+uploaded bytes download the URL within Pydantic AI's per-request download budget.
 """
 
 
@@ -26,6 +32,14 @@ class TranscriptionModel(ABC):
     """
 
     _settings: TranscriptionSettings | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # Each call gets its own total for the file URLs it downloads, as each `Model` and
+        # `ImageGenerationModel` request does.
+        transcribe = cls.__dict__.get('transcribe')
+        if inspect.iscoroutinefunction(transcribe):
+            setattr(cls, 'transcribe', _within_request_download_budget(transcribe))
 
     def __init__(
         self,
@@ -92,10 +106,10 @@ class TranscriptionModel(ABC):
             The merged settings.
 
         Raises:
-            UserError: If `audio` isn't an `AudioUrl`, or `BinaryContent` with an audio or video media type.
+            UserError: If `audio` isn't an `AudioUrl`, `VideoUrl`, or `BinaryContent` with an audio or video media type.
         """
-        if not isinstance(audio, (AudioUrl, BinaryContent)):
-            raise UserError('Transcription input must be an `AudioUrl` or `BinaryContent` instance')
+        if not isinstance(audio, (AudioUrl, VideoUrl, BinaryContent)):
+            raise UserError('Transcription input must be an `AudioUrl`, `VideoUrl`, or `BinaryContent` instance')
         if isinstance(audio, BinaryContent) and not (audio.is_audio or audio.is_video):
             raise UserError(f'Transcription input must have an audio or video media type, got {audio.media_type!r}')
 

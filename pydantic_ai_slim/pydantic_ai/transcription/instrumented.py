@@ -4,8 +4,8 @@ import json
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal
 
-from genai_prices.types import PriceCalculation
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai._genai_prices import best_effort_price
@@ -24,6 +24,9 @@ from .settings import TranscriptionSettings
 from .wrapper import WrapperTranscriptionModel
 
 __all__ = 'InstrumentedTranscriptionModel', 'instrument_transcription_model'
+
+_CONTENT_SETTINGS = frozenset({'openai_prompt'})
+"""Setting keys that carry user/transcript content and are redacted when `include_content=False`."""
 
 
 def instrument_transcription_model(
@@ -84,8 +87,8 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
             # `extra_headers` and `extra_body` can carry credentials, so they are never recorded.
             excluded = {'extra_headers', 'extra_body'}
             if not include_content:
-                # A prompt is content: it can hold the transcript of the previous audio segment.
-                excluded.add('openai_prompt')
+                # Prompts can hold the transcript of a previous audio segment.
+                excluded |= _CONTENT_SETTINGS
             recorded_settings = {key: value for key, value in settings.items() if key not in excluded}
             if recorded_settings:
                 attributes['transcription_settings'] = json.dumps(serialize_any(recorded_settings))
@@ -95,7 +98,7 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
                 'type': 'object',
                 'properties': {
                     **({'transcription_settings': {'type': 'object'}} if recorded_settings else {}),
-                    'segment_count': {'type': 'integer'},
+                    'timestamp_count': {'type': 'integer'},
                     **({'transcript': {'type': 'string'}} if include_content else {}),
                 },
             }
@@ -114,22 +117,16 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
                     provider_name = str(attributes[GEN_AI_PROVIDER_NAME_ATTRIBUTE])
                     request_model = str(attributes[GEN_AI_REQUEST_MODEL_ATTRIBUTE])
                     response_model = result.model_name or request_model
-                    price_calculation = best_effort_price(
-                        result.usage,
-                        model_name=result.model_name,
-                        provider_api_url=result.provider_url,
-                        provider_name=result.provider_name,
-                        genai_request_timestamp=result.timestamp,
-                    )
+                    cost = _transcription_cost(result)
                     nonlocal record_metrics
                     record_metrics = self._metric_recorder(
-                        operation, provider_name, request_model, response_model, result, price_calculation
+                        operation, provider_name, request_model, response_model, result, cost
                     )
 
                     if not span.is_recording():
                         return  # pragma: lax no cover
 
-                    response_attributes = self._response_attributes(result, response_model, price_calculation)
+                    response_attributes = self._response_attributes(result, response_model, cost)
                     if include_content:
                         response_attributes['transcript'] = result.text
                     span.set_attributes(response_attributes)
@@ -146,7 +143,7 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
         request_model: str,
         response_model: str,
         result: TranscriptionResult,
-        price_calculation: PriceCalculation | None,
+        cost: Decimal | None,
     ) -> Callable[[], None]:
         def record_metrics() -> None:
             metric_attributes = {
@@ -165,9 +162,9 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
                     result.usage.output_tokens,
                     {**metric_attributes, 'gen_ai.token.type': 'output'},
                 )
-            if price_calculation is not None:
+            if cost is not None:
                 self.instrumentation_settings.cost_histogram.record(
-                    float(price_calculation.total_price),
+                    float(cost),
                     metric_attributes,
                 )
 
@@ -175,19 +172,19 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
 
     @staticmethod
     def _response_attributes(
-        result: TranscriptionResult, response_model: str, price_calculation: PriceCalculation | None
+        result: TranscriptionResult, response_model: str, cost: Decimal | None
     ) -> dict[str, AttributeValue]:
         attributes: dict[str, AttributeValue] = {
             **result.usage.opentelemetry_attributes(),
             'gen_ai.response.model': response_model,
-            'segment_count': len(result.segments),
+            'timestamp_count': len(result.timestamps),
         }
 
         if result.usage.audio_seconds:
             attributes['audio_seconds'] = result.usage.audio_seconds
 
-        if price_calculation:
-            attributes['operation.cost'] = float(price_calculation.total_price)
+        if cost is not None:
+            attributes['operation.cost'] = float(cost)
 
         if result.provider_response_id is not None:
             attributes['gen_ai.response.id'] = result.provider_response_id
@@ -201,3 +198,17 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
             GEN_AI_REQUEST_MODEL_ATTRIBUTE: model.model_name,
             **server_attributes(model.base_url),
         }
+
+
+def _transcription_cost(result: TranscriptionResult) -> Decimal | None:
+    """Return the usage-reported cost (e.g. from the Gateway) or a best-effort genai-prices estimate."""
+    if result.usage.cost is not None:
+        return result.usage.cost
+    price_calculation = best_effort_price(
+        result.usage,
+        model_name=result.model_name,
+        provider_api_url=result.provider_url,
+        provider_name=result.provider_name,
+        genai_request_timestamp=result.timestamp,
+    )
+    return price_calculation.total_price if price_calculation is not None else None

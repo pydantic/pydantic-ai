@@ -7,23 +7,8 @@ from genai_prices import types as genai_types
 
 from pydantic_ai._genai_prices import calculate_price_for_usage
 from pydantic_ai._utils import now_utc as _now_utc
+from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.usage import RequestUsage
-
-
-@dataclass
-class TranscriptionSegment:
-    """A timestamped span of a transcript."""
-
-    text: str
-    """The transcribed text of this segment."""
-
-    _: KW_ONLY
-
-    start: float
-    """When the segment starts, in seconds from the beginning of the audio."""
-
-    end: float
-    """When the segment ends, in seconds from the beginning of the audio."""
 
 
 @dataclass
@@ -39,7 +24,7 @@ class TranscriptionResult:
 
     async def main():
         audio = BinaryContent(data=b'...', media_type='audio/ogg')
-        result = await transcriber.transcribe(audio, settings={'language': 'en'})
+        result = await transcriber.transcribe(audio, settings={'languages': ['en']})
         print(result.text)
         #> Hi, I'd like to book a table for two tonight at seven.
         print(result.model_name)
@@ -58,11 +43,13 @@ class TranscriptionResult:
     provider_name: str
     """The name of the provider (e.g. `'openai'`)."""
 
-    segments: Sequence[TranscriptionSegment] = field(default_factory=list[TranscriptionSegment])
-    """Timestamped segments of the transcript, if the provider returned them.
+    timestamps: Sequence[SpeechTimestamp] = field(default_factory=list[SpeechTimestamp])
+    """Timed spans of the transcript, if the provider returned them.
 
-    Empty when the provider or the requested response format doesn't include segments; see the
-    provider's settings for how to request them.
+    Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets,
+    a `'segment'` or `'word'` granularity, and an optional `speaker` identifier when diarization is enabled.
+    Empty when the provider or the requested response format doesn't include timestamps; see the provider's
+    settings for how to request them.
     """
 
     timestamp: datetime = field(default_factory=_now_utc)
@@ -94,9 +81,11 @@ class TranscriptionResult:
             A price calculation object with `total_price`, `input_price`, and other cost details.
 
         Raises:
+            ValueError: If `model_name` is empty.
             LookupError: If pricing data is not available for this model/provider.
         """
-        assert self.model_name, 'Model name is required to calculate price'
+        if not self.model_name:
+            raise ValueError('Model name is required to calculate price')
         return calculate_price_for_usage(
             self.usage,
             model_name=self.model_name,

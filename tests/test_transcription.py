@@ -1,10 +1,4 @@
-"""Tests for the `pydantic_ai.transcription` package.
-
-The OpenAI adapter tests run the real OpenAI SDK against an `httpx2.MockTransport` that answers with
-the response shapes documented in OpenAI's API reference, rather than against VCR cassettes: recording
-one needs an OpenAI API key. The transport still sees the multipart request the SDK actually built, so
-the request assertions pin what goes out on the wire.
-"""
+"""Tests for the `pydantic_ai.transcription` package."""
 
 from __future__ import annotations
 
@@ -18,17 +12,38 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx2
 import pytest
 
-from pydantic_ai import AudioUrl, BinaryContent, BinaryImage, Transcriber
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UserError
-from pydantic_ai.models import override_allow_model_requests
+from pydantic_ai import (
+    AudioUrl,
+    BinaryAudio,
+    BinaryContent,
+    BinaryImage,
+    SpeechTimestamp,
+    Transcriber,
+    VideoUrl,
+)
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelRequestRejectedError,
+    ModelTimeoutError,
+    UserError,
+)
+from pydantic_ai.models import (
+    _request_download_budget,  # pyright: ignore[reportPrivateUsage]
+    override_allow_model_requests,
+)
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.transcription import (
     InstrumentedTranscriptionModel,
     KnownTranscriptionModelName,
     TestTranscriptionModel,
     TranscriptionInput,
+    TranscriptionModel,
     TranscriptionResult,
-    TranscriptionSegment,
+    TranscriptionSettings,
     WrapperTranscriptionModel,
     infer_transcription_model,
     instrument_transcription_model,
@@ -47,11 +62,15 @@ with try_import() as logfire_imports_successful:
 
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
-    from openai.types.audio_model import AudioModel
 
     import pydantic_ai.transcription.openai as openai_transcription
     from pydantic_ai.providers.openai import OpenAIProvider
-    from pydantic_ai.transcription.openai import OpenAITranscriptionModel, OpenAITranscriptionSettings
+    from pydantic_ai.realtime.openai import LatestOpenAIRealtimeTranscriptionModelNames
+    from pydantic_ai.transcription.openai import (
+        LatestOpenAITranscriptionModelNames,
+        OpenAITranscriptionModel,
+        OpenAITranscriptionSettings,
+    )
 
 requires_openai = pytest.mark.skipif(not openai_imports_successful(), reason='OpenAI not installed')
 
@@ -84,25 +103,50 @@ def test_transcribe_sync():
     assert result.text == 'success (no audio transcribed)'
 
 
+def test_transcription_result_cost_requires_model_name():
+    result = TranscriptionResult('Hello', model_name='', provider_name='openai')
+
+    with pytest.raises(ValueError, match='Model name is required to calculate price'):
+        result.cost()
+
+
+def test_speech_timestamp_speaker_field():
+    without_speaker = SpeechTimestamp(text='hello', start_ms=0, duration_ms=500, granularity='segment')
+    with_speaker = SpeechTimestamp(
+        text='hello', start_ms=0, duration_ms=500, granularity='segment', speaker='speaker_0'
+    )
+
+    assert without_speaker.speaker is None
+    assert 'speaker' not in repr(without_speaker)
+    assert with_speaker.speaker == 'speaker_0'
+    assert "speaker='speaker_0'" in repr(with_speaker)
+
+
 async def test_settings_merge_model_then_transcriber_then_call():
     """Per-call settings override the transcriber's, which override the model's own defaults."""
-    test_model = TestTranscriptionModel(settings={'language': 'fr', 'temperature': 0.5})
-    transcriber = Transcriber(test_model, settings={'language': 'de', 'extra_headers': {'x-team': 'voice'}})
+    test_model = TestTranscriptionModel(settings={'languages': ['fr'], 'extra_body': {'tier': 'base'}})
+    transcriber = Transcriber(test_model, settings={'languages': ['de'], 'extra_headers': {'x-team': 'voice'}})
 
-    await transcriber.transcribe(AUDIO, settings={'temperature': 0})
+    await transcriber.transcribe(AUDIO, settings={'extra_body': {'tier': 'call'}})
 
-    assert test_model.last_settings == {'language': 'de', 'temperature': 0, 'extra_headers': {'x-team': 'voice'}}
+    assert test_model.last_settings == {
+        'languages': ['de'],
+        'extra_headers': {'x-team': 'voice'},
+        'extra_body': {'tier': 'call'},
+    }
 
 
 @pytest.mark.parametrize(
     'audio',
     [
         AudioUrl('https://example.com/voice-message.ogg'),
+        VideoUrl('https://example.com/clip.mp4'),
+        BinaryAudio(data=b'fake mp3 audio', media_type='audio/mpeg'),
         BinaryContent(data=b'fake wav audio', media_type='audio/wav'),
         BinaryContent(data=b'fake webm video', media_type='video/webm'),
     ],
 )
-async def test_accepts_audio_url_and_audio_or_video_binary_content(audio: TranscriptionInput):
+async def test_accepts_audio_video_urls_and_binary_content(audio: TranscriptionInput):
     test_model = TestTranscriptionModel()
 
     await Transcriber(test_model).transcribe(audio)
@@ -116,8 +160,36 @@ async def test_rejects_binary_content_without_audio_media_type():
 
 
 async def test_rejects_input_that_is_not_audio_content():
-    with pytest.raises(UserError, match='Transcription input must be an `AudioUrl` or `BinaryContent` instance'):
+    with pytest.raises(
+        UserError, match='Transcription input must be an `AudioUrl`, `VideoUrl`, or `BinaryContent` instance'
+    ):
         await TestTranscriptionModel().transcribe(cast(TranscriptionInput, b'raw bytes'))
+
+
+async def test_transcription_model_opens_download_budget():
+    """`TranscriptionModel.__init_subclass__` opens a per-request download budget around `transcribe()`."""
+    seen_budget = None
+
+    class BudgetCheckingModel(TranscriptionModel):
+        @property
+        def model_name(self) -> str:
+            return 'budget-check'
+
+        @property
+        def system(self) -> str:
+            return 'test'
+
+        async def transcribe(
+            self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
+        ) -> TranscriptionResult:
+            nonlocal seen_budget
+            seen_budget = _request_download_budget.get()
+            return TranscriptionResult('ok', model_name=self.model_name, provider_name=self.system)
+
+    assert _request_download_budget.get() is None
+    await BudgetCheckingModel().transcribe(AUDIO)
+    assert seen_budget is not None
+    assert _request_download_budget.get() is None
 
 
 async def test_override():
@@ -217,19 +289,22 @@ def test_infer_transcription_model_gateway(env: TestEnv):
     env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'test-api-key')
     env.set('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.dev/proxy')
 
-    model = infer_transcription_model('gateway/openai:gpt-4o-transcribe')
+    model = infer_transcription_model('gateway/openai:gpt-transcribe')
 
     assert isinstance(model, OpenAITranscriptionModel)
-    assert model.model_name == 'gpt-4o-transcribe'
+    assert model.model_name == 'gpt-transcribe'
     assert model.system == 'openai'
     assert model.base_url.startswith('https://gateway.pydantic.dev/proxy/')
 
 
 @requires_openai
-def test_known_transcription_model_names_match_openai_sdk():
+def test_known_transcription_model_names_match_curated_openai_models():
+    curated_openai = set(get_args(LatestOpenAITranscriptionModelNames))
     assert sorted(get_args(KnownTranscriptionModelName.__value__)) == sorted(
-        f'openai:{name}' for name in get_args(AudioModel)
+        f'openai:{name}' for name in curated_openai
     )
+    # Every curated OpenAI batch transcription model is also recognized by realtime input transcription.
+    assert curated_openai <= set(get_args(LatestOpenAIRealtimeTranscriptionModelNames))
 
 
 @requires_openai
@@ -239,7 +314,7 @@ async def test_wrapper_transcription_model_delegates(env: TestEnv):
     assert isinstance(from_name.wrapped, OpenAITranscriptionModel)
     assert from_name.base_url == 'https://api.openai.com/v1/'
 
-    wrapped = TestTranscriptionModel('my-model', provider_name='my-provider', settings={'language': 'en'})
+    wrapped = TestTranscriptionModel('my-model', provider_name='my-provider', settings={'languages': ['en']})
     wrapper = WrapperTranscriptionModel(wrapped)
 
     result = await wrapper.transcribe(AUDIO)
@@ -247,10 +322,10 @@ async def test_wrapper_transcription_model_delegates(env: TestEnv):
     assert result.text == 'success (no audio transcribed)'
     assert wrapper.model_name == 'my-model'
     assert wrapper.system == 'my-provider'
-    assert wrapper.settings == {'language': 'en'}
+    assert wrapper.settings == {'languages': ['en']}
     assert wrapper.base_url is None
     # Attributes the wrapper doesn't define are read from the wrapped model.
-    assert wrapper.last_settings == {'language': 'en'}
+    assert wrapper.last_settings == {'languages': ['en']}
     with pytest.raises(AttributeError):
         wrapper.__getattr__('wrapped')
 
@@ -272,7 +347,7 @@ async def test_instrumentation(capfire: CaptureLogfire):
     await transcriber.transcribe(
         AudioUrl('https://example.com/private-voice-message.ogg'),
         settings={
-            'language': 'en',
+            'languages': ['en'],
             'extra_headers': {'authorization': 'Bearer test'},
             'extra_body': {'application_data': 'test'},
         },
@@ -292,12 +367,12 @@ async def test_instrumentation(capfire: CaptureLogfire):
                 'gen_ai.output.type': 'text',
                 'gen_ai.provider.name': 'test',
                 'gen_ai.request.model': 'test',
-                'transcription_settings': {'language': 'en'},
+                'transcription_settings': {'languages': ['en']},
                 'logfire.json_schema': {
                     'type': 'object',
                     'properties': {
                         'transcription_settings': {'type': 'object'},
-                        'segment_count': {'type': 'integer'},
+                        'timestamp_count': {'type': 'integer'},
                         'transcript': {'type': 'string'},
                     },
                 },
@@ -305,7 +380,7 @@ async def test_instrumentation(capfire: CaptureLogfire):
                 'logfire.msg': 'transcription test',
                 'gen_ai.usage.output_tokens': 6,
                 'gen_ai.response.model': 'test',
-                'segment_count': 0,
+                'timestamp_count': 0,
                 'gen_ai.response.id': IsStr(),
                 'transcript': 'Book a table for two.',
             },
@@ -337,7 +412,7 @@ async def test_instrumentation_respects_content_and_request_parameter_flags(capf
         instrument=InstrumentationSettings(include_content=False, include_model_request_parameters=False),
     )
 
-    await transcriber.transcribe(AUDIO, settings={'language': 'en'})
+    await transcriber.transcribe(AUDIO, settings={'languages': ['en']})
 
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     span = next(span for span in spans if 'transcription' in span['name'])
@@ -356,11 +431,13 @@ async def test_instrumentation_records_prompt_only_with_content(capfire: Capture
         instrument=InstrumentationSettings(include_content=include_content, include_model_request_parameters=True),
     )
 
-    await transcriber.transcribe(AUDIO, settings=OpenAITranscriptionSettings(language='en', openai_prompt='Pydantic'))
+    await transcriber.transcribe(
+        AUDIO, settings=OpenAITranscriptionSettings(languages=['en'], openai_prompt='Pydantic')
+    )
 
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     span = next(span for span in spans if 'transcription' in span['name'])
-    expected = {'language': 'en', 'openai_prompt': 'Pydantic'} if include_content else {'language': 'en'}
+    expected = {'languages': ['en'], 'openai_prompt': 'Pydantic'} if include_content else {'languages': ['en']}
     assert span['attributes']['transcription_settings'] == expected
 
 
@@ -373,6 +450,26 @@ async def test_instrumentation_omits_empty_recorded_settings(capfire: CaptureLog
     spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
     span = next(span for span in spans if 'transcription' in span['name'])
     assert 'transcription_settings' not in span['attributes']
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_instrumentation_prefers_usage_reported_cost(capfire: CaptureLogfire):
+    class CostReportingModel(TestTranscriptionModel):
+        async def transcribe(
+            self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
+        ) -> TranscriptionResult:
+            return TranscriptionResult(
+                'Hello',
+                model_name='unknown-model',
+                provider_name='custom',
+                usage=RequestUsage(audio_seconds=10.0, cost=Decimal('0.0123')),
+            )
+
+    await Transcriber(CostReportingModel(), instrument=True).transcribe(AUDIO)
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    span = next(span for span in spans if 'transcription' in span['name'])
+    assert span['attributes']['operation.cost'] == 0.0123
 
 
 @pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
@@ -428,19 +525,24 @@ def _json_response(body: dict[str, Any]) -> Callable[[httpx2.Request], httpx2.Re
     return lambda request: httpx2.Response(200, json=body)
 
 
-def _form(request: httpx2.Request) -> dict[str, str]:
+def _form(request: httpx2.Request) -> dict[str, str | list[str]]:
     """The multipart form fields of a request, with the uploaded file summarized as its name and content type."""
     message = BytesParser(policy=policy.HTTP).parsebytes(
         f'Content-Type: {request.headers["content-type"]}\r\n\r\n'.encode() + request.content
     )
-    fields: dict[str, str] = {}
+    fields: dict[str, str | list[str]] = {}
     for part in message.iter_parts():
         name = cast(str, part.get_param('name', header='content-disposition'))
         payload = cast(bytes, part.get_payload(decode=True))
         if filename := part.get_filename():
-            fields[name] = f'{filename} ({part.get_content_type()}, {len(payload)} bytes)'
+            value = f'{filename} ({part.get_content_type()}, {len(payload)} bytes)'
         else:
-            fields[name] = payload.decode()
+            value = payload.decode()
+        if name in fields:
+            existing = fields[name]
+            fields[name] = [*existing, value] if isinstance(existing, list) else [existing, value]
+        else:
+            fields[name] = value
     return fields
 
 
@@ -467,7 +569,7 @@ async def test_openai_token_billed_transcription():
     result = await Transcriber(model).transcribe(
         AUDIO,
         settings=OpenAITranscriptionSettings(
-            language='de', temperature=0, openai_prompt='Tisch', extra_headers={'x-request-tag': 'voice'}
+            languages=['de'], openai_temperature=0, openai_prompt='Tisch', extra_headers={'x-request-tag': 'voice'}
         ),
     )
 
@@ -494,6 +596,36 @@ async def test_openai_token_billed_transcription():
         )
     )
     assert result.cost().total_price == snapshot(Decimal('0.00080'))
+
+
+@requires_openai
+async def test_openai_multiple_languages_forwards_languages_field():
+    requests: list[httpx2.Request] = []
+    model = _openai_model(
+        'gpt-transcribe',
+        _json_response(
+            {
+                'text': 'Bonjour, hello.',
+                'languages': [{'code': 'fr'}, {'code': 'en'}],
+                'usage': {'type': 'duration', 'seconds': 2.5},
+            }
+        ),
+        requests,
+    )
+
+    result = await model.transcribe(AUDIO, settings={'languages': ['fr', 'en']})
+
+    assert _form(requests[0]) == snapshot(
+        {
+            'model': 'gpt-transcribe',
+            'languages[]': ['fr', 'en'],
+            'response_format': 'json',
+            'file': 'audio.ogg (audio/ogg, 14 bytes)',
+        }
+    )
+    assert result.provider_details == {'languages': ['fr', 'en']}
+    assert result.usage == RequestUsage(audio_seconds=2.5)
+    assert result.timestamps == []
 
 
 @requires_openai
@@ -547,10 +679,10 @@ async def test_openai_verbose_json_segments():
     assert _form(requests[0]) == snapshot(
         {'model': 'whisper-1', 'response_format': 'verbose_json', 'file': 'audio.wav (audio/x-wav, 14 bytes)'}
     )
-    assert result.segments == snapshot(
+    assert result.timestamps == snapshot(
         [
-            TranscriptionSegment(text=' Book a table.', start=0.0, end=1.6),
-            TranscriptionSegment(text=' For two, please.', start=1.6, end=4.2),
+            SpeechTimestamp(text=' Book a table.', start_ms=0, duration_ms=1600, granularity='segment'),
+            SpeechTimestamp(text=' For two, please.', start_ms=1600, duration_ms=2600, granularity='segment'),
         ]
     )
     assert result.provider_details == snapshot({'language': 'english', 'duration': 4.2})
@@ -559,24 +691,55 @@ async def test_openai_verbose_json_segments():
 
 
 @requires_openai
-async def test_openai_duration_billed_json_with_detected_languages():
+async def test_openai_verbose_json_words_and_duration_fallback():
+    """Word timestamps are mapped when `segments` is absent, and top-level `duration` populates usage when `usage` is omitted (e.g. Groq)."""
     model = _openai_model(
-        'gpt-transcribe',
+        'whisper-1',
         _json_response(
             {
-                'text': 'Bonjour.',
-                'languages': [{'code': 'fr'}],
-                'usage': {'type': 'duration', 'seconds': 2.5},
+                'task': 'transcribe',
+                'language': 'english',
+                'duration': 3.5,
+                'text': 'Hello world',
+                'words': [
+                    {'word': 'Hello', 'start': 0.0, 'end': 0.5},
+                    {'word': 'world', 'start': 0.6, 'end': 1.1},
+                ],
             }
         ),
         [],
     )
 
-    result = await model.transcribe(AUDIO)
+    result = await model.transcribe(
+        AUDIO,
+        settings=OpenAITranscriptionSettings(openai_response_format='verbose_json'),
+    )
 
-    assert result.provider_details == {'languages': ['fr']}
-    assert result.usage == RequestUsage(audio_seconds=2.5)
-    assert result.segments == []
+    assert result.timestamps == snapshot(
+        [
+            SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word'),
+            SpeechTimestamp(text='world', start_ms=600, duration_ms=500, granularity='word'),
+        ]
+    )
+    assert result.usage == RequestUsage(audio_seconds=3.5)
+
+
+@requires_openai
+async def test_openai_verbose_json_without_timestamps_or_duration():
+    model = _openai_model(
+        'whisper-1',
+        _json_response({'task': 'transcribe', 'language': 'english', 'duration': 0.0, 'text': ''}),
+        [],
+    )
+
+    result = await model.transcribe(
+        AUDIO,
+        settings=OpenAITranscriptionSettings(openai_response_format='verbose_json'),
+    )
+
+    assert result.text == ''
+    assert result.timestamps == []
+    assert result.usage == RequestUsage()
 
 
 @requires_openai
@@ -602,36 +765,54 @@ async def test_openai_usage_variants(usage: dict[str, Any] | None, expected: Req
 
 
 @requires_openai
-async def test_openai_downloads_audio_url(monkeypatch: pytest.MonkeyPatch):
-    download_item = AsyncMock(return_value={'data': b'fake mp3 audio', 'data_type': 'audio/mpeg'})
-    monkeypatch.setattr(openai_transcription, 'download_item', download_item)
+@pytest.mark.parametrize(
+    'url,downloaded_type,expected_file',
+    [
+        (
+            AudioUrl('https://example.com/voice-message.mp3'),
+            'AUDIO/MP3; charset=binary',
+            'audio.mp3 (audio/mp3, 14 bytes)',
+        ),
+        (
+            VideoUrl('https://example.com/clip.mp4'),
+            'video/mp4',
+            'audio.mp4 (video/mp4, 14 bytes)',
+        ),
+    ],
+)
+async def test_openai_downloads_media_urls(
+    monkeypatch: pytest.MonkeyPatch, url: AudioUrl | VideoUrl, downloaded_type: str, expected_file: str
+):
+    download_item = AsyncMock(return_value={'data': b'fake mp3 audio', 'data_type': downloaded_type})
+    monkeypatch.setattr(openai_transcription, '_download_item', download_item)
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'Hi.'}), requests)
-    audio = AudioUrl('https://example.com/voice-message.mp3')
 
-    await model.transcribe(audio)
+    await model.transcribe(url)
 
-    download_item.assert_awaited_once_with(audio, data_format='bytes')
-    assert _form(requests[0])['file'] == 'audio.mp3 (audio/mpeg, 14 bytes)'
+    download_item.assert_awaited_once_with(url, data_format='bytes')
+    assert _form(requests[0])['file'] == expected_file
 
 
 @requires_openai
 @pytest.mark.parametrize(
-    'media_type,filename',
+    'media_type,expected_file',
     [
-        ('audio/mpga', 'audio.mpga'),
-        ('audio/mp4a-latm', 'audio.m4a'),
-        ('video/mp4', 'audio.mp4'),
+        ('audio/mpga', 'audio.mpga (audio/mpga, 10 bytes)'),
+        ('audio/mp4a-latm', 'audio.m4a (audio/mp4a-latm, 10 bytes)'),
+        ('video/mp4', 'audio.mp4 (video/mp4, 10 bytes)'),
+        ('audio/ogg; codecs=opus', 'audio.ogg (audio/ogg, 10 bytes)'),
+        ('audio/webm; codecs=opus', 'audio.webm (audio/webm, 10 bytes)'),
     ],
 )
-async def test_openai_names_the_upload_after_the_media_type(media_type: str, filename: str):
-    """The endpoint reads the audio format off the file extension, so each accepted media type maps to one."""
+async def test_openai_names_the_upload_after_the_media_type(media_type: str, expected_file: str):
+    """The endpoint reads the audio format off the file extension, stripping MIME parameters and case."""
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'Hi.'}), requests)
 
     await model.transcribe(BinaryContent(data=b'fake audio', media_type=media_type))
 
-    assert _form(requests[0])['file'] == f'{filename} ({media_type}, 10 bytes)'
+    assert _form(requests[0])['file'] == expected_file
 
 
 @requires_openai
@@ -649,37 +830,81 @@ async def test_openai_rejects_unsupported_media_type_before_requesting():
 
 
 @requires_openai
-async def test_openai_http_error():
+@pytest.mark.parametrize(
+    'status_code,body,expected_exc',
+    [
+        pytest.param(
+            400,
+            {'error': {'message': 'Audio file might be corrupted or unsupported', 'type': 'invalid_request_error'}},
+            ModelRequestRejectedError,
+            id='bad_request',
+        ),
+        pytest.param(
+            401,
+            {'error': {'message': 'Invalid API key', 'type': 'authentication_error'}},
+            ModelAuthenticationError,
+            id='unauthorized',
+        ),
+        pytest.param(
+            429,
+            {'error': {'message': 'Rate limit exceeded', 'type': 'rate_limit_error'}},
+            ModelRateLimitError,
+            id='rate_limit',
+        ),
+    ],
+)
+async def test_openai_http_errors_are_categorized(
+    status_code: int, body: dict[str, Any], expected_exc: type[Exception]
+):
     model = _openai_model(
         'gpt-4o-transcribe',
-        lambda request: httpx2.Response(
-            400,
-            json={
-                'error': {'message': 'Audio file might be corrupted or unsupported', 'type': 'invalid_request_error'}
-            },
-        ),
+        lambda request: httpx2.Response(status_code, json=body),
         [],
     )
 
-    with pytest.raises(ModelHTTPError) as exc_info:
+    with pytest.raises(expected_exc) as exc_info:
         await model.transcribe(AUDIO)
 
-    assert exc_info.value.status_code == 400
+    assert isinstance(exc_info.value, ModelHTTPError)
+    assert exc_info.value.status_code == status_code
     assert exc_info.value.model_name == 'gpt-4o-transcribe'
-    assert exc_info.value.body == snapshot(
-        {'message': 'Audio file might be corrupted or unsupported', 'type': 'invalid_request_error'}
-    )
 
 
 @requires_openai
-async def test_openai_connection_error():
+async def test_openai_retrying_transport_http_status_error():
+    """A retrying transport can raise `httpx2.HTTPStatusError` directly, which is mapped like `APIStatusError`."""
+
+    def give_up(request: httpx2.Request) -> httpx2.Response:
+        response = httpx2.Response(
+            429,
+            request=request,
+            json={'error': {'message': 'Too many requests', 'type': 'rate_limit_error'}},
+        )
+        raise httpx2.HTTPStatusError('429 Too Many Requests', request=request, response=response)
+
+    model = _openai_model('gpt-transcribe', give_up, [])
+
+    with pytest.raises(ModelRateLimitError) as exc_info:
+        await model.transcribe(AUDIO)
+
+    assert isinstance(exc_info.value, ModelHTTPError)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.model_name == 'gpt-transcribe'
+
+
+@requires_openai
+async def test_openai_connection_and_timeout_errors():
     def refuse(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError('connection refused', request=request)
 
-    model = _openai_model('gpt-4o-transcribe', refuse, [])
+    def timeout(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout('timed out', request=request)
 
-    with pytest.raises(ModelAPIError, match='Connection error'):
-        await model.transcribe(AUDIO)
+    with pytest.raises(ModelConnectionError):
+        await _openai_model('gpt-4o-transcribe', refuse, []).transcribe(AUDIO)
+
+    with pytest.raises(ModelTimeoutError):
+        await _openai_model('gpt-4o-transcribe', timeout, []).transcribe(AUDIO)
 
 
 @requires_openai
@@ -735,12 +960,12 @@ async def test_instrumentation_records_duration_and_cost(capfire: CaptureLogfire
             'server.address': 'api.openai.com',
             'logfire.json_schema': {
                 'type': 'object',
-                'properties': {'segment_count': {'type': 'integer'}, 'transcript': {'type': 'string'}},
+                'properties': {'timestamp_count': {'type': 'integer'}, 'transcript': {'type': 'string'}},
             },
             'logfire.span_type': 'span',
             'logfire.msg': 'transcription whisper-1',
             'gen_ai.response.model': 'whisper-1',
-            'segment_count': 0,
+            'timestamp_count': 0,
             'audio_seconds': 36.0,
             'operation.cost': 0.0036,
             'transcript': 'Hi.',
@@ -779,3 +1004,53 @@ def test_instrumentation_span_without_a_result_records_no_metrics():
 
     with model._instrument({}):  # pyright: ignore[reportPrivateUsage]
         pass
+
+
+@requires_openai
+@pytest.mark.vcr
+async def test_openai_gpt_transcribe_vcr(openai_api_key: str, audio_content: BinaryContent):
+    model = OpenAITranscriptionModel('gpt-transcribe', provider=OpenAIProvider(api_key=openai_api_key))
+
+    result = await Transcriber(model).transcribe(audio_content, settings={'languages': ['en', 'pt']})
+
+    assert result.text == 'Hello, my name is Marcelo.'
+    assert result.model_name == 'gpt-transcribe'
+    assert result.provider_name == 'openai'
+    assert result.timestamps == []
+    assert result.usage == snapshot(RequestUsage(audio_seconds=5.0))
+    assert result.cost().total_price == snapshot(Decimal('0.000375'))
+    assert result.provider_details == snapshot({'languages': ['en']})
+
+
+@requires_openai
+@pytest.mark.vcr
+async def test_openai_whisper_verbose_json_vcr(openai_api_key: str, audio_content: BinaryContent):
+    model = OpenAITranscriptionModel('whisper-1', provider=OpenAIProvider(api_key=openai_api_key))
+
+    result = await Transcriber(model).transcribe(
+        audio_content,
+        settings=OpenAITranscriptionSettings(
+            languages=['en'],
+            openai_response_format='verbose_json',
+        ),
+    )
+
+    assert result.text == 'Hello, my name is Marcelo.'
+    assert result.timestamps == snapshot(
+        [SpeechTimestamp(text=' Hello, my name is Marcelo.', start_ms=0, duration_ms=4000, granularity='segment')]
+    )
+    assert result.usage == snapshot(RequestUsage(audio_seconds=5.0))
+    assert result.cost().total_price == snapshot(Decimal('0.0005'))
+    assert result.provider_details == snapshot({'language': 'english', 'duration': 4.480000019073486})
+
+
+@requires_openai
+@pytest.mark.vcr
+async def test_openai_gpt_4o_mini_transcribe_vcr(openai_api_key: str, audio_content: BinaryContent):
+    model = OpenAITranscriptionModel('gpt-4o-mini-transcribe', provider=OpenAIProvider(api_key=openai_api_key))
+
+    result = await Transcriber(model).transcribe(audio_content, settings={'languages': ['en']})
+
+    assert result.text == 'Hello, my name is Marcelo.'
+    assert result.usage == snapshot(RequestUsage(input_tokens=44, output_tokens=9, input_audio_tokens=44))
+    assert result.cost().total_price == snapshot(Decimal('0.000177'))

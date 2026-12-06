@@ -31,11 +31,11 @@ class TestTranscriptionModel(TranscriptionModel):
     async def main():
         with transcriber.override(model=test_model):
             audio = BinaryContent(data=b'...', media_type='audio/wav')
-            result = await transcriber.transcribe(audio, settings={'language': 'en'})
+            result = await transcriber.transcribe(audio, settings={'languages': ['en']})
             print(result.text)
             #> Hello from the test model.
             print(test_model.last_settings)
-            #> {'language': 'en'}
+            #> {'languages': ['en']}
     ```
     """
 

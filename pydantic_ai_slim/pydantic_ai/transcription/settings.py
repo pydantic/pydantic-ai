@@ -9,17 +9,14 @@ class TranscriptionSettings(TypedDict, total=False):
     extend this with additional provider-prefixed options.
     """
 
-    language: str
-    """The language spoken in the audio, as an [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) code like `'en'` or `'de'`.
+    languages: list[str]
+    """Expected spoken languages in the audio, as [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes)
+    codes like `['en']` or `['en', 'de']`.
 
-    Transcription models detect the language when it isn't given, but can guess wrong on short or
-    accented clips; supplying it improves accuracy and latency.
-    """
-
-    temperature: float
-    """The sampling temperature to use for the transcription.
-
-    Lower values make the output more focused and deterministic.
+    Transcription models detect the language when this isn't given, but can guess wrong on short or
+    accented clips; supplying it improves accuracy and latency. A single entry maps to a provider's
+    single-language parameter; multiple entries are forwarded to models that support multi-language hints
+    (such as OpenAI's `gpt-transcribe`).
     """
 
     extra_headers: dict[str, str]

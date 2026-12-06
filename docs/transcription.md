@@ -31,7 +31,7 @@ Then pass a provider-prefixed model name to [`Transcriber`][pydantic_ai.transcri
 ```python {title="transcription_quickstart.py"}
 from pydantic_ai import AudioUrl, Transcriber
 
-transcriber = Transcriber('openai:gpt-transcribe')
+transcriber = Transcriber('{{ openai:transcription }}')
 
 
 async def main():
@@ -46,15 +46,19 @@ _(This example is complete, it can be run "as is" — you'll need to add `asynci
 
 ## Audio Input
 
-The audio can be an [`AudioUrl`][pydantic_ai.messages.AudioUrl], which Pydantic AI downloads before sending it on, or
-[`BinaryContent`][pydantic_ai.messages.BinaryContent] holding the audio bytes, such as a voice message received by your
-application or a file read with [`BinaryContent.from_path()`][pydantic_ai.messages.BinaryContent.from_path]. The media
-type tells the provider how the audio is encoded, so it must be an audio type, or a video type for containers like MP4
-and WebM whose audio track is transcribed.
+The audio can be an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a [`VideoUrl`][pydantic_ai.messages.VideoUrl], or
+[`BinaryContent`][pydantic_ai.messages.BinaryContent] (including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio])
+holding the audio bytes, such as a voice message received by your application or a file read with
+[`BinaryContent.from_path()`][pydantic_ai.messages.BinaryContent.from_path]. The media type tells the provider how the
+audio is encoded, so it must be an audio type, or a video type for containers like MP4 and WebM whose audio track is
+transcribed.
+
+Providers that accept remote URLs directly may forward `AudioUrl` or `VideoUrl` without downloading client-side unless
+`force_download=True` is set; providers that require uploaded bytes (including OpenAI) download the URL within
+Pydantic AI's per-request download budget (50 MiB per file).
 
 OpenAI accepts FLAC, MP3, MP4, MPEG, M4A, Ogg, WAV, and WebM, up to 25 MB per file. Any other media type raises
-[`UserError`][pydantic_ai.exceptions.UserError] before a request is made. Audio URLs downloaded by Pydantic AI are
-limited to 50 MiB.
+[`UserError`][pydantic_ai.exceptions.UserError] before a request is made.
 
 ## Using Transcription with an Agent
 
@@ -63,8 +67,8 @@ A transcript is plain text, so it can be passed to any agent, including one whos
 ```python {title="voice_message_agent.py"}
 from pydantic_ai import Agent, BinaryContent, Transcriber
 
-transcriber = Transcriber('openai:gpt-transcribe', settings={'language': 'en'})
-agent = Agent('openai:gpt-6-sol', instructions='You take restaurant bookings.')
+transcriber = Transcriber('{{ openai:transcription }}', settings={'languages': ['en']})
+agent = Agent('{{ openai:medium }}', instructions='You take restaurant bookings.')
 
 
 async def handle_voice_message(audio: bytes) -> str:
@@ -104,7 +108,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.transcription.openai import OpenAITranscriptionModel
 
 model = OpenAITranscriptionModel(
-    'gpt-transcribe',
+    '{{ openai:transcription.name }}',
     provider=OpenAIProvider(api_key='your-api-key'),
 )
 transcriber = Transcriber(model)
@@ -148,26 +152,29 @@ Pass them to the [`Transcriber`][pydantic_ai.transcription.Transcriber] as defau
 from pydantic_ai import BinaryContent, Transcriber
 
 # Default settings for all calls
-transcriber = Transcriber('openai:gpt-transcribe', settings={'language': 'de'})
+transcriber = Transcriber('{{ openai:transcription }}', settings={'languages': ['de']})
 
 
 async def transcribe_english(audio: BinaryContent) -> str:
     # Override the language for this call
-    result = await transcriber.transcribe(audio, settings={'language': 'en'})
+    result = await transcriber.transcribe(audio, settings={'languages': ['en']})
     return result.text
 ```
 
-`language` is the most important setting to get right: transcription models detect the spoken language when it isn't
+`languages` is the most important setting to get right: transcription models detect the spoken language when it isn't
 given, but can guess wrong on short or accented clips, and transcribe or translate into the wrong language as a result.
-Pass the [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) code whenever you know it.
+Pass [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) codes whenever you know them. A single entry
+uses the provider's single-language parameter; multiple entries (such as `['en', 'de']`) are forwarded to models that
+support multi-language hints like `gpt-transcribe`.
 
 ### OpenAI-Specific Settings
 
 [`OpenAITranscriptionSettings`][pydantic_ai.transcription.openai.OpenAITranscriptionSettings] adds `openai_prompt`, to
-guide the spelling of names and domain terms, and `openai_response_format`. Set the latter to `'verbose_json'` to get
-timestamped [`segments`][pydantic_ai.transcription.TranscriptionResult.segments] from `whisper-1`, which supports it:
+guide the spelling of names and domain terms, `openai_temperature`, and `openai_response_format`. Set the latter to
+`'verbose_json'` to get [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in
+[`timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps] from `whisper-1`, which supports it:
 
-```python {title="openai_transcription_segments.py"}
+```python {title="openai_transcription_timestamps.py"}
 from pydantic_ai import BinaryContent, Transcriber
 from pydantic_ai.transcription.openai import OpenAITranscriptionSettings
 
@@ -182,15 +189,17 @@ async def print_subtitles(audio: BinaryContent) -> None:
             openai_response_format='verbose_json',
         ),
     )
-    for segment in result.segments:
-        print(f'[{segment.start:.1f}s - {segment.end:.1f}s] {segment.text}')
+    for ts in result.timestamps:
+        end_ms = ts.start_ms + ts.duration_ms
+        print(f'[{ts.start_ms / 1000:.1f}s - {end_ms / 1000:.1f}s] {ts.text}')
 ```
 
 ## Results and Usage
 
-[`TranscriptionResult`][pydantic_ai.transcription.TranscriptionResult] carries the transcript `text`, any timestamped
-`segments`, request usage, model and provider identity, and any provider-specific response details, such as the
-languages `gpt-transcribe` detected.
+[`TranscriptionResult`][pydantic_ai.transcription.TranscriptionResult] carries the transcript `text`, any timed
+`timestamps` ([`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in milliseconds, matching realtime's
+[`SpeechPart.timestamps`][pydantic_ai.messages.SpeechPart.timestamps]), request usage, model and provider identity, and
+any provider-specific response details, such as the languages `gpt-transcribe` detected.
 
 Transcription models are billed either by audio duration, like `gpt-transcribe` and `whisper-1`, which report
 `audio_seconds` in [`usage`][pydantic_ai.transcription.TranscriptionResult.usage], or by token, which report
@@ -203,7 +212,7 @@ from decimal import Decimal
 
 from pydantic_ai import AudioUrl, Transcriber
 
-transcriber = Transcriber('openai:gpt-transcribe')
+transcriber = Transcriber('{{ openai:transcription }}')
 
 
 async def transcription_cost(audio: AudioUrl) -> Decimal:
@@ -214,12 +223,17 @@ async def transcription_cost(audio: AudioUrl) -> Decimal:
 
 ## Error Handling
 
-Transcription raises the same exceptions as the rest of Pydantic AI:
+Transcription raises the same categorized exceptions as the rest of Pydantic AI:
 
 - [`UserError`][pydantic_ai.exceptions.UserError] when the request cannot be built, such as for audio in a format the
   provider doesn't accept.
-- [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] for 4xx and 5xx provider responses, and
-  [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] when the provider cannot be reached.
+- [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError] and categorized
+  [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] subclasses (such as
+  [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError],
+  [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError], and
+  [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError]) for 4xx and 5xx provider responses,
+  and [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] /
+  [`ModelTimeoutError`][pydantic_ai.exceptions.ModelTimeoutError] when the provider cannot be reached or times out.
 
 ## Instrumentation
 
@@ -232,14 +246,14 @@ from pydantic_ai import Transcriber
 
 logfire.configure()
 
-transcriber = Transcriber('openai:gpt-transcribe', instrument=True)
+transcriber = Transcriber('{{ openai:transcription }}', instrument=True)
 
 # Or instrument all transcribers globally
 Transcriber.instrument_all()
 ```
 
 Each call opens a span named `transcription {model}` carrying `gen_ai.operation.name='transcription'` and
-`gen_ai.output.type='text'`, with the model identity, usage, cost, and the number of segments. `transcription` is a custom
+`gen_ai.output.type='text'`, with the model identity, usage, cost, and `timestamp_count`. `transcription` is a custom
 operation name: the OpenTelemetry GenAI conventions enumerate no value for speech-to-text. The transcript and the
 `openai_prompt` setting are recorded unless
 [`include_content`][pydantic_ai.models.instrumented.InstrumentationSettings] is disabled. The audio itself, audio
@@ -258,18 +272,18 @@ from pydantic_ai.transcription import TestTranscriptionModel
 
 
 async def test_voice_message_workflow():
-    transcriber = Transcriber('openai:gpt-transcribe')
+    transcriber = Transcriber('{{ openai:transcription }}')
     test_model = TestTranscriptionModel(text='Book a table for two.')
 
     with transcriber.override(model=test_model):
         audio = BinaryContent(data=b'...', media_type='audio/ogg')
-        result = await transcriber.transcribe(audio, settings={'language': 'en'})
+        result = await transcriber.transcribe(audio, settings={'languages': ['en']})
 
         assert result.text == 'Book a table for two.'
 
         # Check what audio and settings were used
         assert test_model.last_audio == audio
-        assert test_model.last_settings == {'language': 'en'}
+        assert test_model.last_settings == {'languages': ['en']}
 ```
 
 Setting [`ALLOW_MODEL_REQUESTS`][pydantic_ai.models.ALLOW_MODEL_REQUESTS] to `False` also blocks transcription requests,

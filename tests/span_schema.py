@@ -69,7 +69,7 @@ SPAN_SCHEMA_EXEMPTIONS: dict[tuple[str, str], Exempt | SetOnSuccess] = {
         '`extra_body`.'
     ),
     ('embeddings', 'embeddings'): SetOnSuccess('Set from the result, which a failed call does not have.'),
-    ('transcription', 'segment_count'): SetOnSuccess(
+    ('transcription', 'timestamp_count'): SetOnSuccess(
         'Set from the result, which a failed transcription does not have.'
     ),
     ('transcription', 'transcript'): SetOnSuccess(

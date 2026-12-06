@@ -8,13 +8,14 @@ from typing_extensions import TypeAliasType
 
 from pydantic_ai import _utils
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import SpeechTimestamp
 from pydantic_ai.models import OpenAIChatCompatibleProvider, OpenAIResponsesCompatibleProvider
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.providers import Provider, infer_provider
 
 from .base import TranscriptionInput, TranscriptionModel
 from .instrumented import InstrumentedTranscriptionModel, instrument_transcription_model
-from .result import TranscriptionResult, TranscriptionSegment
+from .result import TranscriptionResult
 from .settings import TranscriptionSettings, merge_transcription_settings
 from .test import TestTranscriptionModel
 from .wrapper import WrapperTranscriptionModel
@@ -22,12 +23,12 @@ from .wrapper import WrapperTranscriptionModel
 __all__ = [
     'InstrumentedTranscriptionModel',
     'KnownTranscriptionModelName',
+    'SpeechTimestamp',
     'TestTranscriptionModel',
     'Transcriber',
     'TranscriptionInput',
     'TranscriptionModel',
     'TranscriptionResult',
-    'TranscriptionSegment',
     'TranscriptionSettings',
     'WrapperTranscriptionModel',
     'infer_transcription_model',
@@ -41,8 +42,6 @@ KnownTranscriptionModelName = TypeAliasType(
         'openai:gpt-transcribe',
         'openai:gpt-4o-transcribe',
         'openai:gpt-4o-mini-transcribe',
-        'openai:gpt-4o-mini-transcribe-2025-12-15',
-        'openai:gpt-4o-transcribe-diarize',
         'openai:whisper-1',
     ],
 )
@@ -226,8 +225,10 @@ class Transcriber:
         """Transcribe audio to text.
 
         Args:
-            audio: The audio to transcribe, as an [`AudioUrl`][pydantic_ai.messages.AudioUrl] or
-                [`BinaryContent`][pydantic_ai.messages.BinaryContent] with an audio (or video) media type.
+            audio: The audio to transcribe, as an [`AudioUrl`][pydantic_ai.messages.AudioUrl],
+                [`VideoUrl`][pydantic_ai.messages.VideoUrl], or
+                [`BinaryContent`][pydantic_ai.messages.BinaryContent] (including
+                [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) with an audio or video media type.
             settings: Optional settings to override the transcriber's default settings for this call.
 
         Returns:
