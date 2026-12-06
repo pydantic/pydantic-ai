@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 
 import anyio
 import httpx2
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_core import to_json
 from typing_extensions import TypeAliasType, TypedDict
 
@@ -134,6 +134,19 @@ _SEGMENT_ID_ATTR = 'lk.segment_id'
 _TRANSCRIPTION_FINAL_ATTR = 'lk.transcription_final'
 
 _TOOL_NAME_PATTERN = re.compile(r'^[a-zA-Z][a-zA-Z0-9_-]{0,63}$')
+_AGENT_ID_FORBIDDEN_CHARS = frozenset('/\\?#%')
+
+
+def _validate_agent_id(agent_id: str) -> None:
+    """Ensure `agent_id` is a single safe URL path segment before interpolating it into REST URLs."""
+    if (
+        not agent_id
+        or agent_id in ('.', '..')
+        or any(ch in _AGENT_ID_FORBIDDEN_CHARS or ch.isspace() for ch in agent_id)
+    ):
+        raise UserError(f'Invalid Fish Audio `agent_id` {agent_id!r}: expected a non-empty single path segment.')
+
+
 """Fish Audio client tool naming rule (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)."""
 
 _TOOL_CALL_BATCH_WINDOW = 0.05
@@ -1026,6 +1039,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         profile: RealtimeModelProfileSpec | None = None,
     ) -> None:
         super().__init__(settings=settings, profile=profile)
+        _validate_agent_id(agent_id)
         self.agent_id = agent_id
         from ..providers.fishaudio import FishAudioProvider
 
@@ -1245,7 +1259,13 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 content=to_json(payload).decode(),
             )
         _raise_for_status(response, self.agent_id)
-        session = _SessionCreateResponse.model_validate_json(response.content)
+        try:
+            session = _SessionCreateResponse.model_validate_json(response.content)
+        except ValidationError:
+            raise RealtimeError(
+                model_name=self.agent_id,
+                message='Fish Audio Agents session response did not match the expected schema.',
+            ) from None
         if session.transport != 'livekit':
             raise RealtimeError(
                 model_name=self.agent_id,

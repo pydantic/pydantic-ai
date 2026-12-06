@@ -2481,3 +2481,30 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
         i for i, ev in enumerate(flat_td) if isinstance(ev, rt_fish.OutputTranscript) and ev.text == 'Text reply'
     )
     assert td_done_indices[0] < td_t2_idx < td_done_indices[1]
+
+    # 7. Invalid `agent_id` values with path/query/fragment characters are rejected before any REST call.
+    for bad_id in ('', '.', '..', '../other', 'a/b', 'a\\b', 'a?b=1', 'a#frag', 'a%2fb', 'has space'):
+        with pytest.raises(UserError, match='Invalid Fish Audio `agent_id`'):
+            FishAudioAgentsRealtimeModel(bad_id, provider=FishAudioProvider(api_key='fish-test-key'))
+
+    # 8. Malformed session responses carrying a LiveKit join token raise a sanitized `RealtimeError` without leaking it.
+    def _malformed_session(request: httpx2.Request) -> httpx2.Response | None:
+        if request.method == 'POST' and request.url.path == '/v1/agent/sessions':
+            return httpx2.Response(
+                200,
+                json={'transport': 'livekit', 'livekit_url': 'wss://lk.test', 'token': 'eyJ_secret_jwt_token'},
+            )
+        return None
+
+    rest_malformed = FakeFishRest(custom_handler=_malformed_session)
+    model_malformed = _make_model(
+        rest_malformed,
+        FakeLiveKitTransport(),
+        settings={'fishaudio_agents_tool_sync': 'off'},
+    )
+    with pytest.raises(RealtimeError, match='did not match the expected schema') as exc_info:
+        async with Agent().realtime(model_malformed).session():
+            pass  # pragma: no cover
+    assert 'eyJ_secret_jwt_token' not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
