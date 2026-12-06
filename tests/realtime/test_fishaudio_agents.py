@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+import anyio
 import httpx2
 import pytest
 from inline_snapshot import snapshot
@@ -1459,8 +1460,9 @@ class _FakeAudioSource:
 
 
 class _FakeTrack:
-    def __init__(self, kind: Any) -> None:
+    def __init__(self, kind: Any, *, sid: str | None = None) -> None:
         self.kind = kind
+        self.sid = sid
 
 
 class _FakePub:
@@ -1994,3 +1996,181 @@ async def test_connection_remaining_state_and_error_branches() -> None:
     transport3.push(_LiveKitTransportError('stream died'))
     flat3 = [ev for frame in [f async for f in conn3.frames()] for ev in frame]
     assert any(isinstance(ev, RealtimeSessionErrorEvent) and 'stream died' in ev.message for ev in flat3)
+
+
+async def test_livekit_transport_dedup_tracks_lazy_identity_and_shielded_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify track deduplication, lazy local_identity during connect, and cancellation-shielded close."""
+    audio_track = _FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_audio_1')
+    agent_participant = _FakeParticipant('agent_1', attributes={'lk.agent.state': 'listening'}, tracks=[audio_track])
+    from_track_calls = 0
+    stream_started = asyncio.Event()
+
+    class _ConnectCallbackRoom(_FakeRoom):
+        async def connect(self, url: str, token: str, options: Any = None) -> None:
+            # Simulate LiveKit auto-subscribing the existing track AND firing local callbacks during connect().
+            self.handlers['track_subscribed'](audio_track, None, agent_participant)
+            self.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, self.local_participant)
+            self.text_handlers['lk.transcription'](
+                _FakeReader(['during connect'], {'lk.segment_id': 'u_conn'}, {'lk.transcription_final': 'true'}),
+                'user_1',
+            )
+
+    room = _ConnectCallbackRoom(remote_participants={'agent_1': agent_participant})
+
+    def _from_track(**_kwargs: Any) -> _ControllableAudioStream:
+        nonlocal from_track_calls
+        from_track_calls += 1
+        return _ControllableAudioStream('wait_for_cancel', stream_started, asyncio.Event())
+
+    _patch_livekit_sdk(monkeypatch, room, _from_track)
+
+    # Empty local_identity before room has an identity stays empty until populated.
+    empty_room = _FakeRoom()
+    empty_room.local_participant.identity = ''
+    monkeypatch.setattr(rtc, 'Room', lambda: empty_room)
+    t_empty = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    assert t_empty.local_identity == ''
+
+    _patch_livekit_sdk(monkeypatch, room, _from_track)
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=True)
+    await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    await stream_started.wait()
+    # Both `_on_track_subscribed` and `_seed_existing_participants` saw `TR_audio_1`, but only one stream started.
+    assert from_track_calls == 1
+
+    # Local attribute change during `connect()` was ignored; user transcription during `connect()` was recognized.
+    ev1 = await transport.next_event()
+    ev2 = await transport.next_event()
+    assert {type(ev1), type(ev2)} == {_AgentStateEvent, _TranscriptionEvent}
+    tx = ev1 if isinstance(ev1, _TranscriptionEvent) else ev2
+    assert isinstance(tx, _TranscriptionEvent) and tx.participant_identity == 'user_1' and tx.text == 'during connect'
+
+    # Closing inside an already-cancelled `anyio.CancelScope` still completes full async teardown.
+    audio_source = transport._audio_source  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(audio_source, _FakeAudioSource)
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await transport.close()
+
+    assert room.disconnected is True
+    assert audio_source.closed is True
+    assert 'lk.transcription' not in room.text_handlers
+    assert not transport._tasks  # pyright: ignore[reportPrivateUsage]
+    assert not transport._audio_streams  # pyright: ignore[reportPrivateUsage]
+
+    # Callbacks arriving after `close()` do not start streams or spawn tasks.
+    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_after'), None, agent_participant)
+    assert from_track_calls == 1
+    late_reader = _FakeReader(['late'], {'lk.segment_id': 'late'})
+    transport._on_transcription_stream(late_reader, 'agent_1')  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+    assert not transport._tasks  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify barge-in audio suppression, non-splitting `tool.*` client events, straggler safety, and `anyOf` normalization."""
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
+
+    # 1. `_schemas_match` normalizes `title` and unsorted `required` inside `anyOf`/`oneOf`/`allOf`/`prefixItems`.
+    local_schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'filt': {
+                'anyOf': [
+                    {
+                        'title': 'Filter',
+                        'type': 'object',
+                        'properties': {'a': {'type': 'string'}},
+                        'required': ['b', 'a'],
+                    },
+                    {'type': 'null'},
+                ]
+            }
+        },
+        'required': [],
+    }
+    remote_schema: dict[str, Any] = {
+        'type': 'object',
+        'properties': {
+            'filt': {
+                'anyOf': [
+                    {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'required': ['a', 'b']},
+                    {'type': 'null'},
+                ]
+            }
+        },
+    }
+    assert rt_fish._schemas_match(local_schema, remote_schema)  # pyright: ignore[reportPrivateUsage]
+
+    # 2. Barge-in suppresses trailing audio + repeated user interims while `lk.agent.state` is still `'speaking'`,
+    #    and a straggler chunk from an interrupted segment arriving while `_calls_open` does not close `_calls_open`.
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge')
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_cut',
+            text='Starting ',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    # First user interim triggers barge-in.
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u1',
+            text='Wait',
+            is_final=False,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    # Trailing audio chunk + second user interim while state is still `'speaking'` must NOT open a phantom response
+    # or emit a second `RealtimeResponseInterruptedEvent`.
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u1',
+            text='Wait a second',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    # Parallel client tool calls with interleaved `tool.started (toolSource: 'client')` and a straggler from `seg_cut`:
+    # both calls must remain in ONE `ModelResponse` (neither closed prematurely!).
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push_agent_event(
+        {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_cut',
+            text='Starting',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push(_AgentStateEvent(state='listening'))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    frames = [frame async for frame in conn.frames()]
+    flat = [ev for frame in frames for ev in frame]
+    # Exactly ONE interruption and ONE interrupted ResponseDone (no phantom response from trailing audio).
+    assert sum(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat) == 1
+    assert sum(isinstance(ev, rt_fish.ResponseDone) and ev.interrupted for ev in flat) == 1
+    # Both `c1` and `c2` belong to the same single `ResponseStarted` (only one `SessionUsage` after both calls).
+    tool_usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
+    assert len(tool_usages) == 1
+    assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']

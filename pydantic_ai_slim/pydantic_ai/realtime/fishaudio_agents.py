@@ -34,11 +34,12 @@ import asyncio
 import contextlib
 import json
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, assert_never, cast
 
+import anyio
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_core import to_json
@@ -515,6 +516,7 @@ class _LiveKitRoomTransport:
         self._publish_audio = publish_audio
         self._audio_source: rtc.AudioSource | None = None
         self._audio_streams: set[rtc.AudioStream] = set()
+        self._active_track_keys: set[object] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._events: asyncio.Queue[_TransportEvent] = asyncio.Queue()  # noqa: TID251  (matches livekit asyncio loop)
         self._connected = False
@@ -522,9 +524,17 @@ class _LiveKitRoomTransport:
         self._closed = False
         self._local_identity = ''
 
+    def _resolve_local_identity(self) -> str:
+        if not self._local_identity:
+            participant = getattr(self._room, 'local_participant', None)
+            identity = getattr(participant, 'identity', '')
+            if identity:
+                self._local_identity = str(identity)
+        return self._local_identity
+
     @property
     def local_identity(self) -> str:
-        return self._local_identity
+        return self._resolve_local_identity()
 
     @property
     def is_connected(self) -> bool:
@@ -582,7 +592,10 @@ class _LiveKitRoomTransport:
         await self._room.local_participant.publish_track(track, options)
         self._audio_source = source
 
-    def _spawn(self, coro: Any) -> None:
+    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        if self._closed:
+            coro.close()
+            return
         task: asyncio.Task[None] = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -591,7 +604,7 @@ class _LiveKitRoomTransport:
         self._events.put_nowait(_DataEvent(topic=packet.topic, payload=packet.data))
 
     def _on_attributes_changed(self, changed: dict[str, str], participant: rtc.Participant) -> None:
-        if participant.identity != self._local_identity and _AGENT_STATE_ATTR in changed:
+        if participant.identity != self._resolve_local_identity() and _AGENT_STATE_ATTR in changed:
             self._events.put_nowait(_AgentStateEvent(state=changed[_AGENT_STATE_ATTR]))
 
     def _on_track_subscribed(
@@ -600,12 +613,23 @@ class _LiveKitRoomTransport:
         if track.kind == rtc.TrackKind.KIND_AUDIO:
             self._start_audio_stream(track)
 
+    @staticmethod
+    def _track_key(track: rtc.Track) -> object:
+        sid = getattr(track, 'sid', None)
+        return sid if sid else id(track)
+
     def _start_audio_stream(self, track: rtc.Track) -> None:
+        if self._closed:
+            return
+        track_key = self._track_key(track)
+        if track_key in self._active_track_keys:
+            return
+        self._active_track_keys.add(track_key)
         stream = rtc.AudioStream.from_track(track=track, sample_rate=self._output_sample_rate, num_channels=1)
         self._audio_streams.add(stream)
-        self._spawn(self._pump_audio_stream(stream))
+        self._spawn(self._pump_audio_stream(stream, track_key))
 
-    async def _pump_audio_stream(self, stream: rtc.AudioStream) -> None:
+    async def _pump_audio_stream(self, stream: rtc.AudioStream, track_key: object) -> None:
         try:
             async for frame_event in stream:
                 if self._closed:
@@ -618,6 +642,7 @@ class _LiveKitRoomTransport:
         except Exception:
             pass
         finally:
+            self._active_track_keys.discard(track_key)
             self._audio_streams.discard(stream)
             with contextlib.suppress(Exception):
                 await stream.aclose()
@@ -628,7 +653,7 @@ class _LiveKitRoomTransport:
     async def _pump_transcription_stream(self, reader: rtc.TextStreamReader, participant_identity: str) -> None:
         attrs = reader.info.attributes or {}
         segment_id = attrs.get(_SEGMENT_ID_ATTR)
-        is_user = participant_identity == self._local_identity
+        is_user = participant_identity == self._resolve_local_identity()
         if is_user:
             await self._read_user_transcription(reader, participant_identity, segment_id)
         else:
@@ -762,21 +787,23 @@ class _LiveKitRoomTransport:
         self._closed = True
         self._connected = False
         self._reconnecting = False
-        for stream in list(self._audio_streams):
-            with contextlib.suppress(Exception):
-                await stream.aclose()
-        self._audio_streams.clear()
-        for task in list(self._tasks):
-            await _utils.cancel_and_drain(task)
-        self._tasks.clear()
-        if self._audio_source is not None:
-            with contextlib.suppress(Exception):
-                await self._audio_source.aclose()
-            self._audio_source = None
+        self._active_track_keys.clear()
         with contextlib.suppress(Exception):
             self._room.unregister_text_stream_handler(_TRANSCRIPTION_TOPIC)
-        with contextlib.suppress(Exception):
-            await self._room.disconnect()
+        with anyio.CancelScope(shield=True):
+            for stream in list(self._audio_streams):
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
+            self._audio_streams.clear()
+            if self._tasks:
+                await _utils.cancel_and_drain(*list(self._tasks))
+                self._tasks.clear()
+            if self._audio_source is not None:
+                with contextlib.suppress(Exception):
+                    await self._audio_source.aclose()
+                self._audio_source = None
+            with contextlib.suppress(Exception):
+                await self._room.disconnect()
 
 
 @asynccontextmanager
@@ -874,18 +901,19 @@ def _normalize_schema_for_compare(schema: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _normalize_schema_item(item: Any) -> Any:
+    return _normalize_schema_for_compare(cast('dict[str, Any]', item)) if isinstance(item, dict) else item
+
+
 def _normalize_schema_value(key: str, value: Any) -> Any:
     if key == 'required' and isinstance(value, list):
         return sorted(str(item) for item in cast('list[Any]', value)) or None
     if key == 'properties' and isinstance(value, dict):
-        return {
-            str(prop_name): _normalize_schema_for_compare(cast('dict[str, Any]', prop_schema))
-            if isinstance(prop_schema, dict)
-            else prop_schema
-            for prop_name, prop_schema in cast('dict[str, Any]', value).items()
-        }
+        return {str(name): _normalize_schema_item(schema) for name, schema in cast('dict[str, Any]', value).items()}
     if key == 'items' and isinstance(value, dict):
         return _normalize_schema_for_compare(cast('dict[str, Any]', value))
+    if key in ('anyOf', 'oneOf', 'allOf', 'prefixItems') and isinstance(value, list):
+        return [_normalize_schema_item(item) for item in cast('list[Any]', value)]
     return value
 
 
@@ -1560,6 +1588,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._agent_state: str | None = None
         self._active_agent_segments: set[str] = set()
         self._interrupted_segments: set[str] = set()
+        self._suppress_interrupted_audio = False
         self._state_ended_pending_transcript = False
         self._session_ended = False
         self._end_reason: str | None = None
@@ -1761,6 +1790,13 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             return [], False
         if isinstance(parsed, _SessionEndedEvent):
             return self._handle_session_ended(parsed), True
+        if (
+            isinstance(parsed, (_ToolStartedEvent, _ToolCompletedEvent, _ToolFailedEvent))
+            and parsed.tool_source == 'client'
+        ):
+            # Fish Audio emits `tool.*` alongside `client_tool.call` when `tool_events=True`;
+            # ignore client-sourced lifecycle events before flushing parallel `_calls_open`.
+            return [], False
         ended = self._end_calls() if self._calls_open and not isinstance(parsed, _ClientToolCallEvent) else []
         mapped = self._apply_agent_event(parsed)
         return (self._frame([*ended, *mapped]) if ended or mapped else []), False
@@ -1811,6 +1847,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _map_client_tool_call(self, call: _ClientToolCallEvent) -> list[RealtimeCodecEvent]:
         self._response_open = False
         self._turn_interrupted = False
+        self._suppress_interrupted_audio = False
         self._state_ended_pending_transcript = False
         if not call.expects_response:
             self._fire_and_forget_tool_call_ids.add(call.call_id)
@@ -1825,8 +1862,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return f'{tool_source}:{tool_name}' if tool_source else tool_name
 
     def _map_tool_started(self, event: _ToolStartedEvent) -> list[RealtimeCodecEvent]:
-        if event.tool_source == 'client':
-            return []
         self._native_calls.add(event.call_id)
         part = NativeToolCallPart(
             tool_name=self._native_tool_name(event.tool_source, event.tool_name),
@@ -1837,8 +1872,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return self._native_part(part)
 
     def _map_tool_completed(self, event: _ToolCompletedEvent) -> list[RealtimeCodecEvent]:
-        if event.tool_source == 'client':
-            return []
         tool_name = self._native_tool_name(event.tool_source, event.tool_name)
         events = self._ensure_native_call(event.call_id, tool_name, event.input)
         return_part = NativeToolReturnPart(
@@ -1851,8 +1884,6 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return [*events, *self._native_part(return_part)]
 
     def _map_tool_failed(self, event: _ToolFailedEvent) -> list[RealtimeCodecEvent]:
-        if event.tool_source == 'client':
-            return []
         tool_name = self._native_tool_name(event.tool_source, event.tool_name)
         events = self._ensure_native_call(event.call_id, tool_name, event.input)
         return_part = NativeToolReturnPart(
@@ -1884,7 +1915,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return [PartStartEvent(index=index, part=part), PartEndEvent(index=index, part=part)]
 
     def _handle_audio_chunk(self, event: _AudioChunkEvent) -> RealtimeFrame:
-        if self._text_output or not event.data:
+        if self._text_output or self._suppress_interrupted_audio or not event.data:
             return []
         ended = self._end_calls() if self._calls_open else []
         self._response_open = True
@@ -1900,11 +1931,12 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         if self._calls_open:
             ended.extend(self._end_calls())
         # User speaking while the agent is actively speaking indicates a barge-in.
-        # Close the interrupted response immediately so trailing frames from its open segment do not
-        # reopen a duplicate response after `RealtimeResponseInterruptedEvent`.
+        # Close the interrupted response immediately and suppress straggling audio/transcript frames
+        # until `lk.agent.state` leaves `'speaking'` or a new segment/tool call opens.
         if self._response_open and self._agent_state == 'speaking' and event.text:
             self._interrupted_segments.update(self._active_agent_segments)
             self._active_agent_segments.clear()
+            self._suppress_interrupted_audio = True
             ended.append(RealtimeResponseInterruptedEvent())
             ended.extend(self._finalize_response(interrupted=True))
         transcript = InputTranscript(
@@ -1916,12 +1948,13 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         return self._frame([*ended, transcript])
 
     def _handle_agent_transcription(self, event: _TranscriptionEvent) -> RealtimeFrame:
-        ended = self._end_calls() if self._calls_open else []
         segment_key = event.segment_id or '__default__'
         if segment_key in self._interrupted_segments:
             if event.stream_closed:
                 self._interrupted_segments.discard(segment_key)
             return []
+        self._suppress_interrupted_audio = False
+        ended = self._end_calls() if self._calls_open else []
         if event.stream_started:
             self._active_agent_segments.add(segment_key)
         if event.stream_closed:
@@ -1973,6 +2006,8 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
     def _handle_agent_state(self, event: _AgentStateEvent) -> RealtimeFrame:
         previous = self._agent_state
         self._agent_state = event.state
+        if event.state != 'speaking':
+            self._suppress_interrupted_audio = False
         ended = self._end_calls() if self._calls_open and event.state == 'speaking' else []
         finished_speaking = previous == 'speaking' and event.state in ('listening', 'idle', 'thinking')
         finished_text_turn = self._text_output and previous == 'thinking' and event.state in ('listening', 'idle')
@@ -2035,6 +2070,7 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
         self._state_ended_pending_transcript = False
         self._active_agent_segments.clear()
         self._interrupted_segments.clear()
+        self._suppress_interrupted_audio = False
         self._native_calls.clear()
         self._native_part_index = 0
 

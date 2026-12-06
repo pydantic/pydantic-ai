@@ -128,13 +128,13 @@ model = FishAudioAgentsRealtimeModel('agent_example', settings=settings)
 | Setting | Purpose |
 | --- | --- |
 | `fishaudio_agents_first_message`, `fishaudio_agents_first_message_prompt` | Fixed greeting or LLM prompt used to generate the opening message (mutually exclusive; gated by `'first_message'`) |
-| `fishaudio_agents_first_message_start`, `fishaudio_agents_first_message_max_wait_ms`, `fishaudio_agents_first_message_interruptible` | Opening-turn policy (`'agent'` or `'user'`), max wait before speaking, and whether the greeting can be interrupted (gated by `'first_message'`) |
+| `fishaudio_agents_first_message_start`, `fishaudio_agents_first_message_max_wait_ms`, `fishaudio_agents_first_message_interruptible` | Opening-turn policy (`'agent_first'` or `'wait_for_caller'`), max wait before speaking, and whether the greeting can be interrupted (gated by `'first_message'`) |
 | `fishaudio_agents_voice_id`, `fishaudio_agents_language` | Fish Audio voice id and conversation language code (gated by `'voice_id'` and `'language'`) |
 | `fishaudio_agents_asr_model` | Per-session ASR model override (gated by `'asr.model'`) |
 | `fishaudio_agents_llm_fallback` | Per-session LLM fallback policy (gated by `'llm.fallback'`) |
 | `fishaudio_agents_session_name`, `fishaudio_agents_end_user_id`, `fishaudio_agents_metadata` | Session label, end-user identifier, and custom metadata for Fish Audio analytics |
 | `fishaudio_agents_timezone`, `fishaudio_agents_client_timezone` | IANA timezones passed to the session |
-| `fishaudio_agents_context` | Session context window limits ([`FishAudioAgentsContextSettings`][pydantic_ai.realtime.fishaudio_agents.FishAudioAgentsContextSettings]) |
+| `fishaudio_agents_context` | Per-session agent context switches such as `current_time` ([`FishAudioAgentsContextSettings`][pydantic_ai.realtime.fishaudio_agents.FishAudioAgentsContextSettings]) |
 | `fishaudio_agents_dynamic_variables` | Key-value pairs interpolated into `{{placeholders}}` in the agent's prompts |
 | `fishaudio_agents_llm_extra_body` | Extra fields forwarded to the configured LLM provider |
 | `fishaudio_agents_tool_events` | Whether Fish Audio broadcasts `tool.started` / `tool.completed` / `tool.failed` frames on the `agent-event` channel |
@@ -282,8 +282,8 @@ Look up the session's transcript, duration, and billing details afterwards via
   [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart] inputs are framed in `<system>...</system>`
   tags and sent as `user.message`.
 - **Session end reasons**: exiting the session sends a best-effort `user.hangup`. Server-initiated
-  `session.ended` frames with clean reasons (`user_hangup`, `agent_hangup`, `normal`) end the session
-  cleanly; error reasons (`error`, `max_duration_reached`, `inactivity_timeout`, `agent_disconnected`)
+  `session.ended` frames with clean reasons (`user_hangup`, `agent_hangup`, `escalated`) end the session
+  cleanly; error reasons (`conversation_timeout`, `internal_error`, or any other non-clean reason)
   emit a non-recoverable
   [`RealtimeSessionErrorEvent`][pydantic_ai.realtime.RealtimeSessionErrorEvent] and raise a
   [`RealtimeError`][pydantic_ai.realtime.RealtimeError].

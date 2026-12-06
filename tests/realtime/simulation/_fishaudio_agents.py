@@ -505,7 +505,8 @@ class FishAudioAgentsSimulation(Simulation):
         return True
 
 
-class FishAudioAgentsMachine(SessionMachine):  # pragma: lax no cover (driven only by randomized exploration)
+# Driven only by randomized exploration.
+class FishAudioAgentsMachine(SessionMachine):  # pragma: lax no cover
     """Randomized traces against the simulated Fish Audio Agents LiveKit service."""
 
     provider_options = st.builds(FishAudioAgentsOptions, text_only=st.booleans())
