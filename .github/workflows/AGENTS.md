@@ -536,6 +536,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
   on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
   of that type.
+- The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
+  answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
+  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A keyed link's
+  `provider.auth` still fails the run: it means a wrong or missing key.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
