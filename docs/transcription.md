@@ -171,7 +171,9 @@ models (including `whisper-1` and OpenAI-compatible backends) use the first entr
 [`OpenAITranscriptionSettings`][pydantic_ai.transcription.openai.OpenAITranscriptionSettings] adds `openai_prompt`, to
 guide the spelling of names and domain terms, `openai_temperature`, and `openai_response_format`. Set the latter to
 `'verbose_json'` to get [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in
-[`timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps] from `whisper-1`, which supports it:
+[`timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps] from `whisper-1` (note: OpenAI has deprecated
+`whisper-1` with a scheduled shutdown on 2027-02-26; after that date, `'verbose_json'` timestamps require an
+OpenAI-compatible backend such as Groq's Whisper models above):
 
 ```python {title="openai_transcription_timestamps.py"}
 from pydantic_ai import BinaryContent, Transcriber

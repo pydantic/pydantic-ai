@@ -26,7 +26,11 @@ from .wrapper import WrapperTranscriptionModel
 __all__ = 'InstrumentedTranscriptionModel', 'instrument_transcription_model'
 
 _NON_CONTENT_SETTINGS = frozenset({'languages', 'openai_temperature', 'openai_response_format'})
-"""Setting keys known to carry no user/transcript content, recorded even when `include_content=False`."""
+"""Setting keys known to carry no user/transcript content, recorded even when `include_content=False`.
+
+Fails closed by default: when adding a new transcription provider adapter, add its content-free
+provider-prefixed setting keys here so they are preserved on spans when `include_content=False`.
+"""
 
 
 def instrument_transcription_model(

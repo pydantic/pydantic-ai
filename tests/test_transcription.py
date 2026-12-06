@@ -430,7 +430,12 @@ async def test_instrumentation_records_non_content_settings_only_when_content_di
     custom_settings = cast(
         TranscriptionSettings,
         {
-            **OpenAITranscriptionSettings(languages=['en'], openai_temperature=0.2, openai_prompt='Pydantic'),
+            **OpenAITranscriptionSettings(
+                languages=['en'],
+                openai_temperature=0.2,
+                openai_response_format='json',
+                openai_prompt='Pydantic',
+            ),
             'custom_provider_prompt': 'prior transcript',
         },
     )
@@ -442,11 +447,12 @@ async def test_instrumentation_records_non_content_settings_only_when_content_di
         {
             'languages': ['en'],
             'openai_temperature': 0.2,
+            'openai_response_format': 'json',
             'openai_prompt': 'Pydantic',
             'custom_provider_prompt': 'prior transcript',
         }
         if include_content
-        else {'languages': ['en'], 'openai_temperature': 0.2}
+        else {'languages': ['en'], 'openai_temperature': 0.2, 'openai_response_format': 'json'}
     )
     assert span['attributes']['transcription_settings'] == expected
 
@@ -584,7 +590,11 @@ async def test_openai_token_billed_transcription():
     result = await Transcriber(model).transcribe(
         AUDIO,
         settings=OpenAITranscriptionSettings(
-            languages=['de'], openai_temperature=0, openai_prompt='Tisch', extra_headers={'x-request-tag': 'voice'}
+            languages=['de'],
+            openai_temperature=0,
+            openai_prompt='Tisch',
+            extra_headers={'x-request-tag': 'voice'},
+            extra_body={'custom_flag': 'true'},
         ),
     )
 
@@ -597,6 +607,7 @@ async def test_openai_token_billed_transcription():
             'prompt': 'Tisch',
             'response_format': 'json',
             'temperature': '0',
+            'custom_flag': 'true',
             'file': 'audio.ogg (audio/ogg, 14 bytes)',
         }
     )
@@ -880,6 +891,10 @@ async def test_openai_downloads_media_urls(
 @pytest.mark.parametrize(
     'media_type,expected_file',
     [
+        ('audio/flac', 'audio.flac (audio/flac, 10 bytes)'),
+        ('audio/x-flac', 'audio.flac (audio/x-flac, 10 bytes)'),
+        ('audio/mpeg', 'audio.mp3 (audio/mpeg, 10 bytes)'),
+        ('video/mpeg', 'audio.mpeg (video/mpeg, 10 bytes)'),
         ('audio/mpga', 'audio.mpga (audio/mpga, 10 bytes)'),
         ('audio/mp4a-latm', 'audio.m4a (audio/mp4a-latm, 10 bytes)'),
         ('video/mp4', 'audio.mp4 (video/mp4, 10 bytes)'),
@@ -890,7 +905,7 @@ async def test_openai_downloads_media_urls(
 async def test_openai_names_the_upload_after_the_media_type(media_type: str, expected_file: str):
     """The endpoint reads the audio format off the file extension, stripping MIME parameters and case.
 
-    Uses `MockTransport` rather than a VCR cassette because synthetic 10-byte payloads across five media types cannot
+    Uses `MockTransport` rather than a VCR cassette because synthetic 10-byte payloads across these media types cannot
     be transcribed on demand by the live API; the claim is purely the uploaded filename and normalized content type.
     """
     requests: list[httpx2.Request] = []
