@@ -93,7 +93,7 @@ from .._run_context import (
     find_durability,
     set_current_run_context,
 )
-from .._run_conversation import failed_run_conversation
+from .._run_conversation import failed_run_conversation, live_run_conversation_scope
 from .._template import validate_from_spec_args
 from .._warnings import PydanticAIDeprecationWarning
 from ..capabilities import (
@@ -5479,6 +5479,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Enter first so cancellation is classified only after every other context has torn down.
             await stack.enter_async_context(self._translate_cancellation())
             stack.enter_context(_carrying_conversation(_failed_conversation))
+            stack.enter_context(live_run_conversation_scope(state, graph_deps))
             stack.callback(lambda: graph_deps.tool_manager._release_context())  # pyright: ignore[reportPrivateUsage]
             stack.callback(self._refresh_workspace_ref)
             # This run's usage is credited to no span until one of its own is opened (by

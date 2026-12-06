@@ -34,6 +34,7 @@ from pydantic_ai.capabilities import (
     Citations,
     CombinedCapability,
     CompactionThreshold,
+    ConversationPersistence,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -66,6 +67,7 @@ from pydantic_ai.capabilities import (
     XSearch,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model, ModelSelectionContext
 from pydantic_ai.models.instrumented import InstrumentationSettings
@@ -598,6 +600,27 @@ CASES: dict[str, CapabilityCase] = {
             lambda cls: (cls({'*': 'One.'}), cls({'*': 'Two.'})),
         ),
         build=lambda _: ModelInstructions({'*': 'Instructions for every model.'}),
+    ),
+    'ConversationPersistence': CapabilityCase(
+        Narrows(
+            'a run persists its conversation to one store under one configuration',
+            lambda cls: (cls(InMemoryConversationStore()), cls(InMemoryConversationStore(), persist_on_error=False)),
+        ),
+        build=lambda _: ConversationPersistence(InMemoryConversationStore()),
+        calls=Calls(
+            ECHO,
+            with_echo(lambda: ConversationPersistence(InMemoryConversationStore())),
+            durable_steps=DurableSteps(
+                dbos=('capability__conversation_persistence.save_conversation',) * 4,
+                temporal=(
+                    'capability__conversation_persistence__save_conversation',
+                    'capability__conversation_persistence__save_conversation',
+                    'toolset__echo__call_tool',
+                    'capability__conversation_persistence__save_conversation',
+                    'capability__conversation_persistence__save_conversation',
+                ),
+            ),
+        ),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'Capability': CapabilityCase(Anonymous('a generic bundle; several per agent is the usual shape')),

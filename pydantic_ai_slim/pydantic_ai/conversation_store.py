@@ -33,7 +33,7 @@ from ._utils import UNSET, Unset, now_utc
 from ._uuid import uuid7
 from .conversation import Conversation
 from .exceptions import UserError
-from .run import AgentRunResult
+from .run import AgentRun, AgentRunResult
 
 __all__ = (
     'ConversationDetails',
@@ -279,7 +279,7 @@ class ConversationStore(ABC):
                 return record, history
 
     async def save(
-        self, conversation: Conversation | AgentRunResult[Any], *, scope: str | None = None
+        self, conversation: Conversation | AgentRunResult[Any] | AgentRun[Any, Any], *, scope: str | None = None
     ) -> list[ConversationEntry]:
         """Save a conversation, storing only the messages the store doesn't have yet.
 
@@ -306,9 +306,12 @@ class ConversationStore(ABC):
         `new_message_index`.
 
         Args:
-            conversation: The conversation to save, or a run's result to save its
-                [`conversation`][pydantic_ai.agent.AgentRunResult.conversation]. A saved result's
-                `conversation` then carries the new revision, so it can be continued or saved again.
+            conversation: The conversation to save, a finished run's result to save its
+                [`conversation`][pydantic_ai.agent.AgentRunResult.conversation], or an in-progress
+                [`AgentRun`][pydantic_ai.run.AgentRun] from [`Agent.iter`][pydantic_ai.agent.Agent.iter]
+                to persist progress mid-run. Passing a result or run also advances its internal
+                revision and stored-message watermark so later saves append only newer messages
+                without conflicting.
             scope: Whose or where the conversation is, to list it by. A conversation the store has
                 must have been saved with it, and one it doesn't have is saved with it. Defaults to
                 the scope it was saved with before.
@@ -323,11 +326,15 @@ class ConversationStore(ABC):
                 with its `conversation_id` already exists when it wasn't loaded from the store, or
                 it was saved with another `scope`.
         """
-        result: AgentRunResult[Any] | None
+        result: AgentRunResult[Any] | None = None
+        agent_run: AgentRun[Any, Any] | None = None
         if isinstance(conversation, AgentRunResult):
             result, conversation = conversation, conversation.conversation
-        else:
-            result = None
+        elif isinstance(conversation, AgentRun):
+            if (run_result := conversation.result) is not None:
+                result, conversation = run_result, run_result.conversation
+            else:
+                agent_run, conversation = conversation, conversation.conversation
         conversation_id = conversation.conversation_id
         # Read once: a concurrent save of the same object advances it, and messages can be added to
         # it, while this one awaits the store.
@@ -369,6 +376,8 @@ class ConversationStore(ABC):
         mark_stored(conversation, messages)
         if result is not None:
             result._conversation_saved(updated.revision)  # pyright: ignore[reportPrivateUsage]
+        elif agent_run is not None:
+            agent_run._conversation_saved(updated.revision, messages)  # pyright: ignore[reportPrivateUsage]
         return new_entries
 
     async def _unsaved_after_history(

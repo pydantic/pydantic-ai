@@ -401,6 +401,45 @@ def _recorded_at_pause(output: object, added: list[_messages.ModelMessage]) -> l
     return added if isinstance(output, DeferredToolRequests) else []
 
 
+def _sync_streamed_tail_to_state(
+    state: _agent_graph.GraphAgentState,
+    streamed_result: StreamedRunResult[Any, Any],
+    streamed_start: int,
+) -> None:
+    """Apply final tool-return and deferred-pause requests from `run_stream()` onto `state` before `after_run`."""
+    if not streamed_result.is_complete or streamed_result._completion_raised:  # pyright: ignore[reportPrivateUsage]
+        return
+    settled_tail = [
+        message
+        for message in streamed_result._all_messages[streamed_start:]  # pyright: ignore[reportPrivateUsage]
+        if isinstance(message, _messages.ModelRequest)
+    ]
+    if not settled_tail:
+        return
+    in_tail = {id(message) for message in settled_tail}
+    state.message_history[:] = [*(m for m in state.message_history if id(m) not in in_tail), *settled_tail]
+    if state.appended_messages.messages is not None:
+        state.appended_messages.messages[:] = [
+            *(m for m in state.appended_messages.messages if id(m) not in in_tail),
+            *settled_tail,
+        ]
+
+
+def _sync_streamed_settled_revision(
+    streamed_result: StreamedRunResult[Any, Any],
+    state: _agent_graph.GraphAgentState,
+) -> None:
+    """Propagate an `after_run` save revision to a `StreamedRunResult.result` cached before the stream context exited."""
+    settled = streamed_result._settled  # pyright: ignore[reportPrivateUsage]
+    if (
+        settled is not None
+        and state.conversation_saved
+        and not settled._state.conversation_saved  # pyright: ignore[reportPrivateUsage]
+        and state.conversation_revision is not None
+    ):
+        settled._conversation_saved(state.conversation_revision)  # pyright: ignore[reportPrivateUsage]
+
+
 @dataclass
 class _FinalResultCut:
     """Truncates a model request's event stream at its `FinalResultEvent`, keeping that event."""
@@ -1243,6 +1282,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         event_stream_handler = event_stream_handler or self.event_stream_handler
 
         yielded = False
+        streamed_result: StreamedRunResult[AgentDepsT, Any] | None = None
+        streamed_start = 0
         async with (
             self.iter(
                 user_prompt,
@@ -1309,6 +1350,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             yielded = True
 
                             messages = graph_ctx.state.message_history.copy()
+                            streamed_start = len(messages)
                             streamed_result = StreamedRunResult(
                                 messages,
                                 graph_ctx.deps.new_message_index,
@@ -1326,7 +1368,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                             )
                             streamed_result._settled_from = (  # pyright: ignore[reportPrivateUsage]
                                 graph_ctx.state,
-                                len(messages),
+                                streamed_start,
                             )
                             yield streamed_result
                             # Note: wrap_node_run/after_node_run are intentionally skipped here.
@@ -1368,12 +1410,18 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                     case _:  # pragma: lax no cover
                         raise exceptions.AgentRunError('Should have produced a StreamedRunResult before getting here')
 
+            if streamed_result is not None:
+                _sync_streamed_tail_to_state(agent_run.ctx.state, streamed_result, streamed_start)
+
             # A model request hook (e.g. `after_model_request`) runs once the consumer is done with the
             # stream, so its `ModelRetry` can only be seen here, after the response was already streamed.
             if self._retried_after_streaming(node):
                 raise exceptions.UnexpectedModelBehavior(
                     'A model request hook rejected the streamed response with `ModelRetry`, and retries are not supported in `run_stream()`'
                 )
+
+        if streamed_result is not None:
+            _sync_streamed_settled_revision(streamed_result, agent_run.ctx.state)
 
         if not yielded:
             # The loop above only ends without yielding by raising, so the run failed before it streamed a final

@@ -454,6 +454,11 @@ RETRY_CASES: dict[str, tuple[Scenario, bool]] = {
     **{f'retry:{name}+request-scoped': (scenario, True) for name, scenario in RETRY_SCENARIOS.items()},
 }
 
+CAPABILITY_SCENARIOS: dict[str, Scenario] = {
+    'ConversationPersistence': Scenario(carry_conversation=True),
+}
+"""Per-capability scenarios when the default `message_history=` continuation isn't how the capability is used."""
+
 CAPABILITIES = discover_capabilities(CORE_CAPABILITY_PACKAGES)
 
 
@@ -462,7 +467,7 @@ UNBUILDABLE = {name for name, case in CASES.items() if isinstance(case.build, Un
 
 def test_every_table_entry_names_a_capability():
     """Every table entry names a capability that still exists, so renames and removals don't leave dead rows."""
-    tables = KNOWN.keys() | ALLOWED.keys() | {name for name, _ in UNSUPPORTED}
+    tables = KNOWN.keys() | ALLOWED.keys() | CAPABILITY_SCENARIOS.keys() | {name for name, _ in UNSUPPORTED}
     stale = (
         tables
         - CAPABILITIES.keys()
@@ -505,7 +510,7 @@ async def test_conversation_only_appends(
         case = CASES[name]
         skip_unless_installed(name, case.requires)
         capabilities = build_capabilities(name, CAPABILITIES[name].load, case.fixture, tmp_path)
-        scenario = Scenario()
+        scenario = CAPABILITY_SCENARIOS.get(name, Scenario())
     clock = inject_clock(monkeypatch)
     result = await run_conversation(provider, capabilities, scenario, clock)
     check_conversation(name, result, known=KNOWN.get(name, ()), allowed=ALLOWED.get(name), check_ids=scenario.check_ids)

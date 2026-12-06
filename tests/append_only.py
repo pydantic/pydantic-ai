@@ -444,6 +444,9 @@ class Scenario:
     serialize_history: bool = False
     """Whether the second run continues from the first run's history after a JSON round trip, as an app that
     stores its conversations would, and the replays from the second run's."""
+    carry_conversation: bool = False
+    """Whether the second run continues from `first.conversation` (carrying its `revision`) and each replay
+    uses a distinct `conversation_id`, for capabilities that enforce optimistic concurrency on a store."""
     replay_text: str = 'Nothing else.'
     """The final answer of each replay, which the output type must accept."""
     run_kwargs: Mapping[str, Any] = field(default_factory=dict[str, Any])
@@ -685,9 +688,14 @@ async def run_conversation(
         if scenario.between_runs is not None:
             await scenario.between_runs()
         # Streamed, so a streamed continuation is checked against the requests a non-streamed run built.
+        continuation_kwargs: dict[str, Any] = (
+            {'conversation': first.conversation}
+            if scenario.carry_conversation
+            else {'message_history': stored(first.all_messages())}
+        )
         second = await run(
             'And what else?',
-            message_history=stored(first.all_messages()),
+            **continuation_kwargs,
             event_stream_handler=drain_events,
             **scenario.run_kwargs,
         )
@@ -702,7 +710,8 @@ async def run_conversation(
             # Response IDs count `sent`, and a replay that sends two requests echoes its first ID in the second.
             del transport.sent[len(conversation) :]
             transport.script = [Turn(text=scenario.replay_text)]
-            await run('Anything more?', message_history=history, **scenario.run_kwargs)
+            replay_kwargs: dict[str, Any] = {'conversation_id': 'new'} if scenario.carry_conversation else {}
+            await run('Anything more?', message_history=history, **replay_kwargs, **scenario.run_kwargs)
             replays.append(transport.sent[-1])
 
     assert len(parameters) == len(conversation)

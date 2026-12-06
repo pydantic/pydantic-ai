@@ -1371,6 +1371,15 @@ class GraphAgentState:
     """
     conversation_saved: bool = False
     """Whether a store saved this run's whole history, through its result, so none of it is unsaved."""
+    conversation_saved_messages: tuple[_messages.ModelMessage, ...] | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+    """The prefix of the conversation's messages that the latest in-run save persisted to a store.
+
+    Set when a live run's conversation is saved mid-run, so later saves (mid-run, at run end, or
+    on error) append only newer messages instead of duplicating them or conflicting on a stale
+    revision. Cleared once the finished run's whole history is marked saved (`conversation_saved`).
+    """
     conversation_merged_tail: _messages.ModelRequest | None = None
     """The last stored request of the conversation this run was given, when the run merged the unsaved requests after it into it.
 

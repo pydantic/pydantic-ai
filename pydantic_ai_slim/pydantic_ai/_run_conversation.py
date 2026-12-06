@@ -3,7 +3,9 @@
 from __future__ import annotations as _annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from typing import Any
 
@@ -61,8 +63,8 @@ def conversation_from_state(
         deferred_tool_requests=None if deferred_tool_requests is None else _copy_requests(deferred_tool_requests),
         revision=state.conversation_revision,
     )
-    index = unsaved_start(state, messages, new_message_index)
-    if index is not None and state.conversation_unchecked:
+    index, unchecked = _stored_boundary(state, messages, new_message_index)
+    if index is not None and unchecked:
         # Its store compares the messages before the index with the stored ones instead.
         conversation.new_message_index = index
     elif index is not None:
@@ -80,11 +82,26 @@ def _copy_requests(requests: DeferredToolRequests) -> DeferredToolRequests:
     )
 
 
+def _stored_boundary(
+    state: _agent_graph.GraphAgentState, messages: list[_messages.ModelMessage], new_message_index: int
+) -> tuple[int | None, bool]:
+    """Where unsaved messages start in `messages`, and whether the prefix before it must be compared with the store."""
+    if state.conversation_saved:
+        return len(messages), state.conversation_unchecked
+    if (saved := state.conversation_saved_messages) is not None:
+        if len(messages) >= len(saved) and all(
+            current is kept or current == kept for current, kept in zip(messages, saved)
+        ):
+            return len(saved), False
+        # An earlier saved message was replaced or removed (or a summary landed before it): let the store
+        # compare against the last `len(saved)` stored entries so a windowed conversation doesn't lose its prefix.
+        return len(saved), True
+    return unsaved_start(state, messages, new_message_index), state.conversation_unchecked
+
+
 def unsaved_start(
     state: _agent_graph.GraphAgentState, messages: list[_messages.ModelMessage], new_message_index: int
 ) -> int | None:
-    if state.conversation_saved:
-        return len(messages)
     unsaved = state.conversation_unsaved
     if unsaved is None:
         return None
@@ -98,6 +115,23 @@ def unsaved_start(
     return start
 
 
+def record_in_run_save(
+    state: _agent_graph.GraphAgentState,
+    revision: str,
+    saved_messages: Sequence[_messages.ModelMessage],
+) -> None:
+    """Record that an in-run save persisted `saved_messages` at `revision`.
+
+    Unlike `AgentRunResult._conversation_saved` (which marks a finished run's whole history as saved),
+    the run is still going and may append more messages: keep the exact prefix that was saved so later
+    saves append only newer messages without duplicating them or conflicting on a stale revision.
+    """
+    state.conversation_revision = revision
+    state.conversation_unchecked = False
+    state.conversation_saved = False
+    state.conversation_saved_messages = tuple(saved_messages)
+
+
 def failed_run_conversation(
     state: _agent_graph.GraphAgentState, deps: _agent_graph.GraphAgentDeps[Any, Any]
 ) -> Conversation:
@@ -106,13 +140,72 @@ def failed_run_conversation(
     A run that failed before adding a message, say before it applied the results for the tool calls its
     conversation was waiting on, leaves those calls waiting.
     """
-    added = len(state.message_history) > deps.new_message_index
+    appended = state.appended_messages
+    added = len(state.message_history) > deps.new_message_index or (
+        appended.messages is not None and len(appended.messages) > appended.new_message_index
+    )
     return conversation_from_state(
         state,
         deps.new_message_index,
         messages=list(state.message_history),
         deferred_tool_requests=None if added else state.conversation_deferred_tool_requests,
     )
+
+
+@dataclasses.dataclass
+class LiveRunConversation:
+    """Live handle to an in-progress run's conversation state, scoped to `_PreparedAgentRun.open()`."""
+
+    _state: _agent_graph.GraphAgentState | None
+    _deps: _agent_graph.GraphAgentDeps[Any, Any] | None
+
+    @property
+    def run_id(self) -> str | None:
+        return None if self._state is None else self._state.run_id
+
+    @property
+    def compaction_only(self) -> bool:
+        return self._deps is not None and self._deps.compaction_only
+
+    def snapshot(self) -> Conversation:
+        """Build the conversation for this run's state so far."""
+        assert self._state is not None and self._deps is not None
+        return failed_run_conversation(self._state, self._deps)
+
+    def record_save(self, revision: str, saved_messages: Sequence[_messages.ModelMessage]) -> None:
+        """Advance this run's revision and stored-message watermark after an in-run save."""
+        assert self._state is not None
+        record_in_run_save(self._state, revision, saved_messages)
+
+    def close(self) -> None:
+        """Release strong references to run state and deps when the run scope exits."""
+        self._state = None
+        self._deps = None
+
+
+_live_run_conversation: ContextVar[LiveRunConversation | None] = ContextVar('_live_run_conversation', default=None)
+
+
+@contextmanager
+def live_run_conversation_scope(
+    state: _agent_graph.GraphAgentState, deps: _agent_graph.GraphAgentDeps[Any, Any]
+) -> Generator[LiveRunConversation]:
+    """Bind `state` and `deps` as the current live run conversation for the duration of a run."""
+    handle = LiveRunConversation(_state=state, _deps=deps)
+    token = _live_run_conversation.set(handle)
+    try:
+        yield handle
+    finally:
+        handle.close()
+        _live_run_conversation.reset(token)
+
+
+def current_live_run_conversation(run_id: str | None = None) -> LiveRunConversation | None:
+    """Return the active run's live conversation handle if open and matching `run_id`, else `None`."""
+    handle = _live_run_conversation.get()
+    if handle is None or handle.run_id is None or (run_id is not None and handle.run_id != run_id):
+        return None
+    return handle
 
 
 def _split_merged_tail(

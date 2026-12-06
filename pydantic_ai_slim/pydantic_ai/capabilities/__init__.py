@@ -45,6 +45,7 @@ from .combined import CombinedCapability
 from .compaction import CompactionModelRequest, CompactionRequest, CompactionResult
 from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
+from .conversation_persistence import ConversationPersistence, ConversationScope, ConversationScopeFunc
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
 from .file_understanding import FileUnderstanding
@@ -200,6 +201,9 @@ __all__ = [
     'CompactionRequest',
     'CompactionResult',
     'CompactionThreshold',
+    'ConversationPersistence',
+    'ConversationScope',
+    'ConversationScopeFunc',
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',

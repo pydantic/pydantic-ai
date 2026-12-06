@@ -38,7 +38,13 @@ from ._run_context import (
     CustomEventT,
     no_workspace,
 )
-from ._run_conversation import conversation_from_state, full_history, keep_full_history
+from ._run_conversation import (
+    conversation_from_state,
+    failed_run_conversation,
+    full_history,
+    keep_full_history,
+    record_in_run_save,
+)
 from .capabilities._pending_messages import drain_pending_messages_at_end
 from .conversation import Conversation
 from .output import OutputDataT
@@ -852,6 +858,29 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
         return self._graph_run.state.conversation_id
 
     @property
+    def conversation(self) -> Conversation:
+        """This run's [`Conversation`][pydantic_ai.conversation.Conversation] so far.
+
+        While the run is in progress, returns a snapshot of the conversation built from the
+        run's current state (including any messages a capability trimmed from `all_messages()`).
+        Once the run has finished, returns the same conversation as
+        [`result.conversation`][pydantic_ai.agent.AgentRunResult.conversation], including any
+        [`deferred_tool_requests`][pydantic_ai.conversation.Conversation.deferred_tool_requests].
+
+        Pass this `AgentRun` directly to
+        [`ConversationStore.save`][pydantic_ai.conversation_store.ConversationStore.save] to
+        persist progress mid-run and advance the run's revision and stored-message boundary so
+        later saves and the final result append only newer messages without conflicting.
+        """
+        if (result := self.result) is not None:
+            return result.conversation
+        return failed_run_conversation(self._graph_run.state, self._graph_run.deps)
+
+    def _conversation_saved(self, revision: str, saved_messages: Sequence[_messages.ModelMessage]) -> None:
+        """Record that a store saved this live run's conversation at `revision`."""
+        record_in_run_save(self._graph_run.state, revision, saved_messages)
+
+    @property
     def pending_messages(self) -> list[PendingMessage]:
         """Live view of the queue mutated by `enqueue` and drained by the internal `PendingMessageDrainCapability`.
 
@@ -1400,6 +1429,7 @@ class AgentRunResult(Generic[OutputDataT]):
         self._state.conversation_revision = revision
         self._state.conversation_unchecked = False
         self._state.conversation_saved = True
+        self._state.conversation_saved_messages = None
 
     @property
     def timestamp(self) -> datetime:
