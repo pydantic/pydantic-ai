@@ -259,7 +259,9 @@ def test_infer_transcription_model_requires_provider_prefix():
         infer_transcription_model('whisper-1')
 
 
-@pytest.mark.parametrize('model', ['groq:whisper-large-v3', 'anthropic:claude-sonnet-4-5', 'gateway/groq:whisper'])
+@pytest.mark.parametrize(
+    'model', ['groq:whisper-large-v3', 'anthropic:claude-sonnet-4-5', 'gateway/groq:whisper', 'gateway/azure:whisper']
+)
 def test_infer_transcription_model_rejects_provider_without_transcription_support(model: str):
     """Unsupported providers are rejected before the provider resolves, so no credentials are needed."""
     provider_factory = MagicMock()
@@ -765,6 +767,28 @@ async def test_openai_usage_variants(usage: dict[str, Any] | None, expected: Req
 
 
 @requires_openai
+async def test_openai_gateway_reported_cost():
+    model = _openai_model(
+        'gpt-transcribe',
+        _json_response(
+            {
+                'text': 'Hello.',
+                'usage': {
+                    'type': 'duration',
+                    'seconds': 5,
+                    'logfire_ai_gateway': {'cost': '0.0042'},
+                },
+            }
+        ),
+        [],
+    )
+
+    result = await model.transcribe(AUDIO)
+
+    assert result.usage == RequestUsage(audio_seconds=5.0, cost=Decimal('0.0042'))
+
+
+@requires_openai
 @pytest.mark.parametrize(
     'url,downloaded_type,expected_file',
     [
@@ -996,14 +1020,6 @@ async def test_instrumentation_records_token_metrics(capfire: CaptureLogfire):
     assert {
         point['attributes']['gen_ai.token.type']: point['sum'] for point in token_metric['data']['data_points']
     } == {'input': 50, 'output': 2}
-
-
-def test_instrumentation_span_without_a_result_records_no_metrics():
-    """A span whose request never produced a result has no metrics to record when it closes."""
-    model = InstrumentedTranscriptionModel(TestTranscriptionModel())
-
-    with model._instrument({}):  # pyright: ignore[reportPrivateUsage]
-        pass
 
 
 @requires_openai

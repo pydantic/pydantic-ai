@@ -1,6 +1,6 @@
 ---
 title: Transcription
-description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API, using OpenAI's Whisper and GPT-4o transcription models or any OpenAI-compatible provider."
+description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API, using OpenAI's transcription models or any OpenAI-compatible provider."
 ---
 
 # Transcription
@@ -123,12 +123,13 @@ like Groq's Whisper models:
 
 ```python {title="openai_compatible_transcription.py"}
 from pydantic_ai import Transcriber
-from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_ai.transcription.openai import OpenAITranscriptionModel
 
 model = OpenAITranscriptionModel(
     'whisper-large-v3-turbo',
-    provider=OpenAIProvider(
+    provider=OpenAICompatibleProvider(
+        'groq',
         base_url='https://api.groq.com/openai/v1',
         api_key='your-groq-api-key',
     ),
@@ -217,7 +218,7 @@ transcriber = Transcriber('{{ openai:transcription }}')
 
 async def transcription_cost(audio: AudioUrl) -> Decimal:
     result = await transcriber.transcribe(audio)
-    # `gpt-transcribe` is billed by audio duration, reported as `result.usage.audio_seconds`
+    # Duration-billed models report `result.usage.audio_seconds`; token-billed models report tokens
     return result.cost().total_price
 ```
 

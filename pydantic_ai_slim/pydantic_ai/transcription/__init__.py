@@ -74,6 +74,8 @@ def infer_transcription_model(
         from ..providers.gateway import normalize_gateway_provider
 
         model_kind = normalize_gateway_provider(model_kind)
+        if model_kind != 'openai':
+            raise UserError(f'Provider {provider_name!r} does not support transcription.')
 
     # `openai-chat` / `openai-responses` aren't listed: there's no chat-vs-responses split for the
     # transcriptions API, and `normalize_gateway_provider` returns `gateway/openai` as `openai`.

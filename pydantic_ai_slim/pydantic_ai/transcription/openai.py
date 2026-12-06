@@ -7,6 +7,7 @@ import httpx2
 from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
+from pydantic_ai._gateway_cost import gateway_reported_cost
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
@@ -117,11 +118,11 @@ class OpenAITranscriptionModel(TranscriptionModel):
     """OpenAI transcription model implementation.
 
     This model works with OpenAI's audio transcriptions API and any
-    [OpenAI-compatible provider](../models/openai.md#openai-compatible-models) that implements it.
+    [OpenAI-compatible provider](../models/overview.md#openai-compatible-providers) that implements it.
 
     Example:
     ```python
-    from pydantic_ai.providers.openai import OpenAIProvider
+    from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
     from pydantic_ai.transcription.openai import OpenAITranscriptionModel
 
     # Using OpenAI directly
@@ -130,7 +131,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
     # Using an OpenAI-compatible provider
     model = OpenAITranscriptionModel(
         'whisper-large-v3',
-        provider=OpenAIProvider(base_url='https://my-provider.com/v1', api_key='...'),
+        provider=OpenAICompatibleProvider('my-provider', base_url='https://my-provider.com/v1', api_key='...'),
     )
     ```
     """
@@ -157,7 +158,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
                 - A provider name string (e.g., `'azure'`, `'litellm'`)
                 - A [`Provider`][pydantic_ai.providers.Provider] instance for custom configuration
 
-                See [OpenAI-compatible providers](../models/openai.md#openai-compatible-models)
+                See [OpenAI-compatible providers](../models/overview.md#openai-compatible-providers)
                 for a list of supported providers.
             settings: Model-specific [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings]
                 to use as defaults for this model.
@@ -343,15 +344,17 @@ def _map_usage(
     # Token-billed models (`gpt-4o-transcribe` and friends) report tokens; models billed by audio
     # duration (`whisper-1`, `gpt-transcribe`) report the seconds of audio instead. OpenAI-compatible
     # providers like Groq omit `usage` on `verbose_json` and report only top-level `duration`.
+    cost = gateway_reported_cost({'usage': usage.model_dump(exclude_none=True)}) if usage is not None else None
     if isinstance(usage, UsageTokens):
         details = usage.input_token_details
         return RequestUsage(
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             input_audio_tokens=(details.audio_tokens if details else None) or 0,
+            cost=cost,
         )
     elif usage is not None:
-        return RequestUsage(audio_seconds=usage.seconds)
+        return RequestUsage(audio_seconds=usage.seconds, cost=cost)
     elif duration is not None and duration > 0:
         return RequestUsage(audio_seconds=duration)
     else:

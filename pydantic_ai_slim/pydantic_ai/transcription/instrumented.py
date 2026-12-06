@@ -133,7 +133,8 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
 
                 yield finish
         finally:
-            if record_metrics:
+            # Exiting `_instrument` normally without calling `finish` is unreachable through `transcribe()`.
+            if record_metrics:  # pragma: no branch
                 record_metrics()
 
     def _metric_recorder(
