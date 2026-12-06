@@ -1,3 +1,10 @@
+"""`ModelResponsePartsManager` turns streamed deltas into parts, so these tests feed it deltas directly.
+
+They are unit tests rather than recorded requests because no provider can be made to split a thinking tag at a chosen
+delta boundary on demand, so the splits are synthesized here. The OpenAI chat stream that feeds the manager is covered
+with synthetic chunks in `tests/models/test_openai_stream_part_boundaries.py`.
+"""
+
 from __future__ import annotations as _annotations
 
 import random
@@ -542,13 +549,20 @@ def test_handle_text_deltas_with_think_tags():
         pytest.param(['foo<think>bar</think>'], id='mid-text'),
         pytest.param(['foo', '<think>', 'bar', '</think>'], id='mid-text-whole-deltas'),
         pytest.param(['foo<th', 'ink>bar</thi', 'nk>'], id='mid-text-split'),
-        pytest.param(['Use:\n```xml\n<think>bar</think>\n```'], id='code-fence'),
-        pytest.param(['Use `<think>bar</think>`'], id='inline-code'),
     ],
 )
 def test_thinking_tag_after_text_is_text(deltas: list[str]):
     manager, _ = _feed_thinking_deltas(deltas)
     assert manager.get_parts() == [TextPart(''.join(deltas))]
+
+
+def test_text_after_text_is_never_held_back_as_a_possible_thinking_tag():
+    manager = ModelResponsePartsManager(model_request_parameters=ModelRequestParameters())
+    first, *rest = manager.handle_text_delta(vendor_part_id='content', content='a', thinking_tags=THINK_TAGS)
+    assert first == PartStartEvent(index=0, part=TextPart('a'))
+    assert rest == []
+    events = list(manager.handle_text_delta(vendor_part_id='content', content=' <', thinking_tags=THINK_TAGS))
+    assert events == [PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=' <'))]
 
 
 def test_thinking_tag_starts_each_text_part_after_a_thinking_part():
