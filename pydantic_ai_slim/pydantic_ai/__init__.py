@@ -92,6 +92,7 @@ from .images import (
     ImageGenerationSettings,
     ImageGenerator,
 )
+from .in_flight import InFlightWorkEvent
 from .messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -142,6 +143,7 @@ from .messages import (
     ImageFormat,
     ImageMediaType,
     ImageUrl,
+    ImportedSource,
     InstructionBaselinePart,
     InstructionCapabilityPart,
     InstructionChangePolicy,
@@ -421,6 +423,7 @@ __all__: tuple[str, ...] = (
     'CapabilitySource',
     'CapabilityPartVoice',
     'Authority',
+    'ImportedSource',
     'ModelSource',
     'DataCapabilityPart',
     'InstructionCapabilityPart',
@@ -437,6 +440,7 @@ __all__: tuple[str, ...] = (
     'DocumentMediaType',
     'DocumentUrl',
     'EnqueuedMessagesEvent',
+    'InFlightWorkEvent',
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',

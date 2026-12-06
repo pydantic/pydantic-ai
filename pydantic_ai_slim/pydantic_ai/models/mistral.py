@@ -70,6 +70,7 @@ from . import (
     Model,
     ModelRequestParameters,
     StreamedResponse,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _suggest_known_model_id_from_provider_error,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -77,7 +78,6 @@ from . import (
     _UnpreparedPart,  # pyright: ignore[reportPrivateUsage]
     _unprojected_instruction_delta_error,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from ._tool_choice import resolve_tool_choice
@@ -187,6 +187,16 @@ def _map_status_error(e: MistralError, model_name: str) -> ModelHTTPError:
     )
 
 
+def _budget_untouched(headers: dict[str, str]) -> bool:
+    """Whether a rate limit response shows the whole per-minute token budget still available.
+
+    Mistral sends a prompt larger than the per-minute token budget as a 429 with code `'1300'`, like genuine
+    exhaustion, but the remaining budget then equals the limit, so a retry can never succeed.
+    """
+    remaining = headers.get('x-ratelimit-remaining-tokens-minute')
+    return remaining is not None and remaining == headers.get('x-ratelimit-limit-tokens-minute')
+
+
 def _status_error(
     model_name: str,
     *,
@@ -213,8 +223,10 @@ def _status_error(
         suggested_model_id = _suggest_known_model_id_from_provider_error('mistral', model_name)
     # Mistral sends a context window overflow with the type `invalid_request_prompt_too_long` (code `'3059'`).
     # `'3051'` is its generic invalid arguments code, so it only means an overflow when the message says so.
-    elif error_type == 'invalid_request_prompt_too_long' or (
-        code == '3051' and isinstance(error_message, str) and 'maximum context length' in error_message.lower()
+    elif (
+        error_type == 'invalid_request_prompt_too_long'
+        or (code == '3051' and isinstance(error_message, str) and 'maximum context length' in error_message.lower())
+        or (code == '1300' and _budget_untouched(headers))
     ):
         category = ModelContextWindowExceededError
     else:
@@ -309,6 +321,7 @@ class MistralModel(Model[Mistral]):
     _unsupported_file_inputs = frozenset({'audio', 'video'})
     # Tool results are text-only here, so a tool's files go on the user channel, framed.
     _relocates_tool_files = True
+    _names_every_tool_file = True
     _supported_media_types = {'document': frozenset({'application/pdf', *TEXT_DOCUMENT_MEDIA_TYPES})}
 
     _model_name: MistralModelName = field(repr=False)
@@ -862,7 +875,7 @@ class MistralModel(Model[Mistral]):
     @staticmethod
     async def _map_image_url(item: ImageUrl) -> MistralImageURLChunk:
         if item.force_download:
-            downloaded = await download_item(item, data_format='base64_uri')
+            downloaded = await _download_item(item, data_format='base64_uri')
             image_url = MistralImageURL(url=downloaded['data'])
         else:
             image_url = MistralImageURL(url=item.url)
@@ -905,7 +918,7 @@ class MistralModel(Model[Mistral]):
 
     async def _map_document_url(self, item: DocumentUrl) -> MistralContentChunk:
         if _is_text_like_media_type(item.media_type):
-            downloaded_text = await download_item(item, data_format='text')
+            downloaded_text = await _download_item(item, data_format='text')
             return MistralTextChunk(
                 text=self._format_inlined_text_file(
                     downloaded_text['data'],
@@ -915,7 +928,7 @@ class MistralModel(Model[Mistral]):
             )
         elif item.media_type == 'application/pdf':
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri')
+                downloaded = await _download_item(item, data_format='base64_uri')
                 return MistralDocumentURLChunk(document_url=downloaded['data'], type='document_url')
             else:
                 return MistralDocumentURLChunk(document_url=item.url, type='document_url')
