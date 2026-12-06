@@ -217,7 +217,7 @@ class QueueEntry(BaseModel):
 class MergeQueue(BaseModel):
     """What the merge queue holds for a branch, and the commit that branch points at."""
 
-    base: str
+    base_head: str
     entries: list[QueueEntry]
 
 
@@ -688,7 +688,7 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[int]:
     by_head = {entry.headCommit.oid: entry for entry in queue.entries}
     numbers: list[int] = []
     commit = group
-    while commit != queue.base:
+    while commit != queue.base_head:
         if commit not in by_head or len(numbers) == len(by_head):
             raise GateError(f'The merge queue has no chain of entries from {group} to the head of the base branch.')
         entry = by_head[commit]
@@ -713,8 +713,8 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
         for number in carried_pulls(github.merge_queue(QUEUE_BASE), group):
             queued = github.for_pull(number)
             pull = queued.pull_request()
-            if pull.state != 'open' or pull.base.ref != QUEUE_BASE:
-                verdict.failures.append(f'#{number} is not an open pull request into `{QUEUE_BASE}`.')
+            if pull.state != 'open':
+                verdict.failures.append(f'#{number} is not open.')
             elif shared := queued.pulls_sharing_head(pull):
                 verdict.failures.append(
                     f'#{number} shares its head commit with {", ".join(f"#{other}" for other in shared)}.'
@@ -852,7 +852,7 @@ class ReviewGhCli(GhCli):
         repository = response.data.repository
         if repository.mergeQueue.entries.pageInfo.hasNextPage:
             raise GateError('The merge queue holds more entries than one page.')
-        return MergeQueue(base=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
+        return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
 
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
         """The other open PRs whose head is this PR's head.

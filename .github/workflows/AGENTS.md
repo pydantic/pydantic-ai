@@ -326,7 +326,7 @@ the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds
 of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
 `baseCommit` to the head of `main`, and judges the pull request of every entry on the way. The gate fails when the
 queue cannot be read, when no entry matches the group, when the chain does not reach the head of `main`, when a
-carried pull request cannot be read, is closed or targets another base, or when any carried pull request fails the
+carried pull request cannot be read or is closed, or when any carried pull request fails the
 rule. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
 requirements are enforced before admission.
 
@@ -486,7 +486,7 @@ The status blocks merge only while the `main` ruleset lists `PR Review Checks` a
 - A `User` with write access applies `pr-review-checks:accepted` to pass the current head despite its
   findings. Every event that reviews the head again, a push included, removes the label; apply it
   again after that review.
-- Drafts are reviewed like any other pull request. A merge group gets success without a review.
+- Drafts are reviewed like any other pull request. A merge group gets success without a `PR Review Checks` review.
 
 To add a check, add a `SpecialistCheck` entry in `pr_review_checks.py` and its prompt
 fragment in `.github/pr-review-checks/prompts/`. The workflow needs no change. A PR runs its own

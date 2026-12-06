@@ -60,7 +60,7 @@ A human approval does not substitute for douwebot.
 
 `PR Review Gates` enforces the douwebot approval on M/L/XL against the recomputed size and exactly one matching label.
 On size S the douwebot approval remains a manual judgment. `Gate: review findings dispositioned` applies at every size.
-Review enforcement skips merge groups after admission.
+Review enforcement skips merge groups after admission, except `Gate: .github changes by a maintainer`, which judges each pull request the group carries.
 On M, L and XL, the `Gate: clean douwebot approval` status reads `failure` until the head has a clean douwebot approval.
 Its description `Requires a marked, successful douwebot approval on the current head.` means douwebot has not approved this head.
 If douwebot already reviewed the head, triage its findings in step 4; otherwise trigger douwebot as step 3 of the loop says. Do not debug that failure as a CI failure.

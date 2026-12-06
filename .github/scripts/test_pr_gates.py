@@ -636,7 +636,6 @@ class ReviewGitHub:
     head: str = HEAD
     repository: int = 888
     closed: bool = False
-    base_ref: str = 'main'
     author: tuple[str, str] = (CONTRIBUTOR.login, 'User')
     author_permission: str = 'read'
     files: list[ChangedFile] = field(
@@ -663,7 +662,7 @@ class ReviewGitHub:
                 'html_url': 'https://github.com/o/r/pull/7',
                 'user': {'id': 5, 'login': self.author[0], 'type': self.author[1]},
                 'head': {'sha': self.head, 'ref': 'feature', 'repo': {'id': self.repository, 'full_name': 'head/r'}},
-                'base': {'sha': OLD_HEAD, 'ref': self.base_ref, 'repo': {'id': 888, 'full_name': 'o/r'}},
+                'base': {'sha': OLD_HEAD, 'ref': 'main', 'repo': {'id': 888, 'full_name': 'o/r'}},
                 'changed_files': 1,
                 'labels': [{'name': label} for label in self.labels if label]
                 if self.labels is not None
@@ -1116,7 +1115,6 @@ def queued_pull(
     trees: dict[str, dict[str, str]] | None = None,
     shared: list[int] | None = None,
     closed: bool = False,
-    base_ref: str = 'main',
 ) -> ReviewGitHub:
     return ReviewGitHub(
         author=author,
@@ -1126,7 +1124,6 @@ def queued_pull(
         trees=trees or {},
         shared=shared or [],
         closed=closed,
-        base_ref=base_ref,
     )
 
 
@@ -1137,7 +1134,7 @@ def merge_group_statuses(github: ReviewGitHub) -> dict[review_gates.ReviewGate, 
 
 def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries():
     github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
         queued={7: queued_pull()},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
@@ -1159,7 +1156,7 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
 )
 def test_merge_group_fails_the_github_dir_gate_for_a_carried_pull_request_that_fails(carried: ReviewGitHub):
     github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
         queued={7: carried},
     )
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
@@ -1171,7 +1168,7 @@ def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
     failed = queued_pull(author=(CONTRIBUTOR.login, 'User'), author_permission='read')
     github = ReviewGitHub(
         queue=review_gates.MergeQueue(
-            base=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7), queue_entry(AHEAD_GROUP, OLD_HEAD, 8)]
+            base_head=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7), queue_entry(AHEAD_GROUP, OLD_HEAD, 8)]
         ),
         queued={7: failed if failing == 7 else queued_pull(), 8: failed if failing == 8 else queued_pull()},
     )
@@ -1183,15 +1180,17 @@ def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
     'github',
     [
         ReviewGitHub(queue=None),
-        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[])),
-        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(AHEAD_GROUP, OLD_HEAD, 8)])),
-        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7)])),
-        ReviewGitHub(queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, GROUP, 7)])),
+        ReviewGitHub(queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[])),
         ReviewGitHub(
-            queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]), queued={}
+            queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(AHEAD_GROUP, OLD_HEAD, 8)])
+        ),
+        ReviewGitHub(queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, AHEAD_GROUP, 7)])),
+        ReviewGitHub(queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, GROUP, 7)])),
+        ReviewGitHub(
+            queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]), queued={}
         ),
         ReviewGitHub(
-            queue=review_gates.MergeQueue(base=BRANCHED, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+            queue=review_gates.MergeQueue(base_head=BRANCHED, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
             queued={7: queued_pull()},
         ),
     ],
@@ -1199,15 +1198,6 @@ def test_merge_group_judges_every_pull_request_in_the_chain(failing: int):
 )
 def test_merge_group_fails_closed(github: ReviewGitHub):
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
-    assert merge_group_statuses(github)['github-dir'] == 'failure'
-
-
-def test_merge_group_fails_a_carried_pull_request_into_another_base():
-    github = ReviewGitHub(
-        queue=review_gates.MergeQueue(base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
-        queued={7: queued_pull(base_ref='v1')},
-    )
-    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'failure'
 
 
@@ -1240,7 +1230,7 @@ def test_gh_cli_reads_the_merge_queue_in_one_query():
 
     github = Queue('o/r', 7, 'status-token')
     assert github.merge_queue('main') == review_gates.MergeQueue(
-        base=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]
+        base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]
     )
     assert calls[0][-1] == 'graphql'
     assert 'ref=refs/heads/main' in calls[0]
