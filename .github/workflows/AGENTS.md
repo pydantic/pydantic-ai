@@ -324,13 +324,19 @@ In a merge group, `Gate: .github changes by a maintainer` judges every pull requ
 with the same rule as at admission, against `main`. The run reads the merge queue's entries over GraphQL and matches
 the group's `workflow_run.head_sha` to an entry's `headCommit`. The queue builds each group commit on the group commit
 of the entry ahead of it, and can merge the whole chain on the last commit's checks. So the run follows each entry's
-`baseCommit` to the head of `main`, and judges the pull request of every entry on the way. The gate fails when the
-queue cannot be read, when no entry matches the group, when the chain does not reach the head of `main` or runs
-through an entry that lacks its pull request or base commit, when a carried pull request cannot be read or is closed
-without merging, or when any carried pull request fails the
-rule. A carried pull request that merged while the run read the queue counts as judged: it reached `main` through
-a merge group whose gate judged it. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because their
-requirements are enforced before admission.
+`baseCommit` to the head of `main`, and judges the pull request of every entry on the way. It also compares the
+protected files of each entry's `baseCommit` and `headCommit`: every protected path that differs must be one the pull
+request's own diff changes. When one is not, update the branch from `main`, so the pull request's own diff shows the
+path and the rule judges it.
+
+The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
+of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
+read or is closed without merging, when a protected path differs that the pull request's own diff does not change, or
+when any carried pull request fails the rule. A carried pull request that merged while the run read the queue counts as
+judged: it reached `main` through a merge group whose gate judged it. A run for a group commit that `main` already holds
+and the queue no longer lists writes no status, because nothing waits on it; any other answer from the comparison fails
+the gate. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because
+their requirements are enforced before admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the

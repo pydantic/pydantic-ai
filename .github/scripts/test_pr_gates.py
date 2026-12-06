@@ -654,6 +654,8 @@ class ReviewGitHub:
     # `None`: the queue cannot be read.
     queue: review_gates.MergeQueue | None = None
     queued: dict[int, ReviewGitHub] = field(default_factory=dict[int, 'ReviewGitHub'])
+    # The commits that `main` holds; `None`: the comparison cannot be read.
+    ancestors: set[str] | None = field(default_factory=set[str])
 
     def pull_request(self) -> review_gates.ReviewPullRequest:
         return review_gates.ReviewPullRequest.model_validate(
@@ -682,6 +684,11 @@ class ReviewGitHub:
         if self.queue is None:
             raise GateError('The merge queue cannot be read')
         return self.queue
+
+    def is_ancestor(self, commit: str, descendant: str) -> bool:
+        if self.ancestors is None:
+            raise GateError('The comparison cannot be read')
+        return commit in self.ancestors
 
     def changed_files(self) -> list[ChangedFile]:
         return self.files.copy()
@@ -1115,6 +1122,7 @@ def queued_pull(
     author_permission: str = 'write',
     pushes: list[review_gates.Push] | None = None,
     trees: dict[str, dict[str, str]] | None = None,
+    files: list[str] | None = None,
     shared: list[int] | None = None,
     closed: bool = False,
     merged: bool = False,
@@ -1122,9 +1130,9 @@ def queued_pull(
     return ReviewGitHub(
         author=author,
         author_permission=author_permission,
-        files=[ChangedFile(filename=SCRIPT)],
+        files=[ChangedFile(filename=name) for name in files or [SCRIPT]],
         pushes=pushes,
-        trees=trees or {},
+        trees=trees or {OLD_HEAD: {}, AHEAD_GROUP: {}, GROUP: {}},
         shared=shared or [],
         closed=closed,
         merged=merged,
@@ -1151,7 +1159,7 @@ def test_merge_group_judges_the_github_dir_gate_for_the_pull_request_it_carries(
         queued_pull(author=(CONTRIBUTOR.login, 'User'), author_permission='read'),
         queued_pull(
             pushes=[push(BRANCHED, HEAD, APP), push(NO_COMMIT, BRANCHED, MAINTAINER)],
-            trees={BRANCHED: {SCRIPT: 'v1'}, HEAD: {SCRIPT: 'v2'}},
+            trees={BRANCHED: {SCRIPT: 'v1'}, HEAD: {SCRIPT: 'v2'}, OLD_HEAD: {}, GROUP: {}},
         ),
         queued_pull(shared=[9]),
         queued_pull(closed=True),
@@ -1192,6 +1200,54 @@ def test_merge_group_counts_a_carried_pull_request_that_merged_as_judged(tmp_pat
     assert review_gates.reconcile_reviews(github, env) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert '#8: already merged.' in summary.read_text()
+
+
+@pytest.mark.parametrize('base_head', [GROUP, AHEAD_GROUP], ids=['is-base-head', 'ancestor-of-base-head'])
+def test_merge_group_that_main_already_holds_writes_no_status(base_head: str):
+    github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=base_head, entries=[]), ancestors={GROUP})
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert github.statuses == []
+
+
+def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():
+    github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=AHEAD_GROUP, entries=[]), ancestors=None)
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 1
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+def test_merge_group_still_judges_a_group_the_queue_lists_when_main_would_contain_it():
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: queued_pull(author=(CONTRIBUTOR.login, 'User'), author_permission='read')},
+        ancestors={GROUP},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
+
+
+MOVED = '.github/workflows/moved.yml'
+
+
+@pytest.mark.parametrize(
+    ('files', 'trees', 'state'),
+    [
+        (['scripts/moved.yml'], {OLD_HEAD: {}, GROUP: {MOVED: '100644 1'}}, 'failure'),
+        (['scripts/moved.yml'], {OLD_HEAD: {MOVED: '100644 1'}, GROUP: {}}, 'failure'),
+        (['scripts/moved.yml'], {OLD_HEAD: {MOVED: '100644 1'}, GROUP: {MOVED: '100755 1'}}, 'failure'),
+        ([MOVED], {OLD_HEAD: {}, GROUP: {MOVED: '100644 1'}}, 'success'),
+        (['scripts/moved.yml'], {OLD_HEAD: {MOVED: '100644 1'}, GROUP: {MOVED: '100644 1'}}, 'success'),
+    ],
+    ids=['carried-in', 'carried-out', 'carried-mode', 'own-diff', 'unchanged'],
+)
+def test_merge_group_fails_a_protected_change_the_pull_request_does_not_make(
+    files: list[str], trees: dict[str, dict[str, str]], state: str
+):
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: queued_pull(files=files, trees=trees)},
+    )
+    assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
+    assert merge_group_statuses(github)['github-dir'] == state
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():
@@ -1285,6 +1341,18 @@ def test_gh_cli_reads_the_merge_queue_in_one_query():
     with pytest.raises(GateError, match='more entries'):
         github.merge_queue('main')
     assert github.for_pull(9)._number == 9  # pyright: ignore[reportPrivateUsage]
+
+    class Compare(review_gates.ReviewGhCli):
+        answer = 'ahead'
+
+        def _api(self, *args: str, input: str | None = None, token: str | None = None) -> str:
+            assert args == (f'repos/o/r/compare/{GROUP}...{OLD_HEAD}',)
+            return json.dumps({'status': self.answer})
+
+    compare = Compare('o/r', 7, 'status-token')
+    for status, contained in [('identical', True), ('ahead', True), ('behind', False), ('diverged', False)]:
+        compare.answer = status
+        assert compare.is_ancestor(GROUP, OLD_HEAD) is contained
 
 
 @pytest.mark.parametrize('opened', ['before', 'during'])

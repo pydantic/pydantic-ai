@@ -10,7 +10,7 @@ import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Literal, NamedTuple, Protocol
 from urllib.parse import urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
@@ -267,6 +267,7 @@ class ReviewGitHub(Protocol):
     def pull_request(self) -> ReviewPullRequest: ...
     def for_pull(self, number: int) -> ReviewGitHub: ...
     def merge_queue(self, branch: str) -> MergeQueue: ...
+    def is_ancestor(self, commit: str, descendant: str) -> bool: ...
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
@@ -682,7 +683,15 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
     return int(failed)
 
 
-def carried_pulls(queue: MergeQueue, group: str) -> list[int]:
+class CarriedPull(NamedTuple):
+    """A pull request in a merge group, with the commit its group commit builds on and the group commit itself."""
+
+    number: int
+    base: str
+    head: str
+
+
+def carried_pulls(queue: MergeQueue, group: str) -> list[CarriedPull]:
     """The pull requests that the merge group commit `group` carries, its own first.
 
     The queue builds each group commit on the group commit of the entry ahead of it, and can merge the whole chain on
@@ -690,19 +699,19 @@ def carried_pulls(queue: MergeQueue, group: str) -> list[int]:
     does not list, a break in the chain, or a loop is an error.
     """
     by_head = {entry.headCommit.oid: entry for entry in queue.entries if entry.headCommit}
-    numbers: list[int] = []
+    carried: list[CarriedPull] = []
     commit = group
     while commit != queue.base_head:
-        if commit not in by_head or len(numbers) == len(by_head):
+        if commit not in by_head or len(carried) == len(by_head):
             raise GateError(f'The merge queue has no chain of entries from {group} to the head of the base branch.')
         entry = by_head[commit]
         if not (entry.pullRequest and entry.baseCommit):
             raise GateError(f'The merge queue entry for {commit} lacks its pull request or its base commit.')
-        numbers.append(entry.pullRequest.number)
+        carried.append(CarriedPull(entry.pullRequest.number, entry.baseCommit.oid, commit))
         commit = entry.baseCommit.oid
-    if not numbers:
+    if not carried:
         raise GateError(f'The merge queue has no entry for {group}.')
-    return numbers
+    return carried
 
 
 def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, str], url: str) -> int:
@@ -711,12 +720,18 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
     Each pull request is judged with the rule at admission, against the base branch the queue merges into. The other
     review requirements are enforced before admission.
     """
-    for gate in ('douwebot', 'dispositions'):
-        github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
     verdict = Verdict()
     failed = False
     try:
-        for number in carried_pulls(github.merge_queue(QUEUE_BASE), group):
+        queue = github.merge_queue(QUEUE_BASE)
+        listed = {entry.headCommit.oid for entry in queue.entries if entry.headCommit}
+        # The queue merges a chain on the last group commit's checks, so a run for an earlier group can start after its
+        # commit is already in the base branch. Nothing waits on that run. A group the queue still lists is always judged.
+        if (group == queue.base_head or group not in listed) and github.is_ancestor(group, queue.base_head):
+            print(f'::notice::{group} is already in `{QUEUE_BASE}`; no status written.')
+            return 0
+        carried = carried_pulls(queue, group)
+        for number, base, head in carried:
             queued = github.for_pull(number)
             pull = queued.pull_request()
             if pull.merged:
@@ -732,9 +747,23 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 result = github_dir_change(queued, pull)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
+                own = {
+                    path
+                    for file in queued.changed_files()
+                    for path in (file.filename, file.previous_filename)
+                    if path is not None and is_protected(path)
+                }
+                before, after = queued.protected_files(base), queued.protected_files(head)
+                verdict.failures += [
+                    f"#{number}: the group commit changes {path}, which #{number}'s own diff does not change."
+                    for path in sorted(before.keys() | after.keys())
+                    if before.get(path) != after.get(path) and path not in own
+                ]
     except (GateError, ValidationError, OSError) as error:
         failed = True
         verdict.failures.append(f'{type(error).__name__}: {error}')
+    for gate in ('douwebot', 'dispositions'):
+        github.status(group, gate, 'success', 'Admission-only review gate; merge-group evaluation skipped.', url)
     publish_verdicts(github, group, {'github-dir': verdict}, env, url)
     return int(failed)
 
@@ -862,6 +891,11 @@ class ReviewGhCli(GhCli):
         if repository.mergeQueue.entries.pageInfo.hasNextPage:
             raise GateError('The merge queue holds more entries than one page.')
         return MergeQueue(base_head=repository.ref.target.oid, entries=repository.mergeQueue.entries.nodes)
+
+    def is_ancestor(self, commit: str, descendant: str) -> bool:
+        """Whether `descendant` is `commit` or builds on it; a failed read raises."""
+        comparison = _CommitComparison.model_validate_json(self._api(f'{self._repo}/compare/{commit}...{descendant}'))
+        return comparison.status in {'identical', 'ahead'}
 
     def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
         """The other open PRs whose head is this PR's head.
