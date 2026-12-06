@@ -4063,7 +4063,8 @@ On Windows, a stdio server's command and the editor's program come from absolute
 `PATH` directories other than Pax's working directory, as for
 [hooks](../PLUGINS.md#lifecycle-hooks-commands-from-settings). A server's command
 is looked up with each `PATHEXT` extension, which keeps `npx` and other `.cmd`
-servers working.
+servers working. A `.cmd` server runs through `cmd.exe`, which looks for the
+programs it starts in the server's working directory before `PATH`.
 `/mcp edit NAME` reopens the same form. `/mcp start NAME`, `stop NAME`,
 `restart NAME`, `status NAME`, `logs NAME [LINES]`, `auth NAME [logout]`,
 `remove NAME`, and `trust [status|accept|revoke]` manage servers, and `/mcp help`
