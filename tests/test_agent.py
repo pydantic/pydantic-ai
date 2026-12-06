@@ -6336,6 +6336,88 @@ def test_unknown_tool_multiple_retries():
     )
 
 
+def test_tool_body_validation_error_propagates_not_retried():
+    class ServiceConfig(BaseModel):
+        url: str
+        api_key: str
+
+    body_errors: list[ValidationError] = []
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool_name='call_service', args='{}')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool_plain
+    def call_service() -> None:
+        try:
+            ServiceConfig.model_validate({'api_key': 'sk-secret-value'})
+        except ValidationError as error:
+            body_errors.append(error)
+            raise
+
+    with capture_run_messages() as messages:
+        with pytest.raises(ValidationError) as exc_info:
+            agent.run_sync('go')
+
+    assert body_errors and exc_info.value is body_errors[0]
+    tool_returns = [part for message in messages for part in message.parts if isinstance(part, ToolReturnPart)]
+    assert not any(part.outcome == 'retried' for part in tool_returns)
+    assert 'sk-secret-value' not in repr([part.content for part in tool_returns])
+
+
+def test_tool_body_validation_error_propagates_when_model_answers():
+    model_requests = 0
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal model_requests
+        model_requests += 1
+        if model_requests == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='call_service', args='{}')])
+        return ModelResponse(parts=[TextPart(content='all done')])
+
+    agent = Agent(FunctionModel(model_fn))
+
+    @agent.tool_plain
+    def call_service() -> None:
+        class ServiceConfig(BaseModel):
+            url: str
+            api_key: str
+
+        ServiceConfig.model_validate({'api_key': 'sk-secret-value'})
+
+    with pytest.raises(ValidationError):
+        agent.run_sync('go')
+    assert model_requests == 1
+
+
+def test_tool_argument_validation_error_still_retried():
+    model_requests = 0
+    tool_calls: list[int] = []
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal model_requests
+        model_requests += 1
+        if model_requests == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='accept_number', args='{"value": "not a number"}')])
+        if model_requests == 2:
+            return ModelResponse(parts=[ToolCallPart(tool_name='accept_number', args='{"value": 42}')])
+        return ModelResponse(parts=[TextPart(content='done')])
+
+    agent = Agent(FunctionModel(model_fn), retries={'tools': 1})
+
+    @agent.tool_plain
+    def accept_number(value: int) -> str:
+        tool_calls.append(value)
+        return str(value)
+
+    result = agent.run_sync('go')
+
+    assert result.output == 'done'
+    assert tool_calls == [42]
+    assert model_requests == 3
+
+
 def test_unknown_tool_per_tool_retries_exceeded():
     """When output_retries > retries, the per-tool retry limit fires before the agent-level one."""
 

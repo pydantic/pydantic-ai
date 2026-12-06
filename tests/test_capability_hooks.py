@@ -3718,6 +3718,41 @@ class TestToolExecuteErrorHooks:
         await agent.run('call the tool')
         assert all('on_tool_execute_error' not in entry for entry in cap.log)
 
+    async def test_on_tool_execute_error_receives_body_validation_error(self):
+        class ServiceConfig(BaseModel):
+            url: str
+            api_key: str
+
+        body_errors: list[ValidationError] = []
+
+        class ErrorCapability(AbstractCapability[Any]):
+            async def on_tool_execute_error(
+                self,
+                ctx: RunContext[Any],
+                *,
+                call: ToolCallPart,
+                tool_def: ToolDefinition,
+                args: dict[str, Any],
+                error: Exception,
+            ) -> Any:
+                assert error is body_errors[0]
+                raise error
+
+        cap = ErrorCapability()
+        agent = Agent(FunctionModel(tool_calling_model), capabilities=[cap])
+
+        @agent.tool_plain
+        def my_tool() -> None:
+            try:
+                ServiceConfig.model_validate({'api_key': 'sk-secret-value'})
+            except ValidationError as error:
+                body_errors.append(error)
+                raise
+
+        with pytest.raises(ValidationError) as exc_info:
+            await agent.run('call the tool')
+        assert exc_info.value is body_errors[0]
+
     async def test_on_tool_execute_error_can_recover(self):
         @dataclass
         class RecoverExecCap(AbstractCapability[Any]):

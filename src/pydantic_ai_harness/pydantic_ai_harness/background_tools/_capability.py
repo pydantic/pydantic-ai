@@ -468,7 +468,11 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 except (ModelRetry, ValidationError) as exc:
                     # Raised by an execute hook such as `before_tool_execute`. Core counts it outside
                     # `wrap_tool_execute`, so `_settle` does.
-                    outcome = failure(exc, retry=exc)
+                    assert ctx.tool_manager is not None
+                    if isinstance(exc, ValidationError) and ctx.tool_manager.is_tool_body_validation_error(exc):
+                        outcome = exc
+                    else:
+                        outcome = failure(exc, retry=exc)
                 except (ApprovalRequired, CallDeferred, ToolFailedError, ToolFailed) as exc:
                     outcome = failure(exc)
                 except anyio.get_cancelled_exc_class() as exc:

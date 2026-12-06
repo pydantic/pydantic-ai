@@ -25,6 +25,7 @@ from pydantic_ai import (
     ToolAnnotations,
     ToolOutput,
     UsageLimits,
+    capture_run_messages,
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -635,6 +636,25 @@ The user wants you to delete X.\
         message = "Tool 'guarded' exceeded max retries count of 0. Consider raising the retry limit, or see the docs"
         with pytest.raises(UnexpectedModelBehavior, match=re.escape(message)):
             await agent.run('go')
+
+    async def test_body_validation_error_ends_run_without_follow_up(self) -> None:
+        body_errors: list[ValidationError] = []
+        agent = Agent(_model_calling('broken'), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(metadata={'background': True})
+        async def broken() -> None:
+            try:
+                TypeAdapter(int).validate_python({'api_key': 'sk-secret-value'})
+            except ValidationError as error:
+                body_errors.append(error)
+                raise
+
+        with capture_run_messages() as messages:
+            with pytest.raises(ValidationError) as exc_info:
+                await agent.run('go')
+
+        assert exc_info.value is body_errors[0]
+        assert not _follow_up_seen(messages, 'sk-secret-value')
 
     async def test_late_retry_counts_toward_max_retries(self) -> None:
         """A retry that arrives after the issuing step ended is charged; the started message is not a success."""
