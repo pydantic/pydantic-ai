@@ -102,6 +102,22 @@ def test_a_browser_on_windows_comes_from_path_never_the_working_directory(
     assert len(handed) == 1, 'a browser missing from PATH is never taken from the working directory'
 
 
+def test_a_remote_controlled_browser_off_windows_opens_through_webbrowser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off Windows the lookup keeps the bare name, so `webbrowser.open` handles a `UnixBrowser` and its fallbacks."""
+    opened: list[str] = []
+
+    def webbrowser_open(url: str) -> bool:
+        opened.append(url)
+        return True
+
+    monkeypatch.setenv('BROWSER', 'firefox')
+    webbrowser.register('firefox', None, webbrowser.Mozilla('firefox'), preferred=True)
+    monkeypatch.setattr(browser, 'program_executable', partial(program_executable, windows=False))
+    monkeypatch.setattr(webbrowser, 'open', webbrowser_open)
+    assert open_browser(URL) is True
+    assert opened == [URL]
+
+
 def test_a_remote_controlled_browser_on_windows_comes_from_path_never_the_working_directory(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

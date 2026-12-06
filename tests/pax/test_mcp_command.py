@@ -300,6 +300,8 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert edit_in_editor('{}') is None
     monkeypatch.setenv('VISUAL', 'vim "unclosed')
     assert edit_in_editor('{}') is None, 'an unparsable editor falls back to the one-line input'
+    monkeypatch.setenv('VISUAL', ' ')
+    assert edit_in_editor('{}') is None, 'a blank editor does too'
 
 
 def test_the_editor_on_windows_comes_from_path_never_the_working_directory(
