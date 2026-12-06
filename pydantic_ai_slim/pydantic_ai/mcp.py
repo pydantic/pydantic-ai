@@ -862,8 +862,10 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
     - The server sends a `notifications/tools/list_changed` notification
     - The toolset is fully exited (last `__aexit__` matches the first `__aenter__`)
 
-    On the 2026-07-28 MCP protocol (FastMCP 4's default), a server can only send that notification
-    while it handles a request, so a change it makes between requests doesn't invalidate the cache.
+    On the 2026-07-28 MCP protocol (FastMCP 4's default), the toolset opens a `subscriptions/listen`
+    stream for the lists it caches whose `listChanged` capability the server advertises, so the server
+    can send that notification at any time. A server that advertises none, like FastMCP before 4.2.5,
+    can only send it while it handles a request.
 
     Set to `False` for servers that change tools dynamically without sending notifications, or when
     passing a pre-built FastMCP Client (the cache-invalidation message handler isn't installed in
@@ -1516,12 +1518,43 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                             category=Warning,
                         )
                         await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+            # Only a client this toolset built has the message handler that invalidates the caches.
+            if modern_session and self._client_source is not None:
+                await self._listen_for_list_changes(exit_stack, server_capabilities)
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
             self._instructions = instructions
             self._session_run_context = session_run_context
             self._calling_run_contexts = [] if keeps_connection else None
+
+    async def _listen_for_list_changes(self, exit_stack: AsyncExitStack, capabilities: ServerCapabilities) -> None:
+        """Open a `subscriptions/listen` stream for the lists this toolset caches, for the session's lifetime.
+
+        On the 2026-07-28 protocol a server sends `list_changed` only on a stream the client opened. The MCP SDK
+        passes the stream's notifications to `message_handler`, which invalidates the caches.
+        """
+        tools = self.cache_tools and capabilities.tools_list_changed
+        resources = self.cache_resources and capabilities.resources_list_changed
+        prompts = self.cache_prompts and capabilities.prompts_list_changed
+        if not (tools or resources or prompts):
+            return
+        # Modern sessions only exist on MCP SDK v2, which has `subscriptions/listen`.
+        from mcp.client.subscriptions import listen
+
+        try:
+            await exit_stack.enter_async_context(
+                listen(
+                    self.client.session,
+                    tools_list_changed=tools,
+                    resources_list_changed=resources,
+                    prompts_list_changed=prompts,
+                )
+            )
+        except McpError:
+            # A server without `subscriptions/listen` (e.g. FastMCP before 4.2.5) answers "Method not found";
+            # it can still send `list_changed` while it handles a request.
+            pass
 
     async def __aexit__(self, *args: Any) -> bool | None:
         if self._resolves_per_run:

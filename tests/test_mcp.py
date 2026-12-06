@@ -2646,6 +2646,104 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             result = await toolset.direct_call_tool('poem_by', {})
         assert result == snapshot('roses are red, by Ada')
 
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='`subscriptions/listen` is MCP SDK v2 (2026-07-28 protocol) only')
+    async def test_list_changed_invalidates_caches_on_modern_session(self):
+        """On the 2026-07-28 protocol a server sends `list_changed` only on a `subscriptions/listen` stream the
+        client opened, and drops it otherwise. The MCP SDK's own server is one such server; this one announces
+        its changes between requests, when no request is in flight to carry them."""
+        from mcp.server import MCPServer
+        from mcp.server.subscriptions import InMemorySubscriptionBus
+        from mcp.shared.subscriptions import PromptsListChanged, ResourcesListChanged, ToolsListChanged
+
+        bus = InMemorySubscriptionBus()
+        server = MCPServer('listen_server', subscriptions=bus)
+
+        @server.tool()
+        def first_tool() -> str:
+            return 'first'
+
+        @server.resource('res://first')
+        def first_resource() -> str:
+            return 'first'
+
+        @server.prompt()
+        def first_prompt() -> str:
+            return 'first'
+
+        def added_tool() -> str:
+            return 'added'
+
+        def added_resource() -> str:
+            return 'added'
+
+        def added_prompt() -> str:
+            return 'added'
+
+        list_changed = (
+            mcp_types.ToolListChangedNotification,
+            mcp_types.ResourceListChangedNotification,
+            mcp_types.PromptListChangedNotification,
+        )
+        notified: set[str] = set()
+        all_notified = anyio.Event()
+
+        async def message_handler(message: Any) -> None:
+            if isinstance(message, list_changed):
+                notified.add(message.method)
+                if len(notified) == len(list_changed):
+                    all_notified.set()
+
+        toolset = MCPToolset(server, message_handler=message_handler)
+        async with toolset:
+            assert toolset.client.initialize_result is None  # a modern session
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool']
+            assert [str(resource.uri) for resource in await toolset.list_resources()] == ['res://first']
+            assert [prompt.name for prompt in await toolset.list_prompts()] == ['first_prompt']
+
+            server.add_tool(added_tool)
+            server.resource('res://added')(added_resource)
+            server.prompt()(added_prompt)
+            for event in (ToolsListChanged(), ResourcesListChanged(), PromptsListChanged()):
+                await bus.publish(event)
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await all_notified.wait()
+
+            assert [tool.name for tool in await toolset.list_tools()] == ['first_tool', 'added_tool']
+            assert [str(resource.uri) for resource in await toolset.list_resources()] == [
+                'res://first',
+                'res://added',
+            ]
+            assert [prompt.name for prompt in await toolset.list_prompts()] == ['first_prompt', 'added_prompt']
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='`subscriptions/listen` is MCP SDK v2 (2026-07-28 protocol) only')
+    async def test_server_without_listen_still_connects_on_modern_session(self):
+        """A server can advertise `listChanged` without serving `subscriptions/listen`, like a proxy passing on
+        its upstream's capabilities. It answers "Method not found", and the toolset connects anyway."""
+        server: FastMCP[None] = FastMCP('no_listen_server')
+
+        class AdvertiseToolsListChanged(Middleware):
+            async def on_discover(
+                self,
+                context: MiddlewareContext[mcp_types.DiscoverRequest],
+                call_next: CallNext[mcp_types.DiscoverRequest, mcp_types.DiscoverResult | dict[str, Any]],
+            ) -> mcp_types.DiscoverResult | dict[str, Any]:
+                result = await call_next(context)
+                assert isinstance(result, mcp_types.DiscoverResult)
+                capabilities = result.capabilities.model_copy(
+                    update={'tools': mcp_types.ToolsCapability(list_changed=True)}
+                )
+                return result.model_copy(update={'capabilities': capabilities})
+
+        server.add_middleware(AdvertiseToolsListChanged())
+
+        @server.tool
+        def echo() -> str:
+            return 'echo'
+
+        async with MCPToolset(server) as toolset:
+            assert toolset.capabilities.tools_list_changed
+            assert [tool.name for tool in await toolset.list_tools()] == ['echo']
+
     @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
     async def test_agent_sampling_model_outlives_entered_agent(
         self, fastmcp_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch

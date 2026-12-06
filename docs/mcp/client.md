@@ -26,9 +26,12 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     [how the server asks](#how-the-server-asks).
 
     `MCPToolset` refreshes its cached tools, resources and prompts when the server sends a
-    `list_changed` notification. On that protocol a server can only send one while it handles a
-    request: a FastMCP server does it with `ctx.send_notification(ToolListChangedNotification())`
-    (`ctx.session.send_tool_list_changed()` sends nothing). A change the server makes between
+    `list_changed` notification. On that protocol a server sends one only on a
+    `subscriptions/listen` stream, which `MCPToolset` opens when the server advertises
+    `listChanged`. A server that doesn't, like FastMCP before 4.2.5, can only send one while it
+    handles a request: a FastMCP server does it with
+    `ctx.send_notification(ToolListChangedNotification())`
+    (`ctx.session.send_tool_list_changed()` sends nothing). A change such a server makes between
     requests doesn't reach the toolset, so for such servers set
     [`cache_tools=False`][pydantic_ai.mcp.MCPToolset.cache_tools].
 
