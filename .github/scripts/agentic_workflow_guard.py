@@ -1946,7 +1946,9 @@ def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[
         steps = _as_mapping(raw_job).get('steps')
         for step in map(_as_mapping, steps if _is_object_sequence(steps) else ()):
             inputs = _as_mapping(step.get('with'))
-            if str(step.get('uses', '')).partition('@')[0].casefold() == 'actions/checkout' and (
+            # The runner splits the action path on `/` and `\` and drops empty segments.
+            path = str(step.get('uses', '')).partition('@')[0].casefold()
+            if [part for part in re.split(r'[/\\]', path) if part][:2] == ['actions', 'checkout'] and (
                 inputs.get('ref') != DEFAULT_BRANCH_REF
                 or {str(key).lower() for key in inputs} & {'repository', 'github-server-url'}
             ):

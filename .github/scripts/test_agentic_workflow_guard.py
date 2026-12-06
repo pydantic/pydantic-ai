@@ -3391,13 +3391,23 @@ def test_at_claude_setup_checkout_requires_the_default_branch(tmp_path: Path, re
     assert violation.message.endswith(f'Jobs: {jobs}.')
 
 
-def test_at_claude_setup_checkout_matches_the_action_name_in_any_case(tmp_path: Path):
-    """A checkout is checked however its action name is spelled."""
+@pytest.mark.parametrize(
+    'action',
+    [
+        pytest.param('Actions/Checkout', id='case'),
+        pytest.param('actions/checkout/', id='trailing-slash'),
+        pytest.param('actions//checkout', id='double-slash'),
+        pytest.param('/actions/checkout', id='leading-slash'),
+        pytest.param('actions\\checkout', id='backslash'),
+    ],
+)
+def test_at_claude_setup_checkout_matches_every_spelling_of_the_action(tmp_path: Path, action: str):
+    """A checkout is checked however its action path is spelled."""
     source = (WORKFLOWS_DIR / 'at-claude.yml').read_text(encoding='utf-8')
     workflows = tmp_path / '.github' / 'workflows'
     _write(
         workflows / 'at-claude.yml',
-        source.replace('actions/checkout@', 'Actions/Checkout@', 1).replace(
+        source.replace('actions/checkout@', f'{action}@', 1).replace(
             'ref: ${{ github.event.repository.default_branch }}', 'ref: ${{ github.sha }}', 1
         ),
     )
