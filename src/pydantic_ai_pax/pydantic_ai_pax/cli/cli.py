@@ -380,11 +380,16 @@ def _print_resume_commands(
     sessions: 'Sequence[tuple[str, Path]]', *, launch_folder: str | None, database: Path, agent: str | None
 ) -> None:
     """Print the command that resumes each of `sessions`, an ID and the directory it worked in, for this platform."""
+    from pydantic_ai_pax.cli.agent_import import imported_from
     from pydantic_ai_pax.cli.install import resume_argv
     from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
+    local_agent = agent is not None and launch_folder is not None and imported_from(agent, Path(launch_folder))
     for session_id, folder in sessions:
         removed = not folder.is_dir()
+        # An agent module found in the launch folder imports differently from another folder.
+        if local_agent and not removed and str(folder) != launch_folder:
+            continue
         # `--resume ID` refuses a session from a folder that is gone; the browser can continue it elsewhere.
         argv = resume_argv(None if removed else session_id, database=database)
         if agent is not None:

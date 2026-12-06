@@ -6,7 +6,7 @@ The runs use `TestModel` rather than a cassette: nothing printed depends on a pr
 import asyncio
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from io import StringIO
 from pathlib import Path
 from typing import ClassVar
@@ -185,6 +185,42 @@ def test_the_command_names_the_legacy_clai2_command_in_a_pydantic_clai2_install(
     ending_in(monkeypatch, tmp_path)
     cli.run()
     assert capsys.readouterr().out.endswith('Resume this session with:\nclai2 --resume abc\n')
+
+
+@pytest.fixture
+def local_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """An agent module only the launch folder provides, as `MODULE:ATTR`."""
+    (tmp_path / 'launch_folder_agent.py').write_text(
+        'from pydantic_ai import Agent\nfrom pydantic_ai.models.test import TestModel\nagent = Agent(TestModel())\n'
+    )
+    monkeypatch.setattr(sys, 'path', [*sys.path])  # Pax appends the launch folder to it.
+    yield 'launch_folder_agent:agent'
+    sys.modules.pop('launch_folder_agent', None)
+
+
+@pytest.mark.parametrize(
+    ('local', 'elsewhere', 'printed'),
+    [(True, True, False), (True, False, True), (False, True, True)],
+    ids=['local module, other folder', 'local module, launch folder', 'installed module, other folder'],
+)
+def test_a_command_that_imports_the_agent_differently_from_another_folder_is_left_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    local_agent: str,
+    local: bool,
+    elsewhere: bool,
+    printed: bool,
+) -> None:
+    folder = tmp_path / 'elsewhere' if elsewhere else tmp_path
+    folder.mkdir(exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        'sys.argv', ['pax', '--database', str(tmp_path / 'config.db'), '--agent', local_agent if local else AGENT]
+    )
+    ending_in(monkeypatch, folder)
+    cli.run()
+    assert ('Resume this session' in capsys.readouterr().out) is printed
 
 
 @pytest.mark.parametrize(
