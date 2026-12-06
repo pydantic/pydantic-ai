@@ -470,7 +470,8 @@ def _class_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) 
         return handler.generate_schema(event_cls)
     finally:
         for name, module in missing.items():
-            if sys.modules.get(name) is module:  # pragma: no branch  # unless something replaced it meanwhile
+            # Defensive: leave an entry something else put there during the build.
+            if sys.modules.get(name) is module:  # pragma: no branch
                 del sys.modules[name]
 
 

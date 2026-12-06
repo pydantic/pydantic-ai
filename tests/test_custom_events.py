@@ -680,7 +680,7 @@ def test_base_from_a_module_stand_in_that_takes_no_weak_reference(monkeypatch: p
         # Leaves out `__weakref__`.
         __slots__ = ('__dict__',)
 
-    monkeypatch.setitem(sys.__dict__['modules'], 'stand_in_module', StandIn())
+    monkeypatch.setitem(sys.modules, 'stand_in_module', StandIn())
 
     class Mixin:
         pass
