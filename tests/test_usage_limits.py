@@ -1439,7 +1439,10 @@ async def test_per_request_input_tokens_limit_streaming() -> None:
 async def test_streamed_token_limit_check_does_not_build_the_response(
     limits: UsageLimits, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Building the response costs more the longer it gets, so the per-event limit check must not do it."""
+    """Building the response costs more the longer it gets, so the per-event limit check must not do it.
+
+    Not a VCR test: a cassette records requests and responses, and can't observe how often the response is built.
+    """
 
     async def stream_function(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
         for _ in range(20):
