@@ -543,6 +543,7 @@ async def test_no_delta(allow_model_requests: None):
 
 
 async def test_stream_releases_held_text_before_an_executed_tool(allow_model_requests: None):
+    """Groq can't be made to end a content chunk on a partial thinking tag just before an executed tool, so the chunks are synthesized."""
     executed_tool = ExecutedTool(arguments='{"query": "x"}', index=0, type='search')
     stream = text_chunk('<thi'), chunk([ChoiceDelta(executed_tools=[executed_tool])]), chunk([])
     mock_client = MockGroq.create_mock_stream(stream)

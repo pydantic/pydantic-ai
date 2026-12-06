@@ -357,8 +357,10 @@ class ModelResponsePartsManager:
     def release_held_text(self, *, keep: tuple[VendorId | None, ...] = ()) -> Iterator[ModelResponseStreamEvent]:
         """Release held-back text, as it can't be the start of a tag once another part has started.
 
-        The handlers for other parts call this themselves; call it first when the vendor ID you pass them depends on
-        the parts the released text starts.
+        `handle_text_delta`, `handle_thinking_delta` and `handle_tool_call_delta_events` call this themselves.
+        `handle_part`, `handle_tool_call_part` and `handle_tool_call_delta` return a single event and don't, so call
+        it first when one of them may run while text is held back. Call it first for any handler when the vendor ID
+        you pass depends on the parts the released text starts.
 
         Args:
             keep: The vendor IDs whose text stays held back, as the part that started is theirs.
