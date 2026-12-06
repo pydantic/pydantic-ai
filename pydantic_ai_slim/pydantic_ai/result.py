@@ -534,7 +534,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                 self._model_events(),
                 self._usage_limits,
                 lambda: self._initial_run_ctx_usage + self._raw_stream_response.usage,
-                lambda: context_input_tokens(self._raw_stream_response.get()),
+                lambda: context_input_tokens(self._raw_stream_response._response_without_parts()),  # pyright: ignore[reportPrivateUsage]
             )
             # Wrap once, so a capability's `wrap_run_event_stream` sees each event exactly once no
             # matter how many times this stream is iterated (e.g. `stream_text()` then a drain).
@@ -1451,7 +1451,6 @@ def _get_usage_checking_stream_response(
                 async for item in events:
                     # Omitted usage is warned about once the response completes, not on every event.
                     limits._check_token_limits(get_usage())  # pyright: ignore[reportPrivateUsage]
-                    # `get_request_input_tokens` builds a response snapshot, so only pay for it when the limit is set.
                     if limits.per_request_input_tokens_limit is not None:
                         limits.check_per_request_input_tokens(get_request_input_tokens())
                     yield item
