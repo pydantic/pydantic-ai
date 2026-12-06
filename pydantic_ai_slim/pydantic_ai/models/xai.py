@@ -1852,9 +1852,10 @@ def _parse_tool_args(arguments: str) -> dict[str, Any]:
         Parsed arguments as dict, or empty dict if parsing fails
     """
     try:
-        return json.loads(arguments)
+        parsed = json.loads(arguments)
     except (json.JSONDecodeError, TypeError):
         return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _build_mcp_tool_call_args(tool_call: chat_pb2.ToolCall) -> dict[str, Any]:
