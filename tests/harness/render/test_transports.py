@@ -786,3 +786,64 @@ def test_model_request_transport_carries_the_attempt() -> None:
         attempt=3,
     )
     assert transport.load(transport.dump(params), runtime=None).attempt == 3
+
+
+def test_model_request_transport_carries_mcp_telemetry_redaction_fields() -> None:
+    """The child task redacts a URL-derived MCP identity on the model unit's span, as in-process runs do.
+
+    Not a VCR test: the claim is about the redaction fields crossing the Render payload boundary, which
+    involves no provider request.
+    """
+    from pydantic_ai._instrumentation import model_request_parameters_attributes
+    from pydantic_ai.durable_exec import ModelCompactMessagesParams, ModelRequestParams
+    from pydantic_ai.messages import ModelRequest
+    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.tools import ToolDefinition
+
+    identity = 'mcp.example.test'
+    agent = Agent(TestModel(), name='telemetry-transport', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transports = runtime.get_durable_operation_backend().parameter_transports
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
+
+    def parameters() -> ModelRequestParameters:
+        return ModelRequestParameters(
+            function_tools=[ToolDefinition(name='ping', capability_id=identity)],
+            _telemetry_mcp_url_ids={identity},
+            _telemetry_mcp_url_toolset_ids={identity},
+            _telemetry_mcp_url_tool_names={'ping'},
+        )
+
+    def assert_restored(restored: ModelRequestParameters) -> None:
+        assert restored._telemetry_mcp_url_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_toolset_ids == {identity}  # pyright: ignore[reportPrivateUsage]
+        assert restored._telemetry_mcp_url_tool_names == {'ping'}  # pyright: ignore[reportPrivateUsage]
+        assert identity not in str(model_request_parameters_attributes(restored))
+
+    request_transport = transports.model_request(ModelResponse)
+    params = ModelRequestParams(
+        None,
+        messages=[ModelRequest.user_text_prompt('hi')],
+        model_settings=None,
+        model_request_parameters=parameters(),
+        run_context=ctx,
+        attempt=1,
+    )
+    assert_restored(request_transport.load(request_transport.dump(params), runtime=None).model_request_parameters)
+
+    compact_transport = transports.compact_messages()
+    compact = ModelCompactMessagesParams(
+        None,
+        request_context=ModelRequestContext(
+            model=TestModel(),
+            messages=[ModelRequest.user_text_prompt('hi')],
+            model_settings=None,
+            model_request_parameters=parameters(),
+        ),
+        instructions=None,
+        run_context=ctx,
+    )
+    assert_restored(
+        compact_transport.load(compact_transport.dump(compact), runtime=None).request_context.model_request_parameters
+    )
