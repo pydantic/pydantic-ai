@@ -162,9 +162,9 @@ async def transcribe_english(audio: BinaryContent) -> str:
 
 `languages` is the most important setting to get right: transcription models detect the spoken language when it isn't
 given, but can guess wrong on short or accented clips, and transcribe or translate into the wrong language as a result.
-Pass [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) codes whenever you know them. A single entry
-uses the provider's single-language parameter; multiple entries (such as `['en', 'de']`) are forwarded to models that
-support multi-language hints like `gpt-transcribe`.
+Pass [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) codes whenever you know them. Models that
+support multi-language hints like `gpt-transcribe` receive the full list (such as `['en', 'de']`); single-language
+models (including `whisper-1` and OpenAI-compatible backends) use the first entry.
 
 ### OpenAI-Specific Settings
 

@@ -51,6 +51,13 @@ See the [OpenAI speech-to-text guide](https://developers.openai.com/api/docs/gui
 for available models.
 """
 
+_MULTI_LANGUAGE_MODELS = frozenset({'gpt-transcribe'})
+"""OpenAI transcription models that accept the multi-language `languages` request parameter.
+
+Other OpenAI models (`whisper-1`, `gpt-4o-*`) and OpenAI-compatible backends accept only the single
+`language` parameter and receive `languages[0]` instead.
+"""
+
 _FILE_EXTENSIONS: dict[str, str] = {
     'audio/flac': 'flac',
     'audio/x-flac': 'flac',
@@ -103,10 +110,11 @@ class OpenAITranscriptionSettings(TranscriptionSettings, total=False):
     openai_response_format: Literal['json', 'verbose_json']
     """The response format to request. Defaults to `'json'`, which every OpenAI transcription model supports.
 
-    Set to `'verbose_json'` to also receive timestamped
-    [`timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps], and the detected language and
-    audio duration in [`provider_details`][pydantic_ai.transcription.TranscriptionResult.provider_details].
-    Supported by `whisper-1`.
+    With `'json'`, `gpt-transcribe` reports detected languages in `provider_details['languages']` as a list
+    of ISO-639-1 codes (e.g. `['en']`). Set to `'verbose_json'` (supported by `whisper-1`) to also receive
+    timestamped [`timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps], along with OpenAI's
+    full language name in `provider_details['language']` (e.g. `'english'`) and the audio duration in seconds
+    in `provider_details['duration']`.
     """
 
 
@@ -196,16 +204,16 @@ class OpenAITranscriptionModel(TranscriptionModel):
         settings = cast(OpenAITranscriptionSettings, self.prepare_transcribe(audio, settings))
         file = await _map_audio(audio)
 
-        # Single language uses `language` so every OpenAI and OpenAI-compatible model accepts it;
-        # multiple languages use `languages` (supported by `gpt-transcribe`).
+        # Multi-language models (`gpt-transcribe`) accept `languages[]`; single-language models
+        # (`whisper-1`, `gpt-4o-*`, OpenAI-compatible backends) take only `language`, using the first entry.
         languages = settings.get('languages')
         language_param: str | Omit = OMIT
         languages_param: list[str] | Omit = OMIT
         if languages:
-            if len(languages) == 1:
-                language_param = languages[0]
-            else:
+            if len(languages) > 1 and self.model_name in _MULTI_LANGUAGE_MODELS:
                 languages_param = list(languages)
+            else:
+                language_param = languages[0]
 
         prompt = settings.get('openai_prompt')
         params = _CreateParams(

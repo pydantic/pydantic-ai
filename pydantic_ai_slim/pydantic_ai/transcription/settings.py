@@ -14,9 +14,8 @@ class TranscriptionSettings(TypedDict, total=False):
     codes like `['en']` or `['en', 'de']`.
 
     Transcription models detect the language when this isn't given, but can guess wrong on short or
-    accented clips; supplying it improves accuracy and latency. A single entry maps to a provider's
-    single-language parameter; multiple entries are forwarded to models that support multi-language hints
-    (such as OpenAI's `gpt-transcribe`).
+    accented clips; supplying it improves accuracy and latency. Models that support multi-language hints
+    (such as OpenAI's `gpt-transcribe`) receive the full list; single-language models use the first entry.
     """
 
     extra_headers: dict[str, str]

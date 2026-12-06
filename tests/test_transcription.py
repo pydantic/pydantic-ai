@@ -635,6 +635,24 @@ async def test_openai_multiple_languages_forwards_languages_field():
 
 
 @requires_openai
+async def test_openai_multiple_languages_uses_first_entry_on_single_language_model():
+    """Models that only accept a single `language` parameter receive `languages[0]` instead of `languages[]`."""
+    requests: list[httpx2.Request] = []
+    model = _openai_model('whisper-1', _json_response({'text': 'Hallo.'}), requests)
+
+    await model.transcribe(AUDIO, settings={'languages': ['de', 'en']})
+
+    assert _form(requests[0]) == snapshot(
+        {
+            'model': 'whisper-1',
+            'language': 'de',
+            'response_format': 'json',
+            'file': 'audio.ogg (audio/ogg, 14 bytes)',
+        }
+    )
+
+
+@requires_openai
 async def test_openai_verbose_json_segments():
     requests: list[httpx2.Request] = []
     model = _openai_model(
