@@ -46,7 +46,12 @@ _TESTS_DIR = Path(__file__).parents[2]
 
 
 def _stream_cassettes() -> list[Path]:
-    return [path for path in sorted(_TESTS_DIR.rglob('*.yaml')) if b'/converse-stream' in path.read_bytes()]
+    # Every pytest-xdist worker of every job collects this module, so only the cassettes named for Bedrock are read.
+    return [
+        path
+        for path in sorted(_TESTS_DIR.rglob('*.yaml'))
+        if 'bedrock' in str(path.relative_to(_TESTS_DIR)) and b'/converse-stream' in path.read_bytes()
+    ]
 
 
 _STREAM_CASSETTES = _stream_cassettes() if imports_successful() else []
