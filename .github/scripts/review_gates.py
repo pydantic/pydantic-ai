@@ -324,6 +324,16 @@ def is_protected(path: str) -> bool:
     return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
 
 
+def protected_paths(files: list[ChangedFile]) -> set[str]:
+    """The protected paths that `files` change, a rename's old path included."""
+    return {
+        path
+        for file in files
+        for path in (file.filename, file.previous_filename)
+        if path is not None and is_protected(path)
+    }
+
+
 def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list[ChangedFile] | None = None) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
@@ -333,14 +343,7 @@ def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest, files: list
     an app pushes branches into this repository without holding write access, and `author_association` misreports
     private org members. `files` is the pull request's changed files when the caller has already read them.
     """
-    protected = sorted(
-        {
-            path
-            for file in (github.changed_files() if files is None else files)
-            for path in (file.filename, file.previous_filename)
-            if path is not None and is_protected(path)
-        }
-    )
+    protected = sorted(protected_paths(github.changed_files() if files is None else files))
     if not protected:
         return Verdict(summary=[f'No file in {PROTECTED_DESCRIPTION} changed.'])
     author = pull.user
@@ -744,12 +747,7 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
                 result = github_dir_change(queued, pull, files)
                 verdict.summary += [f'#{number}: {line}' for line in result.summary]
                 verdict.failures += [f'#{number}: {line}' for line in result.failures]
-                own = {
-                    path
-                    for file in files
-                    for path in (file.filename, file.previous_filename)
-                    if path is not None and is_protected(path)
-                }
+                own = protected_paths(files)
                 before, after = queued.protected_files(base), queued.protected_files(head)
                 verdict.failures += [
                     f"#{number}: the group commit changes {path}, which #{number}'s own diff does not change."
