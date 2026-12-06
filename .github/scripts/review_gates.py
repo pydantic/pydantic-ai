@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -786,7 +787,9 @@ def publish_verdicts(
         description = verdict.failures[0] if verdict.failures else 'Review requirement satisfied.'
         github.status(head, gate, state, description[:140], url)
         report = '\n\n'.join([f'## {REVIEW_CONTEXTS[gate]}: {state}', *verdict.summary, *verdict.failures])
-        print(report)
+        # Paths in the report are repository-controlled; the runner must not read them as workflow commands.
+        token = secrets.token_hex(16)
+        print(f'::stop-commands::{token}\n{report}\n::{token}::')
         if summary_path := env.get('GITHUB_STEP_SUMMARY'):
             with open(summary_path, 'a', encoding='utf-8') as summary:
                 summary.write(report + '\n')

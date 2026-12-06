@@ -1325,6 +1325,23 @@ def test_merge_group_passes_a_path_the_pull_request_renamed_away():
     assert merge_group_statuses(github)['github-dir'] == 'success'
 
 
+def test_the_report_prints_inside_a_command_stopping_wrapper(capsys: pytest.CaptureFixture[str]):
+    github = ReviewGitHub()
+    hostile = review_gates.Verdict(failures=['::warning::forged', '##[warning]forged'])
+    review_gates.publish_verdicts(github, GROUP, {'github-dir': hostile}, ENV, 'url')
+    review_gates.publish_verdicts(github, GROUP, {'github-dir': hostile}, ENV, 'url')
+    lines = capsys.readouterr().out.splitlines()
+    starts = [line for line in lines if line.startswith('::stop-commands::')]
+    tokens = [line.removeprefix('::stop-commands::') for line in starts]
+    assert len(tokens) == 2 and tokens[0] != tokens[1] and all(re.fullmatch(r'[0-9a-f]{32}', t) for t in tokens)
+    wrapped: list[str] = []
+    for token in tokens:
+        wrapped += lines[lines.index(f'::stop-commands::{token}') : lines.index(f'::{token}::')]
+    forged = [line for line in lines if line in {'::warning::forged', '##[warning]forged'}]
+    assert forged and all(line in wrapped for line in forged)
+    assert len([line for line in wrapped if line in forged]) == len(forged)
+
+
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():
     unbuilt = review_gates.QueueEntry.model_validate({'headCommit': None, 'baseCommit': None, 'pullRequest': None})
     github = ReviewGitHub(
