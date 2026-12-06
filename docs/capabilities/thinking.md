@@ -156,7 +156,7 @@ The framework records each change in message history as a [`ModelSettingsDeltaPa
 
 When using the [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel], text output inside `<think>` tags is converted to [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] objects.
 You can customize the tags using the [`thinking_tags`][pydantic_ai.profiles.ModelProfile.thinking_tags] field on the [model profile](../models/compatible-apis.md#model-profile).
-When the response is streamed, a tag is recognized only at the start of the text, after any whitespace, and it is found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text.
+When the response is streamed, a tag is recognized only at the start of a text part, after any whitespace, such as after a thinking part closes or after a tool call, and it is found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text. A response that isn't streamed is split on tags anywhere in its text.
 
 Some [OpenAI-compatible model providers](../models/overview.md#openai-compatible-providers) might also support native thinking parts that are not delimited by tags. Instead, they are sent and received as separate, custom fields in the API. Typically, if you are calling the model via the `<provider>:<model>` shorthand, Pydantic AI handles it for you. Nonetheless, you can still configure the fields with [`openai_chat_thinking_field`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_thinking_field].
 
@@ -507,4 +507,4 @@ When the model returns a [`tool_plan`](https://docs.cohere.com/docs/tool-use-ove
 Text output inside `<think>` tags is automatically converted to [`ThinkingPart`][pydantic_ai.messages.ThinkingPart] objects.
 Reasoning that an Inference Provider returns in the separate `reasoning` field also becomes a `ThinkingPart`, and both kinds are sent back in thinking tags on later requests.
 You can customize the tags using the [`thinking_tags`][pydantic_ai.profiles.ModelProfile.thinking_tags] field on the [model profile](../models/compatible-apis.md#model-profile).
-When the response is streamed, a tag is recognized only at the start of the text, after any whitespace, and it is found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text.
+When the response is streamed, a tag is recognized only at the start of a text part, after any whitespace, such as after a thinking part closes or after a tool call, and it is found even when its characters arrive in separate chunks. A tag later in the text, such as one inside an example, stays text. A response that isn't streamed is split on tags anywhere in its text.

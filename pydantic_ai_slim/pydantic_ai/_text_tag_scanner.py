@@ -300,10 +300,6 @@ class TextTagScanner:
         elif char not in ' \t':
             self._line_start = False
 
-    def _in_code(self) -> bool:
-        self._end_tick_run()
-        return bool(self._fence or self._inline)
-
     # Scanning
 
     def _emit_text(self, out: list[Segment], text: str) -> None:
@@ -343,10 +339,12 @@ class TextTagScanner:
             start = m.start()
             self._emit_text(out, buf[pos:start])
             pos = start
-            if self._skip_code and self._in_code():
-                self._emit_text(out, buf[pos])
-                pos += 1
-                continue
+            if self._skip_code:
+                self._end_tick_run()
+                if self._fence or self._inline:
+                    self._emit_text(out, buf[pos])
+                    pos += 1
+                    continue
 
             spec, length, could_become_tag = self._match_open(buf, start, final)
             if spec is not None:
