@@ -32,6 +32,10 @@ REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'github-dir': 'Gate: .github changes by a maintainer',
     'dispositions': 'Gate: review findings dispositioned',
 }
+# The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
+# `.github/` gate guards them as well.
+PROTECTED_ROOT_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md'})
+PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
 # Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
 # Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
 GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
@@ -202,6 +206,7 @@ class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
     def pull_request(self) -> ReviewPullRequest: ...
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
     def changed_files(self) -> list[ChangedFile]: ...
     def permission(self, login: str) -> str: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
@@ -212,7 +217,7 @@ class ReviewGitHub(Protocol):
     def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
     def merge_base(self, base: str, head: str) -> str: ...
     def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
-    def github_dir_files(self, sha: str) -> dict[str, str]: ...
+    def protected_files(self, sha: str) -> dict[str, str]: ...
     def issue_created_at(self, number: int) -> datetime | None: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
 
@@ -252,30 +257,40 @@ def review_verdicts(
     return verdicts
 
 
+def is_protected(path: str) -> bool:
+    """Whether only a maintainer may change `path`."""
+    return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
+
+
 def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
     """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
 
-    A pull request runs its own copy of `protect-github-dir.yml`, which a fork can edit; this verdict comes from
-    default-branch code. It judges the author, then every account that pushed a change the head still carries.
-    Resolved permission is the trust signal: an app pushes branches into this repository without holding write
-    access, and `author_association` misreports private org members.
+    The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
+    of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
+    author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
+    an app pushes branches into this repository without holding write access, and `author_association` misreports
+    private org members.
     """
     protected = sorted(
         {
             path
             for file in github.changed_files()
             for path in (file.filename, file.previous_filename)
-            if path is not None and path.startswith('.github/')
+            if path is not None and is_protected(path)
         }
     )
     if not protected:
-        return Verdict(summary=['No file under `.github/` changed.'])
+        return Verdict(summary=[f'No file in {PROTECTED_DESCRIPTION} changed.'])
     author = pull.user
     if not may_change_github_dir(github, author):
-        return Verdict(failures=[f'Only a maintainer may change `.github/`; this PR changes {", ".join(protected)}.'])
+        return Verdict(
+            failures=[f'Only a maintainer may change {PROTECTED_DESCRIPTION}; this PR changes {", ".join(protected)}.']
+        )
     if failures := github_dir_push_failures(github, pull, protected):
         return Verdict(failures=failures)
-    return Verdict(summary=[f'@{author.login} and every account that pushed these changes may change `.github/`.'])
+    return Verdict(
+        summary=[f'@{author.login} and every account that pushed these changes may change {PROTECTED_DESCRIPTION}.']
+    )
 
 
 def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
@@ -286,7 +301,7 @@ def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool
 
 
 def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
-    """Name each account that may not change `.github/` and pushed a change to `protected` that the head still carries.
+    """Name each account that may not change `protected` and pushed a change to it that the head still carries.
 
     The repository activity log names the account behind each update of the branch, by `git push` or through the
     API, while a commit's author and committer are whatever its creator wrote. The walk follows each update's
@@ -310,7 +325,7 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
         if not permitted[login]:
             before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
             for sha in {before, push.after, head} - files.keys():
-                files[sha] = github.github_dir_files(sha)
+                files[sha] = github.protected_files(sha)
             old, new, now = files[before], files[push.after], files[head]
             pushed.setdefault(login, set()).update(
                 path for path in protected if old.get(path) != new.get(path) and old.get(path) != now.get(path)
@@ -324,7 +339,7 @@ def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, prot
                 'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
             ]
     return [
-        f'Only a maintainer may change `.github/`; @{login} pushed {", ".join(sorted(paths))}.'
+        f'Only a maintainer may change {PROTECTED_DESCRIPTION}; @{login} pushed {", ".join(sorted(paths))}.'
         for login, paths in sorted(pushed.items())
         if paths
     ]
@@ -573,17 +588,25 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
                 print('Observed PR head is no longer open/current; no new statuses written.')
                 return 0
             head = pull.head.sha
+            # Commit statuses belong to the head commit, so open PRs at one head share every `Gate:` status.
+            if shared := github.pulls_sharing_head(pull):
+                others = ', '.join(f'#{number}' for number in shared)
+                failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
+                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
+                break
             reviews = github.reviews()
             comments = github.review_comments()
             resolved = github.resolved_comment_ids()
             verdicts = review_verdicts(github, pull, reviews, comments, resolved)
             verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
-            # A push, relabel or thread resolution during the API reads must not publish an old snapshot.
+            # A push, relabel, thread resolution or new PR at the head during the API reads must not
+            # publish an old snapshot.
             if (
                 github.pull_request() == pull
                 and github.reviews() == reviews
                 and github.review_comments() == comments
                 and github.resolved_comment_ids() == resolved
+                and not github.pulls_sharing_head(pull)
             ):
                 break
         else:
@@ -632,6 +655,11 @@ class _Tree(BaseModel):
     truncated: bool
 
 
+class _PullHead(BaseModel):
+    state: Literal['open', 'closed']
+    head: Commit
+
+
 _PERMISSION = TypeAdapter(_Permission)
 _ISSUE = TypeAdapter(_Issue)
 _COMMIT_PAGES = TypeAdapter(list[list[Commit]])
@@ -658,16 +686,40 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 
 
 class ReviewGhCli(GhCli):
-    """Review metadata and commit statuses through the shared GitHub client."""
+    """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
-    def __init__(self, repo: str, number: int) -> None:
+    def __init__(self, repo: str, number: int, status_token: str) -> None:
         super().__init__(repo, number)
         self._owner, self._name = repo.split('/')
         self._number = number
+        self._status_token = status_token
 
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
+
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
+        """The other open PRs whose head is this PR's head.
+
+        GitHub keeps every PR's head at `refs/pull/<n>/head`, a closed PR's included. The commit-to-PR
+        endpoints list no fork PR, and listing every open PR takes a request per 100 of them.
+        """
+        listed = subprocess.run(
+            ['git', 'ls-remote', 'origin', 'refs/pull/*/head'], capture_output=True, text=True, check=False
+        )
+        if listed.returncode:
+            raise GateError(f'Cannot list pull request heads: {listed.stderr.strip()}')
+        candidates = sorted(
+            int(ref.split('/')[2])
+            for sha, ref in (line.split('\t') for line in listed.stdout.splitlines())
+            if sha == pull.head.sha and ref != f'refs/pull/{pull.number}/head'
+        )
+        return [
+            number
+            for number in candidates
+            if (other := _PullHead.model_validate_json(self._api(f'{self._repo}/pulls/{number}'))).state == 'open'
+            and other.head.sha == pull.head.sha
+        ]
 
     def permission(self, login: str) -> str:
         """Fail closed: an account the endpoint cannot resolve has no write access."""
@@ -786,16 +838,23 @@ class ReviewGhCli(GhCli):
         pages = _PUSH_PAGES.validate_json(self._api('--paginate', '--slurp', f'repos/{repo}/activity?{query}'))
         return [push for page in pages for push in page]
 
-    def github_dir_files(self, sha: str) -> dict[str, str]:
-        """The mode and blob of each file under `.github/` at a commit; a fork's commits resolve here too."""
+    def protected_files(self, sha: str) -> dict[str, str]:
+        """The mode and blob of each protected file at a commit; a fork's commits resolve here too."""
         root = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{sha}'))
+        files = {
+            entry.path: f'{entry.mode} {entry.sha}'
+            for entry in root.tree
+            if entry.path in PROTECTED_ROOT_FILES and entry.type != 'tree'
+        }
         directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
         if directory is None:
-            return {}
+            return files
         tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{directory}?recursive=1'))
         if tree.truncated:
             raise GateError(f'GitHub truncated the `.github/` tree at {sha}.')
-        return {f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'}
+        return files | {
+            f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'
+        }
 
     def issue_created_at(self, number: int) -> datetime | None:
         """The issues endpoint also serves pull requests; `None` when the number names neither."""
@@ -815,13 +874,22 @@ class ReviewGhCli(GhCli):
             'description': description,
             'target_url': url,
         }
-        self._api('--method', 'POST', '--input', '-', f'{self._repo}/statuses/{head}', input=json.dumps(payload))
+        self._api(
+            '--method',
+            'POST',
+            '--input',
+            '-',
+            f'{self._repo}/statuses/{head}',
+            input=json.dumps(payload),
+            token=self._status_token,
+        )
 
 
 def main() -> int:
     """Evaluate the verified PR or merge group pinned by the workflow."""
     env = os.environ
-    return reconcile_reviews(ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0')), env)
+    github = ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'])
+    return reconcile_reviews(github, env)
 
 
 if __name__ == '__main__':

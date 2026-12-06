@@ -1,15 +1,20 @@
 """Declarative plugins: settings, host events, capabilities, commands, and renderers."""
 
+import ast
+import inspect
 import io
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Generic, TypeVar
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, RootModel, ValidationError
 from rich.console import Console, RenderableType
+from rich.text import Text
 
+import pydantic_ai_pax
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
@@ -21,12 +26,10 @@ from pydantic_ai import (
     ToolDefinition,
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Capability, Hooks, ValidatedToolArgs, on_event
-from pydantic_ai.exceptions import PydanticAIDeprecationWarning
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_pax import Session, StreamRenderer, plugins as plugins_module
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     InstallProgress,
     NoSettings,
@@ -151,12 +154,21 @@ def test_settings_validate_against_plugin_model() -> None:
         host().settings(Options)
 
 
+def test_current_settings_reads_fresh_saved_settings() -> None:
+    plugin = Greeter.from_host(host(greeting='hi'))
+    assert plugin.settings == Options(greeting='hi', loud=False)
+    assert plugin.current_settings() == Options(greeting='hi', loud=False)
+    plugin.host.save_settings(Options(greeting='hey', loud=True))
+    assert plugin.settings == Options(greeting='hi', loud=False)
+    assert plugin.current_settings() == Options(greeting='hey', loud=True)
+    assert Bare.from_host(host()).current_settings() == NoSettings()
+
+
 def test_a_plugin_that_overrides_nothing_contributes_nothing() -> None:
     loaded = load_plugin(Bare, host())
     assert loaded.capabilities == ()
     assert loaded.summary() == 'nothing yet'
-    assert not loaded.plugin.has_configure
-    assert not loaded.plugin.has_render
+    assert loaded.plugin.settings_menu() is None
     assert loaded.plugin.render(FunctionToolCallEvent(part=ToolCallPart(tool_name='shout', args={}))) is None
 
 
@@ -170,7 +182,7 @@ async def test_host_hooks_dispatch_by_event_type() -> None:
 
     class Moments(Plugin):
         async def on_session_start(self, event: SessionStart) -> None:
-            seen.append(f'start:{event.settings.model}')
+            seen.append(f'start:{event.conversation_chosen}')
 
         async def on_session_end(self, event: SessionEnd) -> None:
             seen.append(f'end:{event.reason}')
@@ -182,15 +194,14 @@ async def test_host_hooks_dispatch_by_event_type() -> None:
             seen.append(f'done:{event.outcome}')
 
     loaded = load_plugin(Moments, host())
-    store = SettingsStore()
     for event in (
-        SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        SessionStart(agent=Agent(TestModel()), conversation_chosen=True),
         TurnStart(text='hi'),
         TurnEnd(text='hi', outcome='completed'),
         SessionEnd(reason='eof'),
     ):
         await loaded.dispatch(event)
-    assert seen == ['start:openai-codex:gpt-6-astra', 'turn:hi', 'done:completed', 'end:eof']
+    assert seen == ['start:True', 'turn:hi', 'done:completed', 'end:eof']
     assert loaded.capabilities == ()
     assert loaded.summary() == '4 hooks'
 
@@ -234,83 +245,42 @@ async def test_task_and_install_progress_dispatch_to_their_on_hooks() -> None:
     assert loaded.summary() == '2 hooks'
 
 
-async def test_old_progress_hook_names_still_dispatch_with_a_deprecation_warning() -> None:
-    seen: list[str] = []
-
-    with pytest.warns(PydanticAIDeprecationWarning) as warned:
-
-        class Legacy(Plugin):
-            async def on_task_event(self, event: TaskProgress) -> None:
-                with pytest.warns(PydanticAIDeprecationWarning, match='renamed to `on_task_progress`'):
-                    await super().on_task_event(event)  # pyright: ignore[reportDeprecated]
-                seen.append(f'old task:{event.task.id}')
-
-            async def on_update_progress(self, event: InstallProgress) -> None:
-                seen.append(f'old install:{event.stage}')
-
-    assert [str(warning.message) for warning in warned] == [
-        '`Legacy.on_task_event` is deprecated; rename it to `on_task_progress`. '
-        'The old name will be removed in a future release.',
-        '`Legacy.on_update_progress` is deprecated; rename it to `on_install_progress`. '
-        'The old name will be removed in a future release.',
-    ]
-    assert {warning.filename for warning in warned} == {__file__}
-    loaded = load_plugin(Legacy, host())
-    assert loaded.handles(TaskProgress)
-    assert loaded.handles(InstallProgress)
-    for event in progress_events():
-        await loaded.dispatch(event)
-    assert seen == ['old task:t1', 'old install:installing']
-    assert loaded.summary() == '2 hooks'
-
-    seen.clear()
-    with pytest.warns(PydanticAIDeprecationWarning, match='`Both.on_task_event` is deprecated'):
-
-        class Both(Plugin):
-            async def on_task_event(self, event: TaskProgress) -> None:
-                seen.append('old')  # pragma: no cover
-
-            async def on_task_progress(self, event: TaskProgress) -> None:
-                seen.append('new')
-
-    await load_plugin(Both, host()).dispatch(progress_events()[0])
-    assert seen == ['new']
-
-
-async def test_an_old_progress_hook_from_a_mixin_still_dispatches() -> None:
-    seen: list[str] = []
-
-    class LegacyMixin:
-        async def on_update_progress(self, event: InstallProgress) -> None:
-            seen.append(f'mixin:{event.stage}')
-
-    with pytest.warns(PydanticAIDeprecationWarning, match='`Mixed.on_update_progress` is deprecated'):
-
-        class Mixed(LegacyMixin, Plugin):
-            pass
-
-    class Child(Mixed):
-        pass
-
-    for plugin in (Mixed, Child):
-        loaded = load_plugin(plugin, host())
-        assert loaded.handles(InstallProgress)
-        await loaded.dispatch(progress_events()[1])
-    assert seen == ['mixin:installing', 'mixin:installing']
-
-
-def test_old_progress_event_names_import_with_a_deprecation_warning() -> None:
-    with pytest.warns(
-        PydanticAIDeprecationWarning, match='`pydantic_ai_pax.plugins.TaskEvent` has been renamed to `TaskProgress`'
-    ):
-        assert plugins_module.TaskEvent is TaskProgress
-    with pytest.warns(
-        PydanticAIDeprecationWarning,
-        match='`pydantic_ai_pax.plugins.UpdateProgress` has been renamed to `InstallProgress`',
-    ):
-        assert plugins_module.UpdateProgress is InstallProgress
+def test_plugins_all_exports_curated_public_surface() -> None:
+    for name in plugins_module.__all__:
+        assert getattr(plugins_module, name) is not None
     with pytest.raises(AttributeError, match="has no attribute 'Missing'"):
         plugins_module.Missing
+    for removed in ('TaskEvent', 'UpdateProgress'):
+        assert not hasattr(plugins_module, removed)
+
+
+def test_public_all_exports_are_covered_by_api_compatibility_gate() -> None:
+    repo_root = Path(__file__).parents[2]
+    script_path = repo_root / '.github' / 'scripts' / 'check_api_compatibility.py'
+    tree = ast.parse(script_path.read_text(encoding='utf-8'))
+    included_paths: dict[str, tuple[str, ...]] = next(
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == 'INCLUDED_PATHS'
+        and node.value is not None
+    )
+    pax_root = (repo_root / 'src' / 'pydantic_ai_pax').resolve()
+    included = tuple((pax_root / entry).resolve() for entry in included_paths['pydantic_ai_pax'])
+
+    for public_module in (pydantic_ai_pax, plugins_module):
+        for name in public_module.__all__:
+            obj = inspect.unwrap(getattr(public_module, name))
+            if not (inspect.isclass(obj) or inspect.isfunction(obj)):
+                continue
+            source = inspect.getsourcefile(obj)
+            assert source is not None, f'{public_module.__name__}.{name} has no source file'
+            source_path = Path(source).resolve()
+            assert any(source_path.is_relative_to(entry) for entry in included), (
+                f'{public_module.__name__}.{name} is defined in {source_path.relative_to(pax_root)}, '
+                'which is missing from INCLUDED_PATHS in .github/scripts/check_api_compatibility.py'
+            )
 
 
 @dataclass
@@ -455,3 +425,16 @@ def test_settings_that_do_not_read_back_are_not_saved(settings: BaseModel) -> No
     with pytest.raises(ValueError, match='cannot be saved as plugin settings'):
         plugin.save_settings(settings)
     assert saved == []
+
+
+def test_host_warn_and_info_print_themed_text_with_markup_disabled() -> None:
+    output = io.StringIO()
+    console = Console(file=output, width=200, force_terminal=True, color_system='truecolor')
+    plugin = PluginHost[None](name='test', console=console, settings={})
+    plugin.warn('Problem with [red]untrusted[/red] input')
+    plugin.info('Notice about [bold]defaults[/bold]')
+    rendered = output.getvalue()
+    plain = Text.from_ansi(rendered).plain
+    assert 'Problem with [red]untrusted[/red] input' in plain
+    assert 'Notice about [bold]defaults[/bold]' in plain
+    assert '\x1b[' in rendered

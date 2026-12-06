@@ -425,6 +425,7 @@ GENERATED_VALUES = [
     (re.compile(r'(\\?)"latency_ms\1":[0-9.eE+-]+'), r'\1"latency_ms\1":\1"LATENCY\1"'),
     # A streamed model request's chat span records how long its first chunk took to arrive.
     (re.compile(r'("gen_ai\.client\.operation\.time_to_first_chunk":)[0-9.eE+-]+'), r'\1"DURATION"'),
+    (re.compile(r'("gen_ai\.response\.time_to_first_chunk":)[0-9.eE+-]+'), r'\1"DURATION"'),
     # `Planning`'s `uuid4().hex[:8]` step ids, in a plan line after the status marker and in the reply that adds a step.
     (re.compile(r'(\[[ ~x!-]\] \[)[0-9a-f]{8}(?=\])'), r'\1STEP_ID'),
     (re.compile(r'(with id: )[0-9a-f]{8}(?![0-9a-f])'), r'\1STEP_ID'),
