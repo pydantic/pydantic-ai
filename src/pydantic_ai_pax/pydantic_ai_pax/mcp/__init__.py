@@ -3,7 +3,7 @@
 The built-in `mcp` plugin: `/mcp` manages MCP servers the way Code Puppy's `/mcp` does.
 
 Servers live in `mcp.json` in the Pax config folder, written by the `/mcp install` and `/mcp edit` form.
-A repository's `.clai/mcp_servers.json` and Claude Code-style `.mcp.json` load after `/mcp trust accept`. Servers given as plugin
+A repository's `.pax/mcp_servers.json` (with `.clai/mcp_servers.json` fallback) and Claude Code-style `.mcp.json` load after `/mcp trust accept`. Servers given as plugin
 settings (`/plugins add mcp pydantic_ai_pax.mcp JSON`) still load, read-only.
 """
 
@@ -31,7 +31,6 @@ from pydantic_ai_pax.mcp.settings import (
 from pydantic_ai_pax.mcp.store import CLAUDE_MCP_FILE, PROJECT_MCP_FILE, PROJECT_MCP_FILES, MCPStore, UserFile
 from pydantic_ai_pax.mcp.tokens import OAuthSignIn, TokenStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, SessionEnd
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
 
 if TYPE_CHECKING:
     from pydantic_ai_pax.mcp.client import SignIn, http_client
@@ -103,7 +102,7 @@ class MCPPlugin(Plugin[MCPSettings]):
     def get_capabilities(self) -> Sequence[AgentCapability[None]]:
         return (
             Toolset(DynamicToolset(self.servers.toolset, per_run_step=False)),
-            WorkspacelessCapability[None](self.servers.capability),
+            self.servers.capability,
         )
 
     def get_commands(self) -> Sequence[Command]:

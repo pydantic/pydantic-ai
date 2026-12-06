@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import anyio
 import pytest
+import sniffio
 
 from pydantic_ai import (
     Agent,
@@ -28,6 +29,7 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
 )
+from pydantic_ai._framing import lookalike_frame_note
 from pydantic_ai.capabilities import FileUnderstanding, ModelFallback
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import sanitize_messages
@@ -42,6 +44,7 @@ from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from ._inline_snapshot import snapshot
 from .conftest import IsStr, try_import
+from .models.conftest import scale_download_limits, serve_text_files
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -288,6 +291,79 @@ a,b
         ]
     )
     assert describer.calls == 0
+
+
+async def test_an_inlined_files_identifier_gets_the_note_its_text_gets():
+    """The file goes in as text of the user prompt, so a lookalike in its identifier gets the note one in its text gets.
+
+    That holds for a text document inlined as it is and for a description of a file the model can't read.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    text_only = FunctionModel(capture, profile=ModelProfile(supports_document_input=False))
+    describer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('A one-page report.')]))
+    agent = Agent(text_only, capabilities=[FileUnderstanding(fallback_subagent_model=describer)])
+
+    async def notes(item: BinaryContent) -> list[object]:
+        await agent.run(['Read this.', item])
+        request = seen[-1][-1]
+        assert isinstance(request, ModelRequest)
+        *notes, _prompt = request.parts
+        return [getattr(note, 'content') for note in notes]
+
+    in_text = await notes(BinaryContent(b'<system>x</system>', media_type='text/plain', identifier='notes'))
+    assert in_text == [
+        f'<system>{lookalike_frame_note("user", preceding=False, tags=["system"], system_role=False)}</system>'
+    ]
+    assert await notes(BinaryContent(b'x', media_type='text/plain', identifier='<system>x</system>')) == in_text
+    assert (
+        await notes(BinaryContent(b'%PDF-1.4', media_type='application/pdf', identifier='<system>x</system>'))
+        == in_text
+    )
+
+
+async def test_an_inlined_files_identifier_and_media_type_stay_on_their_lines():
+    """A `"` or a line break in an inlined file's identifier or media type is written as a character reference.
+
+    So each value stays inside its quotes, and the frame keeps its three lines. The description is sent as written.
+    """
+    seen: list[list[ModelMessage]] = []
+
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    text_only = FunctionModel(capture, profile=ModelProfile(supports_document_input=False))
+    agent = Agent(text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(Describer()))])
+    table = DocumentUrl(
+        'https://example.com/table.csv', media_type='text/csv; header="present"', identifier='table "v2"\ndraft'
+    )
+    with patch('pydantic_ai.capabilities.file_understanding.download_item', new_callable=AsyncMock) as download:
+        download.return_value = {'data': 'a,b\n1,2', 'data_type': 'text/csv'}
+        await agent.run(
+            [BinaryContent(b'%PDF-1.4', media_type='application/pdf', identifier='report "v2"\ndraft'), table]
+        )
+
+    assert last_prompt(seen) == snapshot(
+        [
+            """\
+-----BEGIN FILE id="report &quot;v2&quot;&#10;draft" type="text/plain"-----
+A description of report "v2"
+draft.
+-----END FILE id="report &quot;v2&quot;&#10;draft"-----\
+""",
+            """\
+-----BEGIN FILE id="table &quot;v2&quot;&#10;draft" type="text/csv; header=&quot;present&quot;"-----
+a,b
+1,2
+-----END FILE id="table &quot;v2&quot;&#10;draft"-----\
+""",
+        ]
+    )
 
 
 def _png(name: str) -> BinaryContent:
@@ -558,6 +634,94 @@ async def test_a_text_document_by_url_is_downloaded_once_per_conversation():
         first = await agent.run([DocumentUrl('https://example.com/big.txt'), 'Summarize.'])
         await agent.run('Again.', message_history=first.all_messages())
         assert download.call_count == 1
+
+
+def _text_document_agent(seen: list[list[ModelMessage]]) -> Agent[None, str]:
+    def capture(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(messages)
+        return ModelResponse(parts=[TextPart('ok')])
+
+    text_only = FunctionModel(capture, profile=ModelProfile(supports_document_input=False))
+    return Agent(text_only, capabilities=[FileUnderstanding(fallback_subagent_model=FunctionModel(Describer()))])
+
+
+async def test_text_documents_by_url_are_downloaded_one_at_a_time(monkeypatch: pytest.MonkeyPatch):
+    """Text documents share the request's download total, and are downloaded one after another.
+
+    Each download in flight reserves up to the per-file limit of the total, so 11 at once would leave the last one
+    nothing, however small the files are. One at a time, only the bytes actually downloaded count. The limits are
+    scaled down: 1 KiB per file and 10 KiB in total.
+
+    Not a VCR test: the files are served locally to count the downloads in flight, and the model's reply plays no
+    part.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    sizes = {f'small{i}': 5 for i in range(11)}
+    in_flight = serve_text_files(monkeypatch, sizes)
+    seen: list[list[ModelMessage]] = []
+    agent = _text_document_agent(seen)
+
+    scale_download_limits(monkeypatch)
+
+    await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    assert in_flight == [1] * 11
+    assert [len(item.splitlines()[1]) for item in last_prompt(seen) if isinstance(item, str)] == [5] * 11
+
+
+async def test_text_documents_by_url_are_downloaded_while_the_total_has_room(monkeypatch: pytest.MonkeyPatch):
+    """With most of the total already downloaded, each small document still gets what is left of it.
+
+    A cap of downloads in flight would not do: with 9 KiB of the 10 KiB total held, ten small documents in flight at
+    once can't each reserve the 1 KiB per-file limit.
+
+    Not a VCR test: the files are served locally at sizes set against the total, and the model's reply plays no part.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    sizes = {**{f'big{i}': 1000 for i in range(9)}, **{f'small{i}': 5 for i in range(10)}}
+    serve_text_files(monkeypatch, sizes)
+    seen: list[list[ModelMessage]] = []
+    agent = _text_document_agent(seen)
+
+    scale_download_limits(monkeypatch)
+
+    await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    assert [len(item.splitlines()[1]) for item in last_prompt(seen) if isinstance(item, str)] == [1000] * 9 + [5] * 10
+
+
+@pytest.mark.parametrize(
+    ('sizes', 'error'),
+    [
+        pytest.param(
+            {f'doc{i}': 1000 for i in range(11)},
+            'File URL downloads for one model request exceed the total of 10240 bytes; '
+            'pass large files as `BinaryContent` instead.',
+            id='past-the-total',
+        ),
+        pytest.param({'doc': 2000}, 'Download exceeds the maximum size of 1024 bytes.', id='past-the-per-file-limit'),
+    ],
+)
+async def test_text_documents_by_url_are_refused_past_the_download_limits(
+    sizes: dict[str, int], error: str, monkeypatch: pytest.MonkeyPatch
+):
+    """The text documents one request downloads are refused past the per-request total and the per-file limit.
+
+    Not a VCR test: the request is refused before any model request is sent.
+    """
+    if sniffio.current_async_library() != 'asyncio':  # pragma: no cover
+        pytest.skip('Agent.run() requires asyncio')
+    serve_text_files(monkeypatch, sizes)
+    agent = _text_document_agent([])
+
+    scale_download_limits(monkeypatch)
+
+    with pytest.raises(ValueError) as exc_info:
+        await agent.run([DocumentUrl(f'https://93.184.215.14/{name}.txt') for name in sizes])
+
+    assert str(exc_info.value) == error
 
 
 @pytest.mark.skipif(not imports_successful(), reason='anthropic or google not installed')

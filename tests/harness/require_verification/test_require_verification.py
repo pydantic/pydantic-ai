@@ -20,6 +20,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import DeferredToolResults, Tool, ToolDenied
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import (
     DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS,
     FileSystem,
@@ -28,15 +29,12 @@ from pydantic_ai_harness import (
     RequireVerification,
     Shell,
     ToolOutputLimits,
+    WrapUpAtLimits,
 )
-from pydantic_ai_harness.require_verification import (
-    DEFAULT_VERIFICATION_COMMANDS,
-    CompletionUnverifiedEvent,
-    VerificationRequiredPart,
-)
+from pydantic_ai_harness.require_verification import CompletionUnverifiedEvent, VerificationRequiredPart
 from pydantic_ai_harness.tool_output_limits import Band, Summarize
+from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 from tests.harness._deferred_tools import BackgroundModel
-from tests.harness._regex_steps import StepCounter
 
 _SHELL = {'code_arg_language': 'shell', 'code_arg_name': 'command'}
 
@@ -791,26 +789,31 @@ class TestRequireVerification:
 
         assert result.output == 'Done.'
 
-    @pytest.mark.parametrize(
-        ('prefix', 'repeated', 'suffix'),
-        [
-            pytest.param('', 'black/', 'black x', id='tool-path'),
-            pytest.param('uv run ', '-a/black ', 'x', id='runner-flags'),
-        ],
-    )
-    @pytest.mark.parametrize('pattern', DEFAULT_VERIFICATION_COMMANDS)
-    def test_default_patterns_scale_with_command_length(
-        self, pattern: str, prefix: str, repeated: str, suffix: str
-    ) -> None:
-        """Each doubling of a command adds fewer than three times the match steps the previous doubling added.
+    @pytest.mark.moves_cache_prefix(reason='the request-scoped WrapUpPart from turn 1 is omitted from turn 2')
+    async def test_does_not_redirect_a_wrap_up_response(self, tmp_path: Path) -> None:
+        events, hooks = _unverified()
+        agent = _agent(
+            tmp_path,
+            _write(),
+            'Wrapped up without verifying.',
+            _write('other.py'),
+            'Done.',
+            _run('pytest -q'),
+            'Verified.',
+            extra=[WrapUpAtLimits(), hooks],
+        )
 
-        The steps are counted rather than timed, so the result is the same on any runner. A recorded run cannot show
-        how the steps grow, so the test reads the default patterns directly.
-        """
-        counter = StepCounter(pattern)
-        steps = [counter.scan(prefix + repeated * n + suffix, budget=1_000_000).steps for n in (32, 64, 128)]
+        wrapped = await agent.run('Fix the bug', usage_limits=UsageLimits(request_limit=2))
 
-        assert steps[2] - steps[1] < 3 * (steps[1] - steps[0])
+        assert wrapped.output == 'Wrapped up without verifying.'
+        assert wrapped_up_by(wrapped.new_messages()) == 'request_limit'
+        assert _attempts(wrapped.new_messages()) == []
+        assert [(event.attempts, event.failed_commands) for event in events] == [(0, [])]
+
+        # An earlier wrapped-up turn in history does not stop a later turn from verifying.
+        later = await agent.run('Fix the other bug', message_history=wrapped.all_messages())
+        assert later.output == 'Verified.'
+        assert _attempts(later.new_messages()) == [1]
 
     def test_rejects_a_negative_attempt_limit(self) -> None:
         with pytest.raises(ValueError, match='`max_attempts` must be at least 0, got -1'):

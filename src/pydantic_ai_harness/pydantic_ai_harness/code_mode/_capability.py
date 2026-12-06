@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -30,9 +30,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
 from pydantic_ai_harness._combine import one_per_id
-from pydantic_ai_harness._monty_exec import build_remote_pool, session_os_policy
+
+# From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
+from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
 from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
-from pydantic_ai_harness._warn import renamed_duration_limit
+from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
 from pydantic_ai_harness.code_mode._speculation import (
@@ -47,6 +49,8 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeResourceLimits,
     CodeModeToolset,
     as_os_handler,
+    check_external_modules,
+    downgrade_read_write_mounts,
     in_durable_execution,
     monty_sandbox_from_url,
 )
@@ -81,6 +85,7 @@ class DiscoveryAnnouncementPart(InstructionCapabilityPart, namespace='code_mode'
     """The names of the tools it announces, as the search found them. Never sent to the model."""
 
 
+@positional_args_deprecated('tools', 'max_retries')
 @dataclass
 class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability that exposes selected tools as callables inside a `run_code` sandbox.
@@ -107,7 +112,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     ```
 
     By default, sandboxed code cannot touch the host -- no filesystem, environment
-    variables, or clock. Three parameters open it up:
+    variables, or clock. Four parameters open it up:
 
     - `mount` shares specific host directories: reach for it when the agent reads or
       writes real files.
@@ -116,6 +121,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
       control.
     - `os_policy` sets the sandbox's own clock and time zone (or sleep and random-seed
       policies), merged over the defaults that route them to `os_access`.
+    - `external_modules` lets sandboxed code import modules whose functions run on the
+      host: reach for it when the agent needs a library Monty can't run, such as DuckDB.
 
     The built-in `OSAccess` has an isolated filesystem and environment but uses the
     host clock by default; custom OS handlers can expose other host resources.
@@ -142,10 +149,9 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     from `run_code` then needs a `HandleDeferredToolCalls` capability to resolve it inline.
     """
 
+    _: KW_ONLY
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
-
-    _: KW_ONLY
 
     id: str | None = 'code_mode'
     """Stable capability ID, so its instructions are addressable, `defer_loading=True` needs none, and a
@@ -187,8 +193,27 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     `{'timezone': 'Europe/Paris'}` alone keeps the clock on `os_access` but makes `astimezone()`,
     `%Z`, and `time.tzname` report that zone. See `pydantic_monty.OSPolicy` for every key.
 
-    Inside a Temporal workflow, a `'system'` clock or `random_start` is read again on replay; keep
+    Under durable execution, a `'system'` clock or `random_start` is read again on replay; keep
     the defaults (or fixed values) there.
+    """
+
+    external_modules: Mapping[str, ExternalModule] | None = None
+    """Host modules sandboxed code can import, keyed by module name.
+
+    Monty runs only its own subset of Python, so a library such as DuckDB can't be imported in the
+    sandbox. A `pydantic_monty.ExternalModule` stands in for it: `import duckdb` binds the module,
+    and each call to one of its functions pauses the sandbox and runs that function on the host.
+
+    Every module and submodule needs `stubs`: the `run_code` description shows them to the model,
+    and Monty's type checker reads them. A name Monty bundles, such as `math`, is rejected. A sync
+    function runs in a worker thread (inline inside a Temporal workflow) and an async one
+    on the event loop, concurrently with other async calls, like tools. An exception a function
+    raises is raised at its call site in the sandbox. Calls into modules are not tool calls: they
+    don't count toward `max_tool_calls` and don't appear in the message history.
+
+    Inside a durable run, module functions run in the workflow, as `os_access` does, and run again
+    when it replays, so they must return the same values each time. Give the agent a tool for work
+    that has side effects or reads changing data: tools run as durable steps.
     """
 
     resource_limits: CodeModeResourceLimits | Literal['unlimited'] | None = None
@@ -239,9 +264,9 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """Where sandboxed code runs: an `http://`, `https://`, `ws://`, or `wss://` URL of the server root, with no path, query, or fragment, which connects without a key, or a sync or async function that returns a `pydantic_monty.AsyncMontyRemote`, called for each run, or for each turn when turns run as Temporal activities. Unset, code runs locally.
 
     A remote pool's `request_timeout` adds a per-turn transport deadline to `max_duration_seconds`.
-    In Temporal workflow code, only the transport deadline applies. Tools, `os_access`, and print
-    output stay in your process, and so do mounts unless turns run as activities, where the activity
-    worker reads them.
+    Under durable execution, only the transport deadline applies. Tools, `os_access`, and print
+    output stay in your process, and so do mounts unless turns run as Temporal activities, where the
+    activity worker reads them.
     """
 
     monty_sandbox_url: str | None = field(default=None, repr=False)
@@ -316,6 +341,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
         self.monty_sandbox_url = None
         self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
+        check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
             raise UserError(
                 f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
@@ -351,7 +377,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         """
         return cls(
             tools,
-            max_retries,
+            max_retries=max_retries,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -409,6 +435,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                 os_access=self.os_access,
                 mount=self.mount,
                 os_policy=self.os_policy,
+                external_modules=self.external_modules,
                 monty_sandbox=self.monty_sandbox,
                 repl_store=self.repl_store,
                 allow_final_output=self.allow_final_output,
@@ -425,6 +452,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             os_access=self.os_access,
             mount=self.mount,
             os_policy=self.os_policy,
+            external_modules=self.external_modules,
             monty_sandbox=self.monty_sandbox,
             repl_store=self.repl_store,
             allow_final_output=self.allow_final_output,
@@ -443,7 +471,15 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         try:
             async with await build_remote_pool(self.monty_sandbox, request.limits) as pool:
                 return await run_monty_turn(
-                    pool, request, os_policy=session_os_policy(self.os_policy), mount=self.mount
+                    pool,
+                    request,
+                    os_policy=session_os_policy(self.os_policy),
+                    mount=(
+                        downgrade_read_write_mounts(self.mount)
+                        if request.read_only_mounts and self.mount is not None
+                        else self.mount
+                    ),
+                    external_modules=self.external_modules,
                 )
         except Exception as error:
             # Temporal records an activity's failure, cause included, in workflow history, and a pool

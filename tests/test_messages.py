@@ -1,9 +1,11 @@
 import gc
+import inspect
 import json
 import os
 import re
 import subprocess
 import sys
+import textwrap
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import fields, replace
@@ -33,6 +35,7 @@ from pydantic_ai import (
     DocumentCitationSource,
     DocumentUrl,
     FilePart,
+    FinalResultEvent,
     ImageUrl,
     InstructionPart,
     InstrumentationSettings,
@@ -41,11 +44,14 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseOrigin,
     ModelRetry,
     MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     PartDeltaEvent,
+    PartEndEvent,
+    PartStartEvent,
     RequestUsage,
     RunUsage,
     SpeechPart,
@@ -485,6 +491,9 @@ def test_audio_url_invalid():
     with pytest.raises(ValueError, match=re.escape('Could not infer media type from audio URL: foobar.potato')):
         AudioUrl('foobar.potato').media_type
 
+    with pytest.raises(ValueError, match=re.escape('Unknown media type: audio/mp4a-latm')):
+        AudioUrl('https://example.com/a', media_type='audio/mp4a-latm').format
+
 
 @pytest.mark.parametrize(
     'image_url,media_type,format',
@@ -507,6 +516,9 @@ def test_image_url_invalid():
 
     with pytest.raises(ValueError, match=re.escape('Could not infer media type from image URL: foobar.potato')):
         ImageUrl('foobar.potato').format
+
+    with pytest.raises(ValueError, match=re.escape('Unknown media type: image/bmp')):
+        ImageUrl('https://example.com/a', media_type='image/bmp').format
 
 
 _url_formats = [
@@ -699,6 +711,9 @@ def test_video_url_formats(video_url: VideoUrl, media_type: str, format: str):
 def test_video_url_invalid():
     with pytest.raises(ValueError, match=re.escape('Could not infer media type from video URL: foobar.potato')):
         VideoUrl('foobar.potato').media_type
+
+    with pytest.raises(ValueError, match=re.escape('Unknown media type: video/x-msvideo')):
+        VideoUrl('https://example.com/a', media_type='video/x-msvideo').format
 
 
 @pytest.mark.skipif(
@@ -1221,9 +1236,12 @@ def test_file_part_serialization_roundtrip():
                 'model_name': None,
                 'model_id': None,
                 'timestamp': IsStr(),
+                'request_timestamp': None,
+                'duration': None,
                 'kind': 'response',
                 'provider_name': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_details': None,
                 'provider_response_id': None,
@@ -1568,9 +1586,7 @@ def test_binary_content_from_path(tmp_path: Path):
     test_jpg_file = tmp_path / 'test.jpg'
     test_jpg_file.write_bytes(b'\xff\xd8\xff\xe0' + b'0' * 100)  # minimal JPEG header + padding
     binary_content = BinaryContent.from_path(test_jpg_file)
-    assert binary_content == snapshot(
-        BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg', _identifier='bc8d49')
-    )
+    assert binary_content == snapshot(BinaryImage(data=b'\xff\xd8\xff\xe0' + b'0' * 100, media_type='image/jpeg'))
 
     # test yaml file
     test_yaml_file = tmp_path / 'config.yaml'
@@ -1589,6 +1605,57 @@ def test_binary_content_from_path(tmp_path: Path):
     test_toml_file.write_text('[project]\nname = "test"', encoding='utf-8')
     binary_content = BinaryContent.from_path(test_toml_file)
     assert binary_content == snapshot(BinaryContent(data=b'[project]\nname = "test"', media_type='application/toml'))
+
+
+# The identifier tests below are unit tests: they cover dataclass construction, `replace()` and JSON round trips,
+# which send no model request a VCR test could record.
+@pytest.mark.parametrize(
+    ('cls', 'media_type'),
+    [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
+)
+def test_binary_content_identifier_by_field_name(cls: type[BinaryContent], media_type: str):
+    """`dataclasses.replace` passes the `_identifier` field name, so it must be honored like the `identifier` alias."""
+    assert cls(data=b'abc', media_type=media_type, _identifier='by-name').identifier == 'by-name'
+    item = cls(data=b'abc', media_type=media_type, identifier='original')
+    assert replace(item, vendor_metadata={'detail': 'high'}).identifier == 'original'
+    assert replace(item, _identifier='replaced').identifier == 'replaced'
+    assert replace(item, identifier='replaced').identifier == 'replaced'
+    assert replace(cls(data=b'abc', media_type=media_type), data=b'xyz').identifier == snapshot('66b274')
+    hash_shaped = cls(data=b'abc', media_type=media_type, identifier='abc123')
+    assert replace(hash_shaped, data=b'xyz').identifier == 'abc123'
+
+
+@pytest.mark.parametrize(
+    ('cls', 'media_type'),
+    [(BinaryContent, 'application/pdf'), (BinaryImage, 'image/png'), (BinaryAudio, 'audio/wav')],
+)
+def test_binary_content_identifier_loaded_from_json(cls: type[BinaryContent], media_type: str):
+    """A loaded identifier equal to the content hash is recomputed after `replace(data=...)`; a custom one is kept."""
+    adapter = TypeAdapter(cls)
+    original_computed = cls(data=b'abc', media_type=media_type)
+    computed = adapter.validate_json(adapter.dump_json(original_computed))
+    assert computed == original_computed
+    assert computed.identifier == snapshot('a9993e')
+    assert replace(computed, data=b'xyz').identifier == snapshot('66b274')
+    original_custom = cls(data=b'abc', media_type=media_type, identifier='custom')
+    custom = adapter.validate_json(adapter.dump_json(original_custom))
+    assert custom == original_custom
+    assert custom.identifier == 'custom'
+    assert replace(custom, data=b'xyz').identifier == 'custom'
+
+
+def test_binary_content_narrow_type_keeps_computed_identifier():
+    """Narrowing to `BinaryImage` must not store the content hash as an identifier of its own."""
+    narrowed = BinaryContent.from_data_uri('data:image/png;base64,YWJj')
+    assert isinstance(narrowed, BinaryImage)
+    assert replace(narrowed, data=b'xyz').identifier == snapshot('66b274')
+    custom = BinaryContent(data=b'abc', media_type='image/png', identifier='custom')
+    assert BinaryContent.narrow_type(custom).identifier == 'custom'
+
+
+def test_binary_content_identifier_alias_precedence():
+    binary_content = BinaryContent(data=b'abc', media_type='text/plain', identifier='alias-id', _identifier='name-id')
+    assert binary_content.identifier == 'alias-id'
 
 
 def test_uploaded_file_identifier_property():
@@ -3296,42 +3363,39 @@ def test_args_as_dict_raise_if_invalid_non_dict_json():
         part.args_as_dict(raise_if_invalid=True)
 
 
-@pytest.mark.subprocess(reason='`-O` strips `assert` statements only when it starts the interpreter')
-def test_args_as_dict_rejects_non_dict_json_under_optimization():
-    """Non-object JSON stays invalid when `python -O` strips `assert` statements."""
-    # Uses no `assert`, which `-O` strips from this script too.
-    script = """
-import json
-import sys
+@pytest.mark.parametrize('args', [pytest.param('{"q": "\udce9"}', id='value'), pytest.param('{"\ud800": 1}', id='key')])
+def test_args_as_dict_lone_surrogate_is_malformed_json(args: str):
+    """A str holding a lone surrogate isn't valid UTF-8, so it's handled like any other malformed JSON.
 
-from pydantic_ai.messages import ToolCallPart
-
-results = {}
-for raw in ['[1, 2, 3]', '"text"', '1', 'null']:
-    part = ToolCallPart(tool_name='test_tool', args=raw)
-    try:
+    `pydantic_core.from_json` raises `TypeError` on it, which `raise_if_invalid=True` turns into the documented `ValueError`.
+    """
+    part = ToolCallPart(tool_name='test_tool', args=args)
+    assert part.args_as_dict() == {INVALID_JSON_KEY: args}
+    with pytest.raises(ValueError, match='lone surrogate') as exc_info:
         part.args_as_dict(raise_if_invalid=True)
-        raised = None
-    except Exception as e:
-        raised = type(e).__name__
-    results[raw] = {'args_as_dict': part.args_as_dict(), 'raise_if_invalid': raised}
-print(json.dumps({'optimize': sys.flags.optimize, 'results': results}))
-"""
-    result = subprocess.run(
-        [sys.executable, '-O', '-c', script],
-        capture_output=True,
-        text=True,
-        env={key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')},
-    )
+    assert isinstance(exc_info.value.__cause__, TypeError)
 
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {
-        'optimize': 1,
-        'results': {
-            raw: {'args_as_dict': {INVALID_JSON_KEY: raw}, 'raise_if_invalid': 'AssertionError'}
-            for raw in ['[1, 2, 3]', '"text"', '1', 'null']
-        },
-    }
+
+def test_args_as_dict_rejects_non_dict_json_under_optimization():
+    """Non-object JSON stays invalid when `python -O` strips `assert` statements.
+
+    `compile(..., optimize=1)` strips `assert` statements as `-O` does, so the method is compiled that way in process.
+    An `-O` interpreter would find no `-O` bytecode cached and compile everything it imports from source.
+    """
+    # The premise: this raises if `optimize=1` ever stops stripping `assert` statements.
+    exec(compile('assert False', '<assert probe compiled with optimize=1>', 'exec', optimize=1))
+
+    source = textwrap.dedent(inspect.getsource(ToolCallPart.args_as_dict))
+    code = compile(source, '<args_as_dict compiled with optimize=1>', 'exec', optimize=1)
+    namespace: dict[str, Callable[..., object]] = {}
+    exec(code, ToolCallPart.args_as_dict.__globals__, namespace)
+    args_as_dict = namespace['args_as_dict']
+
+    for raw in ['[1, 2, 3]', '"text"', '1', 'null']:
+        part = ToolCallPart(tool_name='test_tool', args=raw)
+        with pytest.raises(AssertionError):
+            args_as_dict(part, raise_if_invalid=True)
+        assert args_as_dict(part) == {INVALID_JSON_KEY: raw}
 
 
 def test_args_as_json_str_valid_json_canonical():
@@ -3631,6 +3695,8 @@ def test_structured_content_returns_structured_json_or_none():
     assert ToolReturnPart(tool_name='t', tool_call_id='c4', content='not json').structured_content() is None
     assert ToolReturnPart(tool_name='t', tool_call_id='c5', content='"just a string"').structured_content() is None
     assert ToolReturnPart(tool_name='t', tool_call_id='c6', content=42).structured_content() is None
+    # A str holding a lone surrogate isn't valid UTF-8, so it isn't JSON either.
+    assert ToolReturnPart(tool_name='t', tool_call_id='c7', content='{"a": "\udce9"}').structured_content() is None
 
 
 def test_narrow_type_upgrades_json_string_content():
@@ -3803,9 +3869,12 @@ def test_speech_part_serialization_roundtrip():
                 'model_name': None,
                 'model_id': None,
                 'timestamp': IsStr(),
+                'request_timestamp': None,
+                'duration': None,
                 'kind': 'response',
                 'provider_name': None,
                 'provider_url': None,
+                'pricing_provider': None,
                 'canonical_system': None,
                 'provider_details': None,
                 'provider_response_id': None,
@@ -4346,3 +4415,62 @@ async def test_agent_run_rejects_non_sequence_user_prompt():
     agent = Agent(TestModel())
     with pytest.raises(ValueError, match='must be a `str` or a sequence of `UserContent` items, got `dict`'):
         await agent.run(cast(Any, {'name': 'John'}))
+
+
+_STREAM_EVENTS: TypeAdapter[AgentStreamEvent] = TypeAdapter(AgentStreamEvent)
+
+
+@pytest.mark.parametrize(
+    'event',
+    [
+        PartStartEvent(index=0, part=TextPart(content='Hi')),
+        PartDeltaEvent(index=0, delta=TextPartDelta(content_delta=' there')),
+        PartEndEvent(index=0, part=TextPart(content='Hi there')),
+        FinalResultEvent(tool_name=None, tool_call_id=None),
+    ],
+    ids=lambda event: event.event_kind,
+)
+def test_origin_round_trips(event: PartStartEvent | PartDeltaEvent | PartEndEvent | FinalResultEvent):
+    """An event with an `origin` round-trips through `AgentStreamEvent`, and one without serializes without the key."""
+    assert 'origin' not in _STREAM_EVENTS.dump_python(event, mode='json')
+
+    event = replace(event, origin=ModelResponseOrigin(run_id='run', run_step=3, attempt=2, execution_attempt=4))
+    serialized = _STREAM_EVENTS.dump_python(event, mode='json')
+    assert serialized['origin'] == {'run_id': 'run', 'run_step': 3, 'attempt': 2, 'execution_attempt': 4}
+    decoded = _STREAM_EVENTS.validate_python(serialized)
+    assert isinstance(decoded, type(event))
+    assert decoded.origin == event.origin
+
+
+def test_origin_is_left_out_of_equality_and_repr():
+    """Events compare and print as they did before `origin` existed, so identical streams of two runs compare equal."""
+    event = PartStartEvent(index=0, part=TextPart(content='Hi'))
+    stamped = replace(event, origin=ModelResponseOrigin(run_id='run', run_step=1))
+    assert stamped == event
+    assert repr(stamped) == repr(event) == "PartStartEvent(index=0, part=TextPart(content='Hi'))"
+
+
+def test_events_without_origin_serialize_as_before():
+    """An event without an `origin` serializes byte for byte as it did before the field existed."""
+    assert _STREAM_EVENTS.dump_json(PartStartEvent(index=0, part=TextPart(content='Hi'))) == snapshot(
+        b'{"index":0,"part":{"content":"Hi","id":null,"provider_name":null,"provider_details":null,"citations":null,"part_kind":"text"},"previous_part_kind":null,"canonical_system":null,"event_kind":"part_start"}'
+    )
+    assert _STREAM_EVENTS.dump_json(FinalResultEvent(tool_name=None, tool_call_id=None)) == snapshot(
+        b'{"tool_name":null,"tool_call_id":null,"event_kind":"final_result"}'
+    )
+
+
+def test_supersedes():
+    """A later attempt or execution of the same request step supersedes an earlier one, and nothing else does."""
+    first = ModelResponseOrigin(run_id='run', run_step=1)
+    re_executed = ModelResponseOrigin(run_id='run', run_step=1, execution_attempt=2)
+    next_attempt = ModelResponseOrigin(run_id='run', run_step=1, attempt=2)
+
+    assert re_executed.supersedes(first)
+    assert re_executed.response_id == first.response_id == 'run:1:1'
+    assert next_attempt.supersedes(re_executed)
+    assert next_attempt.response_id == 'run:1:2'
+    assert not first.supersedes(re_executed)
+    assert not first.supersedes(first)
+    assert not ModelResponseOrigin(run_id='run', run_step=2).supersedes(first)
+    assert not ModelResponseOrigin(run_id='other', run_step=1, attempt=2).supersedes(first)

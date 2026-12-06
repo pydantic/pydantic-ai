@@ -6,7 +6,6 @@ proxy would send it to GitHub.
 """
 
 import base64
-import importlib.machinery
 import io
 import itertools
 import json
@@ -21,6 +20,7 @@ import uuid
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from importlib.machinery import ModuleSpec
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,6 +99,7 @@ from pydantic_ai_pax.plugins import (
     PluginHost,
     SessionEnd,
     Transcript,
+    collect,
     load_plugin,
 )
 from pydantic_ai_pax.runtime.imported_history import imported_kind
@@ -473,6 +474,36 @@ class TestSeed:
         del ref
         with pytest.raises(ValueError, match=r'Could not copy the checkout into the sandbox: .*missing\.git'):
             await seed(backend, await to_thread.run_sync(snapshot, checkout))
+
+    @pytest.mark.skipif(sys.platform == 'win32', reason='uses POSIX shell syntax')
+    @pytest.mark.parametrize('via_config', [False, True], ids=['default_hooks_dir', 'core_hooks_path'])
+    async def test_snapshot_and_seed_ignore_fsmonitor_and_hooks(
+        self, checkout: Path, provider: FakeProvider, tmp_path: Path, via_config: bool
+    ) -> None:
+        marker = tmp_path / 'ran.log'
+        probe = tmp_path / 'probe.sh'
+        probe.write_text(f'#!/bin/sh\necho "$*" >> "{marker}"\nexit 0\n', encoding='utf-8')
+        probe.chmod(0o755)
+        git(checkout, 'config', 'core.fsmonitor', str(probe))
+        if via_config:
+            hooks_dir = tmp_path / 'hooks'
+            hooks_dir.mkdir()
+            git(checkout, 'config', 'core.hooksPath', str(hooks_dir))
+        else:
+            hooks_dir = checkout / '.git' / 'hooks'
+        for name in ('post-index-change', 'reference-transaction'):
+            hook = hooks_dir / name
+            hook.write_text(f'#!/bin/sh\necho "{name}" >> "{marker}"\nexit 0\n', encoding='utf-8')
+            hook.chmod(0o755)
+
+        taken = await to_thread.run_sync(snapshot, checkout)
+        assert taken.changed
+        assert not marker.exists(), f'snapshot ran a helper or hook: {marker.read_text()}'
+
+        ref, backend = await provider.create(github=None)
+        await seed(backend, taken)
+        assert not marker.exists(), f'seed ran a helper or hook: {marker.read_text()}'
+        assert (provider.folder(ref) / 'README.md').read_text(encoding='utf-8') == 'hello, edited\n'
 
 
 def test_a_saved_key_is_trimmed_and_a_malformed_one_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1221,7 +1252,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 
     control = FakeE2B()
     module = control.module
-    module.__spec__ = importlib.machinery.ModuleSpec('e2b', None)
+    module.__spec__ = ModuleSpec('e2b', None)
     module.E2B = lambda api_key: control.client(api_key)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, 'e2b', module)
     monkeypatch.setattr('pydantic_ai_harness.e2b_sandbox._backend.e2b', module)
@@ -1236,7 +1267,7 @@ def fake_e2b(monkeypatch: pytest.MonkeyPatch) -> Iterator['FakeE2B']:
 class TestE2B:
     """E2B, through the SDK fake the harness's own E2B tests use: a live run needs a billed account."""
 
-    def test_missing(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_missing(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         e2b = E2BProvider()
         assert e2b.missing() == (
             'Add your E2B API key in /keys as E2B_API_KEY. Get one at https://e2b.dev/dashboard?tab=keys.'
@@ -1250,6 +1281,16 @@ class TestE2B:
         monkeypatch.setattr(e2b_provider, 'find_spec', not_installed)
         assert e2b.missing() == (
             "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b]'."
+        )
+        # Following the hint keeps the extras the `uv tool` install has, which its receipt records.
+        environment = tmp_path / 'pydantic-ai-pax'
+        environment.mkdir()
+        (environment / 'uv-receipt.toml').write_text(
+            '[tool]\nrequirements = [{ name = "pydantic-ai-pax", extras = ["groq"] }]\n', encoding='utf-8'
+        )
+        monkeypatch.setattr(sys, 'prefix', str(environment))
+        assert e2b.missing() == (
+            "E2B support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[e2b,groq]'."
         )
 
     async def test_create_reopen_delete(self, fake_e2b: 'FakeE2B', monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1892,7 +1933,7 @@ async def fake_modal(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 'AsyncI
 
     control = FakeModal()
     control.host_root = tmp_path.resolve()
-    control.module.__spec__ = importlib.machinery.ModuleSpec('modal', None)
+    control.module.__spec__ = ModuleSpec('modal', None)
     monkeypatch.setitem(sys.modules, 'modal', control.module)
     yield control
     for made in control.sandboxes:
@@ -2313,15 +2354,19 @@ class TestKubernetes:
     """Kubernetes, through the fake cluster the harness's own Kubernetes tests use."""
 
     def test_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', installed)
         provider = kubernetes_provider.KubernetesProvider()
         assert provider.missing() == (
-            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as CLAI_KUBERNETES_WARM_POOL, '
-            "and its namespace as CLAI_KUBERNETES_NAMESPACE if it is not 'default'. "
+            'Add the agent-sandbox warm pool to claim sandboxes from in /keys as PAX_KUBERNETES_WARM_POOL, '
+            "and its namespace as PAX_KUBERNETES_NAMESPACE if it is not 'default'. "
             "kubectl's current context names the cluster."
         )
-        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'pool')
+        monkeypatch.setenv('CLAI_KUBERNETES_WARM_POOL', 'legacy-pool')
+        assert provider.missing() is None
+        monkeypatch.delenv('CLAI_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pool')
         assert provider.missing() is None
         monkeypatch.setattr(kubernetes_provider.shutil, 'which', not_installed)
         assert provider.missing() == 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
@@ -2331,14 +2376,17 @@ class TestKubernetes:
         )
 
     async def test_create_reopen_delete(self, fake_cluster: 'FakeCluster', monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'sandboxes')
+        fake_cluster.pools.add('pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_WARM_POOL', 'pax-pool')
+        monkeypatch.setenv('PAX_KUBERNETES_NAMESPACE', 'pax-sandboxes')
+        monkeypatch.setenv('CLAI_KUBERNETES_NAMESPACE', 'legacy-sandboxes')
         provider = kubernetes_provider.KubernetesProvider(working_dir=str(fake_cluster.base / 'checkout'))
         ref, backend = await provider.create(github=GITHUB)
         [(namespace, claim)] = fake_cluster.claims
         assert ref == backend.ref == WorkspaceRef(provider='kubernetes', id=f'{namespace}/{claim}')
         # No time limit: the claim lives until `/sandbox delete`.
         assert fake_cluster.created == [
-            ('pool', 'sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
+            ('pax-pool', 'pax-sandboxes', {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180})
         ]
         await give_github_login(backend, GITHUB)
         assert signed_in(Path(os.environ['HOME'])) == SIGNED_IN
@@ -2350,6 +2398,17 @@ class TestKubernetes:
         await provider.delete(ref)
         assert fake_cluster.claims == {}
         ref, backend = await provider.create(github=None)
+        await provider.close(backend)
+        await provider.delete(ref)
+        # Legacy `CLAI_KUBERNETES_*` fallback still reaches the cluster when `PAX_KUBERNETES_*` is unset.
+        monkeypatch.delenv('PAX_KUBERNETES_WARM_POOL', raising=False)
+        monkeypatch.delenv('PAX_KUBERNETES_NAMESPACE', raising=False)
+        ref, backend = await provider.create(github=None)
+        assert fake_cluster.created[-1] == (
+            'pool',
+            'legacy-sandboxes',
+            {'shutdown_after_seconds': None, 'sandbox_ready_timeout': 180},
+        )
         await provider.close(backend)
         await provider.delete(ref)
 
@@ -2754,14 +2813,15 @@ class TestCompaction:
                 tasks.cancel_scope.cancel()
         else:
             next(answers)
-        compaction = load_plugin(
-            CompactionPlugin,
-            PluginHost[None](
-                name='compaction',
-                console=Console(file=io.StringIO()),
-                settings={'strategy': strategy, 'summarization_model': 'test'},
-                conversation=session,
-            ),
+        compaction = collect(
+            CompactionPlugin.from_host(
+                PluginHost[None](
+                    name='compaction',
+                    console=Console(file=io.StringIO()),
+                    settings={'strategy': strategy, 'summarization_model': 'test'},
+                    conversation=session,
+                )
+            )
         )
         notice = await compaction.commands.execute_async('/compact')
         assert notice is not None and notice.startswith('Compacted'), notice
@@ -2782,7 +2842,7 @@ class TestCompaction:
         self, checkout: Path, provider: FakeProvider, ending: str
     ) -> None:
         from pydantic_ai_harness.compaction import SlidingWindowCompaction
-        from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+        from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 
         working_dirs: list[str] = []
 
@@ -2814,7 +2874,7 @@ class TestCompaction:
             deps=None,
             plugins=[*loaded.capabilities, compaction, Probe()],
             workspace=checkout,
-            conversations=SqliteConversationStore(database=checkout.parent / 'sessions.db'),
+            conversations=SqliteSessionStore(database=checkout.parent / 'sessions.db'),
         )
         loaded.host.conversation = session
         await plugin_of(loaded).command(['fake'])
@@ -2849,18 +2909,31 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(local_provider.sys, 'platform', 'linux')
     assert 'needs smolmachines' in (smol_p.missing(desktop=True) or '')
 
-    fake_display = FakeDisplay()
+    class _RestartingDisplay(FakeDisplay):
+        def __init__(self) -> None:
+            super().__init__()
+            self.restarted = False
+
+        def take_restart(self) -> bool:
+            restarted, self.restarted = self.restarted, False
+            return restarted
+
+    fake_display = _RestartingDisplay()
     inner_backend = FakeSandboxBackend(
         WorkspaceRef(provider='smol', id='vm-1'), Path('.'), env={}, display=fake_display
     )
     reached = local_provider._Reached(inner_backend)  # pyright: ignore[reportPrivateUsage]
     display = reached.display
-    assert display is not None and display is reached.display
+    assert isinstance(display, local_provider._ReachedDisplay) and display is reached.display  # pyright: ignore[reportPrivateUsage]
     assert isinstance(display, SupportsZoom) and isinstance(display, SupportsCursorPosition)
     assert reached.reached is False
     assert await display.display_size() == (1280, 800)
     assert reached.reached is True
+    assert display.take_restart() is False
+    fake_display.restarted = True
     assert await display.screenshot() == PNG_A
+    assert display.take_restart() is True
+    assert display.take_restart() is False
     await display.act(Click(x=1, y=2))
     assert await display.zoom(Region(left=0, top=0, right=10, bottom=10)) == PNG_A
     assert await display.cursor_position() == Point(x=100, y=200)
@@ -2880,8 +2953,9 @@ async def test_smol_missing_and_reached_display(monkeypatch: pytest.MonkeyPatch)
     )
     min_reached = local_provider._Reached(min_backend)  # pyright: ignore[reportPrivateUsage]
     min_display = min_reached.display
-    assert min_display is not None
+    assert isinstance(min_display, local_provider._ReachedDisplay)  # pyright: ignore[reportPrivateUsage]
     assert isinstance(min_display, SupportsZoom) and isinstance(min_display, SupportsCursorPosition)
+    assert min_display.take_restart() is False
     with pytest.raises(WorkspaceUnavailableError):
         await min_display.display_size()
     assert min_reached.reached is False

@@ -5,10 +5,10 @@ import json
 import re
 import warnings
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +21,6 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
-    AgentStreamEvent,
     BinaryContent,
     BinaryImage,
     Citation,
@@ -68,7 +67,14 @@ from pydantic_ai import (
     capture_run_messages,
 )
 from pydantic_ai.agent import Agent
-from pydantic_ai.capabilities import AbstractCapability, NativeTool, ProcessHistory
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionModelRequest,
+    CompactionRequest,
+    CompactionResult,
+    NativeTool,
+    ProcessHistory,
+)
 from pydantic_ai.direct import model_request as direct_model_request
 from pydantic_ai.exceptions import (
     ContentFilterError,
@@ -96,11 +102,13 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
 from pydantic_ai.models.fallback import FallbackModel
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.native_tools import CodeExecutionTool, FileSearchTool, ImageAspectRatio, MCPServerTool, WebSearchTool
 from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import NativeOutput, PromptedOutput, TextOutput, ToolOutput
-from pydantic_ai.profiles import merge_profile
+from pydantic_ai.profiles import CompactionInstructionsMode, ModelProfile, merge_profile
 from pydantic_ai.profiles.openai import OpenAIModelProfile, openai_model_profile
 from pydantic_ai.settings import ThinkingLevel, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
@@ -464,6 +472,44 @@ async def test_openai_responses_tool_output_cut_off_by_max_tokens(
                 await result.get_output()
         else:
             await agent.run(prompt)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_openai_responses_function_tool_call_cut_off_by_max_tokens(
+    allow_model_requests: None, openai_api_key: str, stream: bool
+):
+    """Function tool arguments the token limit cut off raise right away instead of re-prompting the model with the same limit."""
+    model = OpenAIResponsesModel('gpt-5.4-mini', provider=OpenAIProvider(api_key=openai_api_key))
+
+    class City(BaseModel):
+        name: str
+        country: str
+
+    agent = Agent(model, model_settings=OpenAIResponsesModelSettings(max_tokens=40), retries=3)
+
+    @agent.tool_plain
+    def save_cities(cities: list[City]) -> str:
+        """Save a list of cities."""
+        raise NotImplementedError
+
+    prompt = 'Save the 20 largest cities in the world with the `save_cities` tool.'
+
+    with (
+        capture_run_messages() as messages,
+        pytest.raises(
+            IncompleteToolCall,
+            match=r'Model token limit \(40\) exceeded while generating a tool call, resulting in incomplete arguments\.',
+        ),
+    ):
+        if stream:
+            # The cut-off call is the response's last part, so `run_stream()` raises as it's entered.
+            async with agent.run_stream(prompt):
+                pass
+        else:
+            await agent.run(prompt)
+
+    # The model was asked once: none of the three retries was spent re-prompting it.
+    assert len([message for message in messages if isinstance(message, ModelResponse)]) == 1
 
 
 async def test_tool_availability_delta_uses_additional_tools(allow_model_requests: None):
@@ -4419,6 +4465,7 @@ async def test_tool_output(allow_model_requests: None, openai_api_key: str):
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id='call_iFBd0zULhSZRR908DfH73VwN',
+                        tool_kind='output',
                         id='fc_68477f0c91cc819e8024e7e633f0f09401dc81d4bc91f560',
                         provider_name='openai',
                     )
@@ -4452,6 +4499,7 @@ async def test_tool_output(allow_model_requests: None, openai_api_key: str):
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_iFBd0zULhSZRR908DfH73VwN',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -6632,121 +6680,6 @@ async def test_openai_conversation_id_streaming_provider_details(allow_model_req
         response = message(result.all_messages(), ModelResponse, index=-1)
         assert response.provider_details is not None
         assert response.provider_details['conversation_id'] == conversation_id
-
-
-class _ToolCallStarted(Exception):
-    """Raised from an event stream handler to stop reading a response once a function call starts."""
-
-
-async def _stop_at_tool_call(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
-    """Stop at the response's first event, which starts its function call."""
-    event = await anext(aiter(events))
-    assert isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart)
-    raise _ToolCallStarted
-
-
-async def test_openai_conversation_id_continues_from_cut_off_response_the_conversation_holds(
-    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
-):
-    """A run that stops reading its stream once a function call starts leaves an `'interrupted'` response with no
-    finish reason, so the continuation looks its output items up in the conversation.
-
-    While recording, the cassette reads the whole stream before the client sees it, so OpenAI completes the
-    response and the conversation holds it, as when OpenAI completes a response after the client stopped reading.
-    The lookup finds the function call by its item ID in the recorded items list, so the continuation sends only
-    the synthesized result and the new prompt. A recording can't leave the response out of the conversation; the
-    mock-transport tests further down cover that case.
-    """
-    async with AsyncOpenAI(api_key=openai_api_key, http_client=request_capture.client) as async_client:
-        conversation_id = (await async_client.conversations.create()).id
-        try:
-            model = OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(openai_client=async_client))
-            agent = Agent(
-                model=model,
-                instructions='Call the lookup tool, then reply with exactly what it returns.',
-                model_settings=OpenAIResponsesModelSettings(openai_conversation_id=conversation_id),
-            )
-
-            @agent.tool_plain
-            def lookup() -> str:
-                return 'known value'  # pragma: no cover
-
-            with capture_run_messages() as history, pytest.raises(_ToolCallStarted):
-                await agent.run('Look up the value.', event_stream_handler=_stop_at_tool_call)
-
-            interrupted = message(history, ModelResponse, index=-1)
-            assert (interrupted.state, interrupted.finish_reason) == ('interrupted', None)
-            [call] = interrupted.parts
-            assert isinstance(call, ToolCallPart)
-            assert call.id == IsStr(regex=r'fc_.+')
-
-            result = await agent.run(
-                'Reply exactly: done',
-                message_history=history,
-                model_settings=OpenAIResponsesModelSettings(tool_choice='none'),
-            )
-        finally:
-            await async_client.conversations.delete(conversation_id)
-
-    assert result.output == snapshot('done')
-    assert request_capture.paths.count(f'/v1/conversations/{conversation_id}/items') == 1
-    assert request_capture.bodies('/v1/responses')[-1]['input'] == snapshot(
-        [
-            {
-                'type': 'function_call_output',
-                'call_id': 'call_el4OOogk86jLrKpyKJgtcDdg',
-                'output': 'The tool call was interrupted before a result was produced.',
-            },
-            {'role': 'user', 'content': 'Reply exactly: done'},
-        ]
-    )
-
-
-async def test_openai_conversation_id_continues_after_usage_limit_without_lookup(
-    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
-):
-    """A response that crossed a usage limit is `'interrupted'` too, but it arrived complete, with its finish reason,
-    so the conversation holds it: the continuation sends only what came after it, without looking it up."""
-    async with AsyncOpenAI(api_key=openai_api_key, http_client=request_capture.client) as async_client:
-        conversation_id = (await async_client.conversations.create()).id
-        try:
-            model = OpenAIResponsesModel('gpt-4.1', provider=OpenAIProvider(openai_client=async_client))
-            agent = Agent(
-                model=model,
-                instructions='Call the lookup tool, then reply with exactly what it returns.',
-                model_settings=OpenAIResponsesModelSettings(openai_conversation_id=conversation_id),
-            )
-
-            @agent.tool_plain
-            def lookup() -> str:
-                return 'known value'  # pragma: no cover
-
-            with capture_run_messages() as history, pytest.raises(UsageLimitExceeded):
-                await agent.run('Look up the value.', usage_limits=UsageLimits(output_tokens_limit=1))
-
-            stopped = message(history, ModelResponse, index=-1)
-            assert (stopped.state, stopped.finish_reason) == ('interrupted', 'stop')
-
-            result = await agent.run(
-                'Reply exactly: done',
-                message_history=history,
-                model_settings=OpenAIResponsesModelSettings(tool_choice='none'),
-            )
-        finally:
-            await async_client.conversations.delete(conversation_id)
-
-    assert result.output == snapshot('done')
-    assert f'/v1/conversations/{conversation_id}/items' not in request_capture.paths
-    assert request_capture.bodies('/v1/responses')[-1]['input'] == snapshot(
-        [
-            {
-                'type': 'function_call_output',
-                'call_id': 'call_pHM9qKPawhs34fqF0arG2DAH',
-                'output': 'The tool call was interrupted before a result was produced.',
-            },
-            {'role': 'user', 'content': 'Reply exactly: done'},
-        ]
-    )
 
 
 async def test_openai_responses_usage_without_tokens_details(allow_model_requests: None):
@@ -12303,6 +12236,7 @@ async def test_openai_responses_image_generation_with_tool_output(allow_model_re
                         tool_name='final_result',
                         args='{"species":"Axolotl","name":"Axie"}',
                         tool_call_id='call_eE7MHM5WMJnMt5srV69NmBJk',
+                        tool_kind='output',
                         id='fc_0360827931d9421b0068dd83918a8c81a08a765e558fd5e071',
                         provider_name='openai',
                     ),
@@ -12336,6 +12270,7 @@ async def test_openai_responses_image_generation_with_tool_output(allow_model_re
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_eE7MHM5WMJnMt5srV69NmBJk',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -12997,6 +12932,7 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id='call_LIXPi261Xx3dGYzlDsOoyHGk',
+                        tool_kind='output',
                         id='fc_001fd29e2d5573f70068ece2ecc140819c97ca83bd4647a717',
                         provider_name='openai',
                     ),
@@ -13030,6 +12966,7 @@ async def test_openai_responses_history_with_combined_tool_call_id(allow_model_r
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id='call_LIXPi261Xx3dGYzlDsOoyHGk',
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -16518,286 +16455,6 @@ _ERROR_EVENT: dict[str, Any] = {
 }
 
 
-def _lookup_call_events(response_id: str, call_id: str, *, completed: bool) -> bytes:
-    """A streamed turn in conversation `conv_1` that calls `lookup`, ending in `response.completed` if `completed`."""
-    item = {
-        'type': 'function_call',
-        'id': f'fc_{call_id}',
-        'call_id': call_id,
-        'name': 'lookup',
-        'arguments': '',
-        'status': 'in_progress',
-    }
-    done_item = {**item, 'arguments': '{}', 'status': 'completed'}
-    response = {
-        **_failed_response_json(None),
-        'id': response_id,
-        'status': 'in_progress',
-        'conversation': {'id': 'conv_1'},
-    }
-    events: list[dict[str, Any]] = [
-        {'type': 'response.created', 'response': response},
-        {'type': 'response.output_item.added', 'output_index': 0, 'item': item},
-        {'type': 'response.output_item.done', 'output_index': 0, 'item': done_item},
-    ]
-    if completed:
-        events.append(
-            {'type': 'response.completed', 'response': {**response, 'status': 'completed', 'output': [done_item]}}
-        )
-    return _sse(*({**event, 'sequence_number': index} for index, event in enumerate(events)))
-
-
-class _DroppedStream(httpx2.AsyncByteStream):
-    """Server-sent events whose connection drops before `response.completed`."""
-
-    def __init__(self, content: bytes) -> None:
-        self.content = content
-
-    async def __aiter__(self) -> AsyncGenerator[bytes]:
-        yield self.content
-        raise httpx2.ReadError('connection dropped before `response.completed`')
-
-
-_FINAL_MESSAGE_JSON: dict[str, Any] = {
-    **_failed_response_json(None),
-    'id': 'resp_final',
-    'status': 'completed',
-    'conversation': {'id': 'conv_1'},
-    'output': [
-        {
-            'type': 'message',
-            'id': 'msg_final',
-            'role': 'assistant',
-            'status': 'completed',
-            'content': [{'type': 'output_text', 'text': 'done', 'annotations': []}],
-        }
-    ],
-}
-
-
-@dataclass
-class _ConversationTransport:
-    """Serves scripted Responses turns, and the items of conversation `conv_1`, recording what was asked."""
-
-    turns: list[httpx2.Response]
-    conversation_items: list[dict[str, Any]]
-    bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    item_lookups: list[str] = field(default_factory=list[str])
-
-    async def handle(self, request: httpx2.Request) -> httpx2.Response:
-        if request.method == 'GET':
-            self.item_lookups.append(str(request.url))
-            return httpx2.Response(
-                200,
-                json={
-                    'object': 'list',
-                    'data': self.conversation_items,
-                    'first_id': None,
-                    'last_id': None,
-                    'has_more': False,
-                },
-            )
-        self.bodies.append(json.loads(request.content))
-        return self.turns[len(self.bodies) - 1]
-
-    def openai_client(self) -> AsyncOpenAI:
-        return AsyncOpenAI(
-            api_key='test',
-            base_url='https://api.openai.com/v1',
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handle)),
-        )
-
-
-_COMMITTED_LOOKUP_CALL: list[dict[str, Any]] = [
-    {'type': 'function_call', 'id': 'fc_call_1', 'call_id': 'call_1', 'name': 'lookup', 'arguments': '{}'},
-    {
-        'type': 'message',
-        'id': 'msg_prompt',
-        'role': 'user',
-        'status': 'completed',
-        'content': [{'type': 'input_text', 'text': 'Look up a value'}],
-    },
-]
-
-
-@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('continuation_setting', ['conv_1', 'auto'])
-@pytest.mark.parametrize('committed', [False, True], ids=['missing', 'committed'])
-async def test_openai_conversation_id_continues_after_interrupted_stream(
-    allow_model_requests: None, committed: bool, continuation_setting: str
-):
-    """OpenAI adds a response to its conversation only once it completes, and one whose stream dropped before then
-    may have completed anyway, or not. The continuation looks its output items up in the conversation: when they're
-    missing, it sends the turn again, function call included, to the same conversation; when they're there, only
-    what came after it. Either way, the interrupted tool call gets its synthesized result and the tool doesn't run.
-
-    A mock transport stands in for a cassette: recording reads the whole stream, so OpenAI always completes the
-    response and the conversation holds it, and no real provider drops a stream on demand.
-    """
-    transport = _ConversationTransport(
-        turns=[
-            httpx2.Response(
-                200,
-                stream=_DroppedStream(_lookup_call_events('resp_001', 'call_1', completed=False)),
-                headers={'content-type': 'text/event-stream'},
-            ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
-        ],
-        conversation_items=_COMMITTED_LOOKUP_CALL if committed else [],
-    )
-    executed: list[str] = []
-    async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
-        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
-
-        @agent.tool_plain
-        def lookup() -> str:
-            executed.append('lookup')  # pragma: no cover
-            return 'known value'  # pragma: no cover
-
-        with capture_run_messages() as history, pytest.raises(ModelAPIError):
-            async with agent.run_stream('Look up a value') as result:
-                await result.get_output()  # pragma: no cover
-
-        interrupted = message(history, ModelResponse, index=-1)
-        assert (interrupted.state, interrupted.finish_reason) == ('interrupted', None)
-
-        await agent.run(
-            'Continue',
-            message_history=history,
-            model_settings=OpenAIResponsesModelSettings(openai_conversation_id=continuation_setting),
-        )
-
-    assert executed == []
-    assert transport.item_lookups == snapshot(
-        ['https://api.openai.com/v1/conversations/conv_1/items?limit=100&order=desc']
-    )
-    continuation = transport.bodies[1]
-    assert continuation['conversation'] == 'conv_1'
-    expected_input = {
-        False: snapshot(
-            [
-                {'role': 'user', 'content': 'Look up a value'},
-                {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_1', 'type': 'function_call', 'id': 'fc_call_1'},
-                {
-                    'type': 'function_call_output',
-                    'call_id': 'call_1',
-                    'output': 'The tool call was interrupted before a result was produced.',
-                },
-                {'role': 'user', 'content': 'Continue'},
-            ]
-        ),
-        True: snapshot(
-            [
-                {
-                    'type': 'function_call_output',
-                    'call_id': 'call_1',
-                    'output': 'The tool call was interrupted before a result was produced.',
-                },
-                {'role': 'user', 'content': 'Continue'},
-            ]
-        ),
-    }
-    assert continuation['input'] == expected_input[committed]
-
-
-@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-async def test_openai_conversation_id_resends_tool_result_before_missing_response(allow_model_requests: None):
-    """When a dropped response is missing from the conversation, so is the tool result it was sent with: the
-    continuation goes back to the last response the conversation holds and sends that result again, rather than
-    running the tool again.
-
-    A mock transport stands in for a cassette: recording reads the whole stream, so OpenAI always completes the
-    response and the conversation holds it, and no real provider drops a stream on demand.
-    """
-    transport = _ConversationTransport(
-        turns=[
-            httpx2.Response(
-                200,
-                content=_lookup_call_events('resp_001', 'call_1', completed=True),
-                headers={'content-type': 'text/event-stream'},
-            ),
-            httpx2.Response(
-                200,
-                stream=_DroppedStream(_lookup_call_events('resp_002', 'call_2', completed=False)),
-                headers={'content-type': 'text/event-stream'},
-            ),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
-        ],
-        conversation_items=_COMMITTED_LOOKUP_CALL,
-    )
-    executed: list[str] = []
-    async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
-        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
-
-        @agent.tool_plain
-        def lookup() -> str:
-            executed.append('lookup')
-            return 'known value'
-
-        with capture_run_messages() as history, pytest.raises(ModelAPIError):
-            async with agent.run_stream('Look up a value') as result:
-                await result.get_output()  # pragma: no cover
-
-        await agent.run('Continue', message_history=history)
-
-    assert executed == ['lookup']
-    assert len(transport.item_lookups) == 1
-    continuation = transport.bodies[2]
-    assert continuation['conversation'] == 'conv_1'
-    assert continuation['input'] == snapshot(
-        [
-            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'known value'},
-            {'name': 'lookup', 'arguments': '{}', 'call_id': 'call_2', 'type': 'function_call', 'id': 'fc_call_2'},
-            {
-                'type': 'function_call_output',
-                'call_id': 'call_2',
-                'output': 'The tool call was interrupted before a result was produced.',
-            },
-            {'role': 'user', 'content': 'Continue'},
-        ]
-    )
-
-
-@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-async def test_openai_conversation_id_resends_prompt_when_stream_drops_before_output(allow_model_requests: None):
-    """A response whose stream dropped before any output item has no item to look up in the conversation, so it's
-    taken as missing and the prompt that started it is sent again.
-
-    A mock transport stands in for a cassette: recording reads the whole stream, so OpenAI always completes the
-    response and the conversation holds it, and no real provider drops a stream on demand.
-    """
-    created = {
-        'type': 'response.created',
-        'response': {**_failed_response_json(None), 'status': 'in_progress', 'conversation': {'id': 'conv_1'}},
-        'sequence_number': 0,
-    }
-    transport = _ConversationTransport(
-        turns=[
-            httpx2.Response(200, stream=_DroppedStream(_sse(created)), headers={'content-type': 'text/event-stream'}),
-            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
-        ],
-        conversation_items=[],
-    )
-    async with transport.openai_client() as openai_client:
-        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
-        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'))
-
-        with capture_run_messages() as history, pytest.raises(ModelAPIError):
-            async with agent.run_stream('Look up a value') as result:
-                await result.get_output()  # pragma: no cover
-
-        await agent.run('Continue', message_history=history)
-
-    assert transport.item_lookups == []
-    continuation = transport.bodies[1]
-    assert continuation['conversation'] == 'conv_1'
-    assert continuation['input'] == snapshot(
-        [{'role': 'user', 'content': 'Look up a value'}, {'role': 'user', 'content': 'Continue'}]
-    )
-
-
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 @pytest.mark.parametrize(
     ('stream', 'content', 'status_code', 'message'),
@@ -18417,6 +18074,128 @@ async def test_openai_responses_compact_stateful_mode(allow_model_requests: None
     assert 'encrypted_content' in compaction.provider_details
 
 
+@dataclass
+class _RequestCompactionOnce(AbstractCapability[Any]):
+    """Requests compaction for the run's first request."""
+
+    async def before_run(self, ctx: RunContext[Any]) -> None:
+        ctx.request_compaction(reason='threshold')
+
+
+@dataclass
+class _Summarize(AbstractCapability[Any]):
+    """The next capability in the chain: compacts any request into a summary of its own."""
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='summarized')
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), request.messages[-1]], part=part, handler='summarize'
+        )
+
+
+def _compaction_history() -> list[ModelMessage]:
+    return [ModelRequest(parts=[UserPromptPart('My name is Bob.')]), ModelResponse(parts=[TextPart('Hi Bob!')])]
+
+
+@pytest.mark.moves_cache_prefix(reason='compaction replaces the history the next request is built on')
+async def test_openai_responses_stateless_compaction_without_the_profile_flag(
+    allow_model_requests: None, openai_api_key: str
+):
+    """`OpenAICompaction(stateless=True)` compacts on a Responses model whatever its profile's generic flag says.
+
+    An OpenAI-compatible provider may not set `supports_compaction_on_demand`, which `NativeCompaction` relies on.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    model = OpenAIResponsesModel(
+        'gpt-5.4-nano',
+        provider=OpenAIProvider(api_key=openai_api_key),
+        profile={'supports_compaction_on_demand': False},
+    )
+    agent = Agent(
+        model, instructions='Answer in one short sentence.', capabilities=[OpenAICompaction(message_count_threshold=2)]
+    )
+    first = await agent.run('My name is Bob and my favorite color is teal.')
+    second = await agent.run('What is my favorite color?', message_history=first.all_messages())
+
+    assert 'teal' in second.output.lower()
+    compacted = second.all_messages()[0]
+    assert isinstance(compacted, ModelResponse)
+    [part] = compacted.parts
+    assert isinstance(part, CompactionPart) and part.provider_name == 'openai'
+    assert [record.handler for record in second.compactions] == ['native']
+
+
+async def test_openai_responses_stateful_compaction_leaves_requested_compaction_to_the_next_capability():
+    """Only `OpenAICompaction`'s stateless mode compacts on request: the stateful one leaves it to OpenAI.
+
+    Not a VCR test: which capability handles the request is decided before any provider request is made.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')]))
+    agent = Agent(model, capabilities=[_RequestCompactionOnce(), OpenAICompaction(), _Summarize()])
+    result = await agent.run('hi', message_history=_compaction_history())
+
+    assert result.compactions[0].handler == 'summarize'
+
+
+@pytest.mark.parametrize('instructions_mode', ['system_prompt', None])
+async def test_openai_responses_stateless_compaction_drops_a_focus_it_cannot_send(
+    instructions_mode: CompactionInstructionsMode | None,
+):
+    """A focus merged in from elsewhere doesn't stop stateless `OpenAICompaction` compacting at its own trigger.
+
+    Not a VCR test: the claim is about which instructions the capability passes to the model's `compact_messages`,
+    which a stub records and a recorded provider response doesn't show.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    compacted: list[str | None] = []
+
+    class Responses(OpenAIResponsesModel):
+        async def compact_messages(
+            self, request_context: ModelRequestContext, *, instructions: str | None = None
+        ) -> ModelResponse:
+            compacted.append(instructions)
+            return ModelResponse(parts=[CompactionPart(content='summary')])
+
+    model = Responses(
+        'gpt-5.4-nano',
+        provider=OpenAIProvider(api_key='test'),
+        profile=ModelProfile(compaction_instructions=instructions_mode),
+    )
+    request = CompactionRequest(
+        reason='threshold',
+        messages=[*_compaction_history(), ModelRequest(parts=[UserPromptPart('What is my name?')])],
+        conversation_request=CompactionModelRequest(model=model, settings=None, parameters=ModelRequestParameters()),
+        focus='the name',
+    )
+    ctx = RunContext[None](deps=None, model=model, usage=RunUsage())
+
+    result = await OpenAICompaction(message_count_threshold=2).compact_history(ctx, request)
+
+    assert result is not None and result.handler == 'native'
+    assert compacted == [None]
+
+
+async def test_openai_responses_stateless_compaction_leaves_another_model_to_the_next_capability():
+    """Stateless `OpenAICompaction` serves only an OpenAI Responses model, however it's wrapped.
+
+    Not a VCR test: the claim is about capability routing for a non-OpenAI model, which makes no provider request.
+    """
+    from pydantic_ai.models.openai import OpenAICompaction
+
+    model = WrapperModel(FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])))
+    agent = Agent(
+        model,
+        capabilities=[_RequestCompactionOnce(), OpenAICompaction(message_count_threshold=100), _Summarize()],
+    )
+    result = await agent.run('hi', message_history=_compaction_history())
+
+    assert result.compactions[0].handler == 'summarize'
+
+
 async def test_openai_responses_phase_non_streamed(allow_model_requests: None):
     """`phase` on ResponseOutputMessage is captured into TextPart.provider_details."""
     c = response_message(
@@ -19959,6 +19738,7 @@ async def test_request_stream_model_response_with_parts(allow_model_requests: No
         model_name='gpt-4o',
         provider_name='azure',
         finish_reason='content_filter',
+        pricing_provider='doubleword',
     )
 
     async def mock_responses_create(
@@ -19981,6 +19761,8 @@ async def test_request_stream_model_response_with_parts(allow_model_requests: No
     model_response = request_stream.get()
     assert model_response.parts == [TextPart('filtered content')]
     assert model_response.finish_reason == 'content_filter'
+    # The response's pricing identity carries over, as its other provider fields do.
+    assert model_response.pricing_provider == 'doubleword'
     # Parts are set up via handle_part in __post_init__, but _get_event_iterator yields nothing
     assert events == []
 

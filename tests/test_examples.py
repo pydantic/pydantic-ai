@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from importlib.util import find_spec
-from inspect import FrameInfo, unwrap
+from inspect import FrameInfo, currentframe, unwrap
 from pathlib import Path
 from textwrap import indent
 from typing import Any, ClassVar
@@ -30,6 +30,7 @@ from genai_prices import UpdatePrices
 from genai_prices.data_snapshot import get_snapshot
 from pytest_examples import CodeExample, EvalExample, find_examples
 from pytest_examples.config import ExamplesConfig as BaseExamplesConfig
+from pytest_examples.run_code import Arg, MockPrintFunction, PrintStatement, parent_frame_id
 from pytest_mock import MockerFixture
 
 from pydantic_ai import (
@@ -72,6 +73,7 @@ from pydantic_ai.models.decision import DecisionModel, UnfillableRoute, UnsureRo
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.realtime import RealtimeModel
 from pydantic_ai.realtime.codec import (
     AudioDelta,
@@ -87,7 +89,7 @@ from pydantic_ai.realtime.codec import (
 
 from .conftest import TestEnv, legacy_retry_prompt_part, try_import
 from .docs_model_aliases import resolve_model_aliases, restore_model_aliases
-from .function_model_prefix import TOOLS_CHANGE_MID_RUN
+from .function_model_prefix import HOOK_REWRITES_REQUEST, TOOLS_CHANGE_MID_RUN
 from .realtime_connections import InferredConnection
 
 with try_import() as imports_successful:
@@ -162,6 +164,7 @@ RUNNABLE_HARNESS_PAGES = frozenset(
         'deny-unanswered.md',
         'detect-loops.md',
         'memory.md',
+        'pax.md',
         'permissions.md',
         'report-remaining-budget.md',
         'report-tool-errors.md',
@@ -182,6 +185,7 @@ _MOVES_CACHE_PREFIX = {
     'output_functions.py': (
         'the router hands its conversation, without its last response, to an agent with other instructions and tools'
     ),
+    'request_only_history.py': HOOK_REWRITES_REQUEST,
     'wrap_up_near_request_limit.py': (
         'a request-scoped prompt counts down the requests left, and the last request withdraws the function tools'
     ),
@@ -613,6 +617,7 @@ def test_docs_examples(
     mocker.patch('pydantic_ai.images.infer_image_generation_model', side_effect=mock_infer_image_generation_model)
     mocker.patch('pydantic_ai._utils.group_by_temporal', side_effect=mock_group_by_temporal)
     mocker.patch.object(BatchModelRequests, '__post_init__', fast_batching)
+    mocker.patch.object(MockPrintFunction, '__call__', mock_print)
     mocker.patch('pydantic_evals.reporting.render_numbers._render_duration', side_effect=mock_render_duration)
 
     mocker.patch('httpx.Client.get', side_effect=http_request)
@@ -646,6 +651,7 @@ def test_docs_examples(
     _prepare_heavy_imports(request, mocker, example)
 
     env.set('OPENAI_API_KEY', 'testing')
+    env.set('OPENAI_PROXY_API_KEY', 'testing')
     env.set('GEMINI_API_KEY', 'testing')
     env.set('GOOGLE_API_KEY', 'testing')
     env.set('GROQ_API_KEY', 'testing')
@@ -817,6 +823,22 @@ def mock_render_duration(seconds: float, force_signed: bool) -> str:
 
 def custom_include_print(path: Path, frame: FrameInfo, args: Sequence[Any]) -> bool:
     return path.samefile(frame.filename) or frame.filename.endswith('test_examples.py')
+
+
+# `MockPrintFunction.__call__` finds its caller with `inspect.stack()`, which scans `sys.modules` on every print for
+# each frame whose file belongs to no module: https://github.com/pydantic/pytest-examples/issues/102. This replacement
+# finds the caller by walking `f_back` and keeps upstream's private filter and line lookup, hence the
+# `reportPrivateUsage` ignores.
+def mock_print(self: MockPrintFunction, *args: Any, sep: str = ' ', **kwargs: Any) -> None:
+    caller = currentframe()
+    for _ in range(parent_frame_id):
+        assert caller is not None
+        caller = caller.f_back
+    assert caller is not None
+    frame = FrameInfo(caller, caller.f_code.co_filename, caller.f_lineno, caller.f_code.co_name, None, None)
+    if self._include_file(frame, args):  # pyright: ignore[reportPrivateUsage]
+        line = self._find_line_number(frame)  # pyright: ignore[reportPrivateUsage]
+        self.statements.append(PrintStatement(line, sep, [Arg(arg) for arg in args]))
 
 
 def http_request(url: str, **kwargs: Any) -> httpx.Response:
@@ -1184,6 +1206,7 @@ text_responses: dict[str, str | ToolCallPart | Sequence[ToolCallPart]] = {
         tool_name='final_result',
         args={'name': 'John Doe', 'age': 30},
     ),
+    'Did the build pass?': ToolCallPart(tool_name='final_result', args={'verdict': 'pass'}),
     'The kettle leaks everywhere. I just want my money back.': ToolCallPart(
         tool_name='final_result', args={'intent': 'refund', 'summary': 'Leaking kettle, customer wants a refund.'}
     ),
@@ -1499,6 +1522,21 @@ async def model_logic(  # noqa: C901
             return ModelResponse(
                 parts=[ToolCallPart(tool_name='final_result', args={'reason': '-', 'pass': True, 'score': 1.0})]
             )
+        elif m.content.startswith('<Output>') and info.output_tools:
+            # docs/evals/evaluators/llm-judge.md: a `StructuredJudge` prompt carries only the material to
+            # judge, and every question is a field of the output type it is asked to fill.
+            output_tool = info.output_tools[0]
+            answers: dict[str, Any] = {}
+            for name, prop in output_tool.parameters_json_schema['properties'].items():
+                if options := prop.get('enum'):
+                    answers[name] = options[0]
+                elif prop.get('type') == 'boolean':
+                    answers[name] = True
+                elif prop.get('type') == 'number':
+                    answers[name] = 0.5
+                else:  # pragma: no cover
+                    raise ValueError(f'No stock answer for a {prop!r} question')
+            return ModelResponse(parts=[ToolCallPart(tool_name=output_tool.name, args=answers)])
         elif m.content.startswith('Question '):
             # Handle concurrency example prompts like "Question 0", "Question 1", etc.
             return ModelResponse(parts=[TextPart(f'Answer to {m.content}')])
@@ -2203,13 +2241,16 @@ def mock_infer_image_generation_model(model: ImageGenerationModel | str) -> Imag
     return TestImageGenerationModel(actual_model.model_name, provider_name=actual_model.system)
 
 
-def mock_infer_model(model: Model | KnownModelName | str) -> Model:
+def mock_infer_model(
+    model: Model | KnownModelName | str, provider_factory: Callable[[str], Provider[Any]] = infer_provider
+) -> Model:
     if model == 'test':
         return TestModel()
 
     if isinstance(model, str):
-        # Use the non-mocked model inference to ensure we get the same model name the user would
-        model = infer_model(model)
+        # Use the non-mocked model inference to ensure we get the same model name the user would. An agent spec's
+        # model with a configured provider passes its provider in `provider_factory`.
+        model = infer_model(model, provider_factory)
 
     if isinstance(model, FallbackModel):
         # When a fallback model is encountered, replace any OpenAIChatModel with a model that will raise a ModelHTTPError.

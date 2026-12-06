@@ -329,6 +329,7 @@ async def test_xai_request_structured_response_tool_output(allow_model_requests:
                         tool_name='final_result',
                         args='{"city":"Mexico City","country":"Mexico"}',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                     )
                 ],
                 usage=RequestUsage(
@@ -350,6 +351,7 @@ async def test_xai_request_structured_response_tool_output(allow_model_requests:
                         tool_name='final_result',
                         content='Final result processed.',
                         tool_call_id=IsStr(),
+                        tool_kind='output',
                         timestamp=IsDatetime(),
                     )
                 ],
@@ -1748,7 +1750,9 @@ async def test_xai_stream_structured(allow_model_requests: None):
     ]
     assert tool_events == snapshot(
         [
-            PartStartEvent(index=0, part=ToolCallPart(tool_name='final_result', tool_call_id='tool-123')),
+            PartStartEvent(
+                index=0, part=ToolCallPart(tool_name='final_result', tool_call_id='tool-123', tool_kind='output')
+            ),
             PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='{"first": "One', tool_call_id='tool-123')),
             PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='", "second": "Two"', tool_call_id='tool-123')),
             PartDeltaEvent(index=0, delta=ToolCallPartDelta(args_delta='}', tool_call_id='tool-123')),
@@ -2228,7 +2232,7 @@ async def test_xai_image_input(allow_model_requests: None):
 
 
 async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=True calls download_item for ImageUrl in XaiModel."""
+    """Test that force_download=True calls _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2236,7 +2240,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
     model = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(model)
 
-    with patch('pydantic_ai.models.xai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.xai._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': 'data:image/png;base64,iVBORw==', 'data_type': 'png'}
         await agent.run(
             [
@@ -2270,7 +2274,7 @@ async def test_xai_image_url_force_download(allow_model_requests: None) -> None:
 
 
 async def test_xai_image_url_no_force_download(allow_model_requests: None) -> None:
-    """Test that force_download=False does not call download_item for ImageUrl in XaiModel."""
+    """Test that force_download=False does not call _download_item for ImageUrl in XaiModel."""
     from unittest.mock import AsyncMock, patch
 
     response = create_response(content='done')
@@ -2278,7 +2282,7 @@ async def test_xai_image_url_no_force_download(allow_model_requests: None) -> No
     model = XaiModel(XAI_NON_REASONING_MODEL, provider=XaiProvider(xai_client=mock_client))
     agent = Agent(model)
 
-    with patch('pydantic_ai.models.xai.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.xai._download_item', new_callable=AsyncMock) as mock_download:
         await agent.run(
             [
                 'Test image',

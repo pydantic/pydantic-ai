@@ -22,7 +22,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.step_persistence.conversations import SqliteConversationStore
+from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, chat
 from pydantic_ai_pax.builtin_plugins import logfire_session
 from pydantic_ai_pax.cli import headless
@@ -73,8 +73,8 @@ async def test_session_root_groups_turns_tools_and_nested_runs(
     provider = TracerProvider(shutdown_on_exit=False)
     with provider.get_tracer('caller').start_as_current_span('unrelated caller') as caller:
         if previous is not None:
-            await previous.dispatch(SessionStart(agent=agent, settings=Settings()))
-        await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+            await previous.dispatch(SessionStart(agent=agent))
+        await plugin.dispatch(SessionStart(agent=agent))
         try:
             for prompt in ('first', 'second'):
                 with telemetry.span('command'):
@@ -162,7 +162,7 @@ async def test_user_tag_chooses_the_root_email_and_only_git_email_runs_git(
         name='observability', console=Console(file=io.StringIO()), settings=settings, session_id=lambda: 'session-1'
     )
     plugin = load_logfire(host)
-    await plugin.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=Agent(TestModel())))
     await close(plugin)
     assert looked_up is (settings.get('user_tag') == 'git-email')
     root = next(span for span in recorder.spans() if span.name == 'Pax session')
@@ -248,7 +248,7 @@ async def test_startup_resume_opens_only_the_saved_conversation_root(
     monkeypatch.chdir(tmp_path)
     agent = Agent(TestModel(call_tools=[], custom_output_text='answer'))
     saved = Session(
-        agent, deps=None, conversations=SqliteConversationStore(database=tmp_path / 'sessions.db'), workspace=tmp_path
+        agent, deps=None, conversations=SqliteSessionStore(database=tmp_path / 'sessions.db'), workspace=tmp_path
     )
     await saved.prompt('saved')
 
@@ -393,7 +393,7 @@ async def test_background_run_keeps_nested_agents_and_threaded_ui_in_its_convers
         return (await nested.run('nested', capabilities=plugin.capabilities)).output
 
     try:
-        await plugin.dispatch(SessionStart(agent=background, settings=Settings()))
+        await plugin.dispatch(SessionStart(agent=background))
         await background_session.prompt('fork')
         telemetry.record('foreground UI')
     finally:
@@ -447,7 +447,7 @@ async def test_roots_end_within_their_lifetime_even_when_idle_until_exit(
         telemetry.record('during run')
         return (await nested.run('nested', capabilities=plugin.capabilities)).output
 
-    await plugin.dispatch(SessionStart(agent=agent, settings=Settings()))
+    await plugin.dispatch(SessionStart(agent=agent))
     try:
         # Ended before startup selects the conversation: it is not bound to it, a new root is.
         await ended(1)
@@ -501,16 +501,38 @@ async def test_git_email_is_the_repositorys_own(tmp_path: Path, monkeypatch: pyt
 
 @pytest.mark.parametrize('unavailable', ['missing', 'timeout'])
 async def test_git_email_is_optional(monkeypatch: pytest.MonkeyPatch, unavailable: str) -> None:
+    deadline = anyio.CancelScope()
+
     async def run_process(command: list[str], *, cwd: Path, check: bool) -> None:
         if unavailable == 'missing':
             raise FileNotFoundError('git')
+        deadline.cancel()  # The time limit passes while Git runs.
         await anyio.sleep_forever()
 
     monkeypatch.setattr(logfire_session, 'run_process', run_process)
     if unavailable == 'timeout':
 
-        def immediate_timeout(delay: float) -> anyio.CancelScope:
-            return anyio.move_on_after(0)
+        def timeout(delay: float) -> anyio.CancelScope:
+            return deadline
 
-        monkeypatch.setattr(logfire_session, 'move_on_after', immediate_timeout)
+        monkeypatch.setattr(logfire_session, 'move_on_after', timeout)
+    assert await logfire_session.git_email(cwd=Path()) is None
+
+
+async def test_git_email_gives_up_while_git_is_looked_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    deadline = anyio.CancelScope()
+
+    def git_executable() -> str:
+        anyio.from_thread.run_sync(deadline.cancel)  # The time limit passes while Git is looked up.
+        return 'git'
+
+    async def run_process(command: list[str], *, cwd: Path, check: bool) -> None:
+        raise AssertionError('Git started after the time limit passed')  # pragma: no cover
+
+    def timeout(delay: float) -> anyio.CancelScope:
+        return deadline
+
+    monkeypatch.setattr(logfire_session, 'git_executable', git_executable)
+    monkeypatch.setattr(logfire_session, 'run_process', run_process)
+    monkeypatch.setattr(logfire_session, 'move_on_after', timeout)
     assert await logfire_session.git_email(cwd=Path()) is None
