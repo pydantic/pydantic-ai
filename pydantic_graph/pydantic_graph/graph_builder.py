@@ -1151,15 +1151,11 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
             await self._finish_task(task_id)
 
 
-def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
-    if branch.matches is not None:
-        return branch.matches(inputs)
-
-    branch_source = unpack_type_expression(branch.source)
-    if branch_source in {Any, object}:
+def _matches_type_expression(tp: Any, inputs: Any) -> bool:
+    if tp in {Any, object}:
         return True
-    if get_origin(branch_source) is Literal:
-        literal_values = get_args(branch_source)
+    if get_origin(tp) is Literal:
+        literal_values = get_args(tp)
         if isinstance(inputs, int):
             # `True == 1`, but `Literal[True]` and `Literal[1]` are distinct choices: match bools only to bools.
             literal_values = tuple(
@@ -1167,9 +1163,18 @@ def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
             )
         return inputs in literal_values
     try:
-        return isinstance(inputs, branch_source)
+        return isinstance(inputs, tp)
     except TypeError as e:  # pragma: no cover
-        raise RuntimeError(f'Decision branch source {branch_source} is not a valid type.') from e
+        raise RuntimeError(f'Decision branch source {tp} is not a valid type.') from e
+
+
+def _decision_branch_matches(branch: DecisionBranch[Any], inputs: Any) -> bool:
+    if branch.matches is not None:
+        return branch.matches(inputs)
+
+    branch_source = unpack_type_expression(branch.source)
+    unpacked_source, _ = _utils.unpack_annotated(branch_source)
+    return any(_matches_type_expression(tp, inputs) for tp in _utils.get_union_args(unpacked_source))
 
 
 def _is_any_iterable(x: Any) -> TypeGuard[Iterable[Any]]:

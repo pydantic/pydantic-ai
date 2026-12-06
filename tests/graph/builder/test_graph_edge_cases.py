@@ -412,6 +412,68 @@ async def test_literal_branch_matching_distinguishes_bool_and_int(
     assert result == expected
 
 
+async def test_union_with_literal_branch_matching():
+    """Test that a branch source that is a union containing a literal matches per union member."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> Literal['a', 'b'] | None:
+        return 'a'
+
+    @g.step
+    async def handle_union(ctx: StepContext[MyState, None, object]) -> str:
+        return 'Chose union literal'
+
+    @g.step
+    async def handle_none(ctx: StepContext[MyState, None, object]) -> str:  # pragma: no cover
+        return 'Chose None'
+
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision()
+            .branch(g.match(TypeExpression[Literal['a', 'b'] | None]).to(handle_union))
+            .branch(g.match(type(None)).to(handle_none))
+        ),
+        g.edge_from(handle_union, handle_none).to(g.end_node),
+    )
+
+    graph = g.build()
+    result = await graph.run(state=MyState())
+    assert result == 'Chose union literal'
+
+
+async def test_union_of_literal_types_branch_matching():
+    """Test that a branch source that is a bare union of literal types matches its literal members."""
+    g = GraphBuilder(state_type=MyState, output_type=str)
+
+    @g.step
+    async def choose_option(ctx: StepContext[MyState, None, None]) -> Literal['a', 'b', 'c']:
+        return 'b'
+
+    @g.step
+    async def handle_union(ctx: StepContext[MyState, None, object]) -> str:
+        return 'Chose union of literals'
+
+    @g.step
+    async def handle_c(ctx: StepContext[MyState, None, object]) -> str:  # pragma: no cover
+        return 'Chose C'
+
+    g.add(
+        g.edge_from(g.start_node).to(choose_option),
+        g.edge_from(choose_option).to(
+            g.decision()
+            .branch(g.match(TypeExpression[Literal['a'] | Literal['b']]).to(handle_union))
+            .branch(g.match(TypeExpression[Literal['c']]).to(handle_c))
+        ),
+        g.edge_from(handle_union, handle_c).to(g.end_node),
+    )
+
+    graph = g.build()
+    result = await graph.run(state=MyState())
+    assert result == 'Chose union of literals'
+
+
 async def test_path_with_label_marker():
     """Test that LabelMarker in paths doesn't affect execution."""
     g = GraphBuilder(state_type=MyState, output_type=int)
