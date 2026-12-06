@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1471,11 +1472,15 @@ def _commit_lines(directory: Path, lines: list[str], message: str) -> str:
 
 
 @pytest.mark.parametrize('edit', ['other-hunk', 'same-hunk'])
-def test_merging_the_head_onto_the_commit_before_the_group_uses_git(tmp_path: Path, edit: str):
+def test_merging_the_head_onto_the_commit_before_the_group_uses_git(
+    tmp_path: Path, edit: str, monkeypatch: pytest.MonkeyPatch
+):
     remote = tmp_path / 'remote'
     remote.mkdir()
     _git(remote, 'init', '-q', '-b', 'main')
     _git(remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+    # With the filter honoured, the fetch brings no blob, so `merge-tree` has to fetch them itself.
+    _git(remote, 'config', 'uploadpack.allowFilter', 'true')
     lines = [f'line {number}' for number in range(20)]
     merge_base = _commit_lines(remote, lines, 'base')
     # The commit before the group edits the first line; the pull request's head branches from the merge base.
@@ -1488,18 +1493,31 @@ def test_merging_the_head_onto_the_commit_before_the_group_uses_git(tmp_path: Pa
         with pytest.raises(GateError, match='merge-tree'):
             review_gates.merge_protected_files(str(remote), 7, head, before, merge_base)
         return
+    local_objects: list[str] = []
+    real_run = subprocess.run
+
+    def recording_run(
+        command: list[str], *, cwd: str, env: dict[str, str], capture_output: bool, text: bool, check: bool
+    ) -> subprocess.CompletedProcess[str]:
+        if 'merge-tree' in command:
+            listing = ['git', 'cat-file', '--batch-all-objects', '--batch-check']
+            local_objects.extend(real_run(listing, cwd=cwd, env=env, capture_output=True, text=True).stdout.split())
+        return real_run(command, cwd=cwd, env=env, capture_output=capture_output, text=text, check=check)
+
+    monkeypatch.setattr(review_gates.subprocess, 'run', recording_run)
     merged = [*'changed ahead'.splitlines(), *lines[1:-1], 'changed in head']
     (remote / '.github' / 'f.yml').write_text('\n'.join(merged) + '\n')
     blob = _git(remote, 'hash-object', '.github/f.yml')
     assert review_gates.merge_protected_files(str(remote), 7, head, before, merge_base) == {
         '.github/f.yml': f'100644 {blob}'
     }
+    assert 'commit' in local_objects and 'blob' not in local_objects
     with pytest.raises(GateError, match='head moved'):
         review_gates.merge_protected_files(str(remote), 7, before, before, merge_base)
 
 
 def test_git_gets_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'):
+    for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH'):
         monkeypatch.setenv(name, 'placeholder')
     environments: list[dict[str, str]] = []
     real_run = subprocess.run
@@ -1517,6 +1535,8 @@ def test_git_gets_no_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for environment in environments:
         assert not {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'} & environment.keys()
         assert environment['GIT_TERMINAL_PROMPT'] == '0'
+        assert not [name for name in environment if name.startswith('GITHUB_')]
+        assert set(environment) <= {'PATH', 'HOME', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_TERMINAL_PROMPT'}
 
 
 def test_merging_fails_closed_when_the_objects_cannot_be_fetched(tmp_path: Path):
@@ -1674,6 +1694,92 @@ def test_a_carried_pull_request_with_no_protected_change_makes_no_merge_call():
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
     assert merge_group_statuses(github)['github-dir'] == 'success'
     assert carried.merges == 0
+
+
+def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dict[str, str]) -> ReviewGitHub:
+    """Point `main()` at a queue of one pull request whose own diff changes a protected path."""
+    real = review_gates.ReviewGhCli
+    verifications: list[dict[int, review_gates.VerifiedMerge] | None] = []
+
+    class Carried(ReviewGitHub):
+        def expected_protected_files(
+            self, pull: review_gates.ReviewPullRequest, before: str, merge_base: str
+        ) -> dict[str, str]:
+            return real('o/r', 7, 'status-token', verifications[-1]).expected_protected_files(pull, before, merge_base)
+
+    carried = Carried(
+        author=(MAINTAINER.login, 'User'),
+        author_permission='write',
+        files=[ChangedFile(filename=SCRIPT)],
+        trees={OLD_HEAD: {SCRIPT: '100644 0'}, GROUP: {SCRIPT: '100644 1'}, HEAD: {SCRIPT: '100644 1'}},
+    )
+    github = ReviewGitHub(
+        queue=review_gates.MergeQueue(base_head=OLD_HEAD, entries=[queue_entry(GROUP, OLD_HEAD, 7)]),
+        queued={7: carried},
+    )
+
+    def build(
+        repo: str, number: int, status_token: str, verified: dict[int, review_gates.VerifiedMerge] | None = None
+    ) -> ReviewGitHub:
+        verifications.append(verified)
+        return github
+
+    def merge(remote: str, number: int, head: str, before: str, merge_base: str) -> dict[str, str]:
+        return merged_files
+
+    monkeypatch.setattr(review_gates, 'ReviewGhCli', build)
+    monkeypatch.setattr(review_gates, 'merge_protected_files', merge)
+    for name, value in {**ENV, 'MERGE_GROUP_SHA': GROUP, 'GATE_STATUS_TOKEN': 'placeholder'}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv('GITHUB_OUTPUT', str(tmp_path / 'output'))
+    monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
+    return github
+
+
+def run_verify_job(monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.setattr(sys, 'argv', ['review_gates.py', 'verify'])
+    return review_gates.main()
+
+
+def run_publisher_job(monkeypatch: pytest.MonkeyPatch, payload: str, result: str) -> int:
+    monkeypatch.setattr(sys, 'argv', ['review_gates.py'])
+    monkeypatch.setenv('MERGE_VERIFICATION', payload)
+    monkeypatch.setenv('VERIFY_RESULT', result)
+    return review_gates.main()
+
+
+def verification_output(tmp_path: Path) -> str:
+    name, _, payload = (tmp_path / 'output').read_text().rstrip('\n').partition('=')
+    assert name == 'merges'
+    return payload
+
+
+def test_the_verify_job_output_feeds_the_publisher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+    assert run_verify_job(monkeypatch) == 0
+    assert run_publisher_job(monkeypatch, verification_output(tmp_path), 'success') == 0
+    assert merge_group_statuses(github)['github-dir'] == 'success'
+
+
+def test_an_oversized_verification_fails_the_verify_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    stub_main(monkeypatch, tmp_path, {SCRIPT: 'x' * 900_000})
+    assert run_verify_job(monkeypatch) == 1
+    assert not (tmp_path / 'output').exists()
+
+
+@pytest.mark.parametrize(
+    ('payload', 'result'),
+    [(None, 'failure'), (None, 'skipped'), ('not json', 'success')],
+    ids=['failed-job', 'skipped-job', 'malformed-payload'],
+)
+def test_the_publisher_fails_closed_on_a_verification_it_cannot_use(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, payload: str | None, result: str
+):
+    github = stub_main(monkeypatch, tmp_path, {SCRIPT: '100644 1'})
+    assert run_verify_job(monkeypatch) == 0
+    payload = verification_output(tmp_path) if payload is None else payload
+    assert run_publisher_job(monkeypatch, payload, result) == 1
+    assert merge_group_statuses(github)['github-dir'] == 'failure'
 
 
 def test_merge_group_ignores_an_entry_the_queue_has_not_built():

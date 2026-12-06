@@ -901,9 +901,8 @@ def merge_protected_files(remote: str, number: int, head_sha: str, before: str, 
     content, and merges with `git merge-tree` against `merge_base`, the one the compare API reports. A conflict, a
     missing object or any git failure raises. The job that runs it holds no secret.
     """
-    env = {
-        key: value for key, value in os.environ.items() if key not in {'GH_TOKEN', 'GITHUB_TOKEN', 'GATE_STATUS_TOKEN'}
-    } | {
+    # An allowlist, so git sees no token and none of the runner's file-command paths.
+    env = {key: os.environ[key] for key in ('PATH', 'HOME') if key in os.environ} | {
         'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': os.devnull,
         'GIT_TERMINAL_PROMPT': '0',
@@ -1230,10 +1229,6 @@ def verify_merge_group(
     return verified
 
 
-# A job output holds at most 1 MB.
-MAX_VERIFICATION_BYTES = 900_000
-
-
 def main() -> int:
     """Evaluate the verified PR or merge group pinned by the workflow, or merge a group's pull requests."""
     env = os.environ
@@ -1247,7 +1242,9 @@ def main() -> int:
             lambda number, head, before, merge_base: merge_protected_files(remote, number, head, before, merge_base),
         )
         merges = _VERIFIED_MERGES.dump_json(verified).decode()
-        if len(merges) > MAX_VERIFICATION_BYTES:
+        # A job output holds at most 1 MB.
+        max_verification_bytes = 900_000
+        if len(merges) > max_verification_bytes:
             print('The merged files of the group do not fit in a job output.')
             return 1
         with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
