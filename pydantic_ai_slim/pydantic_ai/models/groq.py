@@ -982,11 +982,13 @@ class GroqStreamedResponse(StreamedResponse):
                 tool, self.provider_name, streaming=True, tool_call_id=self._executed_tool_call_id
             )
             if call_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = call_part.tool_call_id
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-call', part=call_part
                 )
             if return_part:
+                yield from self._parts_manager.release_held_text()
                 self._executed_tool_call_id = None
                 yield self._parts_manager.handle_part(
                     vendor_part_id=f'executed_tools-{tool.index}-return', part=return_part

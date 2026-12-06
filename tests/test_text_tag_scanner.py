@@ -37,17 +37,9 @@ def md(text: str) -> str:
 
 def scan_chunks(specs: list[TagSpec], chunks: list[str], *, skip_code: bool = False) -> list[Segment]:
     scanner = TextTagScanner(specs, skip_code=skip_code)
-    segments: list[Segment] = []
-    for chunk in chunks:
-        segments.extend(scanner.feed(chunk))
-    segments.extend(scanner.flush())
-    return merge(segments)
-
-
-def merge(segments: list[Segment]) -> list[Segment]:
-    """Join the adjacent text and body segments that different chunkings split differently."""
+    # Join the adjacent text and body segments that different chunkings split differently.
     merged: list[Segment] = []
-    for segment in segments:
+    for segment in [*(s for chunk in chunks for s in scanner.feed(chunk)), *scanner.flush()]:
         if merged and isinstance(segment, Text) and isinstance(last := merged[-1], Text):
             merged[-1] = Text(last.text + segment.text)
         elif (
@@ -461,10 +453,6 @@ def test_every_chunking_gives_the_same_segments(skip_code: bool, cap: int):
             assert scan_chunks(specs, chunks, skip_code=skip_code) == expected, (text, chunks)
 
 
-def _raw(segment: Segment) -> str:
-    return segment.text if isinstance(segment, Text | TagBody) else segment.raw
-
-
 @pytest.mark.parametrize('skip_code', [False, True])
 def test_no_text_is_lost_or_invented(skip_code: bool):
     """Each segment's text, joined, is the input, except where a text tag that never closed has no closing tag."""
@@ -473,4 +461,10 @@ def test_no_text_is_lost_or_invented(skip_code: bool):
     for _ in range(600):
         text = ''.join(rng.choices(FRAGMENTS, k=rng.randint(0, 14)))
         chunks = random_chunks(rng, text)
-        assert ''.join(_raw(s) for s in scan_chunks(specs, chunks, skip_code=skip_code)) == text, (text, chunks)
+        assert (
+            ''.join(
+                s.text if isinstance(s, Text | TagBody) else s.raw
+                for s in scan_chunks(specs, chunks, skip_code=skip_code)
+            )
+            == text
+        ), (text, chunks)

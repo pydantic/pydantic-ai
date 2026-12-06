@@ -69,7 +69,7 @@ with try_import() as imports_successful:
         Choice as ChunkChoice,
         ChoiceDelta,
     )
-    from groq.types.chat.chat_completion_message import ChatCompletionMessage
+    from groq.types.chat.chat_completion_message import ChatCompletionMessage, ExecutedTool
     from groq.types.chat.chat_completion_message_tool_call import Function
     from groq.types.completion_usage import CompletionUsage
 
@@ -540,6 +540,23 @@ async def test_no_delta(allow_model_requests: None):
             ['hello ', 'hello world', 'hello world']
         )
         assert result.is_complete
+
+
+async def test_stream_releases_held_text_before_an_executed_tool(allow_model_requests: None):
+    executed_tool = ExecutedTool(arguments='{"query": "x"}', index=0, type='search')
+    stream = text_chunk('<thi'), chunk([ChoiceDelta(executed_tools=[executed_tool])]), chunk([])
+    mock_client = MockGroq.create_mock_stream(stream)
+    m = GroqModel('llama-3.3-70b-versatile', provider=GroqProvider(groq_client=mock_client))
+
+    async with m.request_stream([ModelRequest.user_text_prompt('')], None, ModelRequestParameters()) as response:
+        events = [event async for event in response]
+
+    assert [event.part for event in events if isinstance(event, PartStartEvent)] == snapshot(
+        [
+            TextPart(content='<thi'),
+            NativeToolCallPart(tool_name='web_search', args={'query': 'x'}, tool_call_id=IsStr(), provider_name='groq'),
+        ]
+    )
 
 
 async def test_extra_headers(allow_model_requests: None, groq_api_key: str):

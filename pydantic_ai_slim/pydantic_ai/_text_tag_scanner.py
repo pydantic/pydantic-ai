@@ -39,21 +39,6 @@ def _literal_matcher(literal: str) -> _Matcher:
     return match
 
 
-def _named_open_matcher(name: str) -> _Matcher:
-    full = re.compile(rf'<\s*{re.escape(name)}(?:\s[^<>]*)?>')
-
-    def match(candidate: str) -> tuple[_MatchState, int]:
-        if m := full.match(candidate):
-            return 'match', m.end()
-        rest = candidate[1:].lstrip()
-        if len(rest) <= len(name):
-            return ('partial' if name.startswith(rest) else 'none'), 0
-        tail = rest[len(name) :]
-        return ('partial' if rest.startswith(name) and tail[0].isspace() and not {'<', '>'} & set(tail) else 'none'), 0
-
-    return match
-
-
 def _named_close_matcher(name: str) -> _Matcher:
     full = re.compile(rf'</\s*{re.escape(name)}\s*>')
 
@@ -127,12 +112,25 @@ class TagSpec:
         Whitespace is allowed after the `<` and `</`, and the opening tag may carry attributes, which stay in the
         raw text of the opening tag.
         """
+        full = re.compile(rf'<\s*{re.escape(name)}(?:\s[^<>]*)?>')
+
+        def match_open(candidate: str) -> tuple[_MatchState, int]:
+            if m := full.match(candidate):
+                return 'match', m.end()
+            rest = candidate[1:].lstrip()
+            if len(rest) <= len(name):
+                return ('partial' if name.startswith(rest) else 'none'), 0
+            tail = rest[len(name) :]
+            return (
+                'partial' if rest.startswith(name) and tail[0].isspace() and not {'<', '>'} & set(tail) else 'none'
+            ), 0
+
         return cls(
             name=name,
             body=body,
             open_trigger='<',
             close_trigger='<',
-            match_open=_named_open_matcher(name),
+            match_open=match_open,
             match_close=_named_close_matcher(name),
             holdback_cap=holdback_cap,
             start_only=start_only,
@@ -174,30 +172,30 @@ class TagEnd:
 Segment = Text | TagStart | TagBody | TagEnd
 
 
-def _run_key(segment: Segment) -> tuple[type, TagSpec | None] | None:
-    """What adjacent segments share to be merged: text with text, and a tag's body with the same tag's body."""
-    if isinstance(segment, Text):
-        return Text, None
-    if isinstance(segment, TagBody):
-        return TagBody, segment.spec
-    return None
-
-
-def _join(run: list[Segment]) -> Segment:
-    first = run[0]
-    text = ''.join(segment.text for segment in run if isinstance(segment, Text | TagBody))
-    if isinstance(first, Text):
-        return Text(text)
-    assert isinstance(first, TagBody)
-    return TagBody(first.spec, text)
-
-
 def _coalesce(segments: list[Segment]) -> list[Segment]:
     """Merge adjacent text segments, and adjacent body segments of the same tag, joining each run once."""
     out: list[Segment] = []
-    for key, group in groupby(segments, _run_key):
+    # Text merges with text, and a tag's body with the same tag's body.
+    for key, group in groupby(
+        segments,
+        lambda segment: (
+            (Text, None)
+            if isinstance(segment, Text)
+            else (TagBody, segment.spec)
+            if isinstance(segment, TagBody)
+            else None
+        ),
+    ):
         run = list(group)
-        out.extend(run if key is None or len(run) == 1 else [_join(run)])
+        if key is None or len(run) == 1:
+            out.extend(run)
+            continue
+        text = ''.join(segment.text for segment in run if isinstance(segment, Text | TagBody))
+        first = run[0]
+        if isinstance(first, TagBody):
+            out.append(TagBody(first.spec, text))
+        else:
+            out.append(Text(text))
     return out
 
 
