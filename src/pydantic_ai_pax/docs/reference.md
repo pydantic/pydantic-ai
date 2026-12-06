@@ -3232,8 +3232,8 @@ pax --resume SESSION-ID
 
 The command repeats `--database`, when it is not the default, and `--agent`. It leaves out `-m`,
 `--minimal`, `-x`, and `--request-limit`; add them again if you want them. It prints nothing when an
-argument holds a non-printable character; off Windows, a backslash or a curly single quote (U+2018 to
-U+201B); or, on Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C to U+201E).
+argument holds a non-printable character; off Windows, a backslash, `!`, or a curly single quote (U+2018
+to U+201B); or, on Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C to U+201E).
 On Windows, whitespace, a cmd or PowerShell syntax character, or a curly single quote gets the
 argument wrapped in double quotes. It prints nothing for a session in another folder when
 `--agent MODULE:ATTR` names a module only the launch folder provides. `--resume SESSION-ID` works

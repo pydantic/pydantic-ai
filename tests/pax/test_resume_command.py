@@ -274,6 +274,7 @@ def test_an_agent_module_in_an_environment_inside_the_launch_folder_counts_as_in
         ('linux', 'new\nline', None),
         ('linux', "a\\'b; echo hi #", None),
         ('linux', 'back\\slash', None),
+        ('linux', 'wow!', None),
         ('linux', 'q\u2018x', None),
         ('linux', 'q\u2019x', None),
         ('linux', 'q\u201ax', None),

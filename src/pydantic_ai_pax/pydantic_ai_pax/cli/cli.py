@@ -53,9 +53,14 @@ _EXPANDED_IN_QUOTES = frozenset('"%$`!\u201c\u201d\u201e')
 The last three are PowerShell's curly double quotes, the other `double-quote-character` productions of its
 language specification beside the ASCII one: each closes a string an ASCII `"` opened.
 """
-_MISREAD_BY_SOME_POSIX_SHELL = frozenset('\\') | _CURLY_SINGLE_QUOTES
-"""Characters `shlex.join` leaves inside ASCII single quotes, where fish reads a backslash before an apostrophe as
-an escape and `pwsh` closes the string at a curly single quote; the shell the line is pasted into is unknown."""
+_MISREAD_BY_SOME_POSIX_SHELL = frozenset('\\!') | _CURLY_SINGLE_QUOTES
+"""Characters `shlex.join` leaves inside ASCII single quotes that bash, zsh, fish, PowerShell or tcsh reads specially.
+
+The shell the line is pasted into is unknown, so the command is left out when one of these shells would misread it:
+fish takes a backslash before an apostrophe as an escape, PowerShell closes the string at a curly single quote, and
+tcsh runs history substitution on `!`, which only a backslash stops. Together with POSIX quoting, the set covers
+every character those five shells read specially inside single quotes; other shells are out of scope.
+"""
 
 
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
