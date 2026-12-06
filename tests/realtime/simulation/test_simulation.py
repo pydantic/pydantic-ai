@@ -35,6 +35,7 @@ with try_import() as imports_successful:
 
     from ._elevenlabs_agents import ElevenLabsAgentsMachine, ElevenLabsAgentsOptions, ElevenLabsAgentsSimulation
     from ._findings import FINDINGS_BY_ID, KNOWN_FINDINGS
+    from ._fishaudio_agents import FishAudioAgentsMachine, FishAudioAgentsOptions, FishAudioAgentsSimulation
     from ._gemini import GeminiBehavior, GeminiMachine, GeminiSimulation
     from ._live import LiveMachine, LiveSimulation
     from ._machine import KNOWN_HIT_COUNTS
@@ -77,6 +78,7 @@ def exploration_settings() -> settings:
         pytest.param(GeminiMachine, id='gemini'),
         pytest.param(LiveMachine, id='gpt-live'),
         pytest.param(ElevenLabsAgentsMachine, id='elevenlabs-agents'),
+        pytest.param(FishAudioAgentsMachine, id='fishaudio-agents'),
     ]
     if imports_successful()
     else [],
@@ -3339,6 +3341,56 @@ def test_elevenlabs_agents_parallel_tool_calls_are_one_response() -> None:
         sim.report_usage()
 
     run_clean(ElevenLabsAgentsSimulation(), scenario)
+
+
+# --- Fish Audio Agents ------------------------------------------------------------------------------
+
+
+def test_baseline_fishaudio_agents_conversation() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.call_tool()
+        sim.wait_for_reply()
+        sim.finish_tool()
+        sim.speak(chunks=2)
+        sim.finish()
+        sim.send_audio()
+        sim.user_says()
+        sim.speak()
+        sim.finish()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(), scenario)
+
+
+def test_fishaudio_agents_text_only_and_parallel_tools() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.call_tool(count=2)
+        sim.advance_time(0.1)
+        sim.finish_tool(call=0)
+        sim.finish_tool(call=0)
+        sim.speak()
+        sim.finish()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(fishaudio=FishAudioAgentsOptions(text_only=True)), scenario)
+
+
+def test_fishaudio_agents_interrupt_and_drop() -> None:
+    def scenario(sim: FishAudioAgentsSimulation) -> None:
+        sim.send_text()
+        sim.speak(chunks=2)
+        sim.interrupt(mode='cancel')
+        sim.deliver()
+        sim.send_text()
+        sim.speak()
+        sim.user_says()
+        sim.speak()
+        sim.drop()
+        sim.settle()
+
+    run_clean(FishAudioAgentsSimulation(), scenario)
 
 
 def test_scenario_vertex_cut_off_reply_is_taken_for_the_text_that_cut_it() -> None:

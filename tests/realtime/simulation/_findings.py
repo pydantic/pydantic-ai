@@ -68,7 +68,7 @@ def _context_responses(sim: Simulation, violation: InvariantViolation) -> list[T
     return [response for response in found if response is not None]
 
 
-ALL = frozenset({'openai', 'azure', 'xai', 'elevenlabs', 'gemini', 'gpt-live', 'elevenlabs-agents'})
+ALL = frozenset({'openai', 'azure', 'xai', 'elevenlabs', 'gemini', 'gpt-live', 'elevenlabs-agents', 'fishaudio-agents'})
 OPENAI_PROTOCOL = frozenset({'openai', 'azure', 'xai', 'elevenlabs'})
 GEMINI = frozenset({'gemini'})
 
@@ -171,7 +171,7 @@ UNACKNOWLEDGED_INPUT_PLACED_AFTER_THE_REPLY = Finding(
     ),
     evidence='simulated',
     codes=frozenset({'history.order'}),
-    providers=GEMINI | {'gpt-live', 'elevenlabs-agents'},
+    providers=GEMINI | {'gpt-live', 'elevenlabs-agents', 'fishaudio-agents'},
     matches=_sent_before_reply_content,
     accepted=True,
 )
@@ -228,7 +228,7 @@ RESERVATION_TAKEN_BY_OTHER_RESPONSE = Finding(
     tracked_by='a provider signal that tells which reply answers an input sent as another started',
     evidence='simulated',
     codes=frozenset({'wait.early', 'turn_complete.while_owed'}),
-    providers=frozenset({'gemini', 'elevenlabs-agents'}),
+    providers=frozenset({'gemini', 'elevenlabs-agents', 'fishaudio-agents'}),
     matches=lambda sim, violation: (
         _cut_off_where_speech_is_unreported(sim, violation) or _reply_taken_by_earlier_response(sim, violation)
     ),

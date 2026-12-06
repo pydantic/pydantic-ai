@@ -1,0 +1,1996 @@
+"""Offline unit and mock-room integration tests for `FishAudioAgentsRealtimeModel`."""
+
+from __future__ import annotations as _annotations
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx2
+import pytest
+from inline_snapshot import snapshot
+from opentelemetry.sdk.trace import TracerProvider
+from pydantic import BaseModel
+
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import ModelHTTPError, UnsupportedSettingWarning, UserError
+from pydantic_ai.messages import (
+    AudioUrl,
+    BinaryAudio,
+    CachePoint,
+    ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    PartDeltaEvent,
+    PartStartEvent,
+    RealtimeResponseInterruptedEvent,
+    RealtimeSessionErrorEvent,
+    RealtimeSessionReconnectEvent,
+    RealtimeTurnCompleteEvent,
+    SpeechPart,
+    SpeechPartDelta,
+    SystemPromptPart,
+    TextContent,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.providers.fishaudio import FishAudioProvider
+from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.realtime import RealtimeError
+from pydantic_ai.realtime.codec import (
+    CommitAudio,
+    TextContext,
+    ToolResult,
+)
+from pydantic_ai.settings import ToolOrOutput
+
+from ..conftest import try_import
+
+with try_import() as imports_successful:
+    from livekit import rtc
+    from livekit.rtc.participant import PublishDataError, PublishTrackError
+
+    from pydantic_ai.realtime import fishaudio_agents as rt_fish
+    from pydantic_ai.realtime.fishaudio_agents import (
+        FishAudioAgentsContextSettings,
+        FishAudioAgentsRealtimeConnection,
+        FishAudioAgentsRealtimeModel,
+        FishAudioAgentsRealtimeModelSettings,
+        _AgentStateEvent,  # pyright: ignore[reportPrivateUsage]
+        _AudioChunkEvent,  # pyright: ignore[reportPrivateUsage]
+        _DataEvent,  # pyright: ignore[reportPrivateUsage]
+        _DisconnectEvent,  # pyright: ignore[reportPrivateUsage]
+        _LiveKitRoomTransport,  # pyright: ignore[reportPrivateUsage]
+        _LiveKitTransport,  # pyright: ignore[reportPrivateUsage]
+        _LiveKitTransportError,  # pyright: ignore[reportPrivateUsage]
+        _ReconnectEvent,  # pyright: ignore[reportPrivateUsage]
+        _TranscriptionEvent,  # pyright: ignore[reportPrivateUsage]
+        _TransportEvent,  # pyright: ignore[reportPrivateUsage]
+    )
+
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='livekit not installed')
+
+AGENT_ID = 'agent_fish_test'
+PCM_CHUNK = b'\x01\x02' * 480  # 20ms at 24kHz mono PCM16
+
+
+class _SearchFilter(BaseModel):
+    tag: str
+
+
+# --- Test doubles ---------------------------------------------------------------------------------
+
+
+@dataclass
+class FakeLiveKitTransport:
+    """In-memory `_LiveKitTransport` for deterministic offline protocol tests."""
+
+    local_identity: str = 'user_local'
+    connected: bool = True
+    reconnecting: bool = False
+    published_data: list[tuple[str, dict[str, Any]]] = field(default_factory=list[tuple[str, dict[str, Any]]])
+    sent_audio: list[bytes] = field(default_factory=list[bytes])
+    closed: bool = False
+    _queue: asyncio.Queue[_TransportEvent | Exception] = field(
+        default_factory=asyncio.Queue[_TransportEvent | Exception]
+    )
+    _published_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def is_connected(self) -> bool:
+        return self.connected and not self.closed
+
+    @property
+    def is_reconnecting(self) -> bool:
+        return self.reconnecting
+
+    def push(self, event: _TransportEvent | Exception) -> None:
+        self._queue.put_nowait(event)
+
+    def push_agent_event(self, payload: dict[str, Any], *, topic: str | None = 'agent-event') -> None:
+        self.push(_DataEvent(topic=topic, payload=json.dumps(payload).encode('utf-8')))
+
+    async def publish_data(self, payload: bytes, *, topic: str) -> None:
+        if not self.is_connected or self.reconnecting:
+            raise _LiveKitTransportError('transport disconnected or reconnecting')
+        self.published_data.append((topic, json.loads(payload.decode('utf-8'))))
+        self._published_event.set()
+
+    async def send_audio(self, pcm: bytes) -> None:
+        self.sent_audio.append(pcm)
+
+    async def next_event(self) -> _TransportEvent:
+        item = await self._queue.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+        self.connected = False
+
+
+@dataclass
+class FakeFishRest:
+    """In-memory Fish Audio `/v1/agent/*` REST service."""
+
+    publication_state: str = 'live'
+    overrides_allowed: list[str] = field(
+        default_factory=lambda: ['system_prompt', 'first_message', 'voice_id', 'language', 'asr.model', 'llm.fallback']
+    )
+    live_version_number: int = 2
+    live_config_hash: str = 'sha256:live_v2'
+    draft_config_hash: str = 'sha256:live_v2'
+    live_tool_ids: list[str] = field(default_factory=list[str])
+    draft_tool_ids: list[str] = field(default_factory=list[str])
+    tools: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
+    tool_dependents: dict[str, list[dict[str, str]]] = field(default_factory=dict[str, list[dict[str, str]]])
+    session_response: dict[str, Any] = field(
+        default_factory=lambda: {
+            'session_id': 'sess_123',
+            'expires_at': '2026-12-06T22:00:00Z',
+            'max_duration_seconds': 1800,
+            'transport': 'livekit',
+            'livekit_url': 'wss://livekit.fish.test',
+            'token': 'jwt_single_use',
+        }
+    )
+    requests: list[tuple[str, str, dict[str, Any] | None, dict[str, str]]] = field(
+        default_factory=list[tuple[str, str, dict[str, Any] | None, dict[str, str]]]
+    )
+    _next_tool_id: int = 1
+    custom_handler: Callable[[httpx2.Request], httpx2.Response | None] | None = None
+
+    def make_client(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(self._handle))
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode('utf-8')) if request.content else None
+        self.requests.append((request.method, request.url.path, body, dict(request.headers)))
+        if self.custom_handler is not None and (override := self.custom_handler(request)) is not None:
+            return override
+        path = request.url.path
+        if path.startswith('/v1/agent/agents/'):
+            return self._handle_agent_request(request.method, path, body)
+        if path.startswith('/v1/agent/tools'):
+            return self._handle_tool_request(request.method, path, body)
+        if request.method == 'POST' and path == '/v1/agent/sessions':
+            return httpx2.Response(201, json=self.session_response)
+        raise AssertionError(f'unhandled {request.method} {path}')  # pragma: no cover
+
+    def _handle_agent_request(self, method: str, path: str, body: dict[str, Any] | None) -> httpx2.Response:
+        if method == 'GET' and path == f'/v1/agent/agents/{AGENT_ID}':
+            return httpx2.Response(
+                200,
+                json={
+                    'agent_id': AGENT_ID,
+                    'workspace_id': 'ws_1',
+                    'name': 'Test Agent',
+                    'status': 'active',
+                    'publication_state': self.publication_state,
+                    'overrides_allowed': self.overrides_allowed,
+                },
+            )
+        if method == 'GET' and path == f'/v1/agent/agents/{AGENT_ID}/versions':
+            versions = (
+                [{'version_number': self.live_version_number, 'config_hash': self.live_config_hash, 'is_live': True}]
+                if self.publication_state == 'live'
+                else []
+            )
+            return httpx2.Response(200, json={'versions': versions, 'has_more': False})
+        if method == 'GET' and path == f'/v1/agent/agents/{AGENT_ID}/versions/{self.live_version_number}':
+            return httpx2.Response(
+                200,
+                json={
+                    'version_number': self.live_version_number,
+                    'config_hash': self.live_config_hash,
+                    'is_live': True,
+                    'config': {'tools': {'enabled': True, 'tool_ids': list(self.live_tool_ids)}},
+                },
+            )
+        if method == 'GET' and path == f'/v1/agent/agents/{AGENT_ID}/config':
+            return httpx2.Response(
+                200,
+                json={
+                    'agent_id': AGENT_ID,
+                    'config_hash': self.draft_config_hash,
+                    'tools': {'enabled': True, 'tool_ids': list(self.draft_tool_ids)},
+                },
+            )
+        if method == 'POST' and path == f'/v1/agent/agents/{AGENT_ID}/publish':
+            return self._handle_publish(body)
+        raise AssertionError(f'unhandled {method} {path}')  # pragma: no cover
+
+    def _handle_publish(self, body: dict[str, Any] | None) -> httpx2.Response:
+        assert body is not None
+        assert body.get('expected_config_hash') == self.draft_config_hash
+        if (cfg := body.get('config')) and 'tools' in cfg and 'tool_ids' in cfg['tools']:
+            self.draft_tool_ids = list(cfg['tools']['tool_ids'])
+            self.draft_config_hash = f'{self.draft_config_hash}_published'
+        self.live_tool_ids = list(self.draft_tool_ids)
+        self.live_config_hash = self.draft_config_hash
+        self.live_version_number += 1
+        return httpx2.Response(
+            200,
+            json={
+                'version_number': self.live_version_number,
+                'config_hash': self.live_config_hash,
+                'published_at': '2026-12-06T21:00:00Z',
+                'is_live': True,
+                'created': True,
+                'config': {'tools': {'enabled': True, 'tool_ids': list(self.live_tool_ids)}},
+            },
+        )
+
+    def _handle_tool_request(self, method: str, path: str, body: dict[str, Any] | None) -> httpx2.Response:
+        if method == 'GET' and path == '/v1/agent/tools':
+            summaries = [
+                {
+                    'tool_id': tid,
+                    'workspace_id': 'ws_1',
+                    'name': tool['name'],
+                    'description': tool.get('description', ''),
+                    'tool_type': tool.get('tool_type', 'client'),
+                }
+                for tid, tool in self.tools.items()
+            ]
+            return httpx2.Response(200, json={'tools': summaries, 'has_more': False})
+        if method == 'POST' and path == '/v1/agent/tools':
+            assert body is not None
+            tid = f'tool_created_{self._next_tool_id}'
+            self._next_tool_id += 1
+            stored = {'tool_id': tid, 'workspace_id': 'ws_1', 'timeout_seconds': 30, **body}
+            self.tools[tid] = stored
+            return httpx2.Response(201, json=stored)
+        if path.startswith('/v1/agent/tools/') and path.endswith('/agents') and method == 'GET':
+            tid = path.removeprefix('/v1/agent/tools/').removesuffix('/agents')
+            deps = self.tool_dependents.get(tid, [{'agent_id': AGENT_ID, 'name': 'Test Agent'}])
+            return httpx2.Response(200, json={'agents': deps, 'total': len(deps)})
+        if path.startswith('/v1/agent/tools/'):
+            tid = path.removeprefix('/v1/agent/tools/')
+            if tid not in self.tools:
+                return httpx2.Response(404, json={'detail': 'not found'})
+            if method == 'GET':
+                return httpx2.Response(200, json=self.tools[tid])
+            if method == 'PATCH':
+                assert body is not None
+                self.tools[tid].update(body)
+                assert tid in self.draft_tool_ids
+                self.draft_config_hash = f'{self.draft_config_hash}_patched'
+                return httpx2.Response(200, json=self.tools[tid])
+        raise AssertionError(f'unhandled {method} {path}')  # pragma: no cover
+
+
+def _make_model(
+    rest: FakeFishRest,
+    transport: FakeLiveKitTransport,
+    *,
+    settings: FishAudioAgentsRealtimeModelSettings | None = None,
+    profile: dict[str, Any] | None = None,
+    connect_error: Exception | None = None,
+) -> FishAudioAgentsRealtimeModel:
+    provider = FishAudioProvider(api_key='fish-test-key', http_client=rest.make_client())
+    model = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=provider,
+        settings=settings,
+        profile=profile,  # pyright: ignore[reportArgumentType]
+    )
+
+    @asynccontextmanager
+    async def _fake_open(
+        url: str,
+        token: str,
+        *,
+        input_sample_rate: int,
+        output_sample_rate: int,
+        connect_timeout: float,
+        publish_audio: bool,
+    ) -> AsyncGenerator[_LiveKitTransport]:
+        if connect_error is not None:
+            raise connect_error
+        try:
+            yield transport
+        finally:
+            await transport.close()
+
+    model._open_transport = _fake_open  # pyright: ignore[reportPrivateUsage]
+    return model
+
+
+# --- Profile & constructor tests ------------------------------------------------------------------
+
+
+def test_profile_flags_are_honest() -> None:
+    model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=FishAudioProvider(api_key='k'))
+    assert model.model_name == AGENT_ID
+    assert model.system == 'fishaudio'
+    profile = model.profile
+    assert profile.get('synthesizes_turn_boundary') is True
+    assert profile.get('supports_interruption') is True
+    assert profile.get('supports_output_truncation') is False
+    assert profile.get('supports_text_output') is True
+    assert profile.get('supports_image_input') is False
+    assert profile.get('supports_manual_turn_control') is False
+    assert profile.get('supports_session_seeding') is False
+    assert profile.get('supports_system_messages') is False
+    assert profile.get('supports_webrtc') is False
+    assert profile.get('supports_thinking') is False
+    assert profile.get('supports_tool_updates') is False
+    assert profile.get('async_tool_call_mode') == 'never'
+    assert profile.get('emits_input_speech_events') is False
+    assert profile.get('output_speech_timestamp_granularity') is None
+    assert profile.get('response_usage_covers_context') is False
+    assert profile.get('context_window') is None
+    assert profile.get('audio_input_sample_rate') == 24000
+    assert profile.get('audio_output_sample_rate') == 24000
+
+    custom = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='k'),
+        profile={'audio_input_sample_rate': 16000, 'audio_output_sample_rate': 48000},
+    )
+    assert custom.audio_input_sample_rate == 16000
+    assert custom.audio_output_sample_rate == 48000
+
+
+def test_model_rejects_foreign_provider() -> None:
+    with pytest.raises(UserError, match='requires a `FishAudioProvider`'):
+        FishAudioAgentsRealtimeModel(
+            AGENT_ID,
+            provider=OpenAIProvider(api_key='k'),  # pyright: ignore[reportArgumentType]
+        )
+
+
+# --- Preflight, settings, overrides, transport validation ----------------------------------------
+
+
+async def test_settings_validation_and_tool_choice_guards() -> None:
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+
+    @agent.tool_plain
+    async def lookup(query: str) -> str:
+        """Look up a query."""
+        raise NotImplementedError
+
+    # turn_detection=False raises
+    model = _make_model(rest, transport, settings={'turn_detection': False})
+    with pytest.raises(UserError, match='turn_detection'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # mutually exclusive first_message + first_message_prompt raises
+    model = _make_model(
+        rest,
+        transport,
+        settings={'fishaudio_agents_first_message': 'Hi', 'fishaudio_agents_first_message_prompt': 'Greet'},
+    )
+    with pytest.raises(UserError, match='mutually exclusive'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # forced tool_choice raises
+    model = _make_model(rest, transport, settings={'tool_choice': 'required'})
+    with pytest.raises(UserError, match="can't force a tool call"):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # restrictive tool_choice='none' raises
+    model = _make_model(rest, transport, settings={'tool_choice': 'none'})
+    with pytest.raises(UserError, match='per-session `tool_choice` restrictions'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # restrictive allow-list raises
+    @agent.tool_plain
+    async def other(x: str) -> str:
+        """Other tool."""
+        raise NotImplementedError
+
+    model = _make_model(rest, transport, settings={'tool_choice': ToolOrOutput(function_tools=['lookup'])})
+    with pytest.raises(UserError, match='per-session `tool_choice` restrictions'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+
+async def test_override_permissions_checked_and_payload_built_with_traceparent() -> None:
+    rest = FakeFishRest(overrides_allowed=['voice_id'])
+    transport = FakeLiveKitTransport()
+    agent = Agent(instructions='Be terse.')
+    model = _make_model(
+        rest,
+        transport,
+        settings={
+            'fishaudio_agents_voice_id': 'v1',
+            'fishaudio_agents_language': 'ja',
+            'fishaudio_agents_first_message': 'Hello!',
+        },
+    )
+    with pytest.raises(UserError) as exc_info:
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert '`system_prompt`' in str(exc_info.value)
+    assert '`language`' in str(exc_info.value)
+    assert '`first_message`' in str(exc_info.value)
+    assert '`voice_id`' not in str(exc_info.value)
+
+    # Now permit all overrides and verify session creation payload + W3C traceparent header.
+    rest.overrides_allowed = [
+        'system_prompt',
+        'first_message',
+        'voice_id',
+        'language',
+        'asr.model',
+        'llm.fallback',
+    ]
+    rest.requests.clear()
+    settings = FishAudioAgentsRealtimeModelSettings(
+        fishaudio_agents_voice_id='v1',
+        fishaudio_agents_language='ja',
+        fishaudio_agents_first_message_prompt='Greet warmly',
+        fishaudio_agents_first_message_start='wait_for_caller',
+        fishaudio_agents_first_message_max_wait_ms=2500,
+        fishaudio_agents_first_message_interruptible=False,
+        fishaudio_agents_asr_model='deepgram:nova-3',
+        fishaudio_agents_llm_fallback={'mode': 'manual', 'models': [{'model': 'google/gemini-3.8-flash'}]},
+        fishaudio_agents_dynamic_variables={'name': 'Ada'},
+        fishaudio_agents_llm_extra_body={'thread_id': 't1'},
+        fishaudio_agents_end_user_id='user_42',
+        fishaudio_agents_session_name='Support call',
+        fishaudio_agents_timezone='Asia/Tokyo',
+        fishaudio_agents_client_timezone='UTC',
+        fishaudio_agents_context=FishAudioAgentsContextSettings(current_time=False),
+        fishaudio_agents_metadata={'plan': 'pro'},
+        fishaudio_agents_tool_events=False,
+        fishaudio_agents_record_audio=False,
+        fishaudio_agents_overrides={'voice_id': 'v_override', 'extra': {'nested': 1}},
+        fishaudio_agents_tool_sync='off',
+    )
+    model = _make_model(rest, transport, settings=settings)
+
+    tracer_provider = TracerProvider()
+    tracer = tracer_provider.get_tracer(__name__)
+    with tracer.start_as_current_span('outer'):
+        async with agent.realtime(model).session() as session:
+            transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+            _ = [e async for e in session]
+
+    session_reqs = [req for req in rest.requests if req[0] == 'POST' and req[1] == '/v1/agent/sessions']
+    assert len(session_reqs) == 1
+    _, _, body, headers = session_reqs[0]
+    assert headers.get('authorization') == 'Bearer fish-test-key'
+    assert 'traceparent' in {k.lower() for k in headers}
+    assert body == snapshot(
+        {
+            'agent_id': 'agent_fish_test',
+            'overrides': {
+                'system_prompt': 'Be terse.',
+                'first_message_prompt': 'Greet warmly',
+                'first_message_start': 'wait_for_caller',
+                'first_message_max_wait_ms': 2500,
+                'first_message_interruptible': False,
+                'voice_id': 'v_override',
+                'language': 'ja',
+                'asr': {'model': 'deepgram:nova-3'},
+                'llm': {'fallback': {'mode': 'manual', 'models': [{'model': 'google/gemini-3.8-flash'}]}},
+                'extra': {'nested': 1},
+            },
+            'name': 'Support call',
+            'timezone': 'Asia/Tokyo',
+            'client_timezone': 'UTC',
+            'context': {'current_time': False},
+            'dynamic_variables': {'name': 'Ada'},
+            'end_user_id': 'user_42',
+            'metadata': {'plan': 'pro'},
+            'llm_extra_body': {'thread_id': 't1'},
+            'tool_events': False,
+            'record_audio': False,
+        }
+    )
+
+
+async def test_unknown_transport_missing_credentials_and_rest_errors() -> None:
+    agent = Agent()
+
+    # Unrecognized transport arm fails explicitly.
+    rest = FakeFishRest(
+        session_response={
+            'session_id': 's1',
+            'transport': 'future_quic',
+            'livekit_url': 'wss://x',
+            'token': 't',
+        }
+    )
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(RealtimeError, match="Unsupported Fish Audio Agents session transport 'future_quic'"):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # Missing livekit_url or token fails explicitly.
+    rest = FakeFishRest(session_response={'session_id': 's1', 'transport': 'livekit', 'livekit_url': None, 'token': ''})
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(RealtimeError, match='missing `livekit_url` or `token`'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # LiveKit connect failure maps to RealtimeError.
+    rest = FakeFishRest()
+    model = _make_model(
+        rest,
+        FakeLiveKitTransport(),
+        connect_error=_LiveKitTransportError('handshake failed'),
+        settings={'fishaudio_agents_tool_sync': 'off'},
+    )
+    with pytest.raises(RealtimeError, match='handshake failed'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # HTTP error maps to ModelHTTPError.
+    rest = FakeFishRest(custom_handler=lambda req: httpx2.Response(401, text='invalid key'))
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(ModelHTTPError) as exc_info:
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert exc_info.value.status_code == 401
+
+    # REST transport error maps to RealtimeError.
+    def _boom(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('network down')
+
+    rest = FakeFishRest(custom_handler=_boom)
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(RealtimeError, match='Could not reach the Fish Audio API'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # Unpublished agent rejected in both `'off'` and `'error'` modes.
+    rest = FakeFishRest(publication_state='draft')
+    for mode in ('off', 'error'):
+        model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': mode})
+        with pytest.raises(UserError, match='no published version yet'):
+            async with agent.realtime(model).session():
+                pass  # pragma: no cover
+
+
+async def test_unsupported_settings_warnings() -> None:
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+
+    @agent.tool_plain
+    async def ping() -> str:
+        """Ping."""
+        raise NotImplementedError
+
+    model = _make_model(
+        rest,
+        transport,
+        settings={
+            'fishaudio_agents_tool_sync': 'off',
+            'parallel_tool_calls': False,
+            'reconnect': {'max_attempts': 2},
+        },
+    )
+    with pytest.warns(UnsupportedSettingWarning):
+        async with agent.realtime(model).session() as session:
+            transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+            _ = [e async for e in session]
+
+
+# --- Tool sync & draft/publish safety -------------------------------------------------------------
+
+
+async def test_tool_sync_error_mode_reports_all_mismatches() -> None:
+    agent = Agent()
+
+    @agent.tool_plain
+    async def search(query: str, filt: _SearchFilter | None = None) -> str:
+        """Search items."""
+        raise NotImplementedError
+
+    @agent.tool_plain
+    async def missing_remote(x: str) -> str:
+        """Not on server."""
+        raise NotImplementedError
+
+    rest = FakeFishRest(
+        live_tool_ids=['t_search', 't_extra', 't_webhook', 't_dangling'],
+        draft_tool_ids=['t_search', 't_extra', 't_webhook', 't_dangling'],
+        tools={
+            't_search': {
+                'tool_id': 't_search',
+                'name': 'search',
+                'description': 'Old description',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'query': {'type': 'integer'}}, 'required': ['query']},
+                'expects_response': False,
+            },
+            't_extra': {
+                'tool_id': 't_extra',
+                'name': 'extra_remote',
+                'description': 'Extra',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {}},
+                'expects_response': True,
+            },
+            # Server-side webhook tool is ignored by client tool comparison.
+            't_webhook': {
+                'tool_id': 't_webhook',
+                'name': 'server_lookup',
+                'description': 'Webhook',
+                'tool_type': 'webhook',
+                'parameters': {'type': 'object', 'properties': {}},
+            },
+        },
+    )
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'error'})
+    with pytest.raises(UserError) as exc_info:
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    msg = str(exc_info.value)
+    assert "tool 'missing_remote' is not configured on the agent" in msg
+    assert "agent client tool 'extra_remote' is not defined by this agent run" in msg
+    assert "tool 'search' differs in description" in msg
+    assert "tool 'search' differs in parameters schema" in msg
+    assert "agent client tool 'search' has `expects_response` disabled" in msg
+    assert 'server_lookup' not in msg
+
+
+async def test_tool_sync_refuses_dirty_draft_before_any_mutation() -> None:
+    agent = Agent()
+
+    @agent.tool_plain
+    async def lookup(order_id: str) -> str:
+        """Look up order."""
+        raise NotImplementedError
+
+    rest = FakeFishRest(
+        live_config_hash='sha256:live_v2',
+        draft_config_hash='sha256:dirty_draft',
+        live_tool_ids=[],
+        draft_tool_ids=[],
+    )
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'sync'})
+    with pytest.raises(UserError, match='already has unpublished changes'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    # Zero write requests were made.
+    assert not any(method in ('POST', 'PATCH', 'DELETE') for method, _, _, _ in rest.requests)
+
+
+async def test_tool_sync_rejects_invalid_tool_name_before_any_mutation() -> None:
+    agent = Agent()
+
+    @agent.tool_plain(name='_reserved_name')
+    async def bad_tool() -> str:
+        """Starts with underscore."""
+        raise NotImplementedError
+
+    rest = FakeFishRest()
+    model = _make_model(rest, FakeLiveKitTransport(), settings={'fishaudio_agents_tool_sync': 'sync'})
+    with pytest.raises(UserError, match='does not match Fish Audio client tool naming rules'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+    assert not any(method in ('POST', 'PATCH', 'DELETE') for method, _, _, _ in rest.requests)
+
+
+async def test_tool_sync_patches_only_owned_fields_clones_shared_adopts_orphan_and_publishes() -> None:
+    agent = Agent()
+
+    @agent.tool_plain
+    async def owned_tool(city: str) -> str:
+        """Updated weather lookup."""
+        raise NotImplementedError
+
+    @agent.tool_plain
+    async def shared_tool(code: str) -> str:
+        """Updated shared tool."""
+        raise NotImplementedError
+
+    @agent.tool_plain
+    async def orphan_tool(query: str) -> str:
+        """Matches unattached orphan."""
+        raise NotImplementedError
+
+    @agent.tool_plain
+    async def brand_new(items: list[str]) -> str:
+        """Created fresh."""
+        raise NotImplementedError
+
+    orphan_schema = {
+        'type': 'object',
+        'properties': {'query': {'type': 'string'}},
+        'required': ['query'],
+        'additionalProperties': False,
+    }
+    rest = FakeFishRest(
+        live_tool_ids=['t_webhook', 't_owned', 't_shared', 't_detached'],
+        draft_tool_ids=['t_webhook', 't_owned', 't_shared', 't_detached'],
+        tools={
+            't_webhook': {
+                'tool_id': 't_webhook',
+                'name': 'crm_sync',
+                'description': 'Server webhook',
+                'tool_type': 'webhook',
+                'parameters': {'type': 'object', 'properties': {}},
+            },
+            't_owned': {
+                'tool_id': 't_owned',
+                'name': 'owned_tool',
+                'description': 'Old weather',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']},
+                'expects_response': True,
+                'timeout_seconds': 90,
+                'mock_responses': [{'name': 'sunny', 'status_code': 200, 'body': '{}'}],
+            },
+            't_shared': {
+                'tool_id': 't_shared',
+                'name': 'shared_tool',
+                'description': 'Old shared',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'code': {'type': 'string'}}, 'required': ['code']},
+                'expects_response': True,
+            },
+            't_detached': {
+                'tool_id': 't_detached',
+                'name': 'stale_client',
+                'description': 'Should be detached',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {}},
+                'expects_response': True,
+            },
+            't_orphan_busy': {
+                'tool_id': 't_orphan_busy',
+                'name': 'orphan_tool',
+                'description': 'Matches unattached orphan.',
+                'tool_type': 'client',
+                'parameters': orphan_schema,
+                'expects_response': True,
+            },
+            't_orphan_free': {
+                'tool_id': 't_orphan_free',
+                'name': 'orphan_tool',
+                'description': 'Matches unattached orphan.',
+                'tool_type': 'client',
+                'parameters': orphan_schema,
+                'expects_response': True,
+            },
+        },
+        tool_dependents={
+            't_owned': [{'agent_id': AGENT_ID, 'name': 'Test Agent'}],
+            't_shared': [{'agent_id': AGENT_ID, 'name': 'Test Agent'}, {'agent_id': 'other_agent', 'name': 'Other'}],
+            't_orphan_busy': [{'agent_id': 'other_agent', 'name': 'Other'}],
+            't_orphan_free': [],
+        },
+    )
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'sync'})
+    async with agent.realtime(model).session() as session:
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    # PATCH on `t_owned` only sent Pydantic AI-owned fields (never clobbering `timeout_seconds` or `mock_responses`).
+    patch_reqs = [req for req in rest.requests if req[0] == 'PATCH' and req[1] == '/v1/agent/tools/t_owned']
+    assert len(patch_reqs) == 1
+    patch_body = patch_reqs[0][2]
+    assert patch_body is not None
+    assert set(patch_body.keys()) == {'name', 'description', 'parameters', 'parameter_mode', 'expects_response'}
+    assert rest.tools['t_owned']['timeout_seconds'] == 90
+    assert rest.tools['t_owned']['mock_responses'] == [{'name': 'sunny', 'status_code': 200, 'body': '{}'}]
+
+    # Shared tool was NOT patched in place; a dedicated copy was created.
+    assert not any(req[0] == 'PATCH' and req[1] == '/v1/agent/tools/t_shared' for req in rest.requests)
+
+    # Publish used the post-patch `expected_config_hash` and preserved `t_webhook`, adopted `t_orphan_free`,
+    # kept `t_owned`, created dedicated `shared_tool` + `brand_new`, and detached `t_detached`.
+    publish_reqs = [
+        req for req in rest.requests if req[0] == 'POST' and req[1] == f'/v1/agent/agents/{AGENT_ID}/publish'
+    ]
+    assert len(publish_reqs) == 1
+    pub_body = publish_reqs[0][2]
+    assert pub_body is not None
+    assert pub_body['expected_config_hash'] == 'sha256:live_v2_patched'
+    assert rest.live_tool_ids == ['t_webhook', 't_owned', 'tool_created_1', 't_orphan_free', 'tool_created_2']
+
+    # Second connect with identical tools makes zero write calls!
+    rest.requests.clear()
+    transport2 = FakeLiveKitTransport()
+    model2 = _make_model(rest, transport2, settings={'fishaudio_agents_tool_sync': 'sync'})
+    async with agent.realtime(model2).session() as session:
+        transport2.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    assert not any(method in ('POST', 'PATCH') and path != '/v1/agent/sessions' for method, path, _, _ in rest.requests)
+
+
+async def test_tool_sync_version_and_workspace_pagination() -> None:
+    """Pagination loops follow `next_cursor` and guard against repeated cursors."""
+    agent = Agent()
+    version_calls = 0
+    tool_list_calls = 0
+
+    def _paginated(request: httpx2.Request) -> httpx2.Response | None:
+        nonlocal version_calls, tool_list_calls
+        if request.url.path == f'/v1/agent/agents/{AGENT_ID}/versions':
+            version_calls += 1
+            if request.url.params.get('cursor') is None:
+                return httpx2.Response(
+                    200,
+                    json={
+                        'versions': [{'version_number': 1, 'config_hash': 'h1', 'is_live': False}],
+                        'has_more': True,
+                        'next_cursor': 'c2',
+                    },
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    'versions': [{'version_number': 2, 'config_hash': 'sha256:live_v2', 'is_live': True}],
+                    'has_more': False,
+                },
+            )
+        if request.url.path == '/v1/agent/tools' and request.method == 'GET':
+            tool_list_calls += 1
+            if request.url.params.get('cursor') is None:
+                return httpx2.Response(200, json={'tools': [], 'has_more': True, 'next_cursor': 'tc2'})
+            return httpx2.Response(200, json={'tools': [], 'has_more': True, 'next_cursor': 'tc2'})  # repeated cursor
+        return None
+
+    @agent.tool_plain
+    async def hello() -> str:
+        """Say hello."""
+        raise NotImplementedError
+
+    rest = FakeFishRest(custom_handler=_paginated)
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'sync'})
+    async with agent.realtime(model).session() as session:
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    assert version_calls == 2
+    assert tool_list_calls == 2
+
+
+# --- Live session protocol tests ------------------------------------------------------------------
+
+
+async def test_spoken_conversation_audio_transcripts_and_state_orderings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 0.02)
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+
+    async with agent.realtime(model).session() as session:
+        # Stream user audio in.
+        await session.send(BinaryAudio(data=PCM_CHUNK, media_type='audio/pcm'))
+        assert transport.sent_audio == [PCM_CHUNK]
+
+        # User interim (cumulative replacement) + final transcript.
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='user_local',
+                segment_id='u1',
+                text='Hi there',
+                is_final=False,
+                is_delta=False,
+                stream_closed=True,
+            )
+        )
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='user_local',
+                segment_id='u1',
+                text='Hello there',
+                is_final=True,
+                is_delta=False,
+                stream_closed=True,
+            )
+        )
+        # Order A: agent speaks audio + incremental transcript + final transcript, then state -> listening.
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='a1',
+                text='Hi ',
+                is_final=False,
+                is_delta=True,
+                stream_started=True,
+            )
+        )
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='a1',
+                text='Hi friend!',
+                is_final=True,
+                is_delta=False,
+                stream_closed=True,
+            )
+        )
+        transport.push(_AgentStateEvent(state='listening'))
+
+        # Order B: state leaves speaking BEFORE open agent transcript stream finishes.
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='a2',
+                text='Second ',
+                is_final=False,
+                is_delta=True,
+                stream_started=True,
+            )
+        )
+        transport.push(_AgentStateEvent(state='idle'))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='a2',
+                text='Second reply.',
+                is_final=True,
+                is_delta=False,
+                stream_closed=True,
+            )
+        )
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'agent_hangup'})
+
+        events = [e async for e in session]
+
+    turn_completes = [e for e in events if isinstance(e, RealtimeTurnCompleteEvent)]
+    assert len(turn_completes) == 2
+
+    # Verify user interim cumulative replacement produced a replacement SpeechPartDelta.
+    user_deltas = [
+        e.delta
+        for e in events
+        if isinstance(e, PartDeltaEvent) and isinstance(e.delta, SpeechPartDelta) and e.delta.speaker == 'user'
+    ]
+    assert any(d.transcript == 'Hello there' for d in user_deltas)
+
+    # Verify history structure and session_id on ModelResponse.provider_details.
+    responses = [m for m in session.all_messages() if isinstance(m, ModelResponse)]
+    assert len(responses) == 2
+    assert responses[0].provider_details == {'session_id': 'sess_123'}
+    assert isinstance(responses[0].parts[0], SpeechPart)
+    assert responses[0].parts[0].transcript == 'Hi friend!'
+    assert isinstance(responses[1].parts[0], SpeechPart)
+    assert responses[1].parts[0].transcript == 'Second reply.'
+
+
+async def test_text_only_mode_and_mid_session_system_prompt() -> None:
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+    model = _make_model(
+        rest,
+        transport,
+        settings={'fishaudio_agents_tool_sync': 'off', 'output_modality': 'text'},
+    )
+
+    async with agent.realtime(model).session() as session:
+        await session.send('What is 2+2?')
+        await session.send(SystemPromptPart('Answer in French.'))
+        with pytest.raises(UserError, match='non-responding context'):
+            await session.send('silent context', respond=False)
+
+        # In text-only mode, unexpected audio chunks are ignored and final transcript ends the turn.
+        transport.push(_AgentStateEvent(state='thinking'))
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='t1',
+                text='Quatre.',
+                is_final=True,
+                is_delta=False,
+                stream_started=True,
+                stream_closed=True,
+            )
+        )
+        transport.push(_AgentStateEvent(state='idle'))
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    assert transport.published_data == [
+        ('client-event', {'type': 'user.message', 'text': 'What is 2+2?', 'audio': False}),
+        ('client-event', {'type': 'user.message', 'text': '<system>Answer in French.</system>', 'audio': False}),
+    ]
+    responses = [m for m in session.all_messages() if isinstance(m, ModelResponse)]
+    assert len(responses) == 1
+    assert responses[0].parts == [TextPart(content='Quatre.')]
+
+
+async def test_client_tools_parallel_fire_and_forget_failure_and_native_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+    called: list[str] = []
+
+    @agent.tool_plain
+    async def get_price(sku: str) -> dict[str, Any]:
+        """Return price."""
+        called.append(f'price:{sku}')
+        return {'price': 42}
+
+    @agent.tool_plain
+    async def log_metric(event: str) -> str:
+        """Fire and forget."""
+        called.append(f'metric:{event}')
+        return 'logged'
+
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    async with agent.realtime(model).session() as session:
+        # Native webhook tool started + completed, and MCP tool completed with missed start (no-replay contract).
+        transport.push_agent_event(
+            {
+                'type': 'tool.started',
+                'callId': 'wh_1',
+                'toolName': 'crm_fetch',
+                'toolSource': 'webhook',
+                'input': '{"id": 1}',
+            }
+        )
+        transport.push_agent_event(
+            {
+                'type': 'tool.completed',
+                'callId': 'wh_1',
+                'toolName': 'crm_fetch',
+                'toolSource': 'webhook',
+                'output': '{"tier": "gold"}',
+            }
+        )
+        transport.push_agent_event(
+            {
+                'type': 'tool.failed',
+                'callId': 'mcp_1',
+                'toolName': 'calendar',
+                'toolSource': 'mcp',
+                'input': '{"day": "mon"}',
+                'error': 'timeout',
+            }
+        )
+        # Client tool lifecycle events on `tool.*` must be ignored so they don't duplicate client tool calls.
+        transport.push_agent_event(
+            {'type': 'tool.started', 'callId': 'c1', 'toolName': 'get_price', 'toolSource': 'client'}
+        )
+        transport.push_agent_event(
+            {'type': 'tool.completed', 'callId': 'c1', 'toolName': 'get_price', 'toolSource': 'client'}
+        )
+        transport.push_agent_event(
+            {'type': 'tool.failed', 'callId': 'c2', 'toolName': 'broken_tool', 'toolSource': 'client', 'error': 'x'}
+        )
+
+        # Two parallel client tool calls + one fire-and-forget call.
+        transport.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'c1',
+                'toolName': 'get_price',
+                'params': {'sku': 'A1'},
+                'expectsResponse': True,
+            }
+        )
+        transport.push_agent_event(
+            {
+                'type': 'client_tool.call',
+                'callId': 'c3',
+                'toolName': 'log_metric',
+                'params': '{"event": "opened"}',
+                'expectsResponse': False,
+            }
+        )
+
+        # Wait until client_tool.result for c1 is published, then send agent's spoken reply and end cleanly.
+        async def _finish_after_tool() -> None:
+            while not any(ev.get('type') == 'client_tool.result' for _, ev in transport.published_data):
+                transport._published_event.clear()  # pyright: ignore[reportPrivateUsage]
+                await transport._published_event.wait()  # pyright: ignore[reportPrivateUsage]
+            transport.push(_AgentStateEvent(state='speaking'))
+            transport.push(
+                _TranscriptionEvent(
+                    participant_identity='agent_1',
+                    segment_id='a_after',
+                    text='It costs 42.',
+                    is_final=True,
+                    is_delta=False,
+                    stream_started=True,
+                    stream_closed=True,
+                )
+            )
+            transport.push(_AgentStateEvent(state='listening'))
+            transport.push_agent_event({'type': 'session.ended', 'reason': 'escalated'})
+
+        driver = asyncio.create_task(_finish_after_tool())
+        _ = [e async for e in session]
+        await driver
+
+    assert 'price:A1' in called
+    assert 'metric:opened' in called
+    # Only `c1` sent a `client_tool.result`; fire-and-forget `c3` did NOT.
+    tool_results = [ev for _, ev in transport.published_data if ev.get('type') == 'client_tool.result']
+    assert tool_results == [{'type': 'client_tool.result', 'callId': 'c1', 'result': {'price': 42}}]
+
+    # Verify native parts (webhook + synthesized mcp) and client ToolCallPart/ToolReturnPart are in history.
+    all_parts = [p for m in session.all_messages() for p in m.parts]
+    native_calls = [p for p in all_parts if isinstance(p, NativeToolCallPart)]
+    native_returns = [p for p in all_parts if isinstance(p, NativeToolReturnPart)]
+    assert {(p.tool_name, p.tool_call_id) for p in native_calls} == {
+        ('webhook:crm_fetch', 'wh_1'),
+        ('mcp_server:calendar', 'mcp_1'),
+    }
+    assert {(p.tool_name, p.outcome) for p in native_returns} == {
+        ('webhook:crm_fetch', 'success'),
+        ('mcp_server:calendar', 'failed'),
+    }
+    assert any(isinstance(p, ToolCallPart) and p.tool_call_id == 'c1' for p in all_parts)
+    assert any(isinstance(p, ToolReturnPart) and p.tool_call_id == 'c1' for p in all_parts)
+
+
+async def test_interruption_barge_in_and_graceful_hangup() -> None:
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+
+    async with agent.realtime(model).session() as session:
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='a1',
+                text='Long answer...',
+                is_final=False,
+                is_delta=True,
+                stream_started=True,
+            )
+        )
+        # Wait for the audio/transcript to arrive, then interrupt explicitly.
+        async for event in session:  # pragma: no branch
+            if isinstance(event, PartStartEvent):  # pragma: no branch
+                await session.interrupt()
+                transport.push(
+                    _TranscriptionEvent(
+                        participant_identity='agent_1',
+                        segment_id='a1',
+                        text='Long',
+                        is_final=True,
+                        is_delta=False,
+                        stream_closed=True,
+                    )
+                )
+                transport.push(_AgentStateEvent(state='listening'))
+                break
+
+    # Explicit interrupt sent `user.interrupt`, and graceful client exit sent `user.hangup`.
+    sent_types = [ev['type'] for _, ev in transport.published_data]
+    assert 'user.interrupt' in sent_types
+    assert 'user.hangup' in sent_types
+
+
+async def test_malformed_frames_do_not_mutate_turn_state_and_unknown_events_ignored() -> None:
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    agent = Agent()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+
+    async with agent.realtime(model).session() as session:
+        # Unrelated topic ignored.
+        transport.push(_DataEvent(topic='other-topic', payload=b'not json'))
+        # Unknown event type & unknown extra fields ignored per forward-compat contract.
+        transport.push_agent_event({'type': 'future.event.v2', 'extraField': 123})
+        # Malformed UTF-8, invalid JSON, non-object JSON, and invalid known-event payload emit recoverable errors
+        # without opening or corrupting turn state.
+        transport.push(_DataEvent(topic='agent-event', payload=b'\xff\xfe'))
+        transport.push(_DataEvent(topic='agent-event', payload=b'{broken'))
+        transport.push(_DataEvent(topic='agent-event', payload=b'[1, 2, 3]'))
+        transport.push_agent_event({'type': 'client_tool.call', 'callId': 123})  # missing toolName / wrong type
+        # Provider coarse error event -> recoverable error.
+        transport.push_agent_event({'type': 'error', 'code': 'provider_error'})
+
+        # Valid turn still completes cleanly afterward!
+        transport.push(_AgentStateEvent(state='speaking'))
+        transport.push(
+            _TranscriptionEvent(
+                participant_identity='agent_1',
+                segment_id='ok1',
+                text='All good.',
+                is_final=True,
+                is_delta=False,
+                stream_started=True,
+                stream_closed=True,
+            )
+        )
+        transport.push(_AgentStateEvent(state='idle'))
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+        events = [e async for e in session]
+
+    errors = [e for e in events if isinstance(e, RealtimeSessionErrorEvent)]
+    assert len(errors) == 5
+    assert all(e.recoverable for e in errors)
+    responses = [m for m in session.all_messages() if isinstance(m, ModelResponse)]
+    assert len(responses) == 1
+    assert isinstance(responses[0].parts[0], SpeechPart)
+    assert responses[0].parts[0].transcript == 'All good.'
+
+
+async def test_session_ended_error_reasons_disconnect_and_no_replay_reconnect() -> None:
+    agent = Agent()
+
+    # 1. `conversation_timeout` raises RealtimeError.
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(RealtimeError, match='conversation_timeout'):
+        async with agent.realtime(model).session() as session:
+            transport.push_agent_event({'type': 'session.ended', 'reason': 'conversation_timeout'})
+            _ = [e async for e in session]
+
+    # 2. Unexpected disconnect without `session.ended` raises RealtimeError.
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    with pytest.raises(RealtimeError, match='LiveKit room disconnected'):
+        async with agent.realtime(model).session() as session:
+            transport.push(_DisconnectEvent(reason='SIGNAL_CLOSE'))
+            _ = [e async for e in session]
+
+    # 3. No-replay reconnect semantics: sending during `reconnecting` fails explicitly, and `reconnected`
+    # yields `RealtimeSessionReconnectEvent(state_restored=False)`.
+    transport = FakeLiveKitTransport()
+    model = _make_model(rest, transport, settings={'fishaudio_agents_tool_sync': 'off'})
+    async with agent.realtime(model).session() as session:
+        transport.reconnecting = True
+        transport.push(_ReconnectEvent(phase='reconnecting'))
+        with pytest.raises(RealtimeError, match='failed while sending'):
+            await session.send('lost during reconnect')
+        transport.reconnecting = False
+        transport.push(_ReconnectEvent(phase='reconnected'))
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        events = [e async for e in session]
+
+    reconnects = [e for e in events if isinstance(e, RealtimeSessionReconnectEvent)]
+    assert reconnects == [RealtimeSessionReconnectEvent(state_restored=False)]
+
+
+async def test_connection_direct_error_cases_and_tool_result_rendering() -> None:
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='s1')
+    assert conn.model_name is None
+    assert conn.session_id == 's1'
+    assert conn.agent_state is None
+    assert conn.end_reason is None
+    assert conn.reconnect_restores_in_flight_state is False
+
+    # Unsupported input raises UserError.
+    with pytest.raises(UserError, match='does not support CommitAudio'):
+        await conn.send(CommitAudio())
+    with pytest.raises(UserError, match='does not support non-responding context'):
+        await conn.send(TextContext('ctx'))
+
+    # ToolResult with text attachments and CachePoint joins cleanly; media raises UserError; failed sets isError.
+    await conn.send(
+        ToolResult(
+            tool_call_id='c_ok',
+            output='base',
+            content=['extra', TextContent(content='more'), CachePoint()],
+            failed=True,
+        )
+    )
+    assert transport.published_data[-1] == (
+        'client-event',
+        {'type': 'client_tool.result', 'callId': 'c_ok', 'result': 'base\n\nextra\n\nmore', 'isError': True},
+    )
+
+    with pytest.raises(UserError, match='tool results are text-only'):
+        await conn.send(
+            ToolResult(
+                tool_call_id='c_media',
+                output='ok',
+                content=[AudioUrl(url='https://example.com/a.mp3')],
+            )
+        )
+
+    # Non-PCM audio raises UserError.
+    with pytest.raises(UserError, match='require raw PCM audio'):
+        await conn.send(BinaryAudio(data=b'RIFF', media_type='audio/wav'))
+
+
+async def test_barge_in_via_user_transcription_and_transcript_tail_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 0.01)
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='s_barge')
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg1',
+            text='Speaking...',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    # User starts talking over agent -> RealtimeResponseInterruptedEvent + interrupted ResponseDone immediately;
+    # trailing delta and close from the interrupted `seg1` are ignored instead of opening a duplicate response.
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u1',
+            text='Stop!',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg1',
+            text=' straggler',
+            is_final=False,
+            is_delta=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg1',
+            text='Partial straggler',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='listening'))
+
+    # Second turn where `seg2` never closes after state leaves speaking -> tail grace timeout finalizes it.
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg2',
+            text='Second',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='listening'))
+
+    frames: list[Any] = []
+    done_count = 0
+    async for frame in conn.frames():
+        frames.append(frame)
+        if any(isinstance(ev, rt_fish.ResponseDone) for ev in frame):
+            done_count += 1
+            if done_count == 2:
+                transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    flat = [ev for frame in frames for ev in frame]
+    assert any(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat)
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 2
+    assert done_events[0].interrupted is True
+    assert done_events[1].interrupted is False
+    assert conn.agent_state == 'listening'
+    assert conn.end_reason == 'user_hangup'
+
+
+# --- LiveKit SDK wrapper test doubles & tests -----------------------------------------------------
+
+
+class _FakeAudioFrame:
+    def __init__(self, data: bytes) -> None:
+        self.data = memoryview(data)
+
+
+class _FakeFrameEvent:
+    def __init__(self, data: bytes) -> None:
+        self.frame = _FakeAudioFrame(data)
+
+
+class _FakeAudioStream:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+        self.closed = False
+
+    def __aiter__(self) -> _FakeAudioStream:
+        return self
+
+    async def __anext__(self) -> _FakeFrameEvent:
+        if not self._chunks:
+            raise StopAsyncIteration
+        return _FakeFrameEvent(self._chunks.pop(0))
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _FakeAudioSource:
+    def __init__(self, sample_rate: int, num_channels: int) -> None:
+        self.sample_rate = sample_rate
+        self.num_channels = num_channels
+        self.frames: list[Any] = []
+        self.closed = False
+        self.fail_capture = False
+
+    async def capture_frame(self, frame: Any) -> None:
+        if self.fail_capture:
+            raise RuntimeError('capture error')
+        self.frames.append(frame)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _FakeTrack:
+    def __init__(self, kind: Any) -> None:
+        self.kind = kind
+
+
+class _FakePub:
+    def __init__(self, track: _FakeTrack | None) -> None:
+        self.track = track
+
+
+class _FakeParticipant:
+    def __init__(
+        self,
+        identity: str,
+        attributes: dict[str, str] | None = None,
+        tracks: list[_FakeTrack | None] | None = None,
+    ) -> None:
+        self.identity = identity
+        self.attributes = attributes or {}
+        self.track_publications = {f'pub_{i}': _FakePub(t) for i, t in enumerate(tracks or [])}
+        self.published_data: list[tuple[bytes, bool, str]] = []
+        self.published_tracks: list[Any] = []
+        self.fail_data = False
+        self.fail_publish = False
+
+    async def publish_data(self, payload: bytes, *, reliable: bool = True, topic: str = '') -> None:
+        if self.fail_data:
+            raise PublishDataError('data error')
+        self.published_data.append((payload, reliable, topic))
+
+    async def publish_track(self, track: Any, options: Any = None) -> None:
+        if self.fail_publish:
+            raise PublishTrackError('no mic')
+        self.published_tracks.append((track, options))
+
+
+class _FakeStreamInfo:
+    def __init__(self, attributes: dict[str, str]) -> None:
+        self.attributes = dict(attributes)
+
+
+class _FakeReader:
+    def __init__(
+        self,
+        chunks: list[str],
+        attrs: dict[str, str],
+        eos_attrs: dict[str, str] | None = None,
+        *,
+        fail_read_all: bool = False,
+        fail_after_chunks: bool = False,
+    ) -> None:
+        self._chunks = list(chunks)
+        self._eos_attrs = eos_attrs or {}
+        self._fail_read_all = fail_read_all
+        self._fail_after_chunks = fail_after_chunks
+        self.info = _FakeStreamInfo(attrs)
+
+    async def read_all(self) -> str:
+        if self._fail_read_all:
+            raise rtc.StreamError('user stream failed')
+        self.info.attributes.update(self._eos_attrs)
+        return ''.join(self._chunks)
+
+    def __aiter__(self) -> _FakeReader:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._fail_after_chunks:
+            raise rtc.StreamError('agent stream failed')
+        self.info.attributes.update(self._eos_attrs)
+        raise StopAsyncIteration
+
+
+class _FakeRoom:
+    def __init__(
+        self,
+        *,
+        remote_participants: dict[str, _FakeParticipant] | None = None,
+        connect_exc: BaseException | None = None,
+    ) -> None:
+        self.handlers: dict[str, Callable[..., Any]] = {}
+        self.text_handlers: dict[str, Callable[..., Any]] = {}
+        self.local_participant = _FakeParticipant('user_1')
+        self.remote_participants = remote_participants if remote_participants is not None else {}
+        self.connect_exc = connect_exc
+        self.disconnected = False
+
+    def on(self, event: str, cb: Callable[..., Any]) -> None:
+        self.handlers[event] = cb
+
+    def register_text_stream_handler(self, topic: str, handler: Callable[..., Any]) -> None:
+        self.text_handlers[topic] = handler
+
+    def unregister_text_stream_handler(self, topic: str) -> None:
+        self.text_handlers.pop(topic, None)
+
+    async def connect(self, url: str, token: str, options: Any = None) -> None:
+        if self.connect_exc is not None:
+            raise self.connect_exc
+        self.connected_args = (url, token, options)
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+def _fake_create_audio_track(name: str, src: Any) -> tuple[str, str, Any]:
+    return ('track', name, src)
+
+
+def _patch_livekit_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+    room: _FakeRoom,
+    stream_factory: Callable[..., Any] | None = None,
+) -> None:
+    def _make_room() -> _FakeRoom:
+        return room
+
+    monkeypatch.setattr(rtc, 'Room', _make_room)
+    monkeypatch.setattr(rtc, 'AudioSource', _FakeAudioSource)
+    monkeypatch.setattr(rtc.LocalAudioTrack, 'create_audio_track', staticmethod(_fake_create_audio_track))
+    if stream_factory is not None:
+        monkeypatch.setattr(rtc.AudioStream, 'from_track', staticmethod(stream_factory))
+
+
+async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `_LiveKitRoomTransport` wires handlers, pumps streams/audio, and maps SDK errors offline."""
+    fake_room = _FakeRoom(
+        remote_participants={
+            'agent_1': _FakeParticipant(
+                'agent_1',
+                attributes={'lk.agent.state': 'listening'},
+                tracks=[_FakeTrack(rtc.TrackKind.KIND_AUDIO)],
+            )
+        }
+    )
+
+    def _from_track(**_kwargs: Any) -> _FakeAudioStream:
+        return _FakeAudioStream([PCM_CHUNK])
+
+    _patch_livekit_sdk(monkeypatch, fake_room, _from_track)
+
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=True)
+    await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+    assert transport.is_connected is True
+    assert transport.is_reconnecting is False
+    assert transport.local_identity == 'user_1'
+
+    # Sticky state & seeded audio track arrive.
+    ev1 = await transport.next_event()
+    ev2 = await transport.next_event()
+    assert {type(ev1), type(ev2)} == {_AgentStateEvent, _AudioChunkEvent}
+
+    # Publish data & send audio.
+    await transport.publish_data(b'{"type":"user.activity"}', topic='client-event')
+    assert fake_room.local_participant.published_data == [(b'{"type":"user.activity"}', True, 'client-event')]
+    await transport.send_audio(PCM_CHUNK)
+    await transport.send_audio(b'')  # no-op
+    with pytest.raises(UserError, match='even number of bytes'):
+        await transport.send_audio(b'\x01')
+
+    # Wire callbacks: data, attributes, text streams (user & agent), reconnecting/reconnected, disconnected.
+    fake_room.handlers['data_received'](
+        type('Pkt', (), {'topic': 'agent-event', 'data': b'{"type":"error","code":"x"}'})()
+    )
+    assert await transport.next_event() == _DataEvent(topic='agent-event', payload=b'{"type":"error","code":"x"}')
+
+    fake_room.handlers['participant_attributes_changed'](
+        {'lk.agent.state': 'speaking'}, fake_room.remote_participants['agent_1']
+    )
+    assert await transport.next_event() == _AgentStateEvent(state='speaking')
+
+    fake_room.text_handlers['lk.transcription'](
+        _FakeReader(['hello'], {'lk.segment_id': 'u1'}, {'lk.transcription_final': 'true'}), 'user_1'
+    )
+    assert await transport.next_event() == _TranscriptionEvent(
+        participant_identity='user_1', segment_id='u1', text='hello', is_final=True, is_delta=False, stream_closed=True
+    )
+
+    fake_room.text_handlers['lk.transcription'](
+        _FakeReader(['hi ', 'there'], {'lk.segment_id': 'a1'}, {'lk.transcription_final': 'true'}), 'agent_1'
+    )
+    d1 = await transport.next_event()
+    d2 = await transport.next_event()
+    final_ev = await transport.next_event()
+    assert isinstance(d1, _TranscriptionEvent) and d1.text == 'hi '
+    assert isinstance(d2, _TranscriptionEvent) and d2.text == 'there'
+    assert isinstance(final_ev, _TranscriptionEvent) and final_ev.is_final is True and final_ev.text == 'hi there'
+
+    # PublishDataError and capture error map to `_LiveKitTransportError`.
+    fake_room.local_participant.fail_data = True
+    with pytest.raises(_LiveKitTransportError, match='Failed to publish data'):
+        await transport.publish_data(b'{}', topic='client-event')
+    fake_room.local_participant.fail_data = False
+
+    assert isinstance(transport._audio_source, _FakeAudioSource)  # pyright: ignore[reportPrivateUsage]
+    transport._audio_source.fail_capture = True  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(_LiveKitTransportError, match='Failed to capture audio frame'):
+        await transport.send_audio(PCM_CHUNK)
+
+    # Reconnect / disconnect events.
+    fake_room.handlers['reconnecting']()
+    assert transport.is_reconnecting is True
+    assert await transport.next_event() == _ReconnectEvent(phase='reconnecting')
+    with pytest.raises(_LiveKitTransportError, match='unavailable while disconnected or reconnecting'):
+        await transport.publish_data(b'{}', topic='client-event')
+    fake_room.handlers['reconnected']()
+    assert transport.is_reconnecting is False
+    assert await transport.next_event() == _ReconnectEvent(phase='reconnected')
+    fake_room.handlers['disconnected']('CLIENT_INITIATED')
+    assert await transport.next_event() == _DisconnectEvent(reason='CLIENT_INITIATED')
+
+    await transport.close()
+    await transport.close()  # idempotent
+    assert fake_room.disconnected is True
+    assert 'lk.transcription' not in fake_room.text_handlers
+
+
+async def test_livekit_room_transport_connect_and_publish_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_livekit_sdk(monkeypatch, _FakeRoom(connect_exc=rtc.ConnectError('bad token')))
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    with pytest.raises(_LiveKitTransportError, match='LiveKit connect failed: bad token'):
+        await transport.connect('wss://lk.test', 'bad', connect_timeout=5.0)
+
+    pub_room = _FakeRoom()
+    pub_room.local_participant.fail_publish = True
+    _patch_livekit_sdk(monkeypatch, pub_room)
+    transport_pub = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=True)
+    with pytest.raises(_LiveKitTransportError, match='LiveKit connect failed: no mic'):
+        await transport_pub.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+    _patch_livekit_sdk(monkeypatch, _FakeRoom(connect_exc=asyncio.CancelledError()))
+    t_cancel = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+
+async def test_schema_helpers_and_tool_sync_in_place_and_clean_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover schema/merge helpers, `tool_sync='error'` clean match, in-place patch publish, and `_connect_livekit`."""
+    assert rt_fish._AgentVersionDetail(version_number=1, config_hash='h').tool_ids == []  # pyright: ignore[reportPrivateUsage]
+    merged: dict[str, Any] = {'asr': {'model': 'deepgram'}}
+    rt_fish._deep_merge(merged, {'asr': {'extra': True}})  # pyright: ignore[reportPrivateUsage]
+    assert merged == {'asr': {'model': 'deepgram', 'extra': True}}
+    assert rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
+        {'type': 'object', 'properties': {}, 'required': []},
+        {'type': 'object', 'properties': {}},
+    )
+    assert rt_fish._parse_json_or_str(None) is None  # pyright: ignore[reportPrivateUsage]
+
+    agent = Agent()
+
+    @agent.tool_plain
+    async def keep_me() -> str:
+        """Already synced."""
+        raise NotImplementedError
+
+    base_tool: dict[str, Any] = {
+        'tool_id': 't1',
+        'name': 'keep_me',
+        'description': 'Already synced.',
+        'tool_type': 'client',
+        'parameters': {'additionalProperties': False, 'type': 'object', 'properties': {}},
+        'expects_response': True,
+    }
+    # Clean match under default `tool_sync='error'`.
+    rest_clean = FakeFishRest(live_tool_ids=['t1'], tools={'t1': dict(base_tool)})
+    transport_clean = FakeLiveKitTransport()
+    async with agent.realtime(_make_model(rest_clean, transport_clean)).session() as session:
+        transport_clean.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+
+    # Attached tool already matching + adoptable orphan with mismatched schema (skipped -> create).
+    @agent.tool_plain
+    async def needs_new(q: str) -> str:
+        """Needs fresh tool."""
+        raise NotImplementedError
+
+    rest_sync = FakeFishRest(
+        live_tool_ids=['t1'],
+        draft_tool_ids=['t1'],
+        tools={
+            't1': dict(base_tool),
+            't_bad_orphan': {
+                'tool_id': 't_bad_orphan',
+                'name': 'needs_new',
+                'description': 'Wrong description.',
+                'tool_type': 'client',
+                'parameters': {'type': 'object', 'properties': {'q': {'type': 'string'}}, 'required': ['q']},
+                'expects_response': True,
+            },
+        },
+        tool_dependents={'t1': [{'agent_id': AGENT_ID}], 't_bad_orphan': []},
+    )
+    transport_sync = FakeLiveKitTransport()
+    model_sync = _make_model(
+        rest_sync, transport_sync, settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='sync')
+    )
+    async with agent.realtime(model_sync).session() as session:
+        transport_sync.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    assert 't_bad_orphan' not in rest_sync.live_tool_ids and 't1' in rest_sync.live_tool_ids
+
+    # In-place patch only (same `tool_ids` -> publish omits `config`).
+    agent_one = Agent()
+
+    @agent_one.tool_plain
+    async def keep_me_only() -> str:
+        """Updated."""
+        raise NotImplementedError
+
+    rest_po = FakeFishRest(
+        live_tool_ids=['t1'],
+        draft_tool_ids=['t1'],
+        tools={'t1': {**base_tool, 'name': 'keep_me_only', 'description': 'Outdated.'}},
+        tool_dependents={'t1': [{'agent_id': AGENT_ID}]},
+    )
+    transport_po = FakeLiveKitTransport()
+    model_po = _make_model(
+        rest_po, transport_po, settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='sync')
+    )
+    async with agent_one.realtime(model_po).session() as session:
+        transport_po.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    pub_reqs = [req for req in rest_po.requests if req[1].endswith('/publish')]
+    assert pub_reqs and pub_reqs[0][2] is not None and 'config' not in pub_reqs[0][2]
+
+    # Default `_open_transport` -> `_connect_livekit` with `output_modality='text'`, then `__aenter__` failure.
+    rest_err = FakeFishRest()
+    model_err = FishAudioAgentsRealtimeModel(
+        AGENT_ID,
+        provider=FishAudioProvider(api_key='fish_test_key', http_client=rest_err.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
+    )
+    fake_room = _FakeRoom(remote_participants={'other': _FakeParticipant('other', tracks=[None])})
+    _patch_livekit_sdk(monkeypatch, fake_room)
+    async with agent.realtime(
+        model_err,
+        model_settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off', output_modality='text'),
+    ).session() as session:
+        fake_room.handlers['disconnected']('END')
+        with pytest.raises(RealtimeError, match='LiveKit room disconnected'):
+            _ = [e async for e in session]
+
+    @asynccontextmanager
+    async def _fail_enter(*_args: Any, **_kwargs: Any) -> AsyncGenerator[_LiveKitTransport]:
+        raise _LiveKitTransportError('handshake boom')
+        yield  # pragma: no cover
+
+    model_err._open_transport = _fail_enter  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(RealtimeError, match='handshake boom'):
+        async with agent.realtime(model_err).session():
+            pass  # pragma: no cover
+
+
+class _ControllableAudioStream:
+    def __init__(self, mode: str, started: asyncio.Event, release: asyncio.Event) -> None:
+        self._mode = mode
+        self._started = started
+        self._release = release
+        self._step = 0
+        self.closed = False
+
+    def __aiter__(self) -> _ControllableAudioStream:
+        return self
+
+    async def __anext__(self) -> _FakeFrameEvent:
+        if self._mode == 'empty_then_closed':
+            if self._step == 0:
+                self._step += 1
+                return _FakeFrameEvent(b'')
+            if self._step == 1:
+                self._step += 1
+                self._started.set()
+                await self._release.wait()
+                return _FakeFrameEvent(PCM_CHUNK)
+            raise StopAsyncIteration  # pragma: no cover
+        self._started.set()
+        await asyncio.Event().wait()
+        raise StopAsyncIteration  # pragma: no cover
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover stream cancellation/errors, track_subscribed, lazy audio publish, and non-agent attribute updates."""
+    stream_started = asyncio.Event()
+    stream_release = asyncio.Event()
+    room = _FakeRoom()
+    streams = [
+        _ControllableAudioStream('empty_then_closed', stream_started, stream_release),
+        _ControllableAudioStream('wait_for_cancel', stream_started, stream_release),
+    ]
+
+    def _from_track(**_kwargs: Any) -> _ControllableAudioStream:
+        return streams.pop(0)
+
+    _patch_livekit_sdk(monkeypatch, room, _from_track)
+
+    transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+    await transport.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+
+    # Local attribute change ignored; video track ignored; audio track starts stream.
+    room.handlers['participant_attributes_changed']({'lk.agent.state': 'speaking'}, room.local_participant)
+    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_VIDEO), None, None)
+    audio_track = _FakeTrack(rtc.TrackKind.KIND_AUDIO)
+    room.handlers['track_subscribed'](audio_track, None, None)
+    await stream_started.wait()
+    transport._closed = True  # pyright: ignore[reportPrivateUsage]
+    stream_release.set()
+    await asyncio.gather(*list(transport._tasks))  # pyright: ignore[reportPrivateUsage]
+    transport._closed = False  # pyright: ignore[reportPrivateUsage]
+
+    # User transcription StreamError & agent transcription empty chunk + StreamError (started=True and started=False).
+    room.text_handlers['lk.transcription'](_FakeReader([], {'lk.segment_id': 's_u'}, fail_read_all=True), 'user_1')
+    room.text_handlers['lk.transcription'](
+        _FakeReader(['', 'part'], {'lk.segment_id': 's_a1'}, fail_after_chunks=True), 'agent_1'
+    )
+    room.text_handlers['lk.transcription'](
+        _FakeReader([], {'lk.segment_id': 's_a2'}, fail_after_chunks=True), 'agent_1'
+    )
+    ev_part = await transport.next_event()
+    assert isinstance(ev_part, _TranscriptionEvent) and ev_part.text == 'part'
+    ev_close = await transport.next_event()
+    assert isinstance(ev_close, _TranscriptionEvent) and ev_close.stream_closed and not ev_close.is_final
+
+    # Lazy microphone publish failure, then success, then close cancels active stream & blocks further sends.
+    room.local_participant.fail_publish = True
+    with pytest.raises(_LiveKitTransportError, match='Failed to publish audio track'):
+        await transport.send_audio(PCM_CHUNK)
+    room.local_participant.fail_publish = False
+    await transport.send_audio(PCM_CHUNK)
+
+    stream_started.clear()
+    room.handlers['track_subscribed'](audio_track, None, None)
+    await stream_started.wait()
+    await transport.close()
+
+    with pytest.raises(_LiveKitTransportError, match='unavailable while disconnected'):
+        await transport.send_audio(PCM_CHUNK)
+
+
+async def test_connection_remaining_state_and_error_branches() -> None:
+    """Cover remaining `FishAudioAgentsRealtimeConnection` branches directly."""
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id=None, text_output=True)
+
+    await conn.send(rt_fish.CancelResponse())
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u1',
+            text='hi',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a0',
+            text='',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a0',
+            text='',
+            is_final=False,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a_empty',
+            text='',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='thinking'))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a1',
+            text='hi',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='idle'))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='a1',
+            text='',
+            is_final=False,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    frames = [frame async for frame in conn.frames()]
+    assert frames
+    assert conn._handle_transport_event(_DisconnectEvent(reason='AFTER')) == ([], True)  # pyright: ignore[reportPrivateUsage]
+
+    transport2 = FakeLiveKitTransport()
+    conn2 = FishAudioAgentsRealtimeConnection(transport2, session_id='sess_open', text_output=False)
+    transport2.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport2.push_agent_event({'type': 'session.ended', 'reason': 'inactivity_timeout'})
+    flat2 = [ev for frame in [f async for f in conn2.frames()] for ev in frame]
+    assert any(isinstance(ev, rt_fish.ResponseDone) and ev.interrupted for ev in flat2)
+    assert any(isinstance(ev, RealtimeSessionErrorEvent) and not ev.recoverable for ev in flat2)
+
+    transport3 = FakeLiveKitTransport()
+    conn3 = FishAudioAgentsRealtimeConnection(transport3, session_id='sess_err')
+    transport3.push(_LiveKitTransportError('stream died'))
+    flat3 = [ev for frame in [f async for f in conn3.frames()] for ev in frame]
+    assert any(isinstance(ev, RealtimeSessionErrorEvent) and 'stream died' in ev.message for ev in flat3)

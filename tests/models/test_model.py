@@ -39,7 +39,7 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
-from ..conftest import legacy_retry_prompt_part, try_import
+from ..conftest import TestEnv, legacy_retry_prompt_part, try_import
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel
@@ -350,6 +350,22 @@ def test_infer_model_with_provider():
     ],
 )
 def test_infer_str_unknown(model_name: str, message: str):
+    with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
+        infer_model(model_name)
+
+
+@pytest.mark.parametrize(
+    ('model_name', 'provider_name'),
+    [
+        ('fishaudio:agent_123', 'fishaudio'),
+        ('fish-audio:agent_123', 'fish-audio'),
+        ('gateway/fishaudio:agent_123', 'fishaudio'),
+    ],
+)
+def test_infer_model_fishaudio_has_no_chat_models(model_name: str, provider_name: str, env: TestEnv) -> None:
+    """Fish Audio has no chat models, so `infer_model` fails clearly without requiring `FISH_API_KEY`."""
+    env.remove('FISH_API_KEY')
+    message = f'Unknown model: {model_name}. Provider {provider_name!r} has no chat models.'
     with pytest.raises(UserError, match=f'^{re.escape(message)}$'):
         infer_model(model_name)
 
