@@ -566,13 +566,13 @@ RESUMED_CONTENT_CASES = [
     ResumedContentCase(
         id='held-tag-prefix-is-released-into-the-text-before-a-tool-call',
         stream=lambda: [
-            text_chunk('Checking <'),
+            text_chunk(' <thi'),
             struc_chunk('lookup', '{}'),
             chunk([ChoiceDelta()], finish_reason='tool_calls'),
         ],
         expected_parts=snapshot(
             [
-                TextPart(content='Checking <'),
+                TextPart(content=' <thi'),
                 ToolCallPart(tool_name='lookup', args='{}', tool_call_id=IsStr()),
             ]
         ),
