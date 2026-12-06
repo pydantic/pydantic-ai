@@ -3,8 +3,8 @@
 # `uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`.
 #
 # Pax's published `-p` command is the headless interface the engine runs, both at `engine.version`.
-pydantic-ai-harness[coder]==0.77.0
-pydantic-ai-pax==0.77.0
+pydantic-ai-harness[coder]==0.79.0
+pydantic-ai-pax==0.79.0
 # The agent hooks and MCP composition require Pydantic AI 2.54, and the engine's
 # GITHUB_COPILOT_INTEGRATION_ID requires 2.59.
 pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0
@@ -12,3 +12,5 @@ pydantic-ai-slim[anthropic,openai,mcp,spec]>=2.59.0
 cryptography>=48.0.1
 # The engine's OTLP export. Pax also depends on it; 4.39.0 is pydantic-ai-slim's compatibility floor.
 logfire>=4.39.0
+# The JSON file exporter that writes the spans `PAI_OTEL_EXPORT_PATH` names.
+opentelemetry-exporter-otlp-json-file>=0.64b0

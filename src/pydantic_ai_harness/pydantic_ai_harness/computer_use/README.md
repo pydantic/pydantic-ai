@@ -8,6 +8,22 @@ the result.
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Computer Use: control a workspace desktop through the computer tool
+    accDescr: The model sends mouse and keyboard actions to the computer tool provided by ComputerUse, which exposes either the provider's native computer use tool or a function tool. ComputerUse runs the actions on the workspace display, such as DockerContainer(desktop=True), captures a PNG screenshot, and returns that screenshot to the model.
+    model(["model"])
+    cap["ComputerUse()<br/>computer tool<br/>native or function"]:::capability
+    display["workspace display<br/>e.g. DockerContainer(desktop=True)"]:::external
+    model -->|"mouse and keyboard<br/>actions"| cap
+    cap -->|"act()"| display
+    display -->|"PNG screenshot"| cap
+    cap -->|"screenshot result"| model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Get started
 
 uv:
@@ -107,8 +123,34 @@ async def ask_before_acting(ctx, *, call, tool_def, args):
 ```
 
 Gemini can flag an action for a person to approve. `ComputerUse` then asks for approval itself, after your hooks run,
-so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. See
-[Google](https://pydantic.dev/docs/ai/models/google/#actions-that-need-approval).
+so no hook can skip it. If your own hook already asked and the call was approved, that approval counts.
+See [Google](https://pydantic.dev/docs/ai/models/google/#actions-that-need-approval) for the handler a Gemini agent
+needs to resolve the approval.
+
+> [!WARNING]
+> An [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) whose `tools` select the `computer`
+> tool, which the default `'all'` does, also answers the approvals Gemini asked a person for. When its model approves,
+> Gemini is told that the action was confirmed, although no person saw it. When `ComputerUse` runs on Gemini, give the
+> reviewer a `tools` list that leaves `computer` out, so flagged actions still reach a person.
+
+## Events
+
+`ComputerUse` sends two [capability events](https://pydantic.dev/docs/ai/capabilities/overview/#capability-events) in the
+`computer_use` namespace, so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
+
+- `ActionsPerformedEvent`: a call finished with a screenshot.
+  Its `result` is the call's [`ComputerResult`](https://pydantic.dev/docs/ai/api/pydantic-ai/computer_use/#pydantic_ai.computer_use.ComputerResult).
+- `DisplayRestartedEvent`: the display restarted, so the
+  windows open on it are gone. It comes just before the `ActionsPerformedEvent` of the call whose result has
+  `display_restarted` set: the call that restarted the display, or the next call on the same backend object that
+  succeeds. The model isn't told: it sees the new screen in the screenshot.
+
+Every sandbox above but boxd reports restarts; your own display doesn't. Because the pending restart lives on the
+backend object, in a durable run (where each step builds a fresh backend) only a restart started during a succeeding
+`computer` call is reported, not one started by a shell command or a failed attempt. Daytona additionally needs the
+same backend object to have seen the desktop running before, so in a durable run it reports only a restart during a
+`computer` call. An image built from a snapshot of an X11 sandbox whose display already ran reports a restart on its
+first call.
 
 ## Durable execution
 
@@ -159,6 +201,8 @@ For the `zoom` and `cursor_position` actions, also implement
 ::: pydantic_ai_harness.computer_use.ComputerUse
 
 ::: pydantic_ai_harness.computer_use.ActionsPerformedEvent
+
+::: pydantic_ai_harness.computer_use.DisplayRestartedEvent
 
 ::: pydantic_ai_harness.computer_use.Display
 

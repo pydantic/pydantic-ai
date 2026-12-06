@@ -1,19 +1,36 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import pytest
+import yaml
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).parents[3]
 ENGINE = ROOT / 'src' / 'pydantic_ai_harness' / 'gh-aw'
+
+
+@cache
+def _committed_root_pyproject() -> str:
+    # Read from git, not the working tree: the latest-versions canary deletes the root `exclude-newer` cutoffs before
+    # pytest runs, and the engine lock's root project model requires them.
+    try:
+        return subprocess.run(
+            ['git', 'show', 'HEAD:pyproject.toml'], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):  # pragma: no cover
+        pytest.skip('reading the committed `pyproject.toml` needs `git` and a git checkout')
 
 
 @runtime_checkable
@@ -27,7 +44,17 @@ class _EngineLockModule(Protocol):
 
 
 @pytest.fixture
-def engine_lock(monkeypatch: pytest.MonkeyPatch) -> _EngineLockModule:
+def engine_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _EngineLockModule:
+    root_project = _committed_root_pyproject()
+    project_root = tmp_path / 'project'
+    project_root.mkdir()
+    (project_root / 'pyproject.toml').write_text(root_project)
+    members = tomllib.loads(root_project)['tool']['uv']['workspace']['members']
+    for member in members:
+        member_pyproject = project_root / member / 'pyproject.toml'
+        member_pyproject.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / member / 'pyproject.toml', member_pyproject)
+
     script = ROOT / 'src' / 'pydantic_ai_harness' / 'scripts' / 'gh_aw_engine_lock.py'
     spec = importlib.util.spec_from_file_location('gh_aw_engine_lock', script)
     assert spec is not None and spec.loader is not None
@@ -36,6 +63,7 @@ def engine_lock(monkeypatch: pytest.MonkeyPatch) -> _EngineLockModule:
     monkeypatch.setitem(sys.modules, 'gh_aw_engine_lock', module)
     spec.loader.exec_module(module)
     assert isinstance(module, _EngineLockModule)
+    monkeypatch.setattr(module, 'ROOT', project_root)
     return module
 
 
@@ -73,7 +101,7 @@ members = []
     [
         (
             _BUMPED_LOCK,
-            (ROOT / 'pyproject.toml').read_text(),
+            None,  # the committed root project, read when the test runs
             "requirements.txt pins pydantic-ai-harness at ['9.9.9'], not at engine.version ",
             'Regenerate the lock with '
             '`uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>`.',
@@ -94,7 +122,7 @@ def test_check_fails_and_says_how_to_clear_the_problem(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     lock: bytes,
-    root_project: str,
+    root_project: str | None,
     first: str,
     hint: str,
 ) -> None:
@@ -103,7 +131,7 @@ def test_check_fails_and_says_how_to_clear_the_problem(
     for name in ('pydantic.md', 'requirements.in'):
         shutil.copy(ENGINE / name, engine / name)
     (engine / 'requirements.txt').write_bytes(lock)
-    (tmp_path / 'pyproject.toml').write_text(root_project)
+    (tmp_path / 'pyproject.toml').write_text(root_project or _committed_root_pyproject())
     monkeypatch.setattr(engine_lock, 'ENGINE', engine)
     monkeypatch.setattr(engine_lock, 'ROOT', tmp_path)
     monkeypatch.setattr(sys, 'argv', ['gh_aw_engine_lock.py', 'check'])
@@ -219,7 +247,7 @@ def test_pinned_points_the_definition_at_a_new_lock(engine_lock: _EngineLockModu
 
 
 def test_the_compile_applies_the_root_projects_exclude_newer_window(engine_lock: _EngineLockModule) -> None:
-    arguments = engine_lock.exclude_newer_arguments((ROOT / 'pyproject.toml').read_text())
+    arguments = engine_lock.exclude_newer_arguments(_committed_root_pyproject())
 
     assert arguments[:2] == ['--exclude-newer', '7 days']
     assert set(arguments[2::2]) == {'--exclude-newer-package'}
@@ -253,7 +281,7 @@ def test_compile_pins_the_runtime_and_points_the_definition_at_the_new_lock(
         *('uv', 'pip', 'compile', '--no-config', '--quiet', '--upgrade', '--universal'),
         *('--python-version', '3.12', '--only-binary', ':all:', '--generate-hashes'),
     ]
-    assert arguments[12:-5] == engine_lock.exclude_newer_arguments((ROOT / 'pyproject.toml').read_text())
+    assert arguments[12:-5] == engine_lock.exclude_newer_arguments(_committed_root_pyproject())
     assert arguments[-5:] == [
         '--custom-compile-command',
         'uv run --script src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py compile <version>',
@@ -295,5 +323,47 @@ members = []
 
 
 def test_the_committed_lock_meets_the_root_projects_requirements(engine_lock: _EngineLockModule) -> None:
-    root_project = (ROOT / 'pyproject.toml').read_text()
+    root_project = _committed_root_pyproject()
     assert engine_lock.outside_root_requirements(root_project, (ENGINE / 'requirements.txt').read_bytes()) == []
+
+
+class _Behaviors(BaseModel):
+    harness_script: str = Field(alias='harness-script')
+
+
+class _Engine(BaseModel):
+    behaviors: _Behaviors
+
+
+class _Definition(BaseModel):
+    engine: _Engine
+
+
+def test_the_lock_pins_every_distribution_the_launcher_imports_for_telemetry() -> None:
+    """A distribution the lock leaves out is not installed, so the launcher's import of it fails."""
+    # Maps each module the launcher imports on its telemetry path to its distribution.
+    distributions = {
+        'logfire': 'logfire',
+        'opentelemetry.context': 'opentelemetry-api',
+        'opentelemetry.exporter.otlp.json.file': 'opentelemetry-exporter-otlp-json-file',
+        'opentelemetry.propagate': 'opentelemetry-api',
+        'opentelemetry.sdk.trace.export': 'opentelemetry-sdk',
+    }
+    _, frontmatter, _ = (ENGINE / 'pydantic.md').read_text().split('---\n', 2)
+    harness_script = _Definition.model_validate(yaml.safe_load(frontmatter)).engine.behaviors.harness_script
+    launcher = re.search(r'const LAUNCHER = `(.*?)`;', harness_script, re.S)
+    assert launcher is not None
+    telemetry = next(
+        node
+        for node in ast.walk(ast.parse(launcher[1]))
+        if isinstance(node, ast.If)
+        and 'telemetry_path' in {name.id for name in ast.walk(node.test) if isinstance(name, ast.Name)}
+    )
+    imported = {alias.name for node in ast.walk(telemetry) if isinstance(node, ast.Import) for alias in node.names}
+    imported |= {node.module for node in ast.walk(telemetry) if isinstance(node, ast.ImportFrom) and node.module}
+    # A new import fails here until `distributions` names its distribution.
+    assert {module for module in imported if module.partition('.')[0] not in sys.stdlib_module_names} == set(
+        distributions
+    )
+    pinned = set(re.findall(r'^([a-z0-9][a-z0-9._-]*)==', (ENGINE / 'requirements.txt').read_text(), re.M))
+    assert {module: name for module, name in distributions.items() if name not in pinned} == {}

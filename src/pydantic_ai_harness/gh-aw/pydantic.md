@@ -18,9 +18,9 @@ pre-agent-steps:
       # its sha256, so the revision of this file a workflow imports fixes the
       # bytes it installs. `src/pydantic_ai_harness/scripts/gh_aw_engine_lock.py`
       # rewrites them with the lock.
-      lock_version=0.77.0
-      lock_blob=365f769e14ac7aca853190d357c815a2c4b3b924
-      lock_sha256=7955d8ab1192793b5e0a16e8c2d3e4b4cfe710e24c3a5d85bfeb9b40c2899a65
+      lock_version=0.79.0
+      lock_blob=a75fc29a71ff2a8b4cb98ad92eb1c39fc694c01c
+      lock_sha256=973c2ea14e77c1a91a8c5330ffe9c8c8d196a5714805f74a3e2582a15e2820b3
       # Only the lock request reads the token, and only on github.com: on another
       # host, such as GitHub Enterprise Server, `github.token` is that host's.
       lock_token=""
@@ -88,7 +88,7 @@ pre-agent-steps:
       python3 -P -c "from pydantic_ai_harness import Coder"
 engine:
   id: pydantic-ai
-  version: "0.77.0"
+  version: "0.79.0"
   display-name: Pydantic AI
   description: Pax headless runner for Pydantic AI agents with MCP tool support
   mcp: true

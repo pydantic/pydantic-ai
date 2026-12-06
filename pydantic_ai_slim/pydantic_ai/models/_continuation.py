@@ -47,7 +47,7 @@ import anyio
 
 from .. import _utils
 from .._fallback import request_stream_until_first_event
-from .._model_request_attempts import carried_attempts, carried_partial_response
+from .._model_request_attempts import AttemptTiming, attempt_timing, carried_attempts, carried_partial_response
 from .._run_context import RunContext, set_current_request_attempt
 from ..exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior
 from ..messages import (
@@ -65,6 +65,7 @@ from ..settings import ModelSettings
 from ..usage import RequestUsage, _add_usage_tokens  # pyright: ignore[reportPrivateUsage]
 from . import Model, ModelRequestContext, StreamedResponse
 from ._request_timeout import enforce_request_deadline, without_carried_deadline
+from ._streamed_before_failing import streamed_before_failing
 
 __all__ = [
     'MAX_BACKGROUND_POLLS',
@@ -196,8 +197,10 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     snapshot. Otherwise accumulate parts and usage, and use other fields from the new response.
 
     Either way, `provider_details` and `metadata` accumulate across the turn's segments (latest-wins)
-    so turn-scoped data a later segment omits isn't lost — see below — and `failed_attempts` are
-    concatenated.
+    so turn-scoped data a later segment omits isn't lost — see below — `failed_attempts` are
+    concatenated. The turn keeps the first segment's `request_timestamp`. Its `duration` adds up the segments' when
+    they accumulate, is the new response's own when it replaces the turn with a fresh one, and is unknown (`None`)
+    when it polls a server-side job: the job runs between the polls, which only time each round trip.
     """
     mode = merge_mode(existing, new)
     if mode == 'replace-same-id':
@@ -235,6 +238,21 @@ def merge_responses(existing: ModelResponse, new: ModelResponse) -> ModelRespons
     # before the one that suspended) belong to the turn as a whole, so they are kept in order.
     if existing.failed_attempts:
         merged = replace(merged, failed_attempts=[*existing.failed_attempts, *(merged.failed_attempts or [])])
+    if mode == 'replace-new':
+        # A fresh response from the start: it took its own request's time, which it was sent at.
+        duration = new.duration
+        request_timestamp = new.request_timestamp
+    else:
+        # The job ran on the server between the polls, which only time each round trip, so its duration is unknown. An
+        # accumulated turn took its requests' time together, unknown when a segment's is, like one recorded before
+        # responses carried it.
+        duration = (
+            None
+            if mode == 'replace-same-id' or existing.duration is None or new.duration is None
+            else existing.duration + new.duration
+        )
+        request_timestamp = existing.request_timestamp
+    merged = replace(merged, duration=duration, request_timestamp=request_timestamp)
 
     # Pop the transient `replace_previous_response` marker now that it's been honored above, so it
     # doesn't persist into history where it would wrongly force a later legitimate `pause_turn`
@@ -480,6 +498,15 @@ class _ContinuationStreamedResponse(StreamedResponse):
     `carry_attempts`) when another error ended the request. Kept here so the agent counts only attempts that came out
     of this stream, and not those of an error the consumer raised through it.
     """
+    durable_timing: AttemptTiming | None = field(default=None, init=False)
+    """When the first segment started and how long until the latest one ended, as timed by the durable units that
+    streamed them (see `mark_attempt_timing`).
+
+    A durable model hands a segment over once its unit has streamed it, so a replay, which hands over the unit's
+    recorded result, gets the same timing. `None` once a segment wasn't timed, like every segment outside durable
+    execution, or one recorded by a release that didn't time it.
+    """
+    _untimed_segment: bool = field(default=False, init=False)
     # Two independent ceilings, distinguished by the generic `merge_mode` signal (the same one that
     # drives reindexing): every *fresh-generation* re-suspension (accumulate `pause_turn`, a model
     # change, or a `FallbackModel` replace directive) risks an unbounded model spawning new segments,
@@ -577,6 +604,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
                 )
         except BaseException as error:
             self._keep_failed_segment(seed, error)
+            self._keep_output_of_unopened_segment(seed, error)
             if seed is not None:
                 await cancel_abandoned_job(self.model, seed, error)
                 self._job_cancelled = True
@@ -587,6 +615,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
         # has it.
         self._merged_response = seed
         self._current_sub = sub
+        self._time_segment(sub)
         first_events = sub._event_iterator
         if (
             isinstance(first_events, _utils.PeekableAsyncStream)
@@ -650,6 +679,17 @@ class _ContinuationStreamedResponse(StreamedResponse):
                     )
                     raise
                 yield sub
+
+    def _time_segment(self, sub: StreamedResponse) -> None:
+        """Extend `durable_timing` to the end of the segment `sub`, or give it up if `sub` wasn't timed."""
+        if self._untimed_segment:
+            return
+        if (timing := attempt_timing(sub)) is None:
+            self._untimed_segment = True
+            self.durable_timing = None
+            return
+        start = timing.timestamp if self.durable_timing is None else self.durable_timing.timestamp
+        self.durable_timing = AttemptTiming(start, timing.timestamp + timing.duration - start)
 
     def _keep_failed_segment(self, response: ModelResponse | None, error: BaseException) -> None:
         """Keep what the provider billed for a segment that failed to open with `error`, on top of `response`.
@@ -763,6 +803,7 @@ class _ContinuationStreamedResponse(StreamedResponse):
                 async with self._open_segment(messages) as sub:
                     self._requested = True
                     self._current_sub = sub
+                    self._time_segment(sub)
                     async for event in sub:
                         yield self._stitch_event(event, response, sub)
 
@@ -780,6 +821,8 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # server-side job (that stays on the `cancel()`/`close_stream()` path). Re-raise as-is.
             raise
         except BaseException as error:
+            if self._current_sub is None:
+                self._keep_output_of_unopened_segment(response, error)
             # A later segment failed (transport error, `check_usage` raising, or the max-continuations
             # raise) with a suspended job in hand. The non-streaming continuation loop cancels the
             # server-side job on exactly this class of failure; mirror it so streaming doesn't leak the
@@ -799,6 +842,17 @@ class _ContinuationStreamedResponse(StreamedResponse):
             # additional usage. This also handles `aclose()` racing a debounced consumer's prefetch task.
             if self._current_sub is not None:
                 self.finalize_response(self._current_sub.get())
+
+    def _keep_output_of_unopened_segment(self, response: ModelResponse | None, error: BaseException) -> None:
+        """Keep what a segment produced before `error` ended it while it was being opened, on top of `response`.
+
+        A durable model streams each segment in its durable unit and only hands it over once the unit returns. A
+        cancellation that arrives meanwhile carries what the unit streamed (see `mark_streamed_before_failing`), which
+        `get()` then includes, as it includes what a segment cancelled while it streamed here produced.
+        """
+        if (partial := streamed_before_failing(error)) is not None:
+            self.finalize_response(partial)
+            self._merged_response = partial if response is None else merge_responses(response, partial)
 
     async def _next_segment_messages(self, response: ModelResponse | None) -> list[ModelMessage] | None:
         """The messages that request the next segment after `response`, or `None` once the stream ends.
