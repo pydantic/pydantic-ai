@@ -23,7 +23,7 @@ Cancellation keeps ordinary-label cleanup and comments that the review did not f
 
 The `douwebot:review-agent-config` label requests one review only from its first `labeled` event. The workflow checks the sender's current repository permission, the event's immutable head against the live PR head, and that the label is still present before each reviewer starts. API errors, non-`User` senders, reruns, stale heads, and removed labels deny the request. An ordinary `douwebot` event never inherits approval from the label. To retry or approve a new head, a maintainer removes and reapplies the label; do not rerun the old event. The workflow never removes this label automatically because an old run could consume a newer request.
 
-Removing the approval label cancels in-flight work on a best-effort basis; cancellation may not stop a reviewer that has already started. Both review labels share the per-PR concurrency group, so removing the approval label can also cancel an ordinary review, and reapplying it starts another workflow run that uses that shared slot.
+Removing the approval label cancels in-flight work on a best-effort basis; a cancelled Claude Code reviewer stops its session, but cancellation may not stop an OpenCode reviewer that has already started. Both review labels share the per-PR concurrency group, so removing the approval label can also cancel an ordinary review, and reapplying it starts another workflow run that uses that shared slot.
 
 Unrelated label additions and removals use unique concurrency groups so their no-op runs cannot replace queued review requests.
 
@@ -536,6 +536,10 @@ A run moves to the next link when OpenCode exited non-zero and one of these hold
   `provider.invalid-request`. OpenCode Go answered this way for `hy4-flash-free` once it stopped serving it
   on 2026-11-30, so retrying that link could not serve. A 410 of any other type is handled like any other error
   of that type.
+- The OpenCode Zen free link, which runs with no key, refused the run before its first step with `provider.auth`. Zen
+  answers 403 `RegionError` for a model it does not serve in the runner's country, and OpenCode 2.2.5 types any 401 or
+  403 `provider.auth`. No key of the link's own is at fault, so the next link takes the run. A keyed link's
+  `provider.auth` still fails the run: it means a wrong or missing key.
 - The Coding Plan rate-limited the run after it took steps: the stream has a `step_finish` event, and its last
   `error` event is a `provider.rate-limit`. The job log says that model rate-limited the run after it took steps, and
   names the link that restarts it.
@@ -684,7 +688,7 @@ the `PR Review Checks` cases included:
 - Without a key, OpenCode 2.2.5 sends Zen the key `public` and runs only Zen's free models. A keyless link to a paid
   Zen model, such as `opencode/gemini-3.1-pro`, fails with `provider.no-route` and fails the review. Zen's free usage
   is limited. Zen reports a spent allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`.
-  Zen hands a run on after `provider.free-limit`, `provider.quota` or `provider.rate-limit` before the run's first
+  Zen hands a run on after `provider.auth`, `provider.free-limit`, `provider.quota` or `provider.rate-limit` before the run's first
   step, and restarts a run only after the review rejects its answer.
 - A Zen run sends Zen the same content a Go run sends Go. Zen offers free models
   for a limited time. Before you add one, check its data retention on
