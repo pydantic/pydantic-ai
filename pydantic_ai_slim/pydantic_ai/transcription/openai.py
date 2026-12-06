@@ -210,7 +210,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
         language_param: str | Omit = OMIT
         languages_param: list[str] | Omit = OMIT
         if languages:
-            if len(languages) > 1 and self.model_name in _MULTI_LANGUAGE_MODELS:
+            if self.model_name in _MULTI_LANGUAGE_MODELS:
                 languages_param = list(languages)
             else:
                 language_param = languages[0]

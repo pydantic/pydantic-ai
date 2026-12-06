@@ -554,6 +554,11 @@ def _form(request: httpx2.Request) -> dict[str, str | list[str]]:
 
 @requires_openai
 async def test_openai_token_billed_transcription():
+    """Pins the outbound multipart form (`language`, `prompt`, `temperature: '0'`, custom header) on the wire.
+
+    Uses `MockTransport` rather than a VCR cassette because cassette matching checks method and URI and would not
+    catch a dropped multipart field; real token-usage response mapping is covered by `test_openai_gpt_4o_mini_transcribe_vcr`.
+    """
     requests: list[httpx2.Request] = []
     model = _openai_model(
         'gpt-4o-transcribe',
@@ -605,38 +610,51 @@ async def test_openai_token_billed_transcription():
 
 
 @requires_openai
-async def test_openai_multiple_languages_forwards_languages_field():
+@pytest.mark.parametrize(
+    'languages,expected_wire',
+    [
+        (['en'], 'en'),
+        (['fr', 'en'], ['fr', 'en']),
+    ],
+)
+async def test_openai_multiple_languages_forwards_languages_field(languages: list[str], expected_wire: str | list[str]):
+    """Pins the outbound `languages[]` field on `gpt-transcribe` for both single- and multi-entry hints.
+
+    Uses `MockTransport` rather than a VCR cassette because the claim is about the exact multipart field name on the
+    wire, which method+URI cassette matching would not detect if renamed or dropped.
+    """
     requests: list[httpx2.Request] = []
     model = _openai_model(
         'gpt-transcribe',
         _json_response(
             {
                 'text': 'Bonjour, hello.',
-                'languages': [{'code': 'fr'}, {'code': 'en'}],
+                'languages': [{'code': code} for code in languages],
                 'usage': {'type': 'duration', 'seconds': 2.5},
             }
         ),
         requests,
     )
 
-    result = await model.transcribe(AUDIO, settings={'languages': ['fr', 'en']})
+    result = await model.transcribe(AUDIO, settings={'languages': languages})
 
-    assert _form(requests[0]) == snapshot(
-        {
-            'model': 'gpt-transcribe',
-            'languages[]': ['fr', 'en'],
-            'response_format': 'json',
-            'file': 'audio.ogg (audio/ogg, 14 bytes)',
-        }
-    )
-    assert result.provider_details == {'languages': ['fr', 'en']}
+    assert _form(requests[0]) == {
+        'model': 'gpt-transcribe',
+        'languages[]': expected_wire,
+        'response_format': 'json',
+        'file': 'audio.ogg (audio/ogg, 14 bytes)',
+    }
+    assert result.provider_details == {'languages': languages}
     assert result.usage == RequestUsage(audio_seconds=2.5)
     assert result.timestamps == []
 
 
 @requires_openai
 async def test_openai_multiple_languages_uses_first_entry_on_single_language_model():
-    """Models that only accept a single `language` parameter receive `languages[0]` instead of `languages[]`."""
+    """Models that only accept a single `language` parameter receive `languages[0]` instead of `languages[]`.
+
+    Uses `MockTransport` rather than a VCR cassette to inspect the exact outbound multipart fields on the wire.
+    """
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'Hallo.'}), requests)
 
@@ -654,6 +672,11 @@ async def test_openai_multiple_languages_uses_first_entry_on_single_language_mod
 
 @requires_openai
 async def test_openai_verbose_json_segments():
+    """Pins multi-segment `start_ms`/`duration_ms` mapping from `verbose_json`.
+
+    Uses `MockTransport` rather than a VCR cassette because the recorded fixture clip (`test_openai_whisper_verbose_json_vcr`)
+    transcribes as a single segment, so exact two-segment offset/duration math requires synthetic segments.
+    """
     requests: list[httpx2.Request] = []
     model = _openai_model(
         'whisper-1',
@@ -750,6 +773,7 @@ async def test_openai_verbose_json_words_and_duration_fallback():
 
 @requires_openai
 async def test_openai_verbose_json_without_timestamps_or_duration():
+    """Uses `MockTransport` rather than a VCR cassette because empty/zero-duration `verbose_json` responses are synthetic edge cases."""
     model = _openai_model(
         'whisper-1',
         _json_response({'task': 'transcribe', 'language': 'english', 'duration': 0.0, 'text': ''}),
@@ -790,6 +814,10 @@ async def test_openai_usage_variants(usage: dict[str, Any] | None, expected: Req
 
 @requires_openai
 async def test_openai_gateway_reported_cost():
+    """Synthesises a gateway-injected `usage.logfire_ai_gateway.cost` payload via `MockTransport`.
+
+    Not a VCR test because `api.openai.com` does not return `logfire_ai_gateway`; only the Pydantic AI Gateway injects it.
+    """
     model = _openai_model(
         'gpt-transcribe',
         _json_response(
@@ -829,6 +857,7 @@ async def test_openai_gateway_reported_cost():
 async def test_openai_downloads_media_urls(
     monkeypatch: pytest.MonkeyPatch, url: AudioUrl | VideoUrl, downloaded_type: str, expected_file: str
 ):
+    """Not a VCR test: `_download_item` is monkeypatched and `MockTransport` captures the upload to isolate URL-to-file mapping without network I/O."""
     download_item = AsyncMock(return_value={'data': b'fake mp3 audio', 'data_type': downloaded_type})
     monkeypatch.setattr(openai_transcription, '_download_item', download_item)
     requests: list[httpx2.Request] = []
@@ -852,7 +881,11 @@ async def test_openai_downloads_media_urls(
     ],
 )
 async def test_openai_names_the_upload_after_the_media_type(media_type: str, expected_file: str):
-    """The endpoint reads the audio format off the file extension, stripping MIME parameters and case."""
+    """The endpoint reads the audio format off the file extension, stripping MIME parameters and case.
+
+    Uses `MockTransport` rather than a VCR cassette because synthetic 10-byte payloads across five media types cannot
+    be transcribed on demand by the live API; the claim is purely the uploaded filename and normalized content type.
+    """
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'Hi.'}), requests)
 
@@ -902,6 +935,7 @@ async def test_openai_rejects_unsupported_media_type_before_requesting():
 async def test_openai_http_errors_are_categorized(
     status_code: int, body: dict[str, Any], expected_exc: type[Exception]
 ):
+    """Not a VCR test: 400/401/429 responses cannot be provoked reliably on demand (and a live 429 triggers retries), so `MockTransport` with `max_retries=0` pins error categorization."""
     model = _openai_model(
         'gpt-4o-transcribe',
         lambda request: httpx2.Response(status_code, json=body),
@@ -940,6 +974,8 @@ async def test_openai_retrying_transport_http_status_error():
 
 @requires_openai
 async def test_openai_connection_and_timeout_errors():
+    """Not a VCR test: transport errors raise before any HTTP response exists, so there is no provider exchange to record."""
+
     def refuse(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError('connection refused', request=request)
 
@@ -955,6 +991,7 @@ async def test_openai_connection_and_timeout_errors():
 
 @requires_openai
 async def test_openai_non_json_response():
+    """Not a VCR test: a real OpenAI endpoint cannot be provoked to return a 200 `text/plain` body on demand, so `MockTransport` pins the `ModelAPIError` decode mapping."""
     model = _openai_model(
         'gpt-4o-transcribe',
         lambda request: httpx2.Response(200, text='Bad Gateway', headers={'content-type': 'text/plain'}),
