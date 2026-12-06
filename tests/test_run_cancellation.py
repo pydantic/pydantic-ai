@@ -3069,3 +3069,36 @@ def test_keyboard_interrupt_raised_in_iter_body_propagates_from_the_caller():
         asyncio.run(interrupted_run())
 
     assert events == ['wrap_run: CancelledError', 'wrap_run: cleanup done']
+
+
+async def test_cancel_from_before_model_request_is_delivered_at_the_hooks_next_await():
+    """`RunContext.cancel()` is delivered at the calling code's next `await`, so a `before_model_request` hook
+    that cancels never lets the request it precedes reach the model (#16334)."""
+    hook_awaits_raised: list[bool] = []
+    model_calls: list[int] = []
+
+    class StopBeforeRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                hook_awaits_raised.append(True)
+                raise
+            hook_awaits_raised.append(False)
+            return request_context
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        await asyncio.sleep(0)  # stands in for the provider round trip
+        model_calls.append(len(messages))
+        return ModelResponse(parts=[TextPart('never sent')])
+
+    agent = Agent(FunctionModel(model), capabilities=[StopBeforeRequest()])
+    with pytest.raises(RunCancelled) as exc_info:
+        await agent.run('go')
+
+    assert hook_awaits_raised == [True]
+    assert model_calls == []
+    assert [type(message) for message in exc_info.value.all_messages()] == [ModelRequest]
