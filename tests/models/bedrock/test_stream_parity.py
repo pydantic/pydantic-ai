@@ -49,7 +49,7 @@ def _stream_cassettes() -> list[Path]:
     return [path for path in sorted(_TESTS_DIR.rglob('*.yaml')) if b'/converse-stream' in path.read_bytes()]
 
 
-_STREAM_CASSETTES = _stream_cassettes()
+_STREAM_CASSETTES = _stream_cassettes() if imports_successful() else []
 
 
 def _recorded_streams(path: Path) -> dict[str, HttpInteraction]:
@@ -205,7 +205,7 @@ async def _streamed_and_complete(
 
 def test_stream_cassettes_are_found() -> None:
     # Guards against a cassette format change silently leaving nothing to compare.
-    assert len(_STREAM_CASSETTES) > 10
+    assert sum(len(_recorded_streams(path)) for path in _STREAM_CASSETTES) > 10
 
 
 @pytest.mark.parametrize('path', _STREAM_CASSETTES, ids=lambda path: str(path.relative_to(_TESTS_DIR)))
