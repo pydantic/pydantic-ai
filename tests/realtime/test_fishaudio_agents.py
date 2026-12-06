@@ -2180,13 +2180,23 @@ async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(mo
             stream_closed=True,
         )
     )
-    # Parallel client tool calls with interleaved `tool.started (toolSource: 'client')`, followed by a
-    # straggler from `seg_cut` AFTER the last call: neither may close or drop `_calls_open`.
+    # Parallel client tool calls with interleaved `tool.started (toolSource: 'client')`, a non-closing
+    # `seg_cut` straggler between `c1` and `c2`, and the closing `seg_cut` straggler after `c2`:
+    # none may close or drop `_calls_open` or reopen a phantom response.
     transport.push_agent_event(
         {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
     )
     transport.push_agent_event(
         {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_cut',
+            text='straggler',
+            is_final=False,
+            is_delta=True,
+        )
     )
     transport.push_agent_event(
         {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
@@ -2206,9 +2216,10 @@ async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(mo
 
     frames = [frame async for frame in conn.frames()]
     flat = [ev for frame in frames for ev in frame]
-    # Exactly ONE interruption and ONE interrupted ResponseDone (no phantom response from trailing audio).
+    # Exactly ONE interruption and ONE ResponseDone total (no phantom response from trailing audio or straggler).
     assert sum(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat) == 1
-    assert sum(isinstance(ev, rt_fish.ResponseDone) and ev.interrupted for ev in flat) == 1
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 1 and done_events[0].interrupted is True
     # Both `c1` and `c2` belong to the same single `ResponseStarted` (only one `SessionUsage` after both calls).
     tool_usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
     assert len(tool_usages) == 1
@@ -2310,10 +2321,25 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
             pass  # pragma: no cover
     assert not any(path.endswith('/publish') for _, path, _, _ in rest_race.requests)
 
-    # 4. Transcript tail deadline expires even under a stream of unrelated transport events.
-    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 0.0)
+    # 4. Transcript tail deadline does not reset on unrelated transport events and fires before post-deadline events.
+    now = 100.0
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, 'time', lambda: now)
+    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 1.0)
     t_deadline = FakeLiveKitTransport()
     conn_deadline = FishAudioAgentsRealtimeConnection(t_deadline, session_id='sess_deadline')
+
+    orig_next = t_deadline.next_event
+
+    async def _clocked_next() -> _TransportEvent:
+        nonlocal now
+        ev = await orig_next()
+        if isinstance(ev, _DataEvent) and b'future.ping' in ev.payload:
+            now += 0.6
+        return ev
+
+    t_deadline.next_event = _clocked_next
+
     t_deadline.push(_AgentStateEvent(state='speaking'))
     t_deadline.push(_AudioChunkEvent(data=PCM_CHUNK))
     t_deadline.push(
@@ -2327,10 +2353,56 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
         )
     )
     t_deadline.push(_AgentStateEvent(state='listening'))
-    # Push unrelated unknown events immediately after: deadline <= 0 must still fire before draining them.
+    # Two unrelated events advance clock by 1.2s (> 1.0s grace); deadline must fire BEFORE `after_ping` error!
     t_deadline.push_agent_event({'type': 'future.ping'})
+    t_deadline.push_agent_event({'type': 'future.ping'})
+    t_deadline.push_agent_event({'type': 'error', 'code': 'after_ping'})
     t_deadline.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
     frames = [frame async for frame in conn_deadline.frames()]
     flat = [ev for frame in frames for ev in frame]
-    assert any(isinstance(ev, rt_fish.ResponseDone) and not ev.interrupted for ev in flat)
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 1
+    assert done_events[0].interrupted is False
+    assert done_events[0].provider_details == {'session_id': 'sess_deadline'}
+    err_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, RealtimeSessionErrorEvent))
+    done_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, rt_fish.ResponseDone))
+    assert done_idx < err_idx
+
+    # 5. Re-entering `'speaking'` while an earlier hung segment's deadline is armed closes Turn 1 cleanly
+    #    and does not leave the old deadline armed to split Turn 2.
+    t_reenter = FakeLiveKitTransport()
+    conn_reenter = FishAudioAgentsRealtimeConnection(t_reenter, session_id='sess_reenter')
+    t_reenter.push(_AgentStateEvent(state='speaking'))
+    t_reenter.push(_AudioChunkEvent(data=PCM_CHUNK))
+    t_reenter.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_t1_hung',
+            text='Turn 1',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    t_reenter.push(_AgentStateEvent(state='listening'))
+    # Turn 2 begins before `seg_t1_hung` closes -> Turn 1 finalizes immediately, deadline cleared.
+    t_reenter.push(_AgentStateEvent(state='speaking'))
+    t_reenter.push(_AudioChunkEvent(data=PCM_CHUNK))
+    t_reenter.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_t2',
+            text='Turn 2',
+            is_final=True,
+            is_delta=False,
+            stream_started=True,
+            stream_closed=True,
+        )
+    )
+    t_reenter.push(_AgentStateEvent(state='listening'))
+    t_reenter.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    flat_reenter = [ev for frame in [f async for f in conn_reenter.frames()] for ev in frame]
+    reenter_dones = [ev for ev in flat_reenter if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(reenter_dones) == 2
+    assert all(not d.interrupted and d.provider_details == {'session_id': 'sess_reenter'} for d in reenter_dones)

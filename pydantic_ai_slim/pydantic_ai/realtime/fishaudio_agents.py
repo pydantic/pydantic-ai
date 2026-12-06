@@ -2028,15 +2028,26 @@ class FishAudioAgentsRealtimeConnection(RealtimeConnection):
             events.extend(self._finalize_response(interrupted=self._turn_interrupted))
         return events
 
+    def _starting_new_reply(self, state: str) -> bool:
+        return state == 'speaking' or (self._text_output and state == 'thinking')
+
+    def _finished_reply(self, previous: str | None, state: str) -> bool:
+        if previous == 'speaking' and state in ('listening', 'idle', 'thinking'):
+            return True
+        return self._text_output and previous == 'thinking' and state in ('listening', 'idle')
+
     def _handle_agent_state(self, event: _AgentStateEvent) -> RealtimeFrame:
         previous = self._agent_state
         self._agent_state = event.state
         if event.state != 'speaking':
             self._suppress_interrupted_audio = False
         ended = self._end_calls() if self._calls_open and event.state == 'speaking' else []
-        finished_speaking = previous == 'speaking' and event.state in ('listening', 'idle', 'thinking')
-        finished_text_turn = self._text_output and previous == 'thinking' and event.state in ('listening', 'idle')
-        if self._response_open and (finished_speaking or finished_text_turn):
+        if self._transcript_tail_deadline is not None and self._starting_new_reply(event.state):
+            # New reply starting before an earlier hung transcript segment closed: close the previous turn now
+            # so the old deadline cannot fire mid-speech and split the new turn.
+            self._active_agent_segments.clear()
+            ended.extend(self._finalize_response(interrupted=self._turn_interrupted))
+        if self._response_open and self._finished_reply(previous, event.state):
             if self._active_agent_segments:
                 self._transcript_tail_deadline = asyncio.get_running_loop().time() + _TRANSCRIPT_TAIL_GRACE
                 return self._frame(ended) if ended else []
