@@ -16,7 +16,9 @@ class TranscriptionSettings(TypedDict, total=False):
     Transcription models detect the language when this isn't given, but can guess wrong on short or
     accented clips; supplying it improves accuracy and latency. Models recognized as supporting
     multi-language hints (such as OpenAI's `gpt-transcribe` family) receive the full list; all other
-    models use the first entry.
+    models use the first entry and emit an
+    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when more than one
+    language is passed.
     """
 
     extra_headers: dict[str, str]

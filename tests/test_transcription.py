@@ -30,6 +30,7 @@ from pydantic_ai.exceptions import (
     ModelRateLimitError,
     ModelRequestRejectedError,
     ModelTimeoutError,
+    UnsupportedSettingWarning,
     UserError,
 )
 from pydantic_ai.models import (
@@ -669,14 +670,18 @@ async def test_openai_multiple_languages_forwards_languages_field(
 
 @requires_openai
 async def test_openai_multiple_languages_uses_first_entry_on_single_language_model():
-    """Models that only accept a single `language` parameter receive `languages[0]` instead of `languages[]`.
+    """Models that only accept a single `language` parameter send `languages[0]` and warn about the dropped entries.
 
     Uses `MockTransport` rather than a VCR cassette to inspect the exact outbound multipart fields on the wire.
     """
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'Hallo.'}), requests)
 
-    await model.transcribe(AUDIO, settings={'languages': ['de', 'en']})
+    with pytest.warns(
+        UnsupportedSettingWarning,
+        match=r"Model 'whisper-1' only accepts a single language hint; using 'de' and ignoring \['en'\]\.",
+    ):
+        await model.transcribe(AUDIO, settings={'languages': ['de', 'en']})
 
     assert _form(requests[0]) == snapshot(
         {

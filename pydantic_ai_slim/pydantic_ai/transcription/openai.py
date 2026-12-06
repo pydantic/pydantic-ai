@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Literal, assert_never, cast
 
@@ -8,7 +9,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
 from pydantic_ai._gateway_cost import gateway_reported_cost
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
 from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, VideoUrl
 from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
@@ -222,15 +223,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
             )
         file = f'audio.{extension}', data, base_media_type
 
-        # Multi-language models (`gpt-transcribe`) accept `languages[]`; single-language models
-        # (`whisper-1`, `gpt-4o-*`, OpenAI-compatible backends) take only `language`, using the first entry.
-        languages = settings.get('languages')
-        language_param: str | Omit = OMIT
-        languages_param: list[str] | Omit = OMIT
-        if languages and self.model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
-            languages_param = list(languages)
-        elif languages:
-            language_param = languages[0]
+        language_param, languages_param = _language_params(self.model_name, settings.get('languages'))
 
         prompt = settings.get('openai_prompt')
         params = _CreateParams(
@@ -324,6 +317,22 @@ class OpenAITranscriptionModel(TranscriptionModel):
             provider_url=self.base_url,
             provider_details=provider_details or None,
         )
+
+
+def _language_params(model_name: str, languages: list[str] | None) -> tuple[str | Omit, list[str] | Omit]:
+    """Map `languages` to OpenAI's `language` or `languages[]` parameter, warning when entries are dropped."""
+    if not languages:
+        return OMIT, OMIT
+    if model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
+        return OMIT, list(languages)
+    if len(languages) > 1:
+        warnings.warn(
+            f'Model {model_name!r} only accepts a single language hint; '
+            f'using {languages[0]!r} and ignoring {list(languages[1:])!r}.',
+            UnsupportedSettingWarning,
+            stacklevel=2,
+        )
+    return languages[0], OMIT
 
 
 class _CreateParams(TypedDict):

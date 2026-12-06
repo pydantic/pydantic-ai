@@ -164,7 +164,8 @@ async def transcribe_english(audio: BinaryContent) -> str:
 given, but can guess wrong on short or accented clips, and transcribe or translate into the wrong language as a result.
 Pass [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) codes whenever you know them. Models that
 support multi-language hints like `gpt-transcribe` receive the full list (such as `['en', 'de']`); single-language
-models (including `whisper-1` and OpenAI-compatible backends) use the first entry.
+models (including `whisper-1` and OpenAI-compatible backends) use the first entry and emit an
+[`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when more than one language is passed.
 
 ### OpenAI-Specific Settings
 
