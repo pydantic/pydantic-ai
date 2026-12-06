@@ -824,7 +824,7 @@ v1.3.1 grants `id-token: write` to every lock's `activation` and `conclusion` jo
 gh-aw emits admission steps only when `aw.json` sets `"admission": true` or a source sets `on.admission`.
 Neither is set here, so no step in these locks mints a token.
 `shared/engine-zai.md` sets `max-ai-credits: -1`; AWF accepts that value only from v0.29.1.
-`shared/engine-zai.md` imports the public Pydantic AI engine at a commit and pins runtime 0.77.0, that commit's
+`shared/engine-zai.md` imports the public Pydantic AI engine at a commit and pins runtime 0.79.0, that commit's
 `lock_version`. Keep each workflow's root engine block model-only; the shared import owns identity and credentials.
 The engine definition's `Preinstall Pydantic AI coder agent` step installs the runtime from the `requirements.txt` the
 imported commit names by blob id and sha256, with `pip install --require-hashes --no-deps`, wheels only. It is the agent
