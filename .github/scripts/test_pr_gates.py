@@ -1201,10 +1201,29 @@ def test_merge_group_counts_a_carried_pull_request_that_merged_as_judged(tmp_pat
 
 
 @pytest.mark.parametrize('base_head', [GROUP, AHEAD_GROUP], ids=['is-base-head', 'ancestor-of-base-head'])
-def test_merge_group_that_main_already_holds_writes_no_status(base_head: str):
-    github = ReviewGitHub(queue=review_gates.MergeQueue(base_head=base_head, entries=[]), ancestors={GROUP})
+def test_merge_group_that_main_already_holds_reports_success_without_evaluation(base_head: str):
+    descriptions: list[str] = []
+
+    class Recorded(ReviewGitHub):
+        def status(
+            self,
+            head: str,
+            gate: review_gates.ReviewGate,
+            state: review_gates.CommitStatus,
+            description: str,
+            url: str,
+        ) -> None:
+            super().status(head, gate, state, description, url)
+            descriptions.append(description)
+
+    github = Recorded(queue=review_gates.MergeQueue(base_head=base_head, entries=[]), ancestors={GROUP})
     assert review_gates.reconcile_reviews(github, {**ENV, 'MERGE_GROUP_SHA': GROUP}) == 0
-    assert github.statuses == []
+    assert github.statuses == [
+        (GROUP, 'douwebot', 'success'),
+        (GROUP, 'github-dir', 'success'),
+        (GROUP, 'dispositions', 'success'),
+    ]
+    assert descriptions == ['Already in `main`; merge-group evaluation skipped.'] * 3
 
 
 def test_merge_group_fails_closed_when_the_comparison_cannot_be_read():

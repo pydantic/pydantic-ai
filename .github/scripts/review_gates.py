@@ -729,9 +729,14 @@ def reconcile_merge_group(github: ReviewGitHub, group: str, env: Mapping[str, st
         queue = github.merge_queue(QUEUE_BASE)
         listed = {entry.headCommit.oid for entry in queue.entries if entry.headCommit}
         # The queue merges a chain on the last group commit's checks, so a run for an earlier group can start after its
-        # commit is already in the base branch. Nothing waits on that run. A group the queue still lists is always judged.
+        # commit is already in the base branch, where the group's pending statuses would otherwise stay. A group the queue
+        # still lists is always judged.
         if (group == queue.base_head or group not in listed) and github.is_ancestor(group, queue.base_head):
-            print(f'::notice::{group} is already in `{QUEUE_BASE}`; no status written.')
+            print(f'::notice::{group} is already in `{QUEUE_BASE}`; merge-group evaluation skipped.')
+            for gate in REVIEW_CONTEXTS:
+                github.status(
+                    group, gate, 'success', f'Already in `{QUEUE_BASE}`; merge-group evaluation skipped.', url
+                )
             return 0
         carried = carried_pulls(queue, group)
         for number, base, head in carried:

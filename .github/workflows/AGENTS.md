@@ -333,13 +333,15 @@ the branch from `main`.
 
 The gate fails when the queue cannot be read, when no entry matches the group, when the chain does not reach the head
 of `main` or runs through an entry that lacks its pull request or base commit, when a carried pull request cannot be
-read or is closed without merging, when a protected path differs that the pull request's own diff does not change, when a path
-the pull request's own diff changes differs from its current head, or when any carried pull request fails the rule. A
-carried pull request that merged while the run read the queue counts as judged only when its group commit is in `main`,
-read fresh: it reached `main` through a merge group whose gate judged it. Otherwise the gate fails. A run for a group commit that `main` already holds
-and the queue no longer lists writes no status, because nothing waits on it; any other answer from the comparison fails
-the gate. No verdict reads a branch name. The other two `Gate:` statuses report success on the group commit, because
-their requirements are enforced before admission.
+read or is closed without merging, when a protected path differs that the pull request's own diff does not change,
+when a path the pull request's own diff changes differs from its current head, or when any carried pull request fails
+the rule. A carried pull request that merged while the run read the queue counts as judged only when its group commit
+is in `main`, read fresh: it reached `main` through a merge group whose gate judged it. Otherwise the gate fails. A
+run for a group commit that `main` already holds and the queue no longer lists reports success on all three `Gate:`
+statuses with the description "Already in `main`; merge-group evaluation skipped.", because nothing waits on it and
+the pending statuses would otherwise stay; any other answer from the comparison fails the gate. No verdict reads a
+branch name. The other two `Gate:` statuses report success on the group commit, because their requirements are
+enforced before admission.
 
 A clean douwebot approval is the latest non-dismissed completed verdict on the current head, with no inline or
 review-body findings on that head. The one exception is an inline finding that an approval marks optional with the
