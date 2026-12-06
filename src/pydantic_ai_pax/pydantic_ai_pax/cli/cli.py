@@ -43,18 +43,20 @@ _LEGACY_RELAUNCH_ONLY = 'CLAI_RELAUNCH_ONLY'
 _RELAUNCH_LAUNCH_FOLDER = 'PAX_RELAUNCH_LAUNCH_FOLDER'
 """The directory Pax was launched in, kept when `/update` restarts it in another one."""
 
-_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'\u2018\u2019\u201a\u201b")
-"""Characters cmd or PowerShell reads as syntax outside double quotes.
-
-The last four are PowerShell's curly single quotes, the other `single-quote-character` productions of its
-language specification beside the ASCII one.
-"""
+_CURLY_SINGLE_QUOTES = frozenset('\u2018\u2019\u201a\u201b')
+"""PowerShell's curly single quotes, the other `single-quote-character` productions of its language specification."""
+_WINDOWS_SHELL_SYNTAX = frozenset("&|<>^();,{}@#'") | _CURLY_SINGLE_QUOTES
+"""Characters cmd or PowerShell reads as syntax outside double quotes."""
 _EXPANDED_IN_QUOTES = frozenset('"%$`!\u201c\u201d\u201e')
 """Characters cmd or PowerShell still interprets inside double quotes.
 
 The last three are PowerShell's curly double quotes, the other `double-quote-character` productions of its
 language specification beside the ASCII one: each closes a string an ASCII `"` opened.
 """
+_MISREAD_BY_SOME_POSIX_SHELL = frozenset('\\') | _CURLY_SINGLE_QUOTES
+"""Characters `shlex.join` leaves inside ASCII single quotes, where fish reads a backslash before an apostrophe as
+an escape and `pwsh` closes the string at a curly single quote; the shell the line is pasted into is unknown."""
+
 
 _RELAUNCH_WEB = 'PAX_RELAUNCH_WEB'
 _LEGACY_RELAUNCH_WEB = 'CLAI_RELAUNCH_WEB'
@@ -418,15 +420,12 @@ def _shell_command(argv: 'Sequence[str]') -> str | None:
     """`argv` as a line to paste into this platform's shell; `None` when no quoting carries an argument intact."""
     if not all(argument.isprintable() for argument in argv):
         return None
-    if sys.platform != 'win32':
-        # fish reads a backslash before an apostrophe inside single quotes as an escape, which `shlex.join` does not
-        # expect, and the shell the line is pasted into is unknown.
-        if any('\\' in argument for argument in argv):
-            return None
-        return shlex.join(argv)
-    # The line is pasted into cmd or PowerShell. Inside double quotes, one of the two still expands these.
-    if any(character in _EXPANDED_IN_QUOTES for argument in argv for character in argument):
+    posix = sys.platform != 'win32'
+    refused = _MISREAD_BY_SOME_POSIX_SHELL if posix else _EXPANDED_IN_QUOTES
+    if any(character in refused for argument in argv for character in argument):
         return None
+    if posix:
+        return shlex.join(argv)
     return ' '.join(
         f'"{argument}"' if any(c.isspace() or c in _WINDOWS_SHELL_SYNTAX for c in argument) else argument
         for argument in argv

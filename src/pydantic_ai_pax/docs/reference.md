@@ -3231,18 +3231,17 @@ pax --resume SESSION-ID
 ```
 
 The command repeats `--database`, when it is not the default, and `--agent`. It leaves out `-m`,
-`--minimal`, `-x`, and `--request-limit`; add them again if you want them. It prints nothing when
-an argument of the command holds a non-printable character or, off Windows, a backslash, or, on
-Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C, U+201D, U+201E). On Windows,
-an argument holding whitespace, a cmd or PowerShell syntax character, or a curly single quote (U+2018,
-U+2019, U+201A, U+201B) is wrapped in double quotes. It also prints nothing for a session in another folder
-when `--agent MODULE:ATTR` names a module that only the folder you launched from provides, since
-the command would import a different module, or none, from the session's folder. `--resume SESSION-ID`
-works only from the session's folder, so Pax names that folder when it is not the one you launched
-from. When the folder was removed, for example with its worktree, Pax says so and prints
-`pax --resume`, whose browser can continue the session where you are. Nothing prints for a session
-no prompt was saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command,
-and a process that is killed, such as by closing the terminal, cannot print one.
+`--minimal`, `-x`, and `--request-limit`; add them again if you want them. It prints nothing when an
+argument holds a non-printable character; off Windows, a backslash or a curly single quote (U+2018 to
+U+201B); or, on Windows, `"`, `%`, `$`, `!`, a backtick, or a curly double quote (U+201C to U+201E).
+On Windows, whitespace, a cmd or PowerShell syntax character, or a curly single quote gets the
+argument wrapped in double quotes. It prints nothing for a session in another folder when
+`--agent MODULE:ATTR` names a module only the launch folder provides. `--resume SESSION-ID` works
+only from the session's folder, so Pax names that folder when it is not the one you launched from.
+When the folder was removed, for example with its worktree, Pax says so and prints `pax --resume`,
+whose browser can continue the session where you are. Nothing prints for a session no prompt was
+saved in, or when `/update` restarts Pax. `-p`, `--web`, and `acp` print no command, and a process
+that is killed, such as by closing the terminal, cannot print one.
 
 From Python, `chat(on_resumable_exit=...)` receives that session's ID and folder.
 
