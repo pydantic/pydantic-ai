@@ -1269,6 +1269,78 @@ class TestMCPToolsetIntegration:
             # Second call should hit the cache (covers the cached-return branch).
             assert tools_first['echo'].tool_def.description == tools_second['echo'].tool_def.description
 
+    async def test_listen_refused_or_unanswered_falls_back_to_cache_as_today(self, monkeypatch: pytest.MonkeyPatch):
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_refused')
+
+        @server.tool()
+        async def echo() -> str:
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        original_metadata = toolset._server_metadata
+
+        def advertise_list_changes(init_result: object):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        @asynccontextmanager
+        async def refuse_listen(*args: object, **kwargs: object):
+            raise RuntimeError('listen is not supported')
+            yield
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', refuse_listen)
+        with pytest.warns(UserWarning, match='Could not listen'):
+            async with toolset:
+                first = await toolset.list_tools()
+                second = await toolset.list_tools()
+        assert [tool.name for tool in first] == [tool.name for tool in second]
+
+    async def test_listen_success_starts_background_watcher(self, monkeypatch: pytest.MonkeyPatch):
+        """A successful `listen()` starts a background watcher that disables caching when the stream ends."""
+        from contextlib import asynccontextmanager
+
+        from mcp.client import subscriptions
+
+        server: FastMCP[None] = FastMCP('listen_ok')
+
+        @server.tool()
+        async def ping() -> str:
+            return 'pong'
+
+        toolset = MCPToolset(server)
+        original_metadata = toolset._server_metadata
+
+        def advertise_list_changes(init_result: object):
+            info, capabilities, instructions = original_metadata(init_result)
+            if capabilities.tools is None:
+                object.__setattr__(capabilities, 'tools', mcp_types.ToolsCapability(list_changed=True))
+            else:
+                object.__setattr__(capabilities.tools, 'list_changed', True)
+            return info, capabilities, instructions
+
+        @asynccontextmanager
+        async def successful_listen(*args: object, **kwargs: object):
+            async def stream():
+                yield 'tools_list_changed'
+
+            yield stream()
+
+        monkeypatch.setattr(toolset, '_server_metadata', advertise_list_changes)
+        monkeypatch.setattr(subscriptions, 'listen', successful_listen)
+        with pytest.warns(UserWarning, match='listener .* ended'):
+            async with toolset:
+                tools = await toolset.list_tools()
+        assert [tool.name for tool in tools] == ['ping']
+
     async def test_tools_list_changed_during_list_tools_is_not_lost(self):
         """A tools `list_changed` notification that arrives while `tools/list` is in flight isn't lost.
 

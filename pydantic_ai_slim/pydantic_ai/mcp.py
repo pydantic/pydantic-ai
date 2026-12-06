@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import functools
@@ -10,7 +11,7 @@ import warnings
 import weakref
 from abc import ABC
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -34,6 +35,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolAnnotations, ToolDefinition
 
+# Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
 # Which HTTPX the HTTP kwargs below belong to is the installed fastmcp's to decide: fastmcp 3 is
 # built on legacy `httpx`, fastmcp 4 — like the MCP SDK v2 under it — on `httpx2`, and the `[mcp]`
 # extra admits both. We only use their shared interfaces, so these unions type them without
@@ -92,6 +94,14 @@ from ._mcp_compat import MCP_SDK_V2 as _MCP_SDK_V2, mcp_field, mcp_optional_fiel
 from ._removed_names import removed_names_getattr
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from .settings import ModelSettings
+
+
+async def _await_watch_task(task: asyncio.Task[None]) -> None:
+    """Join a cancelled subscription watcher, swallowing only its cancellation."""
+    done, _pending = await asyncio.wait({task})
+    if done:
+        with suppress(asyncio.CancelledError):
+            task.result()
 
 
 class _MCPSDKServer(Protocol):
@@ -1186,6 +1196,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         self._cached_tools = None
         self._cached_resources = None
         self._cached_prompts = None
+        self._subscription_cache_tools = True
+        self._subscription_cache_resources = True
+        self._subscription_cache_prompts = True
         self._running_count = 0
         self._exit_stack = None
 
@@ -1516,6 +1529,62 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                             category=Warning,
                         )
                         await self.client.session.set_logging_level(self.log_level)  # pyright: ignore[reportDeprecated]
+            # Subscribe only to list changes that this toolset caches and the server advertises.
+            self._subscription_cache_tools = True
+            self._subscription_cache_resources = True
+            self._subscription_cache_prompts = True
+            listen_tools = self.cache_tools and server_capabilities.tools_list_changed
+            listen_resources = self.cache_resources and server_capabilities.resources_list_changed
+            listen_prompts = self.cache_prompts and server_capabilities.prompts_list_changed
+            if listen_tools or listen_resources or listen_prompts:
+                try:
+                    from mcp.client.subscriptions import listen
+
+                    with anyio.fail_after(5):
+                        subscription = await exit_stack.enter_async_context(
+                            listen(
+                                self.client.session,
+                                tools_list_changed=listen_tools,
+                                resources_list_changed=listen_resources,
+                                prompts_list_changed=listen_prompts,
+                            )
+                        )
+                except Exception as e:
+                    warnings.warn(
+                        f'Could not listen for MCP list changes from {self.label}; cached lists remain enabled: {e}',
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                else:
+
+                    async def watch_subscription() -> None:
+                        try:
+                            async for _event in subscription:
+                                pass  # The MCP session forwards these notifications to the existing message handler.
+                        except Exception as e:
+                            reason = f'ended unexpectedly: {e}'
+                        else:
+                            reason = 'ended'
+                        if listen_tools:
+                            self._invalidate_tools_cache()
+                            self._subscription_cache_tools = False
+                        if listen_resources:
+                            self._invalidate_resources_cache()
+                            self._subscription_cache_resources = False
+                        if listen_prompts:
+                            self._invalidate_prompts_cache()
+                            self._subscription_cache_prompts = False
+                        warnings.warn(
+                            f'MCP list-change listener for {self.label} {reason}; affected lists will not be cached.',
+                            UserWarning,
+                            stacklevel=2,
+                        )
+
+                    # The MCP SDK is asyncio-only, and an anyio task group entered here would be
+                    # closed by `__aexit__` in a different task than the one that entered it.
+                    watch_task = asyncio.create_task(watch_subscription())
+                    exit_stack.push_async_callback(_await_watch_task, watch_task)
+                    exit_stack.callback(watch_task.cancel)
             self._exit_stack = exit_stack.pop_all()
             self._server_info = server_info
             self._server_capabilities = server_capabilities
@@ -1568,13 +1637,13 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         are cached and invalidated by `notifications/tools/list_changed` or the toolset's last
         `__aexit__`.
         """
-        if self.cache_tools and self._cached_tools is not None:
+        if self.cache_tools and self._subscription_cache_tools and self._cached_tools is not None:
             return self._cached_tools
         async with self._connected():
             generation = self._tools_cache_generation
             tools = await self.client.list_tools()
             # A `list_changed` notification that arrived while the request was in flight makes this list stale.
-            if self.cache_tools and generation == self._tools_cache_generation:
+            if self.cache_tools and self._subscription_cache_tools and generation == self._tools_cache_generation:
                 self._cached_tools = tools
             return tools
 
@@ -1863,7 +1932,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         Raises:
             MCPError: If the server returns an error.
         """
-        if self.cache_prompts and self._cached_prompts is not None:
+        if self.cache_prompts and self._subscription_cache_prompts and self._cached_prompts is not None:
             return self._cached_prompts
         async with self._connected():
             if not self.capabilities.prompts:
@@ -1873,7 +1942,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             prompts = [Prompt.from_mcp_sdk(p) for p in mcp_prompts]
-            if self.cache_prompts:
+            if self.cache_prompts and self._subscription_cache_prompts:
                 self._cached_prompts = prompts
             return prompts
 
@@ -1918,7 +1987,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         Raises:
             MCPError: If the server returns an error.
         """
-        if self.cache_resources and self._cached_resources is not None:
+        if self.cache_resources and self._subscription_cache_resources and self._cached_resources is not None:
             return self._cached_resources
         async with self._connected():
             if not self.capabilities.resources:
@@ -1928,7 +1997,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
             except McpError as e:
                 raise MCPError.from_mcp_sdk(e) from e
             resources = [Resource.from_mcp_sdk(r) for r in mcp_resources]
-            if self.cache_resources:
+            if self.cache_resources and self._subscription_cache_resources:
                 self._cached_resources = resources
             return resources
 

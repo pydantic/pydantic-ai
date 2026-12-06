@@ -25,11 +25,11 @@ pip/uv-add "pydantic-ai-slim[mcp]"
     [sampling](#mcp-sampling) and [elicitation](#elicitation); see
     [how the server asks](#how-the-server-asks).
 
-    `MCPToolset` refreshes its cached tools, resources and prompts when the server sends a
-    `list_changed` notification. On that protocol a server can only send one while it handles a
-    request: a FastMCP server does it with `ctx.send_notification(ToolListChangedNotification())`
-    (`ctx.session.send_tool_list_changed()` sends nothing). A change the server makes between
-    requests doesn't reach the toolset, so for such servers set
+    `MCPToolset` invalidates cached tools, resources and prompts when the server advertises and sends
+    the corresponding list-changed event. It listens for changes between requests with
+    `subscriptions/listen`, and continues to handle notifications sent during requests. If listening
+    is unsupported, the toolset keeps caching and warns; if the listener ends, it stops caching the
+    affected lists until reconnect. To always fetch a fresh list, set
     [`cache_tools=False`][pydantic_ai.mcp.MCPToolset.cache_tools].
 
     FastMCP 4 is also built on [`httpx2`](https://httpx2.pydantic.dev/) rather than legacy HTTPX.
