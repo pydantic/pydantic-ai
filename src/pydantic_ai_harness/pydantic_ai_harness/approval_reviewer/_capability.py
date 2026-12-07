@@ -28,6 +28,7 @@ from pydantic_ai.tools import (
     matches_tool_selector,
 )
 
+from .._inherited_settings import inherit_run_model_settings, inherited_settings_adapter
 from .._judge import (
     JudgeAnswer,
     SerializableToolSelector,
@@ -118,7 +119,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     """
 
     model: Model | KnownModelName | str
-    """The model that answers the risk question."""
+    """The model that answers the risk question.
+
+    When it is the run's own model, the review keeps the run's data-handling settings, such as `openai_store=False`.
+    """
 
     _: KW_ONLY
 
@@ -237,6 +241,7 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         does not receive happens here, in orchestration context. Only the prompt crosses into `_ask`.
         """
         args = call.args_as_dict()
+        inherited = inherit_run_model_settings(ctx.model_settings) if self.model is ctx.model else None
         prompt = tool_call_prompt(
             ctx.messages,
             call.tool_name,
@@ -245,7 +250,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             conversation_window=self.conversation_window,
         )
         with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
+            answer, confidence = await ask_claimed(
+                ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt, inherited)
+            )
             review = ApprovalReview(
                 tool_name=call.tool_name,
                 tool_call_id=call.tool_call_id,
@@ -260,8 +267,13 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             return review
 
     @durable_operation('review')
-    async def _ask(self, ctx: RunContext[AgentDepsT], prompt: str) -> tuple[JudgeAnswer, float | None]:
+    async def _ask(
+        self, ctx: RunContext[AgentDepsT], prompt: str, inherited_settings: dict[str, object] | None = None
+    ) -> tuple[JudgeAnswer, float | None]:
         """Ask the reviewing model, as a durable operation when the run is inside a workflow or flow.
+
+        `inherited_settings` is a plain dict so provider-specific keys survive operation validation, and defaults to
+        `None` so reviews recorded before it replay.
 
         Checkpointing the review keeps a reviewed call's fate stable under replay: the recorded
         answer is reused instead of the model being asked, and paid for, again. The run's limits
@@ -270,6 +282,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         with second_model_prompt():
             result = await self._reviewer.run(
                 prompt,
+                model_settings=inherited_settings_adapter().validate_python(inherited_settings)
+                if inherited_settings
+                else None,
                 usage=ctx.usage,
                 usage_limits=claim_offset_limits(ctx.usage_limits),
             )

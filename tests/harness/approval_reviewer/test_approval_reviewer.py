@@ -622,6 +622,28 @@ class TestDurableExecution:
             self._durable_agent(_reviewer(_reviewer_model('no')), name='unnamed_reviewer')
 
 
+class TestRunSettings:
+    async def test_a_review_on_the_runs_own_model_keeps_its_data_handling_settings(self) -> None:
+        ran: list[str] = []
+        seen: list[object] = []
+        outer = _outer_model(_danger())
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if not info.output_tools:
+                assert outer.function is not None
+                return outer.function(messages, info)  # pyright: ignore[reportReturnType]
+            seen.append(info.model_settings)
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'response': 'no'})])
+
+        model = FunctionModel(respond)
+        agent = _agent(_reviewer(model), outer=model, ran=ran)
+
+        await agent.run('go', model_settings={'openai_store': False, 'temperature': 0.5})  # pyright: ignore[reportArgumentType]
+
+        assert ran == ['danger:1']
+        assert seen == [{'openai_store': False}]
+
+
 class TestConversationContext:
     async def test_the_conversation_is_withheld_by_default(self) -> None:
         prompts: list[str] = []

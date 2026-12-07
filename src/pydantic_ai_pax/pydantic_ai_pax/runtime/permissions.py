@@ -5,7 +5,7 @@ the browser's question card both answer it; a typed answer denies the call with 
 plugin answers questions binds `approval_handler` with its answerer, an `ApprovalHandler` that asks it through
 harness `ask_permissions`. A call no handler answered, as in a session no one can be asked in, is denied by
 `DenyUnanswered`. A `SubAgents` delegation that the session's `Permissions` would not reach is refused outside
-`full` by `KeepDelegatesChecked`. In `auto`, `AutoReviewer` puts the calls no rule decides to the run's model first.
+`full` by `KeepDelegatesChecked`. In `auto`, `review_call` puts the calls no rule decides to the run's model first.
 """
 
 import difflib
@@ -16,15 +16,15 @@ from typing import Any, Literal, TypeGuard, cast
 
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import (
-    AbstractCapability,
-    AgentCapability,
-    CapabilityOrdering,
-    HandleDeferredToolCalls,
-    WrapperCapability,
-)
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
 from pydantic_ai.exceptions import ApprovalRequired, SkipToolExecution
-from pydantic_ai.messages import ModelMessage, ModelRequest, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.tools import (
     AgentDepsT,
@@ -47,7 +47,6 @@ from pydantic_ai_harness.permissions import (
     Permissions,
     ask_permissions,
     permission_requests,
-    reviewable_requests,
 )
 from pydantic_ai_harness.plan_mode import PlanApprover, ask_plan_approval, plan_approval_requests
 from pydantic_ai_harness.sub_agents import SELF_AGENT_NAME, SubAgents
@@ -94,53 +93,40 @@ def permissions_command(context: CommandContext, args: list[str]) -> str:
 
 def session_permissions(
     mode: Callable[[], PermissionMode],
-) -> 'tuple[Permissions[AgentDepsT], AutoReviewer[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
-    """What a session binds: `Permissions` reading `mode` on each call, its reviewer, and its two backstops.
+) -> 'tuple[Permissions[AgentDepsT], DenyUnanswered[AgentDepsT], KeepDelegatesChecked[AgentDepsT]]':
+    """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
 
     The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
     `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
     """
-    permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=True)
+    permissions = Permissions[AgentDepsT](lambda ctx: mode(), review=review_call)
     return (
         permissions,
-        AutoReviewer[AgentDepsT](),
         DenyUnansweredInSession[AgentDepsT](),
         KeepDelegatesChecked[AgentDepsT](permissions=permissions),
     )
 
 
-@dataclass
-class AutoReviewer(AbstractCapability[AgentDepsT]):
-    """Ask the run's model about each call `auto` holds for review, before anyone is asked.
+async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
+    """Whether the run's model, asked through harness `ApprovalReviewer`, clears a call `auto` leaves undecided.
 
-    A harness `ApprovalReviewer` runs the calls it clears; the rest go to the user, or are denied when no one can be
-    asked. It sees the call and the user's prompts, never tool results, so text the agent read can't talk it into
-    approving. Calls an `ask_commands` pattern or a rule holds are never reviewed.
+    It sees the call and the user's prompts, never tool results, so text the agent read can't talk it into approving.
     """
-
-    def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(wraps=[HandleDeferredToolCalls])
-
-    async def handle_deferred_tool_calls(
-        self, ctx: RunContext[AgentDepsT], *, requests: DeferredToolRequests
-    ) -> DeferredToolResults | None:
-        held = reviewable_requests(requests)
-        if held is None:
-            return None
-        # Pax runs request-response models only.
-        model = cast('Model[Any]', ctx.model)
-        reviewer = ApprovalReviewer[AgentDepsT](model, question=REVIEW_QUESTION, include_conversation=True)
-        return await reviewer.handle_deferred_tool_calls(
-            replace(ctx, messages=_user_prompts(ctx.messages)), requests=held
-        )
+    # Pax runs request-response models only.
+    reviewer = ApprovalReviewer[Any](cast('Model[Any]', ctx.model), question=REVIEW_QUESTION, include_conversation=True)
+    cleared = await reviewer.handle_deferred_tool_calls(
+        replace(ctx, messages=_user_prompts(ctx.messages)), requests=DeferredToolRequests(approvals=[call])
+    )
+    return cleared is not None
 
 
 def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """Only the user's prompts from `messages`."""
+    """The user's prompts in `messages`, skipping requests with tool results, whose prompts a tool may have returned."""
     return [
         ModelRequest(parts=prompts)
         for message in messages
         if isinstance(message, ModelRequest)
+        and not any(isinstance(part, ToolReturnPart) for part in message.parts)
         and (prompts := [part for part in message.parts if isinstance(part, UserPromptPart)])
     ]
 

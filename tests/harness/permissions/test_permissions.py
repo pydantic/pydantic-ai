@@ -42,7 +42,6 @@ from pydantic_ai_harness.permissions import (
     approval_ask,
     ask_permissions,
     permission_requests,
-    reviewable_requests,
 )
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import SubAgents
@@ -1011,22 +1010,29 @@ def _ran() -> str:
 
 
 class TestPermissionsReview:
+    @pytest.mark.parametrize('clears', [True, False])
     @pytest.mark.parametrize(
-        ('mode', 'call', 'held'),
+        ('mode', 'call', 'outcome'),
         [
             pytest.param('auto', ('run_command', {'command': 'ls'}), 'review', id='undecided-command'),
-            pytest.param('auto', ('run_command', {'command': 'rm -rf x'}), 'person', id='ask-pattern'),
-            pytest.param('auto', ('run_command', {'command': 'git status'}), None, id='allowed-by-rule'),
-            pytest.param('full', ('run_command', {'command': 'ls'}), None, id='full'),
-            pytest.param('read-only', ('run_command', {'command': 'ls'}), 'person', id='read-only'),
+            pytest.param('auto', ('run_command', {'command': 'rm -rf x'}), 'ask', id='ask-pattern'),
+            pytest.param('auto', ('run_command', {'command': 'git status'}), 'run', id='allowed-by-rule'),
+            pytest.param('full', ('run_command', {'command': 'ls'}), 'run', id='full'),
+            pytest.param('read-only', ('run_command', {'command': 'ls'}), 'ask', id='read-only'),
             pytest.param('auto', ('change', dict[str, object]()), 'review', id='side-effecting-tool'),
-            pytest.param('auto', ('peek', dict[str, object]()), None, id='read-only-tool'),
-            pytest.param('auto', ('plain', dict[str, object]()), None, id='unannotated-tool'),
+            pytest.param('auto', ('peek', dict[str, object]()), 'run', id='read-only-tool'),
+            pytest.param('auto', ('plain', dict[str, object]()), 'run', id='unannotated-tool'),
         ],
     )
-    async def test_auto_holds_the_calls_no_rule_decides_for_a_reviewer(
-        self, mode: PermissionMode, call: tuple[str, Mapping[str, object]], held: str | None
+    async def test_auto_runs_the_calls_no_rule_decides_only_once_the_review_clears_them(
+        self, mode: PermissionMode, call: tuple[str, Mapping[str, object]], outcome: str, clears: bool
     ) -> None:
+        reviewed: list[str] = []
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            reviewed.append(part.tool_name)
+            return clears
+
         tools = [
             Tool(_ran, name='change', annotations=ToolAnnotations(read_only=False)),
             Tool(_ran, name='peek', annotations=ToolAnnotations(read_only=True)),
@@ -1037,21 +1043,37 @@ class TestPermissionsReview:
             deps_type=type(None),
             output_type=[str, DeferredToolRequests],
             tools=[_SHELL_TOOL, *tools],
-            capabilities=[Permissions(mode, rules=_RULES[:1], review=True)],
+            capabilities=[Permissions(mode, rules=_RULES[:1], review=review)],
         )
 
         output = (await agent.run('go')).output
 
-        if held is None:
-            assert output == 'ran'
-            return
-        assert isinstance(output, DeferredToolRequests)
-        reviewable = reviewable_requests(output)
-        assert (reviewable is not None) == (held == 'review')
-        if reviewable is not None:
-            assert [part.tool_name for part in reviewable.approvals] == [call[0]]
+        assert reviewed == ([call[0]] if outcome == 'review' else [])
+        runs = outcome == 'run' or (outcome == 'review' and clears)
+        assert output == 'ran' if runs else isinstance(output, DeferredToolRequests)
 
-    async def test_a_held_command_the_reviewer_did_not_clear_goes_to_the_person(self, tmp_path: Path) -> None:
+    async def test_a_cleared_call_still_needs_the_approval_its_tool_requires(self) -> None:
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            return True
+
+        change = Tool(_ran, name='change', annotations=ToolAnnotations(read_only=False), requires_approval=True)
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('change', {})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[change],
+            capabilities=[Permissions('auto', review=review)],
+        )
+
+        output = (await agent.run('go')).output
+
+        assert isinstance(output, DeferredToolRequests)
+        assert [part.tool_name for part in output.approvals] == ['change']
+
+    async def test_a_command_the_review_does_not_clear_goes_to_the_person(self, tmp_path: Path) -> None:
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            return False
+
         person = _Person(PermissionDecision(approved=True))
         agent = Agent[None, 'str | DeferredToolRequests'](
             _calls(('run_command', {'command': 'echo hi'})),
@@ -1060,7 +1082,7 @@ class TestPermissionsReview:
             capabilities=[
                 LocalWorkspace(tmp_path),
                 Shell(denied_commands=[]),
-                Permissions('auto', review=True),
+                Permissions('auto', review=review),
                 HandleDeferredToolCalls[None](approval_ask(person)),
             ],
         )
