@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
-from typing import get_args
+from typing import TypeGuard, get_args
 
 import anyio
 import anyio.lowlevel
@@ -107,6 +107,10 @@ SANDBOX_AUTHORITY = 'pax_sandbox_authority'
 """The `metadata` key of a sandbox run's responses, holding the lowest trust of the folders the conversation ran from."""
 
 
+def _is_authority(value: object) -> TypeGuard[Authority]:
+    return value in get_args(Authority)
+
+
 def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
     """The trust of the folders the conversation's sandbox runs were made from, as the history recorded it.
 
@@ -117,8 +121,7 @@ def _recorded_authority(messages: Sequence[ModelMessage]) -> list[Authority]:
         for message in messages
         if isinstance(message, ModelResponse)
         and message.metadata
-        and isinstance(level := message.metadata.get(SANDBOX_AUTHORITY), str)
-        and level in get_args(Authority)
+        and _is_authority(level := message.metadata.get(SANDBOX_AUTHORITY))
     ]
 
 
