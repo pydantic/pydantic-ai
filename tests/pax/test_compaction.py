@@ -2,7 +2,8 @@
 
 import asyncio
 import io
-from collections.abc import AsyncIterator, Sequence
+import warnings
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -19,13 +20,21 @@ from rich.console import Console
 from termflow.tui.menu import MenuResult
 
 from pydantic_ai import Agent, ModelHTTPError, RunContext
-from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold, ResolveModelId
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    ResolveModelId,
+)
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartStartEvent,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -36,6 +45,7 @@ from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness.compaction import (
@@ -48,6 +58,7 @@ from pydantic_ai_harness.compaction import (
     estimate_message_tokens,
     resolve_context_window,
 )
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.compaction._summary import is_summary_part
 from pydantic_ai_harness.step_persistence.conversations import SqliteSessionStore
 from pydantic_ai_pax import DEFAULT_PLUGINS, Session, chat
@@ -379,14 +390,66 @@ def protected_tails(chain: FallbackCompaction[None]) -> list[int | None]:
     return tails
 
 
+@dataclass
+class _RecordCompactionRequests(AbstractCapability[None]):
+    """Records the model of each attempt compaction was requested for, and leaves the history to the next handler."""
+
+    models: list[str]
+
+    async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> CompactionResult | None:
+        self.models.append(request.conversation_request.model.model_name)
+        return None
+
+
+@pytest.mark.parametrize(
+    ('settings', 'window', 'input_tokens', 'compacts'),
+    [
+        pytest.param({'threshold': 0.7}, None, 135_000, False, id='unknown-window-under-70%-of-200k'),
+        pytest.param({'threshold': 0.7}, None, 145_000, True, id='unknown-window-past-70%-of-200k'),
+        pytest.param({'threshold': 0.7}, 100_000, 65_000, False, id='known-window-under-70%'),
+        pytest.param({'threshold': 0.7}, 100_000, 75_000, True, id='known-window-past-70%'),
+        pytest.param(
+            {'threshold': 0.7, 'context_window': 400_000}, 100_000, 75_000, False, id='configured-window-wins'
+        ),
+    ],
+)
+async def test_threshold_measures_the_window_or_200k(
+    settings: dict[str, JsonValue], window: int | None, input_tokens: int, compacts: bool
+) -> None:
+    """The threshold is of the configured window, else the model's, else 200k for a model that doesn't know its own."""
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+            return ModelResponse(parts=[ToolCallPart('lookup', {})], usage=RequestUsage(input_tokens=input_tokens))
+        return ModelResponse(parts=[TextPart('done')])
+
+    recorder = _RecordCompactionRequests([])
+    threshold = build_threshold(CompactionSettings.model_validate(settings))
+    agent = Agent(
+        FunctionModel(respond, model_name='primary', profile=ModelProfile(context_window=window)),
+        capabilities=[recorder, threshold],
+    )
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'found'
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        result = await agent.run('go')
+
+    assert result.output == 'done'
+    assert recorder.models == (['primary'] if compacts else [])
+
+
 @pytest.mark.parametrize(('strategy', 'strategies'), [('summarization', 2), ('truncation', 1)])
 def test_threshold_and_protected_tokens_reach_every_strategy(strategy: str, strategies: int) -> None:
     """Unset, it compacts at 85% and keeps the last 50,000 tokens; set, it uses the chosen values."""
     default = CompactionSettings.model_validate({'strategy': strategy})
-    assert build_threshold(default) == CompactionThreshold(fraction=0.85)
+    assert build_threshold(default) == FallbackWindowThreshold(fraction=0.85)
     assert protected_tails(build_chain(default)) == [50_000] * strategies
     chosen = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'protected_tokens': 0})
-    assert build_threshold(chosen) == CompactionThreshold(fraction=0.6)
+    assert build_threshold(chosen) == FallbackWindowThreshold(fraction=0.6)
     assert protected_tails(build_chain(chosen)) == [0] * strategies
     tokens = CompactionSettings.model_validate({'strategy': strategy, 'threshold': 0.6, 'threshold_tokens': 120_000})
     assert build_threshold(tokens) == CompactionThreshold(tokens=120_000), 'a token count replaces the fraction'
@@ -475,11 +538,7 @@ async def test_gauge_uses_known_window_not_fallback(
     plugin = make_plugin(session, context_window=override)
     plugin.host.status.context_window = 123
     session.plugins = plugin.capabilities
-    if expected is None:
-        with pytest.warns(UserWarning, match='has no known `context_window`'):
-            await session.prompt('hello')
-    else:
-        await session.prompt('hello')
+    await session.prompt('hello')
     assert plugin.host.status.context_window == expected
     assert plugin.host.status.context_tokens is not None
 
@@ -536,20 +595,42 @@ async def test_compact_keeps_the_latest_workspace_response(strategy: str) -> Non
     assert (kept_response.parts, kept_log.parts) == (workspace_response.parts, log.parts)
 
 
-@pytest.mark.filterwarnings('ignore:`CompactionThreshold` measures a `fraction`:UserWarning')
+@dataclass
+class _AtFirstPart(AbstractCapability[None]):
+    """Calls `read` as each response's first part reaches the stream's consumer, where a user sees the status row."""
+
+    read: Callable[[], object]
+
+    async def wrap_run_event_stream(
+        self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterable[AgentStreamEvent]:
+        first = True
+        async for event in stream:
+            if first and isinstance(event, PartStartEvent):
+                first = False
+                self.read()
+            yield event
+
+
 async def test_gauge_marks_its_reading_estimated_until_a_response_reports_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The first request's reading counts characters and no tool definitions, so it reads `~`."""
+    """The first request's reading counts characters and no tool definitions, so it reads `~`.
+
+    Read as the response starts streaming, where a user sees it: the gauge's reading reaches listeners once the
+    request's stream opens, ahead of the model's own events.
+    """
     inputs(monkeypatch, ['hi', '/inspect', 'again', '/exit'])
     readings: list[str] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        readings.append(shell.status.text())
         yield 'hello'
 
     shell = create_shell(
-        Agent(FunctionModel(stream_function=stream)),
+        Agent(
+            FunctionModel(stream_function=stream),
+            capabilities=[_AtFirstPart(lambda: readings.append(shell.status.text()))],
+        ),
         deps=None,
         plugins=(),
         usage_limits=None,
@@ -578,19 +659,23 @@ async def test_gauge_marks_its_reading_estimated_until_a_response_reports_usage(
     assert not during_second.startswith('~'), 'anchored on the first response'
 
 
-@pytest.mark.filterwarnings('ignore:`CompactionThreshold` measures a `fraction`:UserWarning')
 async def test_gauge_clears_the_estimate_mark_within_a_turn() -> None:
-    """After a tool call, the turn's next request is anchored on the first response's usage."""
+    """After a tool call, the turn's next request is anchored on the first response's usage.
+
+    Read as each response starts streaming, where a user sees the gauge.
+    """
     estimated: list[bool] = []
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        estimated.append(plugin.host.status.context_estimated)
         if len(messages) == 1:
             yield {0: DeltaToolCall(name='work', json_args='{}')}
         else:
             yield 'done'
 
-    agent = Agent(FunctionModel(stream_function=stream))
+    agent = Agent(
+        FunctionModel(stream_function=stream),
+        capabilities=[_AtFirstPart(lambda: estimated.append(plugin.host.status.context_estimated))],
+    )
 
     @agent.tool_plain
     def work() -> str:
@@ -603,7 +688,6 @@ async def test_gauge_clears_the_estimate_mark_within_a_turn() -> None:
     assert estimated == [True, False]
 
 
-@pytest.mark.filterwarnings('ignore:`CompactionThreshold` measures a `fraction`:UserWarning')
 async def test_shell_loads_the_plugin_and_compacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     inputs(monkeypatch, ['first', 'second ' * 20, '/compact don\'t lose the "auth" notes', '/plugins list', '/exit'])
     output = io.StringIO()
@@ -784,7 +868,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         await plugins.load_all()
         assert [entry.state for entry in plugins.entries()] == ['enabled, loaded', 'enabled, loaded']
         before = plugins.entries()[1].loaded
-        assert before is not None and before.capabilities[0] == CompactionThreshold(fraction=0.85)
+        assert before is not None and before.capabilities[0] == FallbackWindowThreshold(fraction=0.85)
         assert isinstance(before.capabilities[1], FallbackCompaction)
         assert isinstance(before.plugin, CompactionPlugin) and protected_tails(before.plugin.chain) == [50_000, 50_000]
 
@@ -796,7 +880,7 @@ async def test_configured_settings_rebuild_the_chain_for_the_next_turn(
         assert await plugins.configure('compaction') == 'saved'
         after = plugins.entries()[1].loaded
         assert after is not None and after is not before
-        assert after.capabilities[0] == CompactionThreshold(fraction=0.6)
+        assert after.capabilities[0] == FallbackWindowThreshold(fraction=0.6)
         assert isinstance(after.capabilities[1], FallbackCompaction)
         assert isinstance(after.plugin, CompactionPlugin) and protected_tails(after.plugin.chain) == [1000, 1000]
         assert store.plugins()[0].settings == {'threshold': 0.6, 'protected_tokens': 1000}
@@ -817,9 +901,10 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         builtin=(compaction,),
     )
 
-    def threshold() -> CompactionThreshold:
+    def threshold() -> CompactionThreshold | FallbackWindowThreshold:
         loaded = plugins.entries()[0].loaded
-        assert loaded is not None and isinstance(loaded.capabilities[0], CompactionThreshold)
+        assert loaded is not None
+        assert isinstance(loaded.capabilities[0], CompactionThreshold | FallbackWindowThreshold)
         return loaded.capabilities[0]
 
     try:
@@ -847,7 +932,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         assert await commands.execute_async('/auto-compact 70%') == (
             'Auto-compaction now runs above 70% of the context window.'
         )
-        assert threshold() == CompactionThreshold(fraction=0.7)
+        assert threshold() == FallbackWindowThreshold(fraction=0.7)
         assert store.plugins()[0].settings == {'threshold': 0.7}
         assert await commands.execute_async('/auto-compact 85%') == (
             'Auto-compaction now runs above 85% of the context window.'
@@ -860,7 +945,7 @@ async def test_auto_compact_sets_the_trigger_for_the_next_turn(tmp_path: Path) -
         assert await commands.execute_async('/auto-compact RESET') == (
             'Auto-compaction now runs above 85% of the context window.'
         )
-        assert threshold() == CompactionThreshold(fraction=0.85)
+        assert threshold() == FallbackWindowThreshold(fraction=0.85)
         assert store.plugins()[0].settings == {}
     finally:
         await plugins.close('exit')
@@ -914,9 +999,10 @@ async def test_auto_compact_alone_opens_the_compaction_settings(
         builtin=(compaction,),
     )
 
-    def threshold() -> CompactionThreshold:
+    def threshold() -> CompactionThreshold | FallbackWindowThreshold:
         loaded = plugins.entries()[0].loaded
-        assert loaded is not None and isinstance(loaded.capabilities[0], CompactionThreshold)
+        assert loaded is not None
+        assert isinstance(loaded.capabilities[0], CompactionThreshold | FallbackWindowThreshold)
         return loaded.capabilities[0]
 
     try:
