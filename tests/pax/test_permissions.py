@@ -45,6 +45,7 @@ from pydantic_ai_pax.runtime.permissions import (
     APPROVE_SESSION,
     DENY,
     HEADER,
+    MODES,
     PROTECTED,
     UNANSWERED,
     approval_handler,
@@ -185,10 +186,7 @@ async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> No
     shell.send_input('/exit')
     await shell.run()
     text = output.getvalue()
-    assert (
-        'Permissions: Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first.'
-        in text
-    )
+    assert f'Permissions: {MODES["auto"]}' in ' '.join(text.split())
     assert '/permissions auto' in text
     assert 'Permissions: Read only: every file write and command asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
@@ -685,6 +683,8 @@ async def test_a_change_to_paxs_settings_offers_no_approval_for_the_session(
         assert questions.approval is not None
         assert (questions.approval.reason == PROTECTED) is held.person_only
         answerer.reply(questions.id, None)
+
+
 @pytest.mark.parametrize(
     ('approved', 'denial_reason'),
     [(True, None), (False, 'not now'), (False, None)],
