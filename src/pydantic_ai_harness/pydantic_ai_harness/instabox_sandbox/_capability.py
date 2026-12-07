@@ -188,9 +188,10 @@ class InstaboxSandbox(AbstractCapability[AgentDepsT]):
         )
 
     async def destroy(self, ref: WorkspaceRef) -> None:
-        """Delete an InstaBox sandbox by id, whatever state it is in.
+        """Delete an InstaBox sandbox by canonical machine id (`m_...`), whatever state it is in.
 
-        A sandbox that no longer exists is already gone, so destroying it returns quietly.
+        A sandbox that no longer exists is already gone, so destroying it returns quietly. Passing
+        a mutable sandbox name rather than a canonical machine id raises `ValueError`.
         """
         check_provider(ref, 'instabox')
         await destroy_machine(self.client, ref.id)

@@ -90,6 +90,7 @@ _REQUEST_TIMEOUT = 30
 _TEARDOWN_TIMEOUT = 30.0
 _MAX_EXEC_TIMEOUT = 600
 _MAX_OUTPUT_BYTES = 1024 * 1024
+_MAX_FILE_READ_BYTES = 10 * 1024 * 1024
 _OUTPUT_PREVIEW_BYTES = 64 * 1024
 _DEAD_STATES = frozenset({'deleted', 'deleting', 'error'})
 
@@ -288,6 +289,8 @@ async def destroy_machine(client: Client | None, machine_id: str) -> None:
     """
     if not machine_id.strip():
         raise ValueError('InstaBox workspace ref id cannot be empty')
+    if not machine_id.startswith('m_'):
+        raise ValueError(f'InstaBox destroy requires a canonical machine id starting with "m_", got {machine_id!r}.')
     owned: Client | None = None
     if client is None:
         client = owned = await anyio.to_thread.run_sync(_new_client)
@@ -444,7 +447,17 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
         return client, ref.id
 
     async def _create(self, client: Client) -> WorkspaceRef:
-        """Create a sandbox and wait for readiness; keeps name and idempotency key across retries."""
+        """Create a sandbox, record its ref before waiting for readiness, and wait until ready."""
+        machine = await self._submit_create(client)
+        self._ref = ref = WorkspaceRef(provider='instabox', id=machine.id)
+        self._working_dir_pending = self._working_dir is not None
+        logger.info('Created InstaBox machine %s (%s)', machine.id, machine.name)
+        await self._wait_created(client, machine)
+        self._ready = True
+        return ref
+
+    async def _submit_create(self, client: Client) -> Machine:
+        """Submit `machines.create(..., wait=False)` keeping name and idempotency key across retries."""
         if self._create_name is None:
             self._create_name = f'{_NAME_PREFIX}{uuid.uuid4().hex}'
             self._create_idempotency_key = f'ik_{uuid.uuid4().hex}'
@@ -461,13 +474,12 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             auto_suspend_after_seconds=self._auto_suspend_after_seconds,
             delete_after_seconds=self._delete_after_seconds,
             gpu=self._gpu,
-            wait=True,
-            timeout=_LIFECYCLE_TIMEOUT,
+            wait=False,
             idempotency_key=self._create_idempotency_key,
         )
         try:
             with anyio.fail_after(_LIFECYCLE_TIMEOUT):
-                machine = await anyio.to_thread.run_sync(create_call)
+                return await anyio.to_thread.run_sync(create_call, abandon_on_cancel=True)
         except (instabox.WaitTimeoutError, TimeoutError) as error:
             raise TimeoutError(
                 f'InstaBox did not create the sandbox within {_LIFECYCLE_TIMEOUT:g}s; '
@@ -479,11 +491,31 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
                 raise
             # A create refusal (bad template, snapshot, or config) is unrecoverable on retry.
             raise WorkspaceUnavailableError(str(translated)) from error
-        self._ref = ref = WorkspaceRef(provider='instabox', id=machine.id)
-        self._ready = True
-        self._working_dir_pending = self._working_dir is not None
-        logger.info('Created InstaBox machine %s (%s)', machine.id, machine.name)
-        return ref
+
+    async def _wait_created(self, client: Client, machine: Machine) -> None:
+        """Wait for a newly created sandbox's provisioning operation and guest readiness."""
+        started = anyio.current_time()
+        try:
+            with anyio.fail_after(_LIFECYCLE_TIMEOUT):
+                if machine.operation_id:
+                    await anyio.to_thread.run_sync(
+                        partial(client.operations.wait, machine.operation_id, timeout=_LIFECYCLE_TIMEOUT),
+                        abandon_on_cancel=True,
+                    )
+                remaining = max(1.0, _LIFECYCLE_TIMEOUT - (anyio.current_time() - started))
+                await anyio.to_thread.run_sync(
+                    partial(client.machines.wait_ready, machine.id, timeout=remaining),
+                    abandon_on_cancel=True,
+                )
+        except (instabox.WaitTimeoutError, TimeoutError) as error:
+            raise TimeoutError(
+                f'InstaBox sandbox {machine.id!r} did not become ready within {_LIFECYCLE_TIMEOUT:g}s.'
+            ) from error
+        except Exception as error:
+            translated = _translate(error, 'InstaBox failed while starting the sandbox', machine_id=machine.id)
+            if translated is error:
+                raise
+            raise WorkspaceUnavailableError(str(translated)) from error
 
     async def _attach(self, client: Client, ref: WorkspaceRef) -> WorkspaceRef:
         """Attach to an existing sandbox, starting or resuming it if it is stopped or paused."""
@@ -604,6 +636,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
         *,
         env: Mapping[str, str] | None,
         timeout: int,
+        deadline: float | None = None,
     ) -> ExecResult:
         """Run `machines.exec`, resuming the sandbox once if InstaBox reports `machine_not_running`."""
         try:
@@ -611,10 +644,17 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
         except instabox.ConflictError as error:
             if error.code != 'machine_not_running':
                 raise
-            await anyio.to_thread.run_sync(
-                partial(client.machines.ensure_running, machine_id, timeout=_LIFECYCLE_TIMEOUT)
+            resume_timeout = (
+                _LIFECYCLE_TIMEOUT
+                if deadline is None
+                else max(0.01, min(_LIFECYCLE_TIMEOUT, deadline - anyio.current_time()))
             )
-            return await self._exec_once(client, machine_id, argv, env=env, timeout=timeout)
+            await anyio.to_thread.run_sync(
+                partial(client.machines.ensure_running, machine_id, timeout=resume_timeout),
+                abandon_on_cancel=True,
+            )
+            retry_timeout = timeout if deadline is None else _sdk_timeout(max(0.01, deadline - anyio.current_time()))
+            return await self._exec_once(client, machine_id, argv, env=env, timeout=retry_timeout)
 
     async def _stop_command(self, client: Client, machine_id: str, pid_file: str) -> None:
         """Best-effort stop of a timed-out or cancelled command via its pidfile."""
@@ -661,6 +701,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             sdk_timeout = _sdk_timeout(timeout)
             pid_file = f'/tmp/.pydantic-ai-exec-{uuid.uuid4().hex}.pid'
             wrapped = _wrap_command(argv, cwd=self._working_dir, marker=self._missing_cwd_marker, pid_file=pid_file)
+            deadline = None if timeout is None else anyio.current_time() + timeout
             async with command_deadline(
                 timeout,
                 stop=lambda: self._stop_command(client, machine_id, pid_file),
@@ -668,7 +709,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
                 async with _mapped_errors('Could not run the command', client=client, machine_id=machine_id):
                     try:
                         result = await self._exec_with_resume(
-                            client, machine_id, wrapped, env=merged_env, timeout=sdk_timeout
+                            client, machine_id, wrapped, env=merged_env, timeout=sdk_timeout, deadline=deadline
                         )
                     except instabox.WaitTimeoutError as error:
                         raise WorkspaceTimeoutError(
@@ -782,6 +823,10 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             return (await _probe(client, machine_id)) or FileNotFoundError(path)
         if isinstance(error, instabox.PermissionDeniedError):
             return await self._classify_file_permission_error(client, machine_id, error, path)
+        if isinstance(error, instabox.APIError) and error.code == 'file_too_large':
+            return WorkspaceError(
+                f'Could not read {path!r}: file exceeds the 10 MiB limit; inspect it with shell commands instead.'
+            )
         if isinstance(error, instabox.ConflictError) and error.code == 'not_a_file':
             return await self._classify_not_a_file(client, machine_id, error, path)
         if isinstance(error, instabox.BadRequestError) and 'not a directory' in error.message.lower():
@@ -799,7 +844,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             return await self._call_file_op(
                 client,
                 machine_id,
-                partial(client.files.read_bytes, machine_id, path),
+                partial(client.files.read_bytes, machine_id, path, max_bytes=_MAX_FILE_READ_BYTES),
                 path=path,
                 context=f'Could not read {path!r}',
             )

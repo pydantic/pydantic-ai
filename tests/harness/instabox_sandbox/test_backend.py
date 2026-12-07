@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -522,3 +523,89 @@ async def test_works_on_trio_backend(host: FakeInstabox) -> None:
     assert (result.exit_code, result.stdout) == (0, 'trio')
     await backend.aclose()
     assert [c.closed for c in host.clients] == [True]
+
+
+async def test_create_readiness_timeout_still_records_ref_for_cleanup(host: FakeInstabox) -> None:
+    host.wait_ready_errors.append(instabox.WaitTimeoutError('not ready yet'))
+    backend = InstaboxSandboxBackend()
+    with pytest.raises(TimeoutError, match='did not become ready'):
+        await backend.run(['true'])
+    assert backend.ref == WorkspaceRef(provider='instabox', id=host.only.id)
+    assert backend.ref is not None
+    # Caller can still clean up the accepted VM using the recorded ref.
+    await destroy_machine(None, backend.ref.id)
+    assert host.only.state == 'deleted'
+
+
+async def test_create_wait_failure_propagates_or_translates_with_ref_recorded(host: FakeInstabox) -> None:
+    host.operation_wait_errors.append(instabox.OperationFailedError('disk full', code='operation_failed'))
+    backend = InstaboxSandboxBackend()
+    with pytest.raises(WorkspaceUnavailableError, match='InstaBox failed while starting'):
+        await backend.run(['true'])
+    assert backend.ref is not None
+
+    host.wait_ready_errors.append(instabox.ServerError('transient 503', code='internal', status=503))
+    backend2 = InstaboxSandboxBackend()
+    with pytest.raises(instabox.ServerError):
+        await backend2.run(['true'])
+    assert backend2.ref is not None
+
+
+async def test_create_without_operation_id_waits_for_ready(host: FakeInstabox, monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_create = host.client().machines.create
+    del orig_create
+    backend = InstaboxSandboxBackend()
+    # Patch _submit_create to return a machine with operation_id=None to cover the no-op-id branch.
+    machine = host.add(state='creating', ready=False, operation_id=None)
+
+    async def fake_submit(_client: object) -> instabox.Machine:
+        return machine.record()
+
+    monkeypatch.setattr(backend, '_submit_create', fake_submit)
+    result = await backend.run(['printf', 'ok'])
+    assert result.stdout == 'ok'
+    assert backend.ref == WorkspaceRef(provider='instabox', id=machine.id)
+
+
+async def test_destroy_machine_rejects_mutable_name(host: FakeInstabox) -> None:
+    host.add(name='reusable-name')
+    with pytest.raises(ValueError, match='canonical machine id starting with "m_"'):
+        await destroy_machine(None, 'reusable-name')
+    assert host.delete_confirms == []
+
+
+async def test_auto_resume_bounds_ensure_running_and_respects_short_deadline(host: FakeInstabox) -> None:
+    machine = host.add()
+    backend = InstaboxSandboxBackend(ref=WorkspaceRef(provider='instabox', id=machine.id))
+    await backend.working_dir()
+
+    # Pause sandbox and verify a short command timeout passes a bounded resume timeout.
+    machine.state = 'suspended'
+    machine.ready = False
+    host.ensure_running_timeouts.clear()
+    res = await backend.run(['printf', 'resumed'], timeout=2.5)
+    assert res.stdout == 'resumed'
+    assert host.ensure_running_timeouts and host.ensure_running_timeouts[-1] <= 2.5
+
+    # If ensure_running blocks past the command timeout, run() still raises WorkspaceTimeoutError promptly.
+    machine.state = 'suspended'
+    machine.ready = False
+    gate = threading.Event()
+    host.ensure_running_gate = gate
+    try:
+        with pytest.raises(WorkspaceTimeoutError):
+            await backend.run(['true'], timeout=0.05)
+    finally:
+        gate.set()
+        host.ensure_running_gate = None
+
+
+async def test_read_bytes_enforces_max_size_limit(
+    host: FakeInstabox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr('pydantic_ai_harness.instabox_sandbox._backend._MAX_FILE_READ_BYTES', 16)
+    backend = InstaboxSandboxBackend()
+    big = tmp_path / 'big.bin'
+    big.write_bytes(b'x' * 32)
+    with pytest.raises(WorkspaceError, match='exceeds the 10 MiB limit'):
+        await backend.read_bytes(str(big))

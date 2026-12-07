@@ -82,6 +82,7 @@ class FakeMachine:
     metadata: dict[str, str] = field(default_factory=dict[str, str])
     last_error: ErrorInfo | None = None
     create_kwargs: dict[str, Any] = field(default_factory=dict[str, Any])
+    operation_id: str | None = None
     resumes: int = 0
     processes: list[subprocess.Popen[bytes]] = field(default_factory=list[subprocess.Popen[bytes]])
 
@@ -101,7 +102,7 @@ class FakeMachine:
             ready=self.ready,
             metadata=dict(self.metadata),
             org_id=self.org_id,
-            operation_id=None,
+            operation_id=self.operation_id,
             last_error=self.last_error,
             created_at='2026-12-01T00:00:00Z',
             raw={'id': self.id, 'name': self.name, 'state': self.state},
@@ -148,7 +149,7 @@ class FakeMachines:
         idempotency_key: str | None = None,
     ) -> Machine:
         del archive_seconds, desired_state, fail_fast, accept_minimum_lease, model, queue, queue_max_wait_seconds
-        del wait, timeout
+        del timeout
         owner = self._owner
         owner.check_call()
         owner.create_names.append(name)
@@ -176,6 +177,8 @@ class FakeMachines:
         }
         machine = owner.add(
             name=name,
+            state='running' if wait else 'creating',
+            ready=wait,
             template_id=template or DEFAULT_TEMPLATE,
             snapshot_id=snapshot_id or '',
             vcpus=vcpus or 2,
@@ -184,9 +187,24 @@ class FakeMachines:
             org_id=org_id or 'org_test',
             metadata=dict(metadata) if metadata is not None else {},
             create_kwargs=kwargs,
+            operation_id=None if wait else f'op_create_{len(owner.machines) + 1}',
         )
         if idempotency_key:
             owner.idempotency_machines[idempotency_key] = machine
+        return machine.record()
+
+    def wait_ready(self, machine_id: str, *, timeout: float = 300) -> Machine:
+        del timeout
+        owner = self._owner
+        owner.check_call()
+        if owner.wait_ready_errors:
+            raise owner.wait_ready_errors.pop(0)
+        machine = owner.find(machine_id)
+        if machine.state in ('deleted', 'deleting', 'error'):
+            raise APIError(f'sandbox is {machine.state}', code=f'machine_{machine.state}')
+        machine.state = 'running'
+        machine.ready = True
+        machine.operation_id = None
         return machine.record()
 
     def get(self, machine_id: str) -> Machine:
@@ -206,9 +224,12 @@ class FakeMachines:
         accept_minimum_lease: bool = False,
         timeout: float = 600,
     ) -> Machine:
-        del accept_minimum_lease, timeout
+        del accept_minimum_lease
         owner = self._owner
+        owner.ensure_running_timeouts.append(timeout)
         owner.check_call()
+        if owner.ensure_running_gate is not None:
+            owner.ensure_running_gate.wait()
         if owner.ensure_running_errors:
             raise owner.ensure_running_errors.pop(0)
         machine = owner.find(machine_id)
@@ -396,7 +417,7 @@ class FakeFiles:
         max_bytes: int | None = None,
         timeout: float = 300,
     ) -> bytes:
-        del max_bytes, timeout
+        del timeout
         owner = self._owner
         if owner.file_read_errors:
             raise owner.file_read_errors.pop(0)
@@ -415,6 +436,11 @@ class FakeFiles:
             ) from error
         if not stat.S_ISREG(st.st_mode):
             raise ConflictError(f'{path} is a directory or not a regular file', code='not_a_file', status=409)
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise APIError(
+                f'{path} is larger than the {max_bytes}-byte limit (max_bytes) of files.read',
+                code='file_too_large',
+            )
         try:
             with open(resolved, 'rb') as file:
                 return file.read()
@@ -523,12 +549,35 @@ class FakeFiles:
             os.unlink(resolved)
 
 
+class FakeOperations:
+    def __init__(self, owner: FakeInstabox) -> None:
+        self._owner = owner
+
+    def wait(self, operation_id: str, *, timeout: float = 600) -> Operation:
+        del timeout
+        owner = self._owner
+        owner.check_call()
+        if owner.operation_wait_errors:
+            raise owner.operation_wait_errors.pop(0)
+        return Operation(
+            id=operation_id,
+            machine_id='',
+            type='create',
+            state='succeeded',
+            phase='done',
+            error=None,
+            machine=None,
+            raw={'id': operation_id, 'state': 'succeeded'},
+        )
+
+
 class FakeClient:
     """`instabox.Client`, opened from the environment or passed in."""
 
     def __init__(self, owner: FakeInstabox) -> None:
         self._owner = owner
         self.machines = FakeMachines(owner)
+        self.operations = FakeOperations(owner)
         self.files = FakeFiles(owner)
         self.closes = 0
 
@@ -562,8 +611,12 @@ class FakeInstabox:
         self.truncate_output = False
         self.force_exec_result: ExecResult | None = None
         self.create_errors: list[Exception] = []
+        self.operation_wait_errors: list[Exception] = []
+        self.wait_ready_errors: list[Exception] = []
         self.get_errors: list[Exception] = []
         self.ensure_running_errors: list[Exception] = []
+        self.ensure_running_timeouts: list[float] = []
+        self.ensure_running_gate: threading.Event | None = None
         self.delete_errors: list[Exception] = []
         self.exec_errors: list[Exception] = []
         self.file_read_errors: list[Exception] = []
@@ -594,6 +647,7 @@ class FakeInstabox:
         metadata: dict[str, str] | None = None,
         last_error: ErrorInfo | None = None,
         create_kwargs: dict[str, Any] | None = None,
+        operation_id: str | None = None,
     ) -> FakeMachine:
         machine_id = f'm_{len(self.machines) + 1}'
         machine = FakeMachine(
@@ -610,6 +664,7 @@ class FakeInstabox:
             metadata=metadata or {},
             last_error=last_error,
             create_kwargs=create_kwargs or {},
+            operation_id=operation_id,
         )
         self.machines[machine_id] = machine
         return machine

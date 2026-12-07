@@ -51,7 +51,7 @@ result = agent.run_sync('Clone https://github.com/pydantic/pydantic-ai and summa
 
 `Coder`'s shell and file tools now run in an InstaBox sandbox. For a narrower agent, use [`Shell`](shell.md), [`FileSystem`](filesystem.md) or your own tools on [`ctx.workspace`](../workspace.md#using-the-workspace-in-tools).
 
-- `Coder` creates the sandbox when the run starts, to load the repository's instructions, even if no tool is called. Pass `Coder(repo_context=False)` to wait for the first tool call.
+- `Coder` creates the sandbox when the run starts, even if no tool is called.
 - Commands start in `/data/home` by default. Pass `working_dir='/data/home/project'` to give the agent a project directory; it is created on a new sandbox.
 - The default template is `agent-browser`. Pass `template='...'` for another template (or `id@version`), or `snapshot_id='...'` to boot from a saved snapshot.
 - The sandbox keeps its `/data` disk until you delete it or `delete_after_seconds` elapses. See [Clean up](#clean-up).
@@ -124,32 +124,29 @@ async def delete_sandbox(ref: WorkspaceRef) -> None:
     await InstaboxSandbox().destroy(ref)
 ```
 
-A failed run returns no result, so delete its sandbox in an `on_run_error` hook:
+A failed run returns no result, so wrap the run in `try ... finally` with an explicit backend so `backend.ref` is destroyed even if startup or a tool call fails:
 
 ```python {names="defined"}
-from typing import Any
-
 import anyio
 
-from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Hooks
-from pydantic_ai.run import AgentRunResult
+from pydantic_ai import Agent
 from pydantic_ai_harness.coder import Coder
-from pydantic_ai_harness.instabox_sandbox import InstaboxSandbox
+from pydantic_ai_harness.instabox_sandbox import InstaboxSandbox, InstaboxSandboxBackend
 
-hooks = Hooks()
-
-
-@hooks.on.run_error
-async def delete_failed_run_sandbox(ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
-    if ctx.workspace.ref is not None:
-        # Shielded so a deadline around the run can't cut the delete short, bounded so a hung call can't hang it.
-        with anyio.move_on_after(30, shield=True):
-            await InstaboxSandbox().destroy(ctx.workspace.ref)
-    raise error
+agent = Agent('{{ anthropic:large }}', capabilities=[InstaboxSandbox(), Coder()])
 
 
-agent = Agent('{{ anthropic:large }}', capabilities=[InstaboxSandbox(), Coder(), hooks])
+async def run_and_clean_up(prompt: str) -> str:
+    backend = InstaboxSandboxBackend()
+    try:
+        result = await agent.run(prompt, workspace=backend)
+        return result.output
+    finally:
+        await backend.aclose()
+        if backend.ref is not None:
+            # Shielded so a deadline around the run can't cut the delete short, bounded so a hung call can't hang it.
+            with anyio.move_on_after(30, shield=True):
+                await InstaboxSandbox().destroy(backend.ref)
 ```
 
 You can also pass `delete_after_seconds=` so InstaBox deletes the sandbox automatically after a fixed lifetime, and `auto_suspend_after_seconds=` to pause idle sandboxes between runs.
@@ -187,7 +184,7 @@ You can also pass `delete_after_seconds=` so InstaBox deletes the sandbox automa
 
 - Single `machines.exec` calls are capped at 600 seconds and 1 MiB of output. Output past 1 MiB raises `WorkspaceOutputLimitError`; redirect large output to a file and read it with `FileSystem`.
 - A timeout or cancellation stops the command's process in the sandbox, not the sandbox itself.
-- File reads and writes stream directly over the InstaBox file API (up to 5 GiB).
+- File reads (`read_bytes`) are capped at 10 MiB to keep host memory bounded; files larger than 10 MiB raise `WorkspaceError`. File writes stream directly over the InstaBox file API (up to 5 GiB).
 
 ## Durable execution
 
