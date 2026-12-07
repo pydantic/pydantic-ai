@@ -68,7 +68,10 @@ class CDPBrowserSettings(BaseModel):
     )
     drive: bool = Field(
         default=False,
-        description='Offer `browser_drive`, which sends page text, URLs and form values to `run.decision_model`.',
+        description=(
+            'Offer `browser_drive`, which sends page text, URLs and form values to `run.decision_model`, '
+            'and to the main model to write form text and break ties.'
+        ),
     )
     headless_override: bool = Field(default=False, description='Let the model show or hide the Chrome window.')
     keep_open: bool = Field(
@@ -181,7 +184,11 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
             if not ctx.tool_call_approved and modes != {'full'}:
                 raise require_tool_approval(
                     'Browser access can reach external hosts'
-                    + (', and `browser_drive` sends page text to the decision model.' if drive else '.')
+                    + (
+                        ', and `browser_drive` sends page text to the decision model and the main model.'
+                        if drive
+                        else '.'
+                    )
                 )
         return args
 
@@ -291,7 +298,10 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='drive',
         label='Browser driver',
-        description='Offer browser_drive, which sends page text, URLs and form values to run.decision_model.',
+        description=(
+            'Offer browser_drive, which sends page text, URLs and form values to run.decision_model, '
+            'and to the main model to write form text and break ties.'
+        ),
         default='false',
         choices=_BOOL_CHOICES,
         choice_labels={'true': 'on', 'false': 'off'},

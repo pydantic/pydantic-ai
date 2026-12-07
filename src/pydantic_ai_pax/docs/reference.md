@@ -4015,8 +4015,9 @@ Chrome or Chromium binary (returning an error on load if unavailable), and can b
 configured with `/plugins configure cdp_browser` or turned off with
 `/plugins disable cdp_browser`. Each of these is off until you turn it on there:
 **Browser driver** adds `browser_drive`, which sends page text, URLs and form
-values to `run.decision_model` to reach a goal (a decision model that cannot be
-built prints `Browser driver is off`); **Profile directory** keeps Chrome's
+values to `run.decision_model` to reach a goal, and to the main model to write
+form text and break ties (an unset or unbuildable decision model prints `Browser
+driver is off`); **Profile directory** keeps Chrome's
 profile, so sign-ins carry over and anyone who can read it can use them; **Model
 shows window** lets the model pass `headless=False`; **Model keeps Chrome open**
 (with a profile directory) lets it pass `keep_open=True`, after which Chrome has no
