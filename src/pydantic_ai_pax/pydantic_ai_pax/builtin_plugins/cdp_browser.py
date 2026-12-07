@@ -5,7 +5,7 @@ stays out of context and no browser starts until the model loads the capability 
 or Chromium is unavailable, loading the capability returns a clear, actionable error instead of failing Pax startup.
 
 Each is off until turned on in its settings: `browser_drive`, which reaches a goal on a page with `run.decision_model`;
-a kept `user_data_dir` profile; the model showing the window; and the model leaving Chrome open for the user.
+a kept `user_data_dir` profile; the model showing the window; and the model handing its page to you in a plain window.
 """
 
 import shutil
@@ -87,8 +87,8 @@ class CDPBrowserSettings(BaseModel):
     keep_open: bool = Field(
         default=False,
         description=(
-            'Let the model leave Chrome open after its turn, with no egress guard and an unauthenticated DevTools '
-            'port until the next turn attaches. Needs a profile directory.'
+            'Let the model reopen its page in a plain Chrome window after its turn, outside the egress guard; '
+            'browser calls fail until you close it. Needs a profile directory.'
         ),
     )
     allowed_domains: list[str] | None = Field(
@@ -344,8 +344,8 @@ _ROWS: tuple[FieldRow, ...] = (
         key='keep_open',
         label='Model keeps Chrome open',
         description=(
-            'Let the model leave Chrome open after its turn, unguarded with an open DevTools port until the next turn. '
-            'Needs a profile directory.'
+            'Let the model reopen its page in a plain Chrome window after its turn, outside the egress guard; '
+            'browser calls fail until you close it. Needs a profile directory.'
         ),
         default='false',
         choices=_BOOL_CHOICES,

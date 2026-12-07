@@ -132,7 +132,7 @@ Change these with `/set KEY VALUE`, or open `/set` to browse them. See
 | `sessions.naming` | `true` | Name saved sessions in the background using a model, at extra cost. By default only sessions held with the current model are named; once saved, even as true, every session from any workspace is. |
 | `sessions.naming_model` | `null` | Naming model override; null uses the current model. |
 | `sessions.import_external` | `true` | List Claude Code and Codex sessions in the /resume browser next to saved ones. Off, /resume claude and /resume codex still import them. |
-| `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction, answers the system_one tool, and drives browser_drive when cdp_browser turns it on; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
+| `run.decision_model` | `null` | Decision model, such as system-one:nimble or typesafe:jev-latest, that judges smart_search and relevance compaction and answers the system_one tool; null turns them off. Its /model settings set its base_url and api_key. Applies at next start or /reload. See [A decision model](#a-decision-model). |
 | `updates.channel` | `stable` | Where /update looks: stable PyPI releases, or main for the newest Pax commit on main. |
 | `repo_context.walk_up_roots` | `["~"]` | User-only JSON list of inclusive stops for instruction autoload when the plugin's `walk_up` is on; the nearest one containing the workspace applies, and with none the walk stops at the repository root. |
 | `repo_context.autoload_symlink_roots` | `[]` | User-only JSON list of authorized external instruction-symlink target directories, for autoload only. |
@@ -4022,9 +4022,11 @@ driver is off`); **Profile directory** keeps Chrome's profile (a relative path i
 under Pax's state directory), so sign-ins carry over and anyone who can read it
 can use them; **Model shows window** lets the model pass `headless=False`;
 **Model keeps Chrome open** (with a profile directory) lets it pass
-`keep_open=True`, after which Chrome has no egress guard and its DevTools port on
-127.0.0.1 takes no authentication until the next turn attaches to it. Without a
-local Chrome, **Download Chrome** there downloads Google's [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
+`keep_open=True`, which reopens its page's site in a plain Chrome window after the
+turn, for example so you can sign in: that window has no DevTools port and is
+outside the egress guard, and browser calls on the profile fail until you close
+it. Without a local Chrome, **Download Chrome** there downloads Google's
+[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
 for your system over HTTPS into Pax's state directory, with no checksum to verify
 since Google publishes none, and saves it as the Chrome path. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
