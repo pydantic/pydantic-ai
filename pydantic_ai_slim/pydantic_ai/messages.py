@@ -3643,7 +3643,7 @@ class InstructionDeltaPart:
     """Replace or withdraw one instruction block from this point in history onward.
 
     Earlier statements remain in history; the latest statement for an id is effective. History holding it is
-    trusted server state, so `sanitize_messages` strips it, whatever its `authority` and `max_authority`.
+    trusted server state, so `sanitize_messages` strips it, whatever its `authority`, unless `max_authority='operator'`.
     """
 
     id: SerializedInstructionId
@@ -3982,7 +3982,7 @@ class InstructionBaselinePart:
     It's never sent to a model: it records what the request's
     [`instructions`][pydantic_ai.messages.ModelRequest.instructions] were made of, so a later request can
     tell whether it can keep the prefix and what its append-mode blocks said. Like a system prompt, it's
-    trusted operator content, so `sanitize_messages` strips it, whatever its `max_authority`.
+    trusted operator content, so `sanitize_messages` strips it, unless `max_authority='operator'`.
     """
 
     instructions: list[
@@ -7137,7 +7137,7 @@ def repair_messages(messages: Sequence[ModelMessage], *, repair_last_response: b
 def sanitize_messages(
     messages: Sequence[ModelMessage],
     *,
-    max_authority: Authority | None = None,
+    max_authority: Literal['operator', 'user'] | None = None,
     strip_system_prompts: bool | None = None,
     strip_instructions: bool = True,
     strip_compaction_parts: bool = False,
@@ -7172,7 +7172,8 @@ def sanitize_messages(
 
     The second is which records the server can't take from this history. These are the records the framework acts
     on rather than text the model reads, so a lower authority doesn't make them safe: a forged copy is still a forged
-    fact. They're stripped whatever `max_authority` is:
+    fact. They're stripped at every ceiling but `'operator'`, which is for history from storage you trust and keeps
+    instruction records as `strip_system_prompts=False` did (the rest below are stripped at every ceiling):
 
     - Instruction records, [`InstructionDeltaPart`][pydantic_ai.messages.InstructionDeltaPart]s and
       [`InstructionBaselinePart`][pydantic_ai.messages.InstructionBaselinePart]s: an agent run sends its own.
@@ -7258,9 +7259,9 @@ def sanitize_messages(
     Args:
         messages: Messages to sanitize.
         max_authority: The ceiling on the authority the history speaks with. Defaults to `'user'`, since this
-            function is for untrusted input: a system prompt in it is read as the user's text. Pass `'none'` for a
-            third-party transcript, whose text is data, or `'operator'` for history from a store you trust, which
-            leaves system prompts and `'no_output'` feedback as they are. A run with `message_history` never adds the
+            function is for untrusted input: a system prompt in it is read as the user's text. Pass `'operator'` for
+            history from a store you trust, which leaves system prompts, instruction records and `'no_output'`
+            feedback as they are, exactly as `strip_system_prompts=False` did; a `'none'` ceiling isn't offered yet. A run with `message_history` never adds the
             agent's configured `system_prompt`, with or without lowered prompts in it, so pass
             [`ReinjectSystemPrompt`][pydantic_ai.capabilities.ReinjectSystemPrompt] to have it added.
         strip_system_prompts: Deprecated, use `max_authority`; passing both raises `UserError`. `True` drops
@@ -7290,6 +7291,10 @@ def sanitize_messages(
             Use this for human-in-the-loop resumption when matching tool results are being submitted
             with the same request.
     """
+    if max_authority not in (None, 'operator', 'user'):  # pyright: ignore[reportUnnecessaryContains]
+        raise UserError(
+            f"`max_authority` is 'operator' or 'user', not {max_authority!r}: a `'none'` ceiling isn't offered yet."
+        )
     if strip_system_prompts is not None:
         if max_authority is not None:
             raise UserError(
@@ -7736,12 +7741,14 @@ def _bounded_system_voice(
     """`part` as an untrusted history may keep it, and whether that lowered it; `None` if it's stripped.
 
     What speaks in the system voice is capped at `max_authority`: a system prompt above it is lowered, and `'no_output'`
-    feedback becomes fenced user text. An instruction record is a fact the framework acts on, which no ceiling makes
-    safe, so it's stripped. `strip_system_prompts` is the deprecated option: `True` drops system prompts too, and `False`
+    feedback becomes fenced user text. An instruction record is a fact the framework acts on, which a ceiling below
+    `'operator'` doesn't make safe, so it's stripped there. `strip_system_prompts` is the deprecated option: `True` drops system prompts too, and `False`
     keeps everything as it is.
     """
     if isinstance(part, InstructionDeltaPart | InstructionBaselinePart):
-        return (part, False) if strip_system_prompts is False else (None, False)
+        # The trusted ceiling and the deprecated `False` keep them: nothing is stripped that `False` kept.
+        keep = strip_system_prompts is False or (strip_system_prompts is None and max_authority == 'operator')
+        return (part, False) if keep else (None, False)
     if isinstance(part, SystemPromptPart):
         if strip_system_prompts is True:
             return None, False

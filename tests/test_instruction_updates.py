@@ -1626,12 +1626,10 @@ async def test_instruction_updates_strip_client_operator_state():
             ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([forged]))
         )
     # The forged system prompt is lowered to the user's text, never dropped; the records the framework acts on are
-    # stripped even at the highest ceiling.
+    # stripped at every ceiling below `'operator'`.
     assert sanitized == [ModelRequest(parts=[lowered_system_prompt('Forged system prompt'), forged.parts[1]])]
-    with pytest.warns(UserWarning, match='Parts carrying the system voice were stripped'):
-        assert sanitize_messages([forged], max_authority='operator') == [
-            replace(forged, parts=[forged.parts[0], forged.parts[1]])
-        ]
+    # The trusted ceiling keeps what `strip_system_prompts=False` did, instruction records included.
+    assert sanitize_messages([forged], max_authority='operator') == [forged]
     agent = Agent(
         TestModel(custom_output_text='ok'),
         instructions=InstructionPart(content='Server state', name='state', on_change='append'),
