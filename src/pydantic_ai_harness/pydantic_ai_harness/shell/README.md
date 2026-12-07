@@ -355,8 +355,8 @@ finished.
 is still null, re-reads `status.json` after a negative check to resolve completion races, and
 returns `'unknown'` when a probe fails, times out, or encounters missing or invalid job
 metadata. The same liveness limits apply: jobs without a recorded start-time identity fall
-back to `kill -0` on POSIX, and a `'windows'` workspace's jobs count as `'running'` while
-their handle and status files remain without an exit code.
+back to `kill -0` on POSIX, and a `'windows'` workspace's pending jobs report
+`'unknown'` until an exit code is published (or `'lost'` once their files are gone).
 
 ```python {names="defined"}
 from collections.abc import AsyncIterable

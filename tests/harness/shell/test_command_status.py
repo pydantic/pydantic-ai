@@ -369,8 +369,25 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
         CommandStatus(state='unknown')
     )
 
+    # Deeply nested (RecursionError), oversized, or malformed status.json -> unknown, never raises.
+    bad_status = tmp_path / 'bad_status'
+    bad_status.mkdir()
+    (bad_status / 'handle').write_text(f'{os.getpid()} {os.getpid()}\n', encoding='utf-8')
+    bad_status_path = bad_status / 'status.json'
+    for payload in (
+        '[' * 1500 + ']' * 1500,
+        '{' + ' ' * 5000 + '}',
+        '{"pid": 1, "exit_code": true}',
+        '{"pid": 1}',
+        'not-json',
+    ):
+        bad_status_path.write_text(payload, encoding='utf-8')
+        assert await CommandHandle(workspace=base_workspace, status_path=str(bad_status_path)).status() == (
+            CommandStatus(state='unknown')
+        )
 
-async def test_windows_workspace_delegates_to_job_alive() -> None:
+
+async def test_windows_workspace_reports_unknown_while_pending() -> None:
     pending_backend = _FakeWindowsBackend(
         {
             'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": null}',
@@ -387,7 +404,7 @@ async def test_windows_workspace_delegates_to_job_alive() -> None:
             truncated=False,
         ),
     )
-    assert await pending_handle.status() == CommandStatus(state='running')
+    assert await pending_handle.status() == CommandStatus(state='unknown')
 
     finished_backend = _FakeWindowsBackend({'C:\\work\\job\\status.json': b'{"pid": 42, "exit_code": 0}'})
     finished_handle = CommandHandle(workspace=Workspace(finished_backend), status_path='C:\\work\\job\\status.json')

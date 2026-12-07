@@ -699,6 +699,10 @@ class CommandHandle:
             return fallback
         assert self._job is not None
 
+        if self.workspace.platform == 'windows':
+            # `Job.alive()` always returns `True` on Windows, so pending liveness cannot be established.
+            return CommandStatus(state='unknown')
+
         try:
             if await self._job.alive():
                 return CommandStatus(state='running')
@@ -731,9 +735,7 @@ class CommandHandle:
             return None, 'error'
         if text is None:
             return None, 'missing'
-        if (exit_code := _parse_exit_code(text)) is not None:
-            return exit_code, 'finished'
-        return None, 'pending'
+        return _parse_status(text)
 
 
 async def _read_status_text(workspace: Workspace, status_path: str) -> str | None:
@@ -754,16 +756,30 @@ async def _read_status_text(workspace: Workspace, status_path: str) -> str | Non
         await anyio.sleep(_STATUS_READ_DELAY)
 
 
+_MAX_STATUS_BYTES = 4096
+"""Upper bound on `status.json` size parsed as job metadata (valid files are ~35 bytes)."""
+
+
+def _parse_status(text: str) -> tuple[int | None, Literal['finished', 'pending', 'error']]:
+    """Parse `status.json` into `(exit_code, state)`, rejecting oversized or malformed JSON."""
+    if len(text) > _MAX_STATUS_BYTES:
+        return None, 'error'
+    try:
+        exit_code = json.loads(text)['exit_code']
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None, 'error'
+    if exit_code is None:
+        return None, 'pending'
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        return exit_code, 'finished'
+    return None, 'error'
+
+
 def _parse_exit_code(text: str | None) -> int | None:
     """The integer `exit_code` published in `text`, or `None` while pending or malformed."""
     if text is None:
         return None
-    try:
-        exit_code = json.loads(text)['exit_code']
-    except (ValueError, KeyError, TypeError):
-        return None
-    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
-        return None
+    exit_code, _ = _parse_status(text)
     return exit_code
 
 

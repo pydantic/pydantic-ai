@@ -441,8 +441,8 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
                 workspace,
                 CommandFinishedEvent(
                     pid=1,
-                    output_path=str(tmp_path / 'x/output.log'),
-                    status_path=str(tmp_path / 'x/status.json'),
+                    output_path=str(tmp_path / '.pydantic-ai-harness/shell/untracked/output.log'),
+                    status_path=str(tmp_path / '.pydantic-ai-harness/shell/untracked/status.json'),
                     exit_code=0,
                     truncated=False,
                 ),
@@ -568,3 +568,76 @@ async def test_footer_menu_visibility_ordering_and_layout_reset(tmp_path: Path) 
             await _kill_job_dir(job)
     finally:
         await shell.close('exit')
+
+
+async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: Path) -> None:
+    store = BackgroundCommandStore()
+    work = tmp_path / 'work'
+    work.mkdir()
+    other = tmp_path / 'other'
+    other.mkdir()
+    backend = _ControllableWorkspace(work)
+    workspace = Workspace(backend)
+
+    def _event(status_path: str) -> CommandFinishedEvent:
+        return CommandFinishedEvent(
+            pid=1, output_path='out.log', status_path=status_path, exit_code=None, truncated=False
+        )
+
+    # Reject relative paths, traversal, non-shell paths, UNC-like paths, and paths belonging to another workspace.
+    for bad_path in (
+        '.pydantic-ai-harness/shell/job1/status.json',
+        str(work / 'status.json'),
+        str(work / '.pydantic-ai-harness/shell/job1/other.json'),
+        str(work / '.pydantic-ai-harness/shell/../../etc/status.json'),
+        str(work / '.pydantic-ai-harness/shell/job1/nested/status.json'),
+        str(other / '.pydantic-ai-harness/shell/job1/status.json'),
+        '//evil/share/.pydantic-ai-harness/shell/job1/status.json',
+    ):
+        assert store.record('conv-1', workspace, _event(bad_path)) is False
+
+    # Forwarded remote-style TaskProgressEvent through TaskRouter.observe with an out-of-workspace path is ignored.
+    router = TaskRouter(directory=None, on_shell_command=store.record)
+    record = DelegationTask(id='t-bad', conversation_id='conv-1', agent_name='remote', prompt='p', status='running')
+    await router.observe(
+        DelegationTaskEvent(
+            task=record,
+            event=TaskProgressEvent(
+                task_id='t-bad',
+                agent_name='remote',
+                event=_event(str(other / '.pydantic-ai-harness/shell/job1/status.json')),
+            ),
+            workspace=workspace,
+        )
+    )
+    assert store.counts('conv-1') == BackgroundCommandCounts()
+    assert (backend.read_calls, backend.run_calls) == (0, 0)
+
+    # Windows workspace rejects UNC, drive-relative, and cross-workspace paths, while accepting its own shell dir.
+    class _WindowsStub(LocalWorkspaceBackend):
+        workspace_platform = 'windows'
+
+        @property
+        def ref(self) -> WorkspaceRef:
+            return WorkspaceRef(provider='windows', id='C:\\work')
+
+    win_ws = Workspace(_WindowsStub(work))
+    for bad_win in (
+        '\\\\evil\\share\\.pydantic-ai-harness\\shell\\job1\\status.json',
+        '\\work\\.pydantic-ai-harness\\shell\\job1\\status.json',
+        'C:\\other\\.pydantic-ai-harness\\shell\\job1\\status.json',
+    ):
+        assert store.record('conv-win', win_ws, _event(bad_win)) is False
+    assert store.record('conv-win', win_ws, _event('C:\\work\\.pydantic-ai-harness\\shell\\job1\\status.json')) is True
+
+    # Non-host workspace ref (e.g. container) accepts canonical `.pydantic-ai-harness/shell/<id>/status.json`.
+    class _RemoteStub(LocalWorkspaceBackend):
+        @property
+        def ref(self) -> WorkspaceRef:
+            return WorkspaceRef(provider='docker', id='container-1')
+
+    remote_ws = Workspace(_RemoteStub(work))
+    assert (
+        store.record('conv-remote', remote_ws, _event('/workspace/.pydantic-ai-harness/shell/job1/status.json')) is True
+    )
+    assert store.record('conv-remote', remote_ws, _event('/etc/status.json')) is False
