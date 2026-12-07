@@ -198,8 +198,8 @@ class UsageBase:
     model or provider can't be priced, so "unknown" stays distinguishable from a genuine zero cost. Models released
     after your install can be priced by calling [`update_in_background()`][pydantic_ai.prices.update_in_background].
 
-    Requests made through the [Pydantic AI Gateway](../gateway.md#request-cost) use the cost the gateway reported,
-    when it reports one.
+    Requests made through the [Pydantic AI Gateway](../gateway.md#request-cost) or
+    [OpenRouter](../models/openrouter.md#request-cost) use the cost they reported, when they report one.
     """
 
     def __init__(self, *, details: dict[str, int] | None = None, **kwargs: Any):

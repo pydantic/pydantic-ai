@@ -31,6 +31,7 @@ from typing import Any, Literal, cast
 import httpx
 import httpx2
 import pytest
+from inline_snapshot import snapshot
 from opentelemetry.context import Context
 from pydantic import BaseModel, TypeAdapter, ValidationInfo, field_validator
 
@@ -1202,6 +1203,34 @@ async def test_no_content_reaches_telemetry_when_the_provider_errors(include_con
         await agent.run(SECRETS['user_prompt'])
 
     check(exporter, include_content, {'user_prompt', 'provider_error_body'})
+
+
+@pytest.mark.parametrize('include_content', [True, False])
+@pytest.mark.parametrize('header', ['x-request-id', 'request-id'])
+async def test_a_failed_requests_provider_request_id_is_its_only_header_on_the_span(
+    include_content: bool, header: str
+) -> None:
+    """The provider's request ID is recorded whatever the content setting; no other response header is."""
+    settings, exporter = redacted_setup(include_content)
+
+    def fail(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(
+            status_code=400,
+            model_name='fn',
+            body='bad request',
+            headers={header: 'req-123', 'x-other-header': 'SENTINEL-other-response-header'},
+        )
+
+    agent = Agent(FunctionModel(fail), capabilities=[Instrumentation(settings=settings)])
+
+    with pytest.raises(ModelHTTPError):
+        await agent.run('go')
+
+    spans = exporter.get_finished_spans()
+    assert [
+        span.name for span in spans if (span.attributes or {}).get('pydantic_ai.provider.request_id') == 'req-123'
+    ] == snapshot(['chat function:fail:'])
+    assert not any('SENTINEL-other-response-header' in _span_text(span) for span in spans)
 
 
 @pytest.mark.parametrize('include_content', [True, False])

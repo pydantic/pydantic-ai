@@ -69,7 +69,7 @@ class Shell:
             # A terminal without colours: the settings menu opens in it, and printed warnings stay plain text.
             console=Console(file=self.output, width=200, force_terminal=terminal, color_system=None),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 

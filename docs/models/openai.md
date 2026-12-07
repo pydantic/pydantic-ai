@@ -588,7 +588,7 @@ agent = Agent(
 
 The mode is inferred from which parameters you pass: supplying `message_count_threshold` or `trigger` implies stateless mode, otherwise stateful mode is used. You can also pass `stateless=True` or `stateless=False` explicitly. Mixing parameters from different modes raises [`UserError`][pydantic_ai.exceptions.UserError].
 
-Stateless mode [requests compaction](../capabilities/compaction.md#the-compaction-hook) when the trigger is met, and serves it like [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction], on any `OpenAIResponsesModel` whatever its [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand] profile flag says, so it also serves compaction other capabilities request, emits the [compaction events](../capabilities/compaction.md#compaction-events), and under [`ModelFallback`](../capabilities/model-fallback.md) is redone for the model that serves the request. To compact on demand with any model that supports it, Anthropic's included, use [`NativeCompaction`](../capabilities/compaction.md#compacting-on-demand) with a trigger of your own, or `compact=` on the run method to [compact before a run's first request](../capabilities/compaction.md#requesting-compaction). On OpenAI, `NativeCompaction` leaves a request with a focus to the next capability by default, as the compaction request's `instructions` replace the agent's and lose the cached prefix.
+Stateless mode [requests compaction](../capabilities/compaction.md#the-compaction-hook) when the trigger is met, and serves it like [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction], on any `OpenAIResponsesModel` whatever its [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand] profile flag says, so it also serves compaction other capabilities request, emits the [compaction events](../capabilities/compaction.md#compaction-events), and under [`ModelFallback`](../capabilities/model-fallback.md) is redone for the model that serves the request. To compact on demand with any model that supports it, Anthropic's included, use [`NativeCompaction`](../capabilities/compaction.md#compacting-on-demand) with [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) or a trigger of your own, or `compact=` on the run method to [compact before a run's first request](../capabilities/compaction.md#requesting-compaction). On OpenAI, `NativeCompaction` leaves a request with a focus to the next capability by default, as the compaction request's `instructions` replace the agent's and lose the cached prefix.
 
 !!! tip
     Stateful compaction pairs especially well with [`openai_previous_response_id='auto'`](#referencing-earlier-responses) or [`openai_conversation_id`](#using-durable-conversations). Both rely on OpenAI's server-side conversation state, so OpenAI can use a previously compacted context as the starting point for the next turn without you having to resend it.
@@ -843,3 +843,37 @@ The model can decline a question, such as one asking it to infer a customer's ra
 ## OpenAI-compatible Models
 
 Many other services serve OpenAI-compatible APIs. See [Other compatible APIs](compatible-apis.md) for the ones Pydantic AI has a provider for, and for connecting to any other OpenAI-compatible endpoint.
+
+### Repairing non-conforming responses {#repairing-responses}
+
+An OpenAI-compatible server sometimes sends a response that doesn't match the OpenAI schema. [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] already tolerates the deviations that are common, like an unknown `finish_reason` or a `content` that is a list of parts, by validating the response as a [`LenientChatCompletion`][pydantic_ai.models.openai.LenientChatCompletion]. For one it doesn't tolerate, the run fails with a [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError].
+
+To repair such a response, subclass `OpenAIChatModel` and override [`validate_completion()`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion]: edit the payload, then validate it as a `LenientChatCompletion`. This example fixes a server that sends a tool call's `arguments` as a JSON object instead of a string:
+
+```python {title="repair_completion.py"}
+import json
+
+from openai.types import chat
+
+from pydantic_ai.models.openai import LenientChatCompletion, OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+
+class RepairingChatModel(OpenAIChatModel):
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+        payload = response.model_dump(warnings=False)
+        for choice in payload['choices']:
+            for tool_call in choice['message'].get('tool_calls') or []:
+                arguments = tool_call['function']['arguments']
+                if isinstance(arguments, dict):
+                    tool_call['function']['arguments'] = json.dumps(arguments)
+        return LenientChatCompletion.model_validate(payload)
+
+
+model = RepairingChatModel(
+    'my-model',
+    provider=OpenAICompatibleProvider('my-service', base_url='https://my-service.example/v1', api_key='...'),
+)
+```
+
+For a streamed response, subclass [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], override [`validate_chunks()`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks] to repair each chunk as it arrives, and return your subclass from [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls] on your model.

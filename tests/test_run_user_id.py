@@ -1,4 +1,9 @@
-"""`user_id`: the end user a run is for, set by the application and inherited by the runs it starts."""
+"""`user_id`: the end user a run is for, set by the application and inherited by the runs it starts.
+
+These use `TestModel` and `FunctionModel` rather than VCR because the behavior under test is how a run carries
+`user_id` to its tools, hooks and the runs they start, all in-process: no provider request carries it, so a recording
+would add a live call and nothing these tests check.
+"""
 
 from __future__ import annotations
 
