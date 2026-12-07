@@ -279,13 +279,31 @@ async def test_a_workspace_pinned_at_import_is_compared_with_where_the_agent_was
 
 async def test_an_agent_without_a_workspace_is_asked_about(tmp_path: Path, terminal: Console) -> None:
     """Pax adds the launch directory's workspace to an agent that brings none, so it asks."""
+    asked: list[str] = []
+
+    async def answer(target: str, detail: str) -> bool:
+        asked.append(target)
+        return True
+
     shell, probe = agent_shell(tmp_path, SettingsStore(tmp_path / 'config.db'))
     try:
         assert shell.session.trust is not None
         await shell.session.prompt('go')
         assert probe.seen == ['none']
+        await _decide_trust(shell, console=terminal, ask=answer)
+        assert asked == [str(tmp_path.resolve())]
     finally:
         await shell.close('exit')
+
+
+def test_a_deferred_local_workspace_is_not_the_agents_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pax ignores a `LocalWorkspace` that loads on demand when it decides whether the agent brings one."""
+    launch, other = tmp_path / 'launch', tmp_path / 'other'
+    launch.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(launch)
+
+    assert needs_folder_trust([LocalWorkspace(other, defer_loading=True, id='other')], launch)
 
 
 def test_needs_folder_trust_decides_from_the_workspace_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -82,7 +82,7 @@ def _local_workspaces(
         inner = capability
         while isinstance(inner, WrapperCapability):
             inner = inner.wrapped
-        if isinstance(inner, LocalWorkspace):
+        if isinstance(inner, LocalWorkspace) and not inner.defer_loading:
             found.append((capability, inner))
     return found
 
