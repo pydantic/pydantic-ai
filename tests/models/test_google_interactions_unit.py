@@ -2638,7 +2638,10 @@ async def test_system_prompt_before_a_user_turn_is_a_system_input_step(
 async def test_system_prompt_after_a_tool_result_is_a_system_block(
     allow_model_requests: None, mock_google: MockGoogle, hydrogen_model: GoogleInteractionsModel
 ):
-    """Next to a tool result the API takes no `system_input`, so the request carries a `<system>` block and its announcement."""
+    """Next to a tool result the API takes no `system_input`, so the request carries a `<system>` block and its announcement.
+
+    Not recorded: the claim is about the `<system>` block the adapter builds, which a frozen cassette body cannot catch drifting.
+    """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart('You are a support bot.'), UserPromptPart('Check order 4411')]),
         ModelResponse(parts=[ToolCallPart('lookup_order', {'id': 4411}, tool_call_id='call_1')]),
@@ -2685,7 +2688,10 @@ You are a support bot.\
 async def test_announcement_joins_the_system_prompt_once_and_stays_put(
     allow_model_requests: None, mock_google: MockGoogle, hydrogen_model: GoogleInteractionsModel
 ):
-    """A conversation with both placements announces the blocks once, at the first request that has one."""
+    """A conversation with both placements announces the blocks once, at the first request that has one.
+
+    Not recorded: the claim spans five requests of one growing history, which a single cassette cannot replay as a prefix sequence.
+    """
     history: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart('You are a support bot.'), UserPromptPart('Check order 4411')]),
         ModelResponse(parts=[ToolCallPart('lookup_order', {'id': 4411}, tool_call_id='call_1')]),
@@ -2724,10 +2730,36 @@ async def test_announcement_joins_the_system_prompt_once_and_stays_put(
     assert 'system_input' not in kinds[1]
 
 
+@pytest.mark.parametrize('content', [[''], [CachePoint()], ''], ids=['empty string', 'cache point', 'empty'])
+async def test_system_prompt_before_a_user_prompt_with_nothing_to_send_is_a_system_block(
+    allow_model_requests: None,
+    mock_google: MockGoogle,
+    hydrogen_model: GoogleInteractionsModel,
+    content: str | list[str | CachePoint],
+):
+    """A user prompt that renders no `user_input` step leaves no user turn for a `system_input` step to go before.
+
+    Not recorded: the claim is about the `<system>` block the adapter builds, which a frozen cassette body cannot catch drifting.
+    """
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[SystemPromptPart('You are a support bot.'), UserPromptPart('Hi')]),
+        ModelResponse(parts=[TextPart('Hello!')]),
+        ModelRequest(parts=[SystemPromptPart('Be brief.'), UserPromptPart(content)]),
+    ]
+    await send_prepared(hydrogen_model, messages)
+
+    steps = TypeAdapter(list[dict[str, JsonValue]]).validate_python(mock_google.requests[-1]['input'])
+    assert steps[-1] == {'type': 'user_input', 'content': [{'type': 'text', 'text': '<system>Be brief.</system>'}]}
+    assert 'system_input' not in [step['type'] for step in steps]
+
+
 async def test_system_prompt_with_no_user_turn_is_a_system_block(
     allow_model_requests: None, mock_google: MockGoogle, hydrogen_model: GoogleInteractionsModel
 ):
-    """A request holding only a system prompt has no user turn to go before, so it is a `<system>` block."""
+    """A request holding only a system prompt has no user turn to go before, so it is a `<system>` block.
+
+    Not recorded: the claim is about the `<system>` block the adapter builds, which a frozen cassette body cannot catch drifting.
+    """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[SystemPromptPart('You are a support bot.'), UserPromptPart('Hi')]),
         ModelResponse(parts=[TextPart('Hello!')]),
@@ -2743,7 +2775,10 @@ async def test_system_prompt_with_no_user_turn_is_a_system_block(
 async def test_unprepared_system_prompt_without_a_user_turn_is_refused(
     allow_model_requests: None, hydrogen_model: GoogleInteractionsModel
 ):
-    """The adapter never renders a `<system>` block itself, so a system prompt `prepare_messages` didn't place is an error."""
+    """The adapter never renders a `<system>` block itself, so a system prompt `prepare_messages` didn't place is an error.
+
+    Not recorded: the error is raised before any request is sent, so there is no response to record.
+    """
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart('Hi')]),
         ModelResponse(parts=[TextPart('Hello!')]),
@@ -2766,7 +2801,10 @@ async def test_unprepared_system_prompt_without_a_user_turn_is_refused(
     ],
 )
 def test_system_prompts_before_user_turn_flag(model_name: str, expected: bool):
-    """Only the three models whose Interactions API takes `system_input` set the flag, and `GoogleModel` never does."""
+    """Only the three models whose Interactions API takes `system_input` set the flag, and `GoogleModel` never does.
+
+    Not recorded: the claim is about profile data, and no request is sent.
+    """
     provider = GoogleProvider(api_key='test-key')
     interactions = GoogleInteractionsModel(model_name, provider=provider)
     assert interactions.profile.get('supports_system_prompts_before_user_turn', False) is expected

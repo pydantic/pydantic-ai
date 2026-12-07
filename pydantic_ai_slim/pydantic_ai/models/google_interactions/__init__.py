@@ -721,8 +721,8 @@ class GoogleInteractionsModel(Model[Client]):
                 'A mid-conversation system prompt needs a user prompt after it in its request. '
                 'Call `model.prepare_messages(messages)` first and pass the result. `Agent` does this for you.'
             )
-        content: list[gi.ContentParam] = [{'type': 'text', 'text': '\n\n'.join(texts)}]
-        context.steps.insert(at, {'type': 'system_input', 'content': content})
+        step: dict[str, JsonValue] = {'type': 'system_input', 'content': [{'type': 'text', 'text': '\n\n'.join(texts)}]}
+        context.steps.insert(at, step)
 
     async def _map_request_part(self, part: ModelRequestPart, context: _MapMessagesContext) -> None:
         if isinstance(part, _UnpreparedPart):

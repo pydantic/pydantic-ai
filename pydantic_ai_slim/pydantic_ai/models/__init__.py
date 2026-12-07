@@ -138,6 +138,7 @@ from ..messages import (
     BaseToolReturnPart,
     BinaryContent,
     BinaryImage,
+    CachePoint,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
@@ -3227,6 +3228,13 @@ def _has_mid_conversation_system_prompt(
     return False
 
 
+def _has_content(part: UserPromptPart) -> bool:
+    """Whether the user prompt has anything to send: text, or a part other than a `CachePoint`."""
+    if isinstance(part.content, str):
+        return bool(part.content)
+    return any(item != '' and not isinstance(item, CachePoint) for item in part.content)
+
+
 def _native_system_prompt_indices(
     message: ModelMessage, standing_prompt_count: int, *, enabled: bool
 ) -> frozenset[int]:
@@ -3242,7 +3250,7 @@ def _native_system_prompt_indices(
     if any(_is_tool_result_part(part) for part in message.parts):
         return frozenset()
     first_user = next(
-        (i for i, part in enumerate(message.parts) if isinstance(part, UserPromptPart) and part.content), None
+        (i for i, part in enumerate(message.parts) if isinstance(part, UserPromptPart) and _has_content(part)), None
     )
     if first_user is None:
         return frozenset()
