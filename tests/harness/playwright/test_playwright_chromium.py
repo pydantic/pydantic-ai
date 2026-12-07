@@ -25,6 +25,7 @@ from playwright.sync_api import sync_playwright
 import pydantic_ai_harness.playwright._toolset as toolset_module
 from pydantic_ai_harness.playwright import (
     EgressPolicy,
+    EgressRequest,
     PlaywrightBrowserSession,
     PlaywrightBrowserToolset,
     RequestKind,
@@ -235,3 +236,31 @@ async def test_read_tools_recheck_the_page_url(
 
     assert 'LOOPBACK-CONTENT' not in str(result)
     assert str(result).startswith('Error:')
+
+
+class _RefusesLoopback(EgressPolicy):
+    def refuse(self, request: EgressRequest) -> str | None:
+        return 'refused by this policy' if '127.0.0.1' in request.url else None
+
+
+@pytest.mark.parametrize(
+    'script',
+    [
+        pytest.param('fetch(`http://${target}`)', id='fetch'),
+        pytest.param(
+            "document.body.append(Object.assign(document.createElement('iframe'), {src: `http://${target}`}))",
+            id='frame',
+        ),
+        pytest.param('new WebSocket(`ws://${target}`)', id='socket'),
+    ],
+)
+async def test_refuse_override_is_guarded(script: str, server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, _ = _urls(server, 307)
+    target = f'127.0.0.1:{server.port}/refused'
+    async with _browser(_RefusesLoopback(block_private_addresses=False), monkeypatch) as toolset:
+        await toolset.navigate(origin)
+        await toolset.execute_js(f'(() => {{ const target = {json.dumps(target)}; {script}; }})()')
+        # real-wait: Chromium gives no signal that it will not send a request
+        await asyncio.sleep(1)
+
+    assert 'GET /refused' not in server.requests

@@ -360,7 +360,12 @@ class EgressPolicy:
 
     def enforced(self) -> bool:
         """Whether anything is restricted, i.e. whether a request guard is worth installing."""
-        return self.allowed_domains is not None or bool(self.blocked_domains) or self.block_private_addresses
+        return (
+            self.allowed_domains is not None
+            or bool(self.blocked_domains)
+            or self.block_private_addresses
+            or type(self).refuse is not EgressPolicy.refuse
+        )
 
     def describe(self) -> str:
         """The reach, phrased for the model's instructions."""
