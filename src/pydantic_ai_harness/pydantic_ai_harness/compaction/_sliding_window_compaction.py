@@ -12,6 +12,7 @@ from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     handler_result,
+    left_out_note,
     reject_trigger_fields,
     split_standing_prompt,
     traced_compaction,
@@ -133,7 +134,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         """The text standing in for the *dropped* messages: how many, and how many tokens they held."""
         dropped_tokens = estimate_token_count(dropped, self.tokenizer)
         if not self.receipts:
-            return f'{len(dropped)} earlier messages (~{dropped_tokens} tokens) were left out.'
+            return left_out_note(len(dropped), dropped_tokens)
         handle = discover_transcript_handle(ctx)
         record_receipt(
             ReceiptInfo(

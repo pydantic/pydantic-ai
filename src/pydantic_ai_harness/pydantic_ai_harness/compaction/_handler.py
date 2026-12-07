@@ -159,6 +159,12 @@ def latest_compaction(messages: Sequence[ModelMessage]) -> tuple[int, Compaction
     return None
 
 
+def left_out_note(count: int, tokens: int) -> str:
+    """The note in place of *count* earlier messages, holding about *tokens* tokens, that a strategy left out."""
+    messages = 'message' if count == 1 else 'messages'
+    return f'{count} earlier {messages} (~{tokens} tokens) {"was" if count == 1 else "were"} left out.'
+
+
 def cleared_note(count: int) -> str:
     """The note in place of *count* cleared tool results."""
     cleared = f'{count} earlier tool result was' if count == 1 else f'{count} earlier tool results were'

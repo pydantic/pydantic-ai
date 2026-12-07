@@ -335,7 +335,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             work_log_incomplete=await self._work_log_incomplete(ctx, messages, cutoff, log_id),
         )
         record_span_attributes({'compaction.reset.number': facts.number})
-        part = CompactionPart(content=f'{cleared} earlier messages were cleared.')
+        cleared_text = '1 earlier message was' if cleared == 1 else f'{cleared} earlier messages were'
+        part = CompactionPart(content=f'{cleared_text} cleared.')
         notice = await self._notice_parts(ctx, facts, kept_responses=sum(isinstance(m, ModelResponse) for m in tail))
         parts: list[ModelRequestPart] = [*standing, part, *notice]
         compacted = reinject_pinned(messages, [ModelRequest(parts=parts), *head, *turns, *tail], insert_at=1)

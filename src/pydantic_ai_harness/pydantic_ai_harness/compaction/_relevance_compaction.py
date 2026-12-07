@@ -52,6 +52,7 @@ from pydantic_ai_harness.compaction._handler import (
     is_manual,
     is_smaller,
     latest_compaction,
+    left_out_note,
     nested_usage,
     reject_trigger_fields,
     settle_nested_usage,
@@ -586,7 +587,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 has_summary=False,
             )
         else:
-            notes = [f'{len(removed)} earlier messages (~{dropped_tokens} tokens) were left out.'] if removed else []
+            notes = [left_out_note(len(removed), dropped_tokens)] if removed else []
             if truncated:
                 notes.append(f'The tool results of {truncated} earlier steps were cut short.')
             note = ' '.join(notes)
