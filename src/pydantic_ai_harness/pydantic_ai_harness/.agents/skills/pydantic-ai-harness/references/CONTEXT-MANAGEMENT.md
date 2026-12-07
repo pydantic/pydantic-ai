@@ -403,7 +403,7 @@ that request only, kept in history. At
 least one limit is required; `warn_on` may only name configured kinds (`'iterations'`,
 `'context_window'`, `'total_tokens'`).
 
-`ReportContextUsage(context_window=None, fallback_context_window=200_000, tokenizer=None)` emits a
+`ReportContextUsage(context_window=None, fallback_context_window=200_000, tokenizer=None, measure_after_compaction=False)` emits a
 `ContextUsageMeasuredEvent` (`used_tokens`, `window_tokens`, `fraction`, `resolved`) before each request.
 `resolved=False` means the window is the fallback guess. The `on_usage=` callback is deprecated;
 subscribe to the event.
@@ -436,8 +436,9 @@ async def show(ctx, event):
 ```
 
 `WarnNearLimits` tells the model; to alert an operator, log from the `ContextUsageMeasuredEvent` handler
-(`if event.fraction > 0.8: logger.warning(...)`). Register `ReportContextUsage` after a compaction
-capability to see post-compaction usage, before it to see what triggered compaction.
+(`if event.fraction > 0.8: logger.warning(...)`). The reading before a request is taken before it's
+compacted, so it shows what triggered a compaction; `measure_after_compaction=True` adds a reading of the
+compacted history, through a `CompactionEndEvent` listener that makes the run stream every request.
 
 ## Pins, receipts, and manual compaction
 

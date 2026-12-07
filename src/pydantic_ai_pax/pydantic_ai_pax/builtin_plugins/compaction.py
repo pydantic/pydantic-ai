@@ -427,7 +427,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
         return (
             build_threshold(self.settings),
             self.chain,
-            ReportContextUsage(context_window=self.settings.context_window),
+            ReportContextUsage(context_window=self.settings.context_window, measure_after_compaction=True),
             _ContextGauge(
                 status=self.host.status,
                 threshold=self.settings.threshold,

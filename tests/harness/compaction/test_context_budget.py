@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -240,13 +240,14 @@ class TestReportContextUsageInARun:
         assert (seen[0].window_tokens, seen[0].resolved) == (DEFAULT_CONTEXT_WINDOW, False)
 
     async def test_a_model_profile_window_resolves(self):
+        """With a model that can't stream: measuring doesn't make the run stream its requests."""
         seen: list[ContextUsage] = []
 
-        async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
-            yield 'ok'
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
 
         agent = Agent(
-            FunctionModel(stream_function=stream, profile={'context_window': 32_000}),
+            FunctionModel(respond, profile={'context_window': 32_000}),
             capabilities=[ReportContextUsage(on_usage=seen.append)],
         )
 
@@ -266,19 +267,37 @@ class TestReportContextUsageInARun:
 
         assert (seen[0].window_tokens, seen[0].resolved) == (32_000, False)
 
-    async def test_a_compaction_is_followed_by_a_reading_of_the_compacted_history(self):
+    async def test_by_default_a_compaction_is_not_measured_again(self):
+        """Without `measure_after_compaction` there's no event listener, so a model that can't stream still works."""
         seen: list[ContextUsage] = []
+
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('ok')])
+
+        monitor: ReportContextUsage[None] = ReportContextUsage(on_usage=seen.append, context_window=20_000)
         agent = Agent(
-            TestModel(),
-            capabilities=[
-                CompactPastMessages(3),
-                SlidingWindowCompaction(keep_messages=2),
-                ReportContextUsage(on_usage=seen.append, context_window=20_000),
-            ],
+            FunctionModel(respond),
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
         )
 
         await agent.run('go', message_history=_history(6))
 
+        assert not monitor.has_on_event
+        assert [reading.used_tokens for reading in seen] == snapshot([1215])
+
+    async def test_a_compaction_is_followed_by_a_reading_of_the_compacted_history(self):
+        seen: list[ContextUsage] = []
+        monitor: ReportContextUsage[None] = ReportContextUsage(
+            on_usage=seen.append, context_window=20_000, measure_after_compaction=True
+        )
+        agent = Agent(
+            TestModel(),
+            capabilities=[CompactPastMessages(3), SlidingWindowCompaction(keep_messages=2), monitor],
+        )
+
+        await agent.run('go', message_history=_history(6))
+
+        assert monitor.has_on_event
         assert [reading.used_tokens for reading in seen] == snapshot([1215, 215])
 
 

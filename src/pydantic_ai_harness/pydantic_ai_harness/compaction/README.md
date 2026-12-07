@@ -276,8 +276,10 @@ async def show(ctx, event):
 Each reading carries `used_tokens`, `window_tokens`, `fraction`, and `resolved` (`False` when the
 window is the fallback, so the percentage is a guess). `used_tokens` follows [the accounting
 above](#what-counts-toward-the-fraction). It measures before the history is compacted for a request,
-so a reading taken when compaction runs is the size that triggered it, and measures again once the
-history is compacted. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
+so a reading taken when compaction runs is the size that triggered it, until the next request. Pass
+`measure_after_compaction=True` to also measure the history once it's compacted, so a gauge shows the
+compacted size right away. That reading comes from a `CompactionEndEvent` listener, and a run with an
+event listener streams every model request, so leave it off for a model that can't stream. `on_usage` still works but is deprecated; move its callback body to a `ContextUsageMeasuredEvent` subscription.
 
 ## Compacting outside a run: `compact_now`
 
