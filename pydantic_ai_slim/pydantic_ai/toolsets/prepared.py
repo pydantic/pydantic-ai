@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from dataclasses import dataclass, replace
 
 from .. import _utils
 from .._run_context import AgentDepsT, RunContext, without_tool_name_path
 from ..exceptions import UserError
+from ..messages import _lower_authority as lower_authority  # pyright: ignore[reportPrivateUsage]
 from ..tools import ToolDefinition, ToolsPrepareFunc
 from .abstract import ToolsetTool
 from .wrapper import WrapperToolset
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -42,11 +46,28 @@ class PreparedToolset(WrapperToolset[AgentDepsT]):
 
 
 def _with_original_owner(tool_def: ToolDefinition, original: ToolDefinition) -> ToolDefinition:
-    """`tool_def`, still owned by the capability that contributed the tool.
+    """`tool_def`, still owned by the capability that contributed the tool, and no more authoritative than it came in.
 
     The owning capability is fixed for the run, and the tool's content is held to its authority. A prepare function
-    that builds a new `ToolDefinition` instead of `replace()`-ing the one it was given would otherwise drop it.
+    that builds a new `ToolDefinition` instead of `replace()`-ing the one it was given would otherwise drop it. The
+    authority of the definition's text only goes down: a prepare function is the operator's code, but the text it
+    rewrites isn't all its own, so a raise is clamped to what the definition came in with.
     """
-    if tool_def.capability_id == original.capability_id:
+    if tool_def.capability_id != original.capability_id:
+        tool_def = replace(tool_def, capability_id=original.capability_id)
+    return clamp_description_authority(tool_def, original)
+
+
+def clamp_description_authority(tool_def: ToolDefinition, original: ToolDefinition) -> ToolDefinition:
+    """`tool_def` with a `description_authority` no higher than `original`'s, logging a raise it undid."""
+    clamped = lower_authority(tool_def.description_authority, original.description_authority)
+    if clamped == tool_def.description_authority:
         return tool_def
-    return replace(tool_def, capability_id=original.capability_id)
+    logger.debug(
+        'A prepare function raised the description authority of tool %r from %r to %r; keeping %r.',
+        tool_def.name,
+        original.description_authority,
+        tool_def.description_authority,
+        clamped,
+    )
+    return replace(tool_def, description_authority=clamped)

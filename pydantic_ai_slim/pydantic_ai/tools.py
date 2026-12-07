@@ -45,6 +45,7 @@ from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
 from .messages import (
+    Authority,
     ToolPartKind,
     ToolReturn,
     ToolUIVisibility as ToolUIVisibility,
@@ -1036,6 +1037,20 @@ class ToolDefinition:
     for the rest of that run — it does not change or reset between steps. For a tool owned by a
     deferred capability it gates visibility: the tool is revealed once that capability's id appears
     in [`RunContext.loaded_capability_ids`][pydantic_ai.tools.RunContext.loaded_capability_ids].
+    """
+
+    description_authority: Authority = 'operator'
+    """Who wrote this definition's text, and so how much authority it carries: the description, and every description,
+    title and example inside the parameter and return JSON schemas.
+
+    `'operator'`, the default, is right for a tool defined in code. A toolset that builds definitions from data it
+    doesn't control sets it from its source: an [`MCP`][pydantic_ai.capabilities.MCP] capability lowered below
+    `'operator'`, for one. Text from below `'operator'` never goes to the model as the application's own, in a native
+    tool slot or in a system or developer field: the tools of a toolset whose definitions are below it are offered
+    through one tool that calls them by name, with their catalog stated as framed data at this authority.
+
+    It only goes down. A wrapper keeps it, and a `prepare` function can't raise it: its result is clamped to the
+    level the definition came in with. Not sent to the model.
     """
 
     @cached_property
