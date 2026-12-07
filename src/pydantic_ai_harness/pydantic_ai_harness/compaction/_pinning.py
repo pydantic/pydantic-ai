@@ -225,8 +225,18 @@ def _pair_messages(original: Sequence[ModelMessage], missing_pairs: Sequence[Too
         response = original[response_index]
         request = original[ordered[0].return_position[0]]
         assert isinstance(response, ModelResponse) and isinstance(request, ModelRequest)
-        # Copies keep the provider fields adapters check before sending a response's server-side state back.
-        messages.append(replace(response, parts=[pair.call_part for pair in ordered], usage=RequestUsage()))
+        # Keep the provider fields adapters check before sending the call back, but no conversation or container
+        # handle (`provider_details`), workspace or continuation digest, which would revive dropped state.
+        messages.append(
+            replace(
+                response,
+                parts=[pair.call_part for pair in ordered],
+                usage=RequestUsage(),
+                provider_details=None,
+                workspace_ref=None,
+                history_digest=None,
+            )
+        )
         messages.append(replace(request, parts=[pair.return_part for pair in ordered]))
     return messages
 

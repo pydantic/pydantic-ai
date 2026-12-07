@@ -282,12 +282,14 @@ class TestPinToolCall:
             provider_name='openai',
             provider_url='https://api.openai.com/v1',
             provider_response_id='resp_1',
+            provider_details={'conversation_id': 'conv_1', 'container_id': 'cntr_1'},
+            history_digest='digest',
             run_id='run-1',
         )
         request = ModelRequest(parts=[ret], timestamp=_T2, run_id='run-1')
         restored = reinject_pinned([_user('start'), response, request, _user('latest')], [_user('latest')])
         assert restored == [
-            replace(response, parts=[call], usage=RequestUsage()),
+            replace(response, parts=[call], usage=RequestUsage(), provider_details=None, history_digest=None),
             replace(request, parts=[ret]),
             _user('latest'),
         ]
