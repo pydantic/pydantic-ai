@@ -4725,7 +4725,6 @@ async def test_mistral_text_only_model_gets_a_note_for_a_tool_image(
                 'role': 'tool',
                 'tool_call_id': 'aB3dE5gH9',
             },
-            {'role': 'assistant', 'content': [{'text': 'OK', 'type': 'text'}], 'prefix': False},
             {'content': 'Could you see the image? Answer in one sentence.', 'role': 'user'},
         ]
     )

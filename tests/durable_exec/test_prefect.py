@@ -48,6 +48,7 @@ from pydantic_ai import (
     FunctionToolResultEvent,
     FunctionToolset,
     InstructionBaselinePart,
+    InstructionDeltaPart,
     InstructionId,
     InstructionPart,
     ModelMessage,
@@ -129,6 +130,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
+    Authority,
     CapabilitySource,
     DataCapabilityPart,
     InstructionCapabilityPart,
@@ -261,6 +263,19 @@ def test_durability_codecs() -> None:
     assert IDENTITY_CODEC.load(list[int], value) is value
     assert JSON_CODEC.dump(list[int], value) == value
     assert JSON_CODEC.load(list[int], value) == value
+
+
+def test_prefect_durability_engine_spec_declares_how_flow_code_runs() -> None:
+    """Flow code doesn't replay, runs on an ordinary loop, and nothing stops it when it blocks.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = PrefectDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        False,
+        True,
+        False,
+    )
 
 
 def test_durability_engine_spec_rejects_missing_lifecycle() -> None:
@@ -2845,6 +2860,30 @@ def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned(
     )
     move = WorkspaceCall(method='move', path='a.txt', destination='b.txt')
     assert key_for(move) != key_for(replace(move, destination='c.txt'))
+
+
+def test_cache_policy_key_for_an_operator_instruction_change_is_pinned():
+    """An instruction change's default `authority` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest was computed before the field existed. A lowered authority changes how the block is rendered, so it
+    still forks the key. A unit test, since a recorded run can't show that a key matches one computed by an earlier
+    version.
+    """
+    cache_policy = PrefectAgentInputs()
+    mock_task_ctx = MagicMock()
+
+    def key_for(authority: Authority) -> str | None:
+        change = InstructionDeltaPart(
+            id=InstructionId(CapabilityInstructionSource('notes')), content='Keep notes short.', authority=authority
+        )
+        return cache_policy.compute_key(
+            task_ctx=mock_task_ctx, inputs={'messages': [ModelRequest(parts=[change])]}, flow_parameters={}
+        )
+
+    # The digest the part had before `authority` existed: it changes if an operator authority is keyed.
+    assert key_for('operator') == snapshot('b490880dd502839ab7a05e30c97de020')
+    assert key_for('none') != key_for('operator')
+    assert key_for('user') not in {key_for('operator'), key_for('none')}
 
 
 def test_cache_policy_keys_for_unset_ui_visibility_are_pinned():
