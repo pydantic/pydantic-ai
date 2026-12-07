@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 try:
     import json_repair
@@ -18,6 +19,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 
 
+@dataclass
 class RepairToolArguments(AbstractCapability[AgentDepsT]):
     """Repair malformed JSON tool arguments with `json-repair`.
 
