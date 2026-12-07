@@ -365,6 +365,20 @@ def _spelling(root: str | Path | None) -> str:
     return posixpath.normpath(spelling)
 
 
+def _nt_spelling(root: str | Path | None) -> str:
+    """`_spelling` as a Windows workspace normalizes it, where `//srv/share/..` is still inside the share."""
+    if root is None:
+        return '.'
+    return ntpath.normpath(workspace_path(Path(root))).replace('\\', '/')
+
+
+_ROOTS_NOT_COMPARABLE = (
+    'These `FileSystem` capabilities share an id, so every `root_dir` applies, but '
+    '{roots} can only be compared once the workspace resolves them. '
+    'Give them one `root_dir`, or give each `FileSystem` its own `id` to keep them apart.'
+)
+
+
 def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
     """The root inside every one of `roots`, `None` being the working directory.
 
@@ -373,6 +387,9 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
     absolute root can only be compared once the workspace has resolved it, symlinks included, so a different
     root beside it is refused rather than guessed at.
     """
+    if any((_spelling(a) == _spelling(b)) != (_nt_spelling(a) == _nt_spelling(b)) for a in roots for b in roots):
+        # A POSIX and a Windows workspace disagree on whether two of these are one directory.
+        raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, roots))))
     distinct = {_spelling(root): root for root in reversed(roots) if _spelling(root) != '/'}
     if not distinct:
         return roots[-1]
@@ -381,11 +398,7 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
     # A Windows path such as `C:/repo` is absolute too, as `root_spelling` reads it.
     absolute = [spelling for spelling in distinct if posixpath.isabs(spelling) or _DRIVE_LETTER.match(spelling)]
     if absolute:
-        raise UserError(
-            'These `FileSystem` capabilities share an id, so every `root_dir` applies, but '
-            f'{", ".join(map(repr, distinct))} can only be compared once the workspace resolves them. '
-            'Give them one `root_dir`, or give each `FileSystem` its own `id` to keep them apart.'
-        )
+        raise UserError(_ROOTS_NOT_COMPARABLE.format(roots=', '.join(map(repr, distinct))))
     # Only `.` and `..` chains are left: the fewest `..` is innermost.
     return distinct[min(distinct, key=lambda spelling: spelling.count('..'))]
 

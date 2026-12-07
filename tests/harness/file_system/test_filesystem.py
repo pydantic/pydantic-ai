@@ -3683,3 +3683,16 @@ async def test_a_combined_filesystem_that_was_itself_combined_keeps_every_origin
         [combined], 'write_file', {'path': 'config', 'content': 'x'}, workspace=LocalWorkspaceBackend(git)
     )
     assert (git / 'config').read_text() == '[core]\n', result
+
+
+@pytest.mark.parametrize('order', [1, -1])
+def test_unc_roots_that_posix_and_windows_normalize_differently_raise(order: int) -> None:
+    """`//srv/share/../share` is the share itself for POSIX but a directory inside it on Windows."""
+    roots = ['//srv/share/', '//srv/share/../share'][::order]
+    with pytest.raises(UserError, match='only be compared'):
+        _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))
+
+
+def test_plainly_equal_posix_roots_still_merge() -> None:
+    combined = _combined_file_system(FileSystem[None](root_dir='/srv/repo'), FileSystem[None](root_dir='/srv/repo/'))
+    assert combined.root_dir in ('/srv/repo', '/srv/repo/')
