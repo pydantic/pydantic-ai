@@ -3595,6 +3595,9 @@ def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: s
         (FileSystem(root_dir='/srv/outer'), FileSystem(root_dir='/srv/outer/parent'), 'only be compared'),
         (FileSystem(), FileSystem(root_dir='/other'), 'only be compared'),
         (FileSystem(root_dir='/srv'), FileSystem(root_dir='..'), 'only be compared'),
+        # `C:/` is the drive's root; `C:` is the drive's working directory, so neither contains the other.
+        (FileSystem(root_dir='C:/'), FileSystem(root_dir='C:'), 'only be compared'),
+        (FileSystem(root_dir='C:'), FileSystem(root_dir='C:/'), 'only be compared'),
         (FileSystem(root_dir='/', denied_patterns=['etc/**']), FileSystem(), 'relative to their own `root_dir`'),
         (FileSystem(tools=['read_file']), FileSystem(tools=['write_file']), 'no entry is in all of them'),
         (FileSystem(max_retries=1), FileSystem(max_retries=2), 'disagree on `max_retries`'),

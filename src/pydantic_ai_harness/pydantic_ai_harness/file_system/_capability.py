@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ntpath
 import posixpath
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -339,7 +340,13 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
 
 def _spelling(root: str | Path | None) -> str:
     """`root` as the workspace spells it, normalized; `None`, the working directory, as `.`."""
-    return '.' if root is None else posixpath.normpath(workspace_path(Path(root)))
+    if root is None:
+        return '.'
+    spelling = workspace_path(Path(root))
+    if PureWindowsPath(str(root)).drive:
+        # `C:/` is the drive's root and `C:` its working directory, which POSIX normalization would equate.
+        return ntpath.normpath(str(root)).replace('\\', '/')
+    return posixpath.normpath(spelling)
 
 
 def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
