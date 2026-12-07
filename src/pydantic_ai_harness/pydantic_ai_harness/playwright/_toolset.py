@@ -1584,7 +1584,7 @@ class PlaywrightBrowserSession:
         await cdp.send('Fetch.failRequest', {'requestId': request_id, 'errorReason': 'Failed'})
 
     async def _continue_response(self, cdp: _CDPSession, event: dict[str, object]) -> None:
-        """Pass a document on without its `speculation-rules` header, which names URLs for Chromium to load itself."""
+        """Pass a document on without the response header that asks Chromium to load other URLs itself."""
         headers = event.get('responseHeaders', [])
         assert is_object_list(headers)
         kept = [h for h in headers if is_str_keyed_dict(h) and str(h['name']).lower() != 'speculation-rules']

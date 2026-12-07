@@ -553,24 +553,19 @@ are not, because a page whose assets are aborted renders as a broken page and a
 permitted site's identity-provider and payment steps live in frames. The
 private-address block ignores that split entirely: it applies to every frame and
 every resource type. WebSocket connections, which a network route never sees,
-get their own guard, applying the same policy the table above describes. The
-policy also decides on the URLs a server redirects to, apart from the gaps
-listed below. A [`refuse` override](#rules-the-two-fields-cannot-express) is
-enforced the same way, even with no other restriction set.
+get their own guard, applying the same policy the table above describes.
 
 Some page APIs open connections or send requests that neither guard sees: WebRTC
 (`RTCPeerConnection`), WebTransport, `WebSocketStream`, and FedCM. Under an
 enforced policy (which `block_private_addresses=True` makes the default), the
-session disables these APIs in every page it uses. It also removes `SharedWorker`,
-removes `WebSocket` from dedicated workers, and has pages load nothing from
-speculation rules. A session with nothing to enforce keeps them all.
+session disables these APIs in every page it uses. It also removes further page
+APIs and features the guards cannot check. A session with nothing to enforce
+keeps them all.
 
 These paths stay outside the policy:
 
-- **Tabs a page opens.** A worker such a tab starts before the session attaches to
-  it keeps these APIs. In a browser reached over `cdp_url`, the requests of a frame
-  the tab creates in that time get only the route guard, which sees the first URL
-  of each.
+- **Tabs a page opens.** Setup in such a tab can finish after its first scripts
+  run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a
   sandboxed iframe in a process of its own and gives it `WebTransport` back. This
   affects `headless=False` and `cdp_url` browsers, not the default headless
