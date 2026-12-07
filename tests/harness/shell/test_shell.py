@@ -3059,6 +3059,8 @@ def test_a_denied_command_leaves_the_combined_allowlist() -> None:
         (Shell(tools=['shell']), Shell(tools=['run_command']), 'no entry is in all of them'),
         (Shell(env={'A': '1'}), Shell(env={'A': '2'}), "give `env` 'A' different values"),
         (Shell(tools=['shell']), Shell(max_file_bytes=1_000), 'does not support `max_file_bytes`'),
+        (Shell(tools=['shell']), Shell(secret_env={'TOKEN': 'x'}), r'persistent `shell` tool .* `secret_env`'),
+        (Shell(secret_env={'TOKEN': 'x'}), Shell(tools=['shell']), r'persistent `shell` tool .* `secret_env`'),
     ],
 )
 def test_shells_that_cannot_conjoin_raise(first: Shell[None], second: Shell[None], match: str) -> None:

@@ -263,6 +263,17 @@ async def test_a_shell_before_or_after_coder_narrows_it(tmp_path: Path, placemen
     assert await _offered_tools(tmp_path, *capabilities) == CODER_DEFAULT_TOOLS
 
 
+def test_a_shell_with_secrets_beside_coder_raises_unless_it_registers_shell() -> None:
+    """`shell` logs its output unmasked to a log the model can read, so it can't receive secrets meant for masking tools."""
+    with pytest.raises(UserError, match=r'persistent `shell` tool .* `secret_env`'):
+        Agent(TestModel(), deps_type=type(None), capabilities=[Coder[None](), Shell(secret_env={'TOKEN': 'x'})])
+    Agent(
+        TestModel(),
+        deps_type=type(None),
+        capabilities=[Coder[None](), Shell(tools=['shell'], secret_env={'TOKEN': 'x'})],
+    )
+
+
 def test_a_wrapped_shell_beside_coder_raises() -> None:
     """`PrefixTools` keeps the wrapped `Shell`'s id, and a wrapper and a `Shell` can't be combined."""
     with pytest.raises(UserError, match="Capability id 'shell' is used by capabilities of different types"):

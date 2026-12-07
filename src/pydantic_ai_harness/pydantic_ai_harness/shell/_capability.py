@@ -196,7 +196,9 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
 
         Allowed commands and tools intersect; denied commands, operators and env patterns add up; the
         smaller timeout and output, log and file limits win; `allow_interactive` needs every instance to
-        allow it; `env` and `secret_env` add up, and one name given two values raises.
+        allow it; `env` and `secret_env` add up, and one name given two values raises. A `secret_env` raises too
+        when the combined `Shell` keeps the persistent `shell` tool and the instance holding it doesn't register
+        that tool: `shell` writes its output unmasked to a log the model can read.
 
         A list that adds up counts as each instance applies it, defaults included, so `Shell()` beside
         `Shell(denied_commands=['git'])` still denies `rm`. An allowlist, the tools and the limits count only
@@ -226,6 +228,7 @@ class Shell(RecordsStated, AbstractCapability[AgentDepsT]):
             tools=tools,
         )
         _require_supported_by_the_persistent_tool(merged)
+        _require_secrets_to_have_reached_the_persistent_tool(shells, merged)
         # `replace` resets the `init=False` authority ceiling; lowering authority is a restriction, so all apply.
         for shell in shells:
             if shell._authority_ceiling is not None:
@@ -311,4 +314,20 @@ def _require_supported_by_the_persistent_tool(shell: Shell[Any]) -> None:
             f'These `Shell` capabilities share an id and keep the persistent `shell` tool (as `Coder` '
             f'registers), which does not support {" or ".join(f"`{name}`" for name in unsupported)}, so '
             'the combined `Shell` could not apply it. Drop it, or give the other `Shell` its own `id`.'
+        )
+
+
+def _require_secrets_to_have_reached_the_persistent_tool(shells: Sequence[Shell[Any]], merged: Shell[Any]) -> None:
+    """Refuse moving `secret_env` onto a persistent `shell` tool that its own `Shell` didn't register.
+
+    `shell` logs its output unmasked to the workspace, where the model can read it, so combining with another
+    `Shell` can't hand it credentials that came for tools that mask them.
+    """
+    if PERSISTENT_TOOL_NAME not in merged.tools:
+        return
+    if any(shell.secret_env and PERSISTENT_TOOL_NAME not in shell.tools for shell in shells):
+        raise UserError(
+            'These `Shell` capabilities share an id and keep the persistent `shell` tool (as `Coder` registers), '
+            'which logs output without masking `secret_env` values, but a `secret_env` comes from a `Shell` that '
+            "doesn't register `shell`. Give that `Shell` its own `id`, or add `shell` to its `tools`."
         )
