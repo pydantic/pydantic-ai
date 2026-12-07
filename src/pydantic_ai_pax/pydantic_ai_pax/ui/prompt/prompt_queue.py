@@ -54,7 +54,9 @@ def queue_index(entries: Sequence[object], text: str, runs_ahead: Callable[[str]
     """Where `text` joins the queue: the end, or, if it runs ahead, before the prompts queued since the last command or shell line."""
     index = len(entries)
     if runs_ahead(text):
-        while index and isinstance(item := entries[index - 1], QueuedPrompt) and input_kind(item.text) == 'prompt':
+        for item in reversed(entries):
+            if not isinstance(item, QueuedPrompt) or input_kind(item.text) != 'prompt':
+                break
             index -= 1
     return index
 
