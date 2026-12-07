@@ -1159,8 +1159,8 @@ class TestFailureHandling:
             return ModelResponse(parts=[ToolCallPart('work', {})])
 
         @dataclass
-        class Recover(AbstractCapability[None]):
-            async def on_run_error(self, ctx: RunContext[None], *, error: BaseException) -> AgentRunResult[Any]:
+        class Recover(AbstractCapability[Any]):
+            async def on_run_error(self, ctx: RunContext[Any], *, error: BaseException) -> AgentRunResult[Any]:
                 assert str(error) == 'judge exploded'
                 return AgentRunResult(output='recovered')
 
