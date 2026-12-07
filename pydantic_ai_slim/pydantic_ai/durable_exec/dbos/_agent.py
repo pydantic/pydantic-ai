@@ -39,6 +39,7 @@ from pydantic_ai.agent.abstract import (
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai.capabilities import AgentCapability
+from pydantic_ai.capabilities.abstract import reject_durable_unsupported
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
@@ -57,14 +58,13 @@ from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 from .._runtime_toolsets import (
     realtime_in_container_error,
     reject_cancellation_token,
-    reject_durable_unsupported_capabilities,
-    reject_durable_unsupported_run_capabilities,
     reject_run_timeout,
     reject_unsupported_runtime_toolsets,
 )
 from .._workspace import RejectWorkspaceInContainer
 from ._function_toolset import gate_tool_instance_defaults
 from ._model import DBOSModel
+from ._spec import DBOS_ENGINE_SPEC
 from ._utils import StepConfig, in_workflow_code, using_durable_sleep
 
 if TYPE_CHECKING:
@@ -87,7 +87,7 @@ DBOSParallelExecutionMode = Literal['sequential', 'parallel_ordered_events']
 # through steps, and a hook would do provider I/O that recovery re-executes. `DBOSDurability`
 # handles workspaces; the wrapper refuses them.
 _reject_workspace_in_workflow: RejectWorkspaceInContainer[Any] = RejectWorkspaceInContainer(
-    engine='DBOS', container_noun='workflow', capability='DBOSDurability'
+    spec=DBOS_ENGINE_SPEC, capability='DBOSDurability'
 )
 
 
@@ -176,7 +176,7 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
                 - 'sequential': Run tool calls one at a time in order.
         """
         super().__init__(wrapped)
-        reject_durable_unsupported_capabilities(wrapped, wrapper='DBOSAgent')
+        reject_durable_unsupported([wrapped.root_capability], DBOS_ENGINE_SPEC, wrapper='DBOSAgent')
 
         self._name = name or wrapped.name
         self._event_stream_handler = event_stream_handler
@@ -1417,9 +1417,6 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
 
         self._reject_unsupported_runtime_toolsets(toolsets)
         if DBOS.workflow_id is not None and DBOS.step_id is None:
-            reject_durable_unsupported_run_capabilities(
-                self.wrapped, capabilities, wrapper='DBOSAgent', container_noun='DBOS workflow'
-            )
             capabilities = [*(capabilities or ()), _reject_workspace_in_workflow]
         with self._dbos_overrides(toolsets):
             async with super().iter(
