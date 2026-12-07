@@ -3391,6 +3391,19 @@ def test_ordering_single_capability():
     assert list(combined.capabilities) == [cap]
 
 
+def test_combined_capability_singleton_missing_requires_raises():
+    """A singleton chain still validates mandatory `requires` dependencies at construction."""
+    with pytest.raises(UserError, match='`RequiresOutermostCap` requires `OutermostCap`'):
+        CombinedCapability([RequiresOutermostCap()])
+
+
+def test_combined_capability_singleton_without_requires_constructs():
+    """A singleton without `requires` constructs unchanged and retains its member."""
+    cap = PlainCapA()
+    combined = CombinedCapability([cap])
+    assert list(combined.capabilities) == [cap]
+
+
 def test_ordering_no_constraints_noop():
     """When no capability declares ordering, list is unchanged."""
     a, b = PlainCapA(), PlainCapB()

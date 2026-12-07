@@ -24,14 +24,15 @@ def sort_capabilities(
     """
     caps = list(capabilities)
     n = len(caps)
-    if n <= 1:
-        return caps
 
     cap_leaves: list[list[AbstractCapability[Any]]] = [collect_leaves(cap) for cap in caps]
     orderings: list[CapabilityOrdering | None] = [_effective_ordering(leaves) for leaves in cap_leaves]
     leaf_types: list[set[type]] = [{type(leaf) for leaf in leaves} for leaves in cap_leaves]
 
     _validate_requires(caps, orderings, leaf_types)
+    if n <= 1:
+        # With one capability there is nothing to sort, but its requirements were still checked above.
+        return caps
 
     return _topo_sort(caps, orderings, leaf_types, cap_leaves)
 
