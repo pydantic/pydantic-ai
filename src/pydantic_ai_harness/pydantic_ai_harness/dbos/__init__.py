@@ -12,6 +12,8 @@ from pydantic_ai.durable_exec.dbos import (
     DBOSOperationNamer,
     DBOSParallelExecutionMode,
     StepConfig,
+    fail_external_event,
+    resolve_external_event,
 )
 
 __all__ = [
@@ -21,4 +23,6 @@ __all__ = [
     'DBOSOperationNamer',
     'DBOSParallelExecutionMode',
     'StepConfig',
+    'fail_external_event',
+    'resolve_external_event',
 ]

@@ -48,7 +48,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
@@ -718,7 +718,7 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
-    model: str | Model | None = None
+    model: Model | KnownModelName | str | None = None
     """Model used to generate summaries.
 
     When `None`, inherits the model the request being compacted is going to. Core starts
