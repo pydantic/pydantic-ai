@@ -32,7 +32,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.test import TestModel
-from pydantic_ai_harness.media import FileMediaStore, SqliteMediaStore
+from pydantic_ai_harness.media import FileMediaStore, MediaContext, SqliteMediaStore, default_key_strategy
 from pydantic_ai_harness.step_persistence import (
     ContinuableSnapshot,
     FileStepStore,
@@ -43,6 +43,10 @@ from pydantic_ai_harness.step_persistence import (
     ToolEffectRecord,
 )
 from tests.harness.step_persistence._histories import growing_histories, history_with_unordered_keys
+
+
+def _by_media_type(uri: str, context: MediaContext) -> str:
+    return f'{context.media_type}/{default_key_strategy(uri, context)}'
 
 
 def _sample_messages_with_media(payload_size: int) -> list[ModelMessage]:
@@ -1002,7 +1006,9 @@ class TestSqliteStoresEachMessageOnce:
         store = (
             SqliteStepStore(database=tmp_path / 'runs.db')
             if backend == 'sqlite'
-            else FileStepStore(tmp_path / 'runs', media_store=FileMediaStore(tmp_path / 'media'))
+            else FileStepStore(
+                tmp_path / 'runs', media_store=FileMediaStore(tmp_path / 'media', key_strategy=_by_media_type)
+            )
         )
         await store.save_snapshot(ContinuableSnapshot(run_id='r1', step_index=0, messages=history))
 

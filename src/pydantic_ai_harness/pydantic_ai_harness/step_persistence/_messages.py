@@ -14,6 +14,7 @@ from pydantic_ai_harness.media import MediaContext, MediaStore, externalize_medi
 # Every request repeats the run's instructions, so any this long are stored once in the media store.
 _INSTRUCTIONS_THRESHOLD_BYTES = 1024
 _INSTRUCTIONS_URI = '__harness_instructions_uri__'
+_INSTRUCTIONS_CONTEXT = MediaContext(media_type='text/plain')
 
 
 def _requests(tree: object) -> list[dict[str, object]]:
@@ -33,7 +34,7 @@ async def externalize_history(tree: object, *, media_store: MediaStore, threshol
         if len(raw) < _INSTRUCTIONS_THRESHOLD_BYTES:
             continue
         if (uri := uris.get(instructions)) is None:
-            uri = uris[instructions] = await media_store.put(raw, context=MediaContext(media_type='text/plain'))
+            uri = uris[instructions] = await media_store.put(raw, context=_INSTRUCTIONS_CONTEXT)
         # `ModelRequest.instructions` is a string, so a mapping here can only be this reference.
         request['instructions'] = {_INSTRUCTIONS_URI: uri}
     return tree
@@ -49,7 +50,9 @@ async def restore_history(tree: object, *, media_store: MediaStore) -> object:
             continue
         uri = cast('dict[str, str]', reference)[_INSTRUCTIONS_URI]
         if (text := texts.get(uri)) is None:
-            text = texts[uri] = (await media_store.get(uri)).decode('utf-8', errors='surrogatepass')
+            text = texts[uri] = (await media_store.get(uri, context=_INSTRUCTIONS_CONTEXT)).decode(
+                'utf-8', errors='surrogatepass'
+            )
         request['instructions'] = text
     return tree
 
