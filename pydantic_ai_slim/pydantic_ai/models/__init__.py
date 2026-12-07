@@ -1702,7 +1702,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         instructions = InstructionPart.join(_render_append_parts(instruction_parts or []))
         if instructions is None or not self._honors_compaction_boundaries:
             return messages
-        return _restate_instructions_after_compaction(
+        return _insert_instruction_restatement(
             messages,
             instructions,
             self.accepts_stateless_artifacts,
@@ -2240,6 +2240,10 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         opened a window on, collapsing those with no response between them, where this adapter renders a
         mid-conversation effort change and the profile sets `supports_mid_conversation_effort`; everywhere else it
         drops them, so the current effort goes out as the request-level setting.
+
+        After the latest compaction item this model sends, restates the request's current instructions as a
+        `SystemPromptPart` in the request that follows it: after that request's own content, and before its first
+        `InstructionDeltaPart`.
 
         Drops [`CapabilityLoadDeltaPart`][pydantic_ai.messages.CapabilityLoadDeltaPart]s: the
         model sees a capability's load as its instructions and tools, not as the record that loads it.
@@ -5072,7 +5076,7 @@ def _trim_messages_before_compaction(
     return messages
 
 
-def _restate_instructions_after_compaction(
+def _insert_instruction_restatement(
     messages: list[ModelMessage],
     instructions: str,
     accepts: _StatelessArtifactPredicate,
