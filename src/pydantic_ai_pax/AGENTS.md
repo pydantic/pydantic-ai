@@ -204,7 +204,7 @@ Plugins load and unload while Pax runs. The rules that make that safe:
 - **Built-ins are declarations, not code paths.** `DEFAULT_PLUGINS` in
   `config/builtins.py` lists the library's built-ins (re-exported by `app.py`,
   kept apart so `pax plugins` can toggle one without importing the shell); `STOCK_PLUGINS` opts the CLI-owned
-  agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `repo_context`,
+  agent into delegation without changing supplied-agent defaults. Pax ships enabled (`coder`, `ask_user`, `cdp_browser`, `repo_context`,
   `compaction`, `persistence`, `observability`, `hooks`). The loader treats them like drop-ins with the lowest
   precedence: a store declaration with the same id replaces one, `disable`
   persists an override, `remove` resets it. Do not special-case `Coder`
@@ -270,6 +270,11 @@ both run by default). While the including plugin is loaded, the
 loader keeps the included ones unloaded and refuses to enable or configure them, and `/plugins`
 greys their rows out. Their saved `enabled` flag is untouched, so turning the
 including plugin off loads them again. Add a row there; do not special-case ids.
+`AGENT_INCLUDED` and `agent_included` extend the same `included_in` mechanism to
+a supplied agent's own capabilities (`the agent` as owner): when the agent binds
+a capability class listed in `AGENT_INCLUDED` (walked via shared `binds`),
+startup skips the matching plugin once per process with `agent_skip_notice` and
+`/plugins` greys it out and refuses to enable it.
 
 Compaction registers harness `FallbackCompaction` directly with `max_fraction`
 (or `max_tokens`, when `threshold_tokens` is set) and `context_window` for both strategies, and
