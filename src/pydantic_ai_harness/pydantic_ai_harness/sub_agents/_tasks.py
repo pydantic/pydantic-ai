@@ -870,12 +870,7 @@ class DelegationTasks:
                 self._settle_unstarted(record)
                 await self.save(record)
             return f'Task {record.id} was stopped before execution.'
-        worker = asyncio.create_task(self._run(record, run), name=f'delegate-{record.id}')
-        # Even a worker cancelled before it ran ends a wait for its task.
-        worker.add_done_callback(lambda _: self._wake())
-        self._workers[record.id] = worker
-        worker.add_done_callback(lambda _: self._untrack(record.id, worker))
-        self._track(_Tracker.of(in_flight, detach), record)
+        worker = await self._schedule(record, run, _Tracker.of(in_flight, detach))
         if background:
             return self._receipt(record)
         waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{record.id}')
@@ -900,8 +895,26 @@ class DelegationTasks:
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
 
+    async def _schedule(self, record: DelegationTask, run: Runner, tracker: _Tracker | None) -> asyncio.Task[str]:
+        """Start `record`'s worker, tracked with `tracker`; a worker that can't be tracked is stopped."""
+        worker = asyncio.create_task(self._run(record, run), name=f'delegate-{record.id}')
+        # Even a worker cancelled before it ran ends a wait for its task.
+        worker.add_done_callback(lambda _: self._wake())
+        self._workers[record.id] = worker
+        worker.add_done_callback(lambda _: self._untrack(record.id, worker))
+        try:
+            self._track(tracker, record)
+        except UserError:
+            await self.cancel(record.id, user=False)
+            raise
+        return worker
+
     def _track(self, tracker: _Tracker | None, record: DelegationTask) -> None:
-        """Track `record`'s worker with `tracker`, if given, unless its run has ended."""
+        """Track `record`'s worker with `tracker`, if given.
+
+        Raises:
+            UserError: If the tracking run has ended, or its live work already has the task's ID.
+        """
         if tracker is None:
             return
 
@@ -910,16 +923,13 @@ class DelegationTasks:
             if record.status == 'running':
                 self._stop(record.id)
 
-        try:
-            work = tracker.registry.register(
-                kind='delegation',
-                name=record.agent_name,
-                id=record.id,
-                on_end='detach' if tracker.detach else 'drain',
-                cancel=cancel,
-            )
-        except UserError:
-            return
+        work = tracker.registry.register(
+            kind='delegation',
+            name=record.agent_name,
+            id=record.id,
+            on_end='detach' if tracker.detach else 'drain',
+            cancel=cancel,
+        )
         self._tracked[record.id] = _Tracked(tracker=tracker, work=work)
 
     def _untrack(self, task_id: str, worker: asyncio.Task[str] | None = None) -> _Tracked | None:
@@ -1364,7 +1374,9 @@ class DelegationTasks:
             record.pending_question = None
             if self._questions.get(task_id) is pending:
                 del self._questions[task_id]
-            self._track(pending.tracker or (tracked and tracked.tracker), record)
+            # The delegating run may have ended while the task waited.
+            with suppress(UserError):
+                self._track(pending.tracker or (tracked and tracked.tracker), record)
 
     def answer(
         self,

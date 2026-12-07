@@ -2324,6 +2324,20 @@ class TestInFlight:
         [work] = recorder.works
         assert work.state == 'succeeded'
 
+    async def test_a_task_whose_id_is_taken_in_the_registry_is_stopped(self) -> None:
+        @dataclass
+        class Squatter(AbstractCapability[Any]):
+            @on_event(TaskAssignedEvent)
+            async def assigned(self, ctx: RunContext[Any], event: TaskAssignedEvent) -> None:
+                ctx.in_flight.register(kind='other', name='other', id=event.task_id)
+
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Find x.'), echo_last_return),
+            capabilities=[controlled(), Squatter()],
+        )
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT), pytest.raises(UserError, match='is already running'):
+            await parent.run('Go.')
+
     async def test_a_question_left_unanswered_does_not_keep_the_run_waiting(self) -> None:
         asker = Agent(scripted(call('ask_parent', question='Which?'), text('unreachable')))
         recorder = InFlightRecorder()
