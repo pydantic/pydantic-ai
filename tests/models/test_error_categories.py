@@ -3274,7 +3274,10 @@ async def test_bedrock_error_category(
 
 
 def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
-    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block."""
+    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
+
+    Not a VCR test: no request is involved.
+    """
     monkeypatch.delitem(sys.modules, 'botocore.exceptions')
 
     assert aws_credential_retrieval_errors() == ()
