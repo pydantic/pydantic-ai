@@ -745,7 +745,8 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     trust = WorkspaceTrust.saved(store, repository)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
-    # Agent folders still reach the model either way for now, so the prompt must not claim No keeps them untrusted.
+    # Declining leaves the folder's agent folders unloaded, but the detail still names only instruction files and skills:
+    # agent folders stay out of what the prompt counts as found.
     (repository / '.agents' / 'agents').mkdir(parents=True)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
