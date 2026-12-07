@@ -897,20 +897,20 @@ async def test_copy_leaves_no_partial_copy_when_it_fails(
 async def test_a_private_file_is_never_copied_where_others_can_read_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
-    """The copy is written with the umask's mode before `copy2` copies the source's, so it's written somewhere private."""
+    """The copy is written with the umask's mode before the source's is copied, so it's written somewhere private."""
     secret = tmp_path / 'secret.txt'
     secret.write_text('s')
     secret.chmod(0o600)
     if operation != 'copy':
         _cross_device_for(monkeypatch, secret)
-    copy2 = shutil.copy2
+    copyfile = shutil.copyfile
     staging_modes: list[int] = []
 
     def spy(src: Path, dst: Path) -> object:
         staging_modes.append(stat.S_IMODE(Path(dst).parent.stat().st_mode))
-        return copy2(src, dst)
+        return copyfile(src, dst)
 
-    monkeypatch.setattr(shutil, 'copy2', spy)
+    monkeypatch.setattr(shutil, 'copyfile', spy)
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
     await (workspace.copy if operation == 'copy' else workspace.move)('secret.txt', 'out/copied.txt')
 
@@ -1022,3 +1022,114 @@ async def test_a_copied_directory_symlink_stays_a_directory_symlink(
 
     assert kinds == [True]
     assert os.readlink(tmp_path / 'sub' / 'link') == 'target'
+
+
+async def test_a_copy_is_staged_under_a_fixed_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows, joining a name such as `C:report.txt` onto the staging directory would leave it."""
+    (tmp_path / 'a.txt').write_text('a')
+    replace = os.replace
+    staged: list[Path] = []
+
+    def spy(src: str | Path, dst: str | Path) -> None:
+        staged.append(Path(src))
+        replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', spy)
+    await Workspace(LocalWorkspaceBackend(tmp_path)).copy('a.txt', 'C:report.txt')
+
+    assert [(path.name, path.parent.parent.resolve()) for path in staged] == [('payload', tmp_path.resolve())]
+    assert _tree(tmp_path) == {'C:report.txt': 'a', 'a.txt': 'a'}
+
+
+def _supports_user_xattrs(directory: Path) -> bool:
+    """Whether files in `directory` can have `user.*` extended attributes."""
+    if not hasattr(os, 'setxattr'):  # pragma: no cover
+        return False
+    probe = directory / 'probe'
+    probe.write_text('')
+    try:
+        os.setxattr(probe, 'user.pydantic_ai', b'x')
+    except OSError:  # pragma: no cover
+        return False
+    finally:
+        probe.unlink()
+    return True
+
+
+@pytest.mark.parametrize('operation', ['copy', 'move across filesystems'])
+async def test_a_copy_has_no_extended_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Such as Linux file capabilities, with which a program copied from a `nosuid` mount could gain privileges."""
+    if not _supports_user_xattrs(tmp_path):  # pragma: no cover
+        pytest.skip('the filesystem has no user extended attributes')
+    (tmp_path / 'tool').write_text('t')
+    (tmp_path / 'dir' / 'sub').mkdir(parents=True)
+    (tmp_path / 'dir' / 'sub' / 'tool').write_text('t')
+    for path in (tmp_path / 'tool', tmp_path / 'dir', tmp_path / 'dir' / 'sub', tmp_path / 'dir' / 'sub' / 'tool'):
+        os.setxattr(path, 'user.pydantic_ai', b'x')
+    if operation != 'copy':
+        _cross_device_for(monkeypatch, tmp_path / 'tool', tmp_path / 'dir')
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    transfer = workspace.copy if operation == 'copy' else workspace.move
+
+    await transfer('tool', 'tool-copy')
+    await transfer('dir', 'dir-copy')
+
+    copies = ('tool-copy', 'dir-copy', 'dir-copy/sub', 'dir-copy/sub/tool')
+    user_attributes = {
+        name: [attribute for attribute in os.listxattr(tmp_path / name) if attribute.startswith('user.')]
+        for name in copies
+    }
+    assert user_attributes == {name: [] for name in copies}
+    assert _tree(tmp_path)['dir-copy/sub/tool'] == 't'
+
+
+@pytest.mark.parametrize('acl', [None, b'acl', 'unreadable', 'unremovable'])
+async def test_a_move_across_filesystems_keeps_the_access_acl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, acl: bytes | str | None
+) -> None:
+    """The copy gets an access ACL from a default ACL of its new directory, which may let others read it."""
+    (tmp_path / 'a.txt').write_text('a')
+    _cross_device_for(monkeypatch, tmp_path / 'a.txt')
+    calls: list[tuple[str, str, str]] = []
+
+    def getxattr(path: str | Path, name: str, *, follow_symlinks: bool = True) -> bytes:
+        calls.append(('get', Path(path).name, name))
+        if isinstance(acl, bytes):
+            return acl
+        if acl == 'unreadable':
+            raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+        raise OSError(errno.ENODATA, 'No data available')
+
+    def removexattr(path: str | Path, name: str, *, follow_symlinks: bool = True) -> None:
+        calls.append(('remove', Path(path).name, name))
+        if acl == 'unremovable':
+            raise PermissionError(errno.EPERM, 'Operation not permitted', str(path))
+        raise OSError(errno.ENODATA, 'No data available')
+
+    def setxattr(path: str | Path, name: str, value: bytes, flags: int = 0, *, follow_symlinks: bool = True) -> None:
+        calls.append(('set', Path(path).name, f'{name}={value!r}'))
+
+    monkeypatch.setattr(os, 'getxattr', getxattr, raising=False)
+    monkeypatch.setattr(os, 'removexattr', removexattr, raising=False)
+    monkeypatch.setattr(os, 'setxattr', setxattr, raising=False)
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    acl_name = 'system.posix_acl_access'
+
+    if acl in ('unreadable', 'unremovable'):
+        with pytest.raises(PermissionError):
+            await workspace.move('a.txt', 'moved.txt')
+        assert _tree(tmp_path) == {'a.txt': 'a'}
+    else:
+        await workspace.move('a.txt', 'moved.txt')
+        assert _tree(tmp_path) == {'moved.txt': 'a'}
+
+    get = ('get', 'a.txt', acl_name)
+    expected = {
+        None: [get, ('remove', 'payload', acl_name)],
+        b'acl': [get, ('set', 'payload', f"{acl_name}=b'acl'")],
+        'unreadable': [get],
+        'unremovable': [get, ('remove', 'payload', acl_name)],
+    }
+    assert calls == expected[acl]
