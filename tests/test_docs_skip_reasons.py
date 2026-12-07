@@ -1,14 +1,18 @@
-"""Every `test="skip"` in the docs has to say why.
+"""Every skipped docs example has to say why.
 
 `tests/test_examples.py` runs the Python examples in `docs/` with mocked models, so an example that
 raises at import or at run time fails CI. `test="skip"` opts a fence out of that, and an opt-out
 nobody can read is one nobody can review: it gets copied from a neighbouring fence and nothing fails
 when it is wrong.
 
-So a skipped fence carries its reason in a comment immediately above it:
+So a skipped fence carries its reason, either inline or in a comment immediately above it:
+
+    ```python {test="skip - needs a ChatGPT sign-in"}
 
     <!-- test="skip": run_acp_stdio_sync blocks waiting for an ACP client on stdin -->
     ```python {test="skip"}
+
+As in `tests/test_examples.py`, any `test` value starting with `skip` skips the example.
 
 The skips that predate this rule are allowed by `UNEXPLAINED`, per page, with a count. That list may
 only shrink: `test_allowlist_has_no_slack` fails if a page has fewer unexplained skips than its
@@ -45,6 +49,9 @@ Both parts allow leading whitespace: `tests/test_examples.py` selects indented f
 inside `=== "..."` tabs and `!!!` admonitions, and anchoring at column zero would make those
 invisible here.
 """
+
+SKIP = re.compile(r'\btest="skip(?:[ \t]*-[ \t]*(?P<inline>[^"]*))?[^"]*"')
+"""A `test` value that skips the example (the runner skips any value starting with `skip`), with its `skip - <reason>`."""
 
 UNEXPLAINED: dict[str, int] = {
     'durable_execution/temporal.md': 20,
@@ -158,8 +165,9 @@ def _unexplained_skips(path: Path) -> list[int]:
     text = path.read_text(encoding='utf-8', errors='replace')
     lines: list[int] = []
     for match in FENCE.finditer(text):
-        # An empty `test="skip":` comment is not a reason.
-        if 'test="skip"' in match.group('attrs') and not (match.group('reason') or '').strip():
+        skip = SKIP.search(match.group('attrs'))
+        # `test="skipped"` or an empty `skip - ` or `test="skip":` comment is not a reason.
+        if skip and not (skip.group('inline') or '').strip() and not (match.group('reason') or '').strip():
             lines.append(text.count('\n', 0, match.start('attrs')) + 1)
     return lines
 
@@ -176,7 +184,8 @@ def test_skips_say_why(page: Path) -> None:
     assert len(found) <= allowed, (
         f'{rel} has {len(found)} `test="skip"` fences with no reason, at line(s) '
         f'{", ".join(str(line) for line in found)}, but only {allowed} are allowed.\n'
-        'Add a comment immediately above the fence saying why the example cannot run, for example:\n'
+        'Say why the example cannot run, inline or in a comment immediately above the fence, for example:\n'
+        '    ```python {test="skip - needs a Temporal worker"}\n'
         '    <!-- test="skip": needs a Temporal worker, which the docs test job does not run -->\n'
         'If the example can run, drop `test="skip"` instead. See tests/test_docs_skip_reasons.py.'
     )
