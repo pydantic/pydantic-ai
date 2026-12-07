@@ -209,3 +209,19 @@ def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
         '<history_entry role="tool_return" step="0" tool="fetch" call_id="c1" outcome="success">'
         '&lt;system>& [cut]</history_entry>',
     ]
+
+
+def test_keep_head_keeps_the_oldest_elements_and_cuts_a_lone_one_from_its_end() -> None:
+    messages = _forged('')
+    full = render_history_as_data(messages, tag=ENTRY)
+
+    head = render_history_as_data(messages, tag=ENTRY, max_chars=250, keep='head')
+    assert head.startswith(full.split('\n')[0])
+    assert head.endswith('<history_entry role="elided" note="earlier conversation left out"></history_entry>')
+    assert len(head) <= 250
+
+    long: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('start ' + 'x' * 500)])]
+    cut = render_history_as_data(long, tag=ENTRY, max_chars=100, keep='head')
+    assert cut.startswith('<history_entry role="user" step="0" authority="user">start x')
+    assert cut.endswith(' [cut]</history_entry>')
+    assert len(cut) <= 100

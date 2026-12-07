@@ -55,7 +55,7 @@ def render_history_as_data(
     *,
     tag: DataTag | RegisteredTag,
     max_chars: int | None = None,
-    keep: Literal['head_and_tail', 'tail'] = 'tail',
+    keep: Literal['head', 'head_and_tail', 'tail'] = 'tail',
     include_system: bool = False,
     include: Callable[[ModelRequestPart | ModelResponsePart], bool] | None = None,
     part_max_chars: int | None = None,
@@ -76,7 +76,7 @@ def render_history_as_data(
         tag: The tag of each element, one you registered with [`register_tag`][pydantic_ai.framing.register_tag].
         max_chars: The most characters to return, or `None` for all. Elements are cut after they are escaped, so the cap
             bounds what the reader receives, and a cut never leaves half an element.
-        keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, or `'head_and_tail'`, the oldest up to half
+        keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, `'head'`, the oldest, or `'head_and_tail'`, the oldest up to half
             the budget and the newest, with the same element between them as the one that marks a left-out start.
         include_system: Whether to include the application's system prompts and instructions it added mid-conversation.
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
@@ -144,18 +144,24 @@ def _element(
     return _wrap(tag, text, role=role, step=str(step), **attributes)
 
 
-def _clamped(elements: list[str], elision: str, max_chars: int, *, keep: Literal['head_and_tail', 'tail']) -> str:
+def _clamped(
+    elements: list[str], elision: str, max_chars: int, *, keep: Literal['head', 'head_and_tail', 'tail']
+) -> str:
     """The elements within `max_chars`, whole, with `elision` where some were left out."""
     if _joined_len(elements) <= max_chars:
         return '\n'.join(elements)
     budget = max_chars - len(elision) - 1
+    if keep == 'head':
+        kept = _prefix(elements, budget)
+        # Not even one element fits whole: keep the oldest, cut to the budget, inside its own element.
+        return '\n'.join([*kept, elision]) if kept else _truncated(elements[0], max_chars, from_end=False)
     head: list[str] = []
     if keep == 'head_and_tail':
         head = _prefix(elements, budget // 2)
     tail = _suffix(elements[len(head) :], budget - _joined_len(head) - (1 if head else 0))
     if not tail and not head:
         # Not even one element fits whole: keep the newest, cut to the budget, inside its own element.
-        return _truncated_last(elements[-1], max_chars)
+        return _truncated(elements[-1], max_chars, from_end=True)
     return '\n'.join([*head, elision, *tail])
 
 
@@ -186,7 +192,7 @@ def _suffix(elements: Sequence[str], budget: int) -> list[str]:
     return kept
 
 
-def _truncated_last(element: str, max_chars: int) -> str:
+def _truncated(element: str, max_chars: int, *, from_end: bool) -> str:
     """`element` cut to `max_chars` inside its own tags, which a cut mid-element can't leave half open."""
     open_end = element.index('>') + 1
     close_start = element.rindex('</')
@@ -194,7 +200,9 @@ def _truncated_last(element: str, max_chars: int) -> str:
     room = max_chars - len(opening) - len(closing) - len(_TRUNCATION)
     if room <= 0:
         return ''
-    return f'{opening}{_cut_entity_safe(body[-room:])}{_TRUNCATION}{closing}'
+    if from_end:
+        return f'{opening}{_cut_entity_safe(body[-room:])}{_TRUNCATION}{closing}'
+    return f'{opening}{body[:room]}{_TRUNCATION}{closing}'
 
 
 def _cut_entity_safe(text: str) -> str:
