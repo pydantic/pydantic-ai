@@ -241,8 +241,11 @@ async def test_a_new_version_replaces_older_ones(tmp_path: Path) -> None:
     zipped = archive(('chrome-linux64/chrome', b'#!/bin/sh\n', stat.S_IFREG | 0o755))
     async with client({CFT_MANIFEST_URL: manifest(version='150.0.2', url=url), url: zipped}) as http:
         await anyio.Path(tmp_path / '150.0.1' / 'chrome-linux64').mkdir(parents=True)
+        await anyio.Path(tmp_path / '150.0.1' / 'chrome-linux64' / 'chrome').write_bytes(b'old')
+        # Version-named, but not a Chrome for Testing build, so it stays.
+        await anyio.Path(tmp_path / '3.12.1').mkdir()
         await download_chrome_for_testing(tmp_path, client=http)
-    assert sorted(path.name for path in tmp_path.iterdir()) == ['150.0.2']
+    assert sorted(path.name for path in tmp_path.iterdir()) == ['150.0.2', '3.12.1']
 
 
 def test_publishing_keeps_an_install_another_download_finished(tmp_path: Path) -> None:
@@ -250,8 +253,13 @@ def test_publishing_keeps_an_install_another_download_finished(tmp_path: Path) -
     for folder, content in (('150.0.1', b'saved'), ('staged', b'later')):
         (tmp_path / folder / binary).parent.mkdir(parents=True)
         (tmp_path / folder / binary).write_bytes(content)
-    chrome_download._publish(tmp_path / 'staged', tmp_path / '150.0.1', binary)  # pyright: ignore[reportPrivateUsage]
+    publish = chrome_download._publish  # pyright: ignore[reportPrivateUsage]
+    publish(tmp_path / 'staged', tmp_path / '150.0.1', binary)
     assert (tmp_path / '150.0.1' / binary).read_bytes() == b'saved'
+    # A folder in the way that is not a finished install is reported, not replaced.
+    (tmp_path / '150.0.1' / binary).rename(tmp_path / '150.0.1' / 'other')
+    with pytest.raises(OSError):
+        publish(tmp_path / 'staged', tmp_path / '150.0.1', binary)
 
 
 @pytest.mark.usefixtures('linux')
