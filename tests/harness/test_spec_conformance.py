@@ -57,7 +57,6 @@ OPT_OUT: dict[str, dict[str, str]] = {
     'ModalSandbox': {
         'client': _RUNTIME_ONLY,
         'defer_loading': _NO_DEFERRED_WORKSPACE,
-        'workdir': 'The deprecated name of `working_dir`.',
     },
     'OpenSandbox': {'connection': _RUNTIME_ONLY, 'defer_loading': _NO_DEFERRED_WORKSPACE},
     'Permissions': {'remembered': 'The approvals remembered during runs, not configuration.'},
@@ -68,7 +67,7 @@ OPT_OUT: dict[str, dict[str, str]] = {
 _DISAGREEMENT = 'https://github.com/pydantic/pydantic-ai/issues/13979'
 KNOWN: dict[str, dict[str, str]] = {
     'CDPBrowser': {'policy': _DISAGREEMENT},
-    'CodeMode': dict.fromkeys(('os_policy', 'monty_sandbox_url'), _DISAGREEMENT),
+    'CodeMode': {'os_policy': _DISAGREEMENT},
     'E2BSandbox': {'network': _DISAGREEMENT},
     'Memory': {'write_metadata': _DISAGREEMENT},
     'OpenSandbox': {'network_policy': _DISAGREEMENT},
