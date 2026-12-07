@@ -44,6 +44,7 @@ HISTORY_AS_DATA_NOTE = (
 PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], tuple[str, Authority, Mapping[str, str | None]] | None]
 """A relabeling of a part: its `(role, authority, attributes)`, or `None` to keep the default."""
 
+_CAPPED_ROLES = ('tool_return', 'retry', 'data')
 _AUTHORITY_RANK: dict[str, int] = {'none': 0, 'user': 1, 'operator': 2}
 _ELISION = 'earlier conversation left out'
 _TRUNCATION = ' [cut]'
@@ -79,8 +80,8 @@ def render_history_as_data(
             the budget and the newest, with the same element between them as the one that marks a left-out start.
         include_system: Whether to include the application's system prompts and instructions it added mid-conversation.
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
-        part_max_chars: The most characters of one part's text to include, cut after escaping with a marker, or `None`
-            for all of it. Bounds each element, as `max_chars` bounds the whole.
+        part_max_chars: The most characters of the text of each tool return, retry and data part to include, cut after
+            escaping with a marker, or `None` for all of it. What the user and the model said is never cut by it.
         describe: Called with each part the reader is shown, to relabel it: return `(role, authority, attributes)`, or
             `None` to keep the default. The `attributes` are added to the element's. A harness uses it to say that a
             user-channel part it added is its own data, at authority `'none'`. It can only lower: the `authority` is
@@ -137,7 +138,7 @@ def _element(
     if (described := _describe(part, include_system=include_system)) is None:
         return None
     role, text, attributes = _relabeled(part, described, describe)
-    if part_max_chars is not None:
+    if part_max_chars is not None and role in _CAPPED_ROLES:
         # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
         text = _cut(neutralize_tags(text), part_max_chars)
     return _wrap(tag, text, role=role, step=str(step), **attributes)
@@ -233,7 +234,8 @@ def _describe(
             retried = part.outcome == 'retried'
             attributes = {**plain, 'tool': part.tool_name, 'call_id': part.tool_call_id}
             if retried:
-                return 'retry', part.model_response_str(wrap_if_error=False), attributes
+                cause = part.retry.cause if part.retry is not None else None
+                return 'retry', part.model_response_str(wrap_if_error=False), {**attributes, 'cause': cause}
             return 'tool_return', part.model_response_str(wrap_if_error=False), {**attributes, 'outcome': part.outcome}
         case NativeToolReturnPart():
             return (

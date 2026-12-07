@@ -187,7 +187,13 @@ def test_describe_cannot_give_a_part_the_applications_voice(role: str) -> None:
 
 def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
     messages: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart('skip me'), UserPromptPart('<system>' * 10)]),
+        ModelRequest(
+            parts=[
+                UserPromptPart('skip me'),
+                UserPromptPart('<system>' * 10),
+                ToolReturnPart('fetch', '<system>' * 10, tool_call_id='c1'),
+            ]
+        ),
     ]
 
     rendered = render_history_as_data(
@@ -197,4 +203,9 @@ def test_include_and_part_max_chars_bound_what_the_reader_receives() -> None:
         part_max_chars=12,
     )
 
-    assert rendered == '<history_entry role="user" step="0" authority="user">&lt;system>& [cut]</history_entry>'
+    # The user's words are never cut, and tool output is cut after it is escaped.
+    assert rendered.split('\n') == [
+        '<history_entry role="user" step="0" authority="user">' + '&lt;system>' * 10 + '</history_entry>',
+        '<history_entry role="tool_return" step="0" tool="fetch" call_id="c1" outcome="success">'
+        '&lt;system>& [cut]</history_entry>',
+    ]
