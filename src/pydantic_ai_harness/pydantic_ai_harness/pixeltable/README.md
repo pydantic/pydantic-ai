@@ -123,14 +123,14 @@ recalls it in a second run without the first run's chat history.
 `SearchableMemoryStore`. The table is created on first use.
 
 - Writes use compare-and-set versions and operation receipts so a retried tool call replays its
-  mutation instead of applying it twice. This holds across concurrent writers (in one or multiple
-  processes) and crashes: each operation is applied at most once.
+  mutation instead of applying it twice. This holds across concurrent writers (one or multiple
+  processes) and crashes: each operation applies at most once.
 - Paths are limited to 255 characters and operation ids to 248; the `__op__` path root is reserved.
 - It does not implement `MetadataMemoryStore`, so `Memory(write_metadata=...)` raises `UserError`.
 - `search_memory` uses the same lexical scoring and prefix isolation as the other stores.
 - `store.table` supports queries, joins, and computed columns; filter to `kind == 'file'` for memory
   rows. Route writes and deletes through the store to preserve versions and receipts.
-- Each write adds multiple table versions and receipts are retained for replay, so the table grows
+- Each write adds multiple table versions and receipts stay stored for replay, so the table grows
   with both operations and row versions.
 - Deleted or overwritten memories stay readable through earlier table versions (for example
   `pxt.get_table('hr.memory:3')`). Pixeltable has no API to prune history, so the only way to purge a memory is to drop
