@@ -19,6 +19,7 @@ let lastAt = 0
 let cachedLengths: Map<string, number> | null = null
 let cachedChars = 0
 let cachedStorageLength = -1
+let cachedOldestAt = 0
 
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
@@ -30,12 +31,15 @@ function syncCache(kept: readonly StoredDraft[]): void {
   try {
     const lengths = new Map<string, number>()
     let chars = 0
+    let oldest = Infinity
     for (const entry of kept) {
       lengths.set(entry.id, entry.text.length)
       chars += entry.text.length
+      oldest = Math.min(oldest, entry.at)
     }
     cachedLengths = lengths
     cachedChars = chars
+    cachedOldestAt = oldest
     cachedStorageLength = localStorage.length
   } catch {
     cachedLengths = null
@@ -149,7 +153,8 @@ export function setSessionDraft(drafts: Drafts, id: string, text: string): Draft
 export function saveSessionDraft(id: string, text: string): void {
   if (!id) return
   try {
-    const cacheValid = cachedLengths !== null && localStorage.length === cachedStorageLength
+    const cacheValid =
+      cachedLengths !== null && localStorage.length === cachedStorageLength && cachedOldestAt >= Date.now() - MAX_AGE_MS
     if (!text || text.length > MAX_TOTAL_CHARS) {
       localStorage.removeItem(draftKey(id))
       if (cacheValid && cachedLengths !== null) {

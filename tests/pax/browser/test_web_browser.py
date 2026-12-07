@@ -2091,9 +2091,18 @@ async def test_stale_and_deleted_session_drafts_are_removed(page: Page, web_ui: 
     """Drafts untouched for 30 days are dropped on load, and deleting a session drops its draft."""
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await _open_draft_session(page, 'Browser Beta')
-    await _seed_drafts(page, [('stale', 'abandoned', -30 * 24 * 60 * 60 * 1000), (web_ui.moved, 'moved draft', 0)])
+    month = 30 * 24 * 60 * 60 * 1000
+    # Seeded a minute ago: `stale` is already past 30 days, `expiring` passes them while the tab stays open.
+    await _seed_drafts(
+        page, [('stale', 'abandoned', -month), ('expiring', 'old', 61_000 - month), (web_ui.moved, 'moved draft', 0)]
+    )
     await page.reload()
     await _open_draft_session(page, 'Browser Beta')
+    assert await _saved_drafts(page) == {'expiring': 'old', web_ui.moved: 'moved draft'}
+    await page.wait_for_timeout(1_500)
+    composer = page.get_by_role('combobox', name='Message Pax')
+    await composer.fill('beta edit')
+    await composer.fill('')
     assert await _saved_drafts(page) == {web_ui.moved: 'moved draft'}
 
     async def accept(dialog: Dialog) -> None:
