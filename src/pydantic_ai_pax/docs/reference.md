@@ -1312,9 +1312,8 @@ asks `claude auth status --json` whether it worked. Pax implements no sign-in of
 never opens, reads, or copies anything in that folder: only Claude Code does.
 `claude-agent@PROFILE:claude-opus-5-5` then runs Claude Code on that account.
 
-The account appears in `/accounts` like any other, but a model runs on it only when it names
-it: `claude-agent@*` and `accounts.pool` don't pool `claude-agent` accounts. Removing it from
-`/accounts` only forgets it in Pax: Claude Code keeps the login in its folder, which the message
+The account appears in `/accounts` like any other. Removing it from `/accounts` only forgets
+it in Pax: Claude Code keeps the login in its folder, which the message
 names with the `claude auth logout` command that ends it. Each account must be your own, signed
 in with your own Claude subscription. It needs the `claude-agent` extra
 (`pip install "pydantic-ai-pax[claude-agent]"`), and signing in needs a terminal: the web UI's

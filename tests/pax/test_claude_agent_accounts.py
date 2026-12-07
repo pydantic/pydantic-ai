@@ -13,6 +13,7 @@ from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models.claude_agent import ClaudeAgentModel
+from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai_pax.auth import CodexAuth, login_command
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models import claude_agent
@@ -237,16 +238,14 @@ async def test_the_default_account_keeps_claude_codes_own_login() -> None:
     assert await resolver().resolve('claude-agent@default:claude-opus-5-5') == 'claude-agent:claude-opus-5-5'
 
 
-async def test_claude_agent_accounts_run_only_when_named(tmp_path: Path, claude: FakeClaude) -> None:
+async def test_claude_agent_accounts_pool_only_when_asked(tmp_path: Path, claude: FakeClaude) -> None:
     store = SettingsStore(tmp_path / 'config.db')
     for profile in ('work', 'home'):
         await login_command([f'claude-agent@{profile}'], codex=codex(), store=store)
-    pooling = ModelResolver(console=Console(file=io.StringIO()), store=store, pool_accounts=lambda: True)
-    assert await pooling.resolve('claude-agent:claude-opus-5-5') == 'claude-agent:claude-opus-5-5'
-    with pytest.raises(
-        UserError, match=r'claude-agent accounts are used one at a time: name one, as claude-agent@PROFILE\.'
-    ):
-        await pooling.resolve('claude-agent@*:claude-opus-5-5')
+    assert await resolver(store).resolve('claude-agent:claude-opus-5-5') == 'claude-agent:claude-opus-5-5'
+    pooled = await resolver(store).resolve('claude-agent@*:claude-opus-5-5')
+    assert isinstance(pooled, FallbackModel)
+    assert [model.model_name for model in pooled.models] == ['claude-opus-5-5', 'claude-opus-5-5']
 
 
 def test_the_claude_code_mcp_servers_setting_is_offered_for_claude_agent_models_only() -> None:
