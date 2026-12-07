@@ -9,6 +9,8 @@ import pytest
 from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
+from pydantic_ai._instrumentation import tool_result_otel_value
+from pydantic_ai._utils import is_str_dict
 from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import (
@@ -554,6 +556,51 @@ async def test_user_content_binary_redacted_when_include_binary_content_false(
     ]
     user_img = tool_result['metadata']['mcp_user_content'][1]
     assert user_img == snapshot({'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'})
+
+
+async def test_user_content_binary_redacted_after_json_roundtrip(meta_server: FastMCP[None]):
+    """`include_binary_content=False` also redacts JSON-round-tripped `mcp_user_content` binary dicts."""
+    toolset = MCPToolset(meta_server)
+    async with toolset:
+        live = await toolset.direct_call_tool('audience_user_rich', {})
+    # Simulate durable-execution journaling (`ToolReturn` round-trip) and persisted message history (`ToolReturnPart`).
+    raw_json = TypeAdapter(object).dump_json(live)
+    assert isinstance(live, ToolReturn)
+    roundtripped_return: ToolReturn[Any] = TypeAdapter(ToolReturn[Any]).validate_json(raw_json)
+    assert is_str_dict(roundtripped_return.metadata)
+    assert 'data' in roundtripped_return.metadata['mcp_user_content'][1]
+
+    no_binary = InstrumentationSettings(include_binary_content=False)
+    redacted_return = tool_result_otel_value(roundtripped_return, no_binary)
+    assert is_str_dict(redacted_return)
+    assert redacted_return['metadata']['mcp_user_content'] == snapshot(
+        [
+            '{"chart": [1, 2]}',
+            {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'c3b6c5'},
+        ]
+    )
+
+    # Non-redacted (`include_binary_content=True`) keeps base64 data intact.
+    kept_return = tool_result_otel_value(roundtripped_return, InstrumentationSettings(include_binary_content=True))
+    assert is_str_dict(kept_return)
+    assert kept_return['metadata']['mcp_user_content'][1]['data'] == base64.b64encode(b'chart_bytes').decode('ascii')
+
+    # Persisted `ToolReturnPart` nested inside another tool's metadata (e.g. `CodeMode`) is redacted the same way.
+    part = ToolReturnPart(
+        tool_name='audience_user_rich',
+        content=roundtripped_return.return_value,
+        tool_call_id='c1',
+        metadata=roundtripped_return.metadata,
+    )
+    redacted_part = tool_result_otel_value(part, no_binary)
+    assert isinstance(redacted_part, ToolReturnPart)
+    assert is_str_dict(redacted_part.metadata)
+    assert redacted_part.metadata['mcp_user_content'] == snapshot(
+        [
+            '{"chart": [1, 2]}',
+            {'media_type': 'image/png', 'vendor_metadata': None, 'kind': 'binary', 'identifier': 'c3b6c5'},
+        ]
+    )
 
 
 @pytest.mark.skipif(not ui_imports_successful(), reason='ag-ui-protocol or starlette not installed')
