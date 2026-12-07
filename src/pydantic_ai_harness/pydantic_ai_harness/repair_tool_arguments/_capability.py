@@ -21,6 +21,7 @@ from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, ToolDefinition
 
 
+@dataclass
 class RepairToolArguments(AbstractCapability[AgentDepsT]):
     """Repair malformed tool arguments before schema validation.
 
@@ -82,7 +83,7 @@ def _repair_syntax(ctx: RunContext[Any], args: str) -> str:
     """Repair malformed JSON with `json-repair`, or return *args* if it is valid or can't be repaired."""
     try:
         json.loads(args)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # also integers past the digit limit
         with ctx.tracer.start_as_current_span('repair_tool_arguments'):
             try:
                 return json_repair.repair_json(args, skip_json_loads=True, ensure_ascii=False)

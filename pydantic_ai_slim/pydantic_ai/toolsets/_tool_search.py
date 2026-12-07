@@ -104,17 +104,22 @@ _LEGACY_METADATA_TA = TypeAdapter(_LegacyDiscoveryMetadata)
 
 
 _MAX_SEARCH_RESULTS = 10
-_SEARCH_TOKEN_RE = re.compile(r'[a-z0-9]+')
+# Latin letters and ASCII digits form one class and all other word characters the other, so a Latin word
+# or a number written against another script with no space between, like `GitHub` in `调用GitHub接口` or
+# `2024` in `销售报告2024`, stays a word of its own.
+_LATIN_LETTERS = r'a-zÀ-ÖØ-öø-ʯḀ-ỿ'
+_SEARCH_TOKEN_RE = re.compile(rf'[{_LATIN_LETTERS}0-9]+|[^\W_0-9{_LATIN_LETTERS}]+')
 
 
 def _tokenize(text: str) -> set[str]:
-    """Lowercase + extract alphanumeric tokens for keyword matching.
+    """Casefold + extract word tokens for keyword matching.
 
     Used for both the query and the indexed terms (tool name + description) so
     matching is case-insensitive and word-bounded — `me` matches `get_me` but not
-    the substring inside `comment`.
+    the substring inside `comment`. Letters beyond ASCII are kept, so `прогноз` and
+    `météo` stay whole words.
     """
-    return set(_SEARCH_TOKEN_RE.findall(text.lower()))
+    return set(_SEARCH_TOKEN_RE.findall(text.casefold()))
 
 
 def keywords_search(ctx: RunContext[Any], queries: Sequence[str], tools: Sequence[ToolDefinition]) -> list[str]:
@@ -460,13 +465,6 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             return await self._search_tools(tool_args, ctx, tool)
         return await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
-    @staticmethod
-    def _search_terms(name: str, description: str | None) -> set[str]:
-        search_terms = set(_SEARCH_TOKEN_RE.findall(name.lower()))
-        if description:
-            search_terms.update(_SEARCH_TOKEN_RE.findall(description.lower()))
-        return search_terms
-
     async def _search_tools(
         self, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], search_tool: _SearchTool[AgentDepsT]
     ) -> ToolSearchReturnContent:
@@ -485,12 +483,12 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     ) -> ToolSearchReturnContent:
         """Score each tool by how many query tokens appear in its name/description.
 
-        Tokenizes on alphanumeric runs for both the queries and the indexed terms, so the
+        Word tokens (Unicode-aware) are extracted from both the queries and the indexed terms, so the
         top hit for "github profile" is `github_get_me` (two matches) without matching
         substrings inside longer words like `comment` for the query `me`. Tokens from all
         queries are unioned — the same token-overlap score applies across the set.
         """
-        terms = self._search_terms(' '.join(queries), None)
+        terms = _tokenize(' '.join(queries))
         if not terms:
             raise ModelRetry('Please provide at least one non-empty search query.')
 
@@ -498,7 +496,7 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         if corpus != self._keyword_corpus:
             postings: dict[str, list[int]] = {}
             for index, (name, description) in enumerate(corpus):
-                for term in self._search_terms(name, description):
+                for term in _tokenize(f'{name} {description or ""}'):
                     postings.setdefault(term, []).append(index)
             self._keyword_corpus = corpus
             self._keyword_postings = postings
