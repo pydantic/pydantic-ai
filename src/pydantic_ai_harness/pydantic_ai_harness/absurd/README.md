@@ -190,6 +190,10 @@ before.
   the run and Absurd's own retry applies.
   The suspension leaves `agent.run` as Absurd's `SuspendTask`, so an `on_model_request_error` hook
   that handles every exception has to re-raise it.
+- A model request that streams again after Absurd retries the task, or after a `retry_after` wait,
+  reports a higher [`execution_attempt`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.ModelResponseOrigin.execution_attempt) on the
+  [`origin`](https://pydantic.dev/docs/ai/core-concepts/agent/#replaced-responses) of its events, so an `event_stream_handler` can drop the earlier
+  run's events. It adds the task's attempt to the waits the request already made, so it can skip numbers.
 
 ## Waiting for approvals and answers
 

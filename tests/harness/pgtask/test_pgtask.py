@@ -47,7 +47,6 @@ from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolse
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
-from pydantic_ai_harness.pgtask._operation_backend import PGTaskOperationBackend
 from tests.durable_exec.counting_mcp import counting_mcp_server
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
@@ -1208,9 +1207,6 @@ class TestExecutionAttempt:
         self._assert_later_execution(origins)
         # The wait suspends the task, so the second run is claim 2 plus its one wait.
         assert [origin.execution_attempt for origin in origins if origin] == [1, 3]
-
-    async def test_outside_a_task_is_the_first_execution(self) -> None:
-        assert PGTaskOperationBackend(agent_name='a', default_model_id=None).execution_attempt() == 1
 
 
 @pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])

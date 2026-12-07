@@ -8381,11 +8381,12 @@ class ModelResponseOrigin:
     """
 
     execution_attempt: int = 1
-    """Which execution of the attempt's durable unit streamed the response, starting at `1`.
+    """Which execution of the attempt's durable unit streamed the response.
 
     It goes up each time the durable execution engine runs the same attempt again, like a retried Temporal activity.
-    An engine that counts the attempts of a whole task may skip numbers. Outside durable execution, and for engines
-    that don't report it, it's `1`.
+    An engine that counts the attempts of a whole task may skip numbers, and may report more than `1` on a request's
+    first execution, so compare origins with [`supersedes`][pydantic_ai.messages.ModelResponseOrigin.supersedes]
+    rather than reading the value. Outside durable execution, and for engines that don't report it, it's `1`.
     """
 
     @property

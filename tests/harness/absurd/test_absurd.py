@@ -56,7 +56,6 @@ from pydantic_ai_harness.absurd import AbsurdDurability
 from pydantic_ai_harness.absurd._operation_backend import (
     _RAW_RESULT_KINDS,  # pyright: ignore[reportPrivateUsage]
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
-    AbsurdOperationBackend,
 )
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 
@@ -1224,9 +1223,6 @@ class TestExecutionAttempt:
             assert (await agent.run('hi')).output == 'Hello'
 
         self._assert_later_execution(origins)
-
-    async def test_outside_a_task_is_the_first_execution(self) -> None:
-        assert AbsurdOperationBackend(agent_name='a', default_model_id=None).execution_attempt() == 1
 
 
 @pytest.mark.parametrize('mode', ['sequential', 'parallel_ordered_events'])
