@@ -210,7 +210,7 @@ async def load(
     if conversation is not None:
         conversation.on_change = loaded.dispatch
         conversation.plugins = loaded.capabilities
-    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), settings=Settings(), conversation_chosen=chosen))
+    await loaded.dispatch(SessionStart(agent=Agent(TestModel()), conversation_chosen=chosen))
     return loaded
 
 
