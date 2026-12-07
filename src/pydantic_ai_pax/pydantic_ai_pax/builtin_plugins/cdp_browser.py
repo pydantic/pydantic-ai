@@ -27,6 +27,7 @@ from pydantic_ai.exceptions import ModelRetry, SkipToolExecution, UserError
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.tools import ToolDefinition, ToolDenied
+from pydantic_ai_harness._capability_tree import capabilities_of_type
 from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_harness.permissions import Permissions
@@ -70,11 +71,17 @@ class CDPBrowserSettings(BaseModel):
     )
     user_data_dir: str | None = Field(
         default=None,
-        description='Chrome profile directory kept across sessions, sign-ins included; leave blank for a throwaway one.',
+        description=(
+            "Chrome profile directory kept across sessions, sign-ins included, relative to Pax's state directory; "
+            'leave blank for a throwaway one.'
+        ),
     )
     drive: bool = Field(
         default=False,
-        description='Offer `browser_drive`, which sends page text, URLs and form values to `run.decision_model`.',
+        description=(
+            'Offer `browser_drive`, which sends page text, URLs and form values to `run.decision_model`, '
+            'and to the main model to write form text and break ties.'
+        ),
     )
     headless_override: bool = Field(default=False, description='Let the model show or hide the Chrome window.')
     keep_open: bool = Field(
@@ -187,7 +194,11 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
             if not ctx.tool_call_approved and modes != {'full'}:
                 raise require_tool_approval(
                     'Browser access can reach external hosts'
-                    + (', and `browser_drive` sends page text to the decision model.' if drive else '.')
+                    + (
+                        ', and `browser_drive` sends page text to the decision model and the main model.'
+                        if drive
+                        else '.'
+                    )
                 )
         return args
 
@@ -197,10 +208,10 @@ class _CDPBrowserGuard(AbstractCapability[DepsT]):
         The run's `Permissions` modes win over the saved setting, so a mode the session narrows for a turn, such as
         read-only after plan mode is switched on mid-turn, applies here too.
         """
-        bound = list(ctx.capabilities.values())
-        modes: set[str] = {capability.mode_for(ctx) for capability in bound if isinstance(capability, Permissions)}
+        bound = ctx.capabilities.values()
+        modes = {permissions.mode_for(ctx) for permissions in capabilities_of_type(bound, Permissions)}
         modes = modes or {self.permission_mode()}
-        if any(isinstance(capability, PlanModeGuard) and capability.is_active(ctx) for capability in bound):
+        if any(guard.is_active(ctx) for guard in capabilities_of_type(bound, PlanModeGuard)):
             modes.add('plan')
         return modes
 
@@ -245,7 +256,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 allow_keep_open=settings.keep_open,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
-                user_data_dir=settings.user_data_dir,
+                user_data_dir=settings.user_data_dir and state_dir() / Path(settings.user_data_dir).expanduser(),
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
                 driver=self.driver,
@@ -300,13 +311,16 @@ _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
         key='user_data_dir',
         label='Profile directory',
-        description='Chrome profile directory kept across sessions, sign-ins included. Reset for a throwaway one.',
+        description='Chrome profile kept across sessions, sign-ins included; a relative path is under the state directory.',
         default='',
     ),
     FieldRow(
         key='drive',
         label='Browser driver',
-        description='Offer browser_drive, which sends page text, URLs and form values to run.decision_model.',
+        description=(
+            'Offer browser_drive, which sends page text, URLs and form values to run.decision_model, '
+            'and to the main model to write form text and break ties.'
+        ),
         default='false',
         choices=_BOOL_CHOICES,
         choice_labels={'true': 'on', 'false': 'off'},
