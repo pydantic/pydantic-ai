@@ -285,6 +285,16 @@ async def test_app_tool_input_comes_from_the_call_in_history(
     assert await app_tool_input(weather, forecast_run_context(*cities)) == expected
 
 
+async def test_app_tool_input_is_empty_when_a_response_repeats_the_call_id(weather: MCPToolset[Any]):
+    run_context = forecast_run_context('a')
+    run_context.messages[:] = [
+        ModelResponse(
+            parts=[ToolCallPart('get_forecast', {'city': city}, tool_call_id='forecast-1') for city in ('a', 'b')]
+        )
+    ]
+    assert await app_tool_input(weather, run_context) == {}
+
+
 @pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
 async def test_app_tool_input_is_empty_without_history_in_a_temporal_activity(weather: MCPToolset[Any]):
     run_context = TemporalRunContext(

@@ -1830,22 +1830,23 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
                 sent = copy.deepcopy(result)
             return _map_mcp_call_tool_result(result)
 
-        # The app gets the arguments of the model's call. The latest match, as an ID may repeat across responses.
-        # A copy, as the history owns the original.
+        # The app gets the arguments of the model's call, from the latest response with its ID, as an ID may repeat
+        # across responses. If that response repeats it too, the call can't be told apart.
         try:
             history = ctx.messages
         except exceptions.UserError:  # A durable unit's context may carry no history.
             history = []
-        model_args = next(
+        calls = next(
             (
-                copy.deepcopy(part.args_as_dict())
+                matches
                 for message in reversed(history)
                 if isinstance(message, messages.ModelResponse)
-                for part in message.tool_calls
-                if part.tool_call_id == ctx.tool_call_id
+                and (matches := [part for part in message.tool_calls if part.tool_call_id == ctx.tool_call_id])
             ),
-            dict[str, Any](),
+            list[messages.ToolCallPart](),
         )
+        # A copy, as the history owns the original.
+        model_args = copy.deepcopy(calls[0].args_as_dict()) if len(calls) == 1 else dict[str, Any]()
         if self.process_tool_call is not None:
             return_value = await self.process_tool_call(ctx, call_tool_func, name, tool_args)
         else:
