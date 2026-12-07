@@ -9,6 +9,9 @@ from typing import Any
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
@@ -38,6 +41,7 @@ from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
     DEFAULT_CONTEXT_WINDOW,
     ContextUsage,
@@ -800,6 +804,31 @@ class TestCompactNow:
 
         [prompt] = prompts
         assert 'Give particular weight to: the auth flow' in prompt
+
+    async def test_records_the_span_on_the_given_tracer(self):
+        """As Pax's `/compact` does: the `compact_messages` span goes to `tracer`, without the agent instrumented."""
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        strategy = SlidingWindowCompaction(keep_messages=2)
+
+        result = await compact_now(strategy, _history(4), model=TestModel(), tracer=provider.get_tracer('test'))
+
+        [span] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
+        assert span.attributes is not None
+        assert span.attributes['compaction.strategy'] == 'SlidingWindowCompaction'
+        assert span.attributes['compaction.reason'] == 'manual'
+        assert span.attributes['compaction.handler'] == 'sliding_window'
+        assert len(result) < 8
+
+    async def test_a_tokenizer_is_ignored_in_favor_of_the_strategys(self):
+        with pytest.warns(
+            HarnessDeprecationWarning, match=r'`compact_now\(tokenizer=\.\.\.\)` is deprecated and ignored'
+        ):
+            result = await compact_now(
+                SlidingWindowCompaction(keep_messages=2), _history(4), model=TestModel(), tokenizer=len
+            )
+        assert len(result) < 8
 
 
 class TestManualCompactionSemantics:

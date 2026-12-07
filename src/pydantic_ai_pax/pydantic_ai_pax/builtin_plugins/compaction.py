@@ -547,7 +547,9 @@ class CompactionPlugin(Plugin[CompactionSettings]):
                 explicit=True,
                 summarization_capabilities=self._recorder,
             )
-            after = await compact_now(chain, before, model=model, focus=focus, conversation_id=conversation_id)
+            after = await compact_now(
+                chain, before, model=model, focus=focus, conversation_id=conversation_id, tracer=tracer
+            )
         remaining = sum(estimate_message_tokens(after))
         if remaining >= tokens:
             return 'Nothing to compact: compacting would not make the conversation smaller.'

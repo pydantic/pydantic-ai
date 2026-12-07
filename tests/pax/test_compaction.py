@@ -306,6 +306,11 @@ async def test_compact_is_traced_with_the_global_agent_instrumentation() -> None
         Agent.instrument_all(False)
     names = {span.name for span in exporter.get_finished_spans()}
     assert {'compact_messages', 'invoke_agent summarizing_compaction'} <= names
+    # One span for the chain, as on the release before compaction moved to handlers.
+    [compacted] = [span for span in exporter.get_finished_spans() if span.name == 'compact_messages']
+    assert compacted.attributes is not None
+    assert compacted.attributes['compaction.strategy'] == 'FallbackCompaction'
+    assert compacted.attributes['compaction.reason'] == 'manual'
 
 
 def assert_truncated_without_a_summary(transcript: Transcript) -> None:

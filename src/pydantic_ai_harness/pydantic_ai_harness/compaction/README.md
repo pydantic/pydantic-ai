@@ -304,7 +304,10 @@ history = await compact_now(
 
 It returns the `history` it was given when nothing was compacted. A `'manual'` compaction runs at
 any history size, a summary that fails raises, and `TieredCompaction` runs its tiers until one
-compacts, even when the history already fits its target.
+compacts, even when the history already fits its target. The strategy's `compact_messages`
+[span](#tracing) goes to the tracer of the instrumentation `Agent.instrument_all()` set, or to
+`tracer=` when you pass one. `tokenizer=` is deprecated and ignored: the span measures with the
+strategy's own `tokenizer`.
 
 `SummarizingCompaction` adds the `focus` to its summary prompt, as "Give particular weight to:
 ...", and `RelevanceCompaction` shows it to its judge with the task and passes it to its summarizer.

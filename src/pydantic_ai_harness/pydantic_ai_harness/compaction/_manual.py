@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, overload
 
+from opentelemetry.trace import Tracer
+
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult, WrapperCapability
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.tools import AgentDepsT
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness._warn import warn_argument_ignored
 
 if TYPE_CHECKING:
     from pydantic_ai.models import KnownModelName, Model
+
+
+@dataclass
+class _OnTracer(WrapperCapability[AgentDepsT]):
+    """Compact with *wrapped*, recording its `compact_messages` span on `tracer` rather than the agent's."""
+
+    tracer: Tracer = field(kw_only=True)
+
+    async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
+        return await self.wrapped.compact_history(replace(ctx, tracer=self.tracer), request)
 
 
 @overload  # pragma: no cover -- a typing-only stub, never executed
@@ -23,6 +38,8 @@ async def compact_now(
     focus: str | None = None,
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
+    tracer: Tracer | None = None,
+    tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]: ...
 
 
@@ -36,6 +53,8 @@ async def compact_now(
     focus: str | None = None,
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
+    tracer: Tracer | None = None,
+    tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]: ...
 
 
@@ -48,6 +67,8 @@ async def compact_now(
     deps: Any = None,
     usage: RunUsage | None = None,
     conversation_id: str | None = None,
+    tracer: Tracer | None = None,
+    tokenizer: Callable[[str], int] | None = None,
 ) -> list[ModelMessage]:
     """Compact `messages` with `strategy`, without an agent run in progress, as a `/compact` command does.
 
@@ -68,6 +89,10 @@ async def compact_now(
         usage: Usage to accumulate into, so a summarization call can be billed to your own counter.
         conversation_id: Conversation the compacted history belongs to, so a model call the strategy makes is filed
             under it.
+        tracer: Tracer the strategy's `compact_messages` span is started on, rather than the one of the instrumentation
+            `Agent.instrument_all` set, if any.
+        tokenizer: Deprecated and ignored: the span measures with the strategy's own `tokenizer`, which every
+            strategy now has.
 
     Example:
         ```python {test="skip"}
@@ -81,7 +106,16 @@ async def compact_now(
         )
         ```
     """
-    agent = Agent[Any, str](model, capabilities=[strategy])
+    if tokenizer is not None:
+        warn_argument_ignored(
+            'compact_now',
+            'tokenizer',
+            "the span's token counts use the strategy's own `tokenizer`; set it there, as in "
+            '`SummarizingCompaction(tokenizer=...)`.',
+            stacklevel=2,
+        )
+    capability = strategy if tracer is None else _OnTracer(strategy, tracer=tracer)
+    agent = Agent[Any, str](model, capabilities=[capability])
     result = await agent.compact_history(
         messages, focus=focus, reason='manual', deps=deps, usage=usage, conversation_id=conversation_id
     )
