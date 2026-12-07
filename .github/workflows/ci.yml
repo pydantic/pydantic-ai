@@ -7,7 +7,7 @@ on:
       - main
     tags:
       - "**"
-      # Moved by `clai2-bleeding.yml` for every Pax change on `main`; not a release to build or publish.
+      # Moved by `pax-bleeding.yml` for every Pax change on `main`; not a release to build or publish.
       - "!clai2-bleeding"
   pull_request: {}
   # The merge queue: a pull request reaches `main` only through a merge group that passed this
@@ -180,7 +180,7 @@ jobs:
             is_harness "$1" || is_clai2 "$1" || is_non_test_content "$1"
           }
 
-          # `test-clai2-clipboard` runs on macOS and Windows runners, so only for a change that reaches
+          # `test-pax-clipboard` runs on macOS and Windows runners, so only for a change that reaches
           # `pydantic-ai-pax` or the job itself.
           is_clai2_input() {
             is_clai2 "$1" || case "$1" in
@@ -193,7 +193,7 @@ jobs:
           # Python environment it syncs.
           is_clai2_web_input() {
             is_clai2_input "$1" || case "$1" in
-              .github/workflows/clai2-web.yml|.github/actions/build-clai2-web-ui/*|pyproject.toml|uv.lock) return 0 ;;
+              .github/workflows/pax-web.yml|.github/actions/build-pax-web-ui/*|pyproject.toml|uv.lock) return 0 ;;
               *) return 1 ;;
             esac
           }
@@ -327,10 +327,11 @@ jobs:
           .github/scripts/test_size_label.py
           .github/scripts/test_ci_content_classifier.py
           .github/scripts/test_gh_aw_engine_pin_bump.py
-          .github/scripts/test_clai2_web_bundle.py
+          .github/scripts/test_pax_web_bundle.py
           .github/scripts/test_release_path_caches.py
           .github/scripts/test_write_permission_caches.py
           .github/scripts/test_shard_durations.py
+          .github/scripts/test_pyright_trend.py
           .github/scripts/test_ci_matrix.py
           .github/scripts/test_harness_integration_paths.py
           .github/scripts/test_uv_caches.py
@@ -443,9 +444,9 @@ jobs:
           UV_NO_SYNC: "1"
 
       # The full Pyright check runs here, not in pre-commit. With `CI` set, `make typecheck-changed`
-      # hands the whole project to `make typecheck-pyright`, under the `PYRIGHT_TIME_BUDGET` that only
-      # that script enforces. The check runs whenever the install succeeded, so a failing pre-commit
-      # hook or policy check does not hide type errors.
+      # hands the whole project to `make typecheck-pyright`. The check runs whenever the install
+      # succeeded, so a failing pre-commit hook or policy check does not hide type errors.
+      # `pyright-trend.yml` watches how long Pyright takes on `main`.
       #
       # A pull request checks with pyright-rs first: a Rust port of pyright's command-line check
       # that prints pyright's output and exit code for the same command line and configuration, in
@@ -492,23 +493,12 @@ jobs:
         timeout-minutes: 5
         env:
           PYRIGHT: ${{ steps.pyright-rs.outputs.path }}
-          # A failure here only hands the check to pyright and its own budget below, so a slowdown fails
-          # the pull request only when pyright shows it too. The budget is about 1.5x the median
-          # pyright-rs run, so a 1.5x jump, which a new generic signature that is slow to solve can
-          # cause (#8177), exceeds it. Over 319 pull request runs from 2026-11-28 to 30, pyright-rs took
-          # 40 s at the 10th percentile, 47 s at the median, 55 s at the 90th and 59 s at most. The
-          # earlier 55 s budget was pyright's 370 s divided by pyright's 6.6x ratio, measured on
-          # 2026-11-12, so a pass here implied a pyright run within its budget. The code has grown
-          # since: pyright-rs runs of 55 to 59 s fell back to pyright runs of 378 to 504 s, which all
-          # passed with no errors but failed that budget. A pass of up to 70 s no longer implies one.
-          PYRIGHT_TIME_BUDGET: "70"
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
       - name: Type-check with Pyright
         if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.classify.outputs.pyright_changed == 'true' && steps.pyright-rs-check.outcome != 'success' }}
-        # Fail a pyright run that stalls. `PYRIGHT_TIME_BUDGET` below judges a run only once pyright
-        # exits, and only on pull requests, so a stalled pyright held this step for over 44 minutes
+        # Fail a pyright run that stalls. A stalled pyright held this step for over 44 minutes
         # (#15192), with nothing to stop it before GitHub's 6-hour job limit. A merge group or `main`
         # push makes two runs here, then one for `.github/scripts`; together they took 294 to 373 s
         # on #15641, and 20 minutes is about 3x the slowest.
@@ -532,42 +522,6 @@ jobs:
           PYRIGHT_THREADS: ${{ github.event_name == 'pull_request' && '3' || '' }}
           PYRIGHT_PARTS: ${{ github.event_name != 'pull_request' && '2' || '' }}
           NODE_OPTIONS: ${{ github.event_name == 'pull_request' && '--max-old-space-size=6144' || '--max-old-space-size=12288' }}
-          # Fail a passing pyright run that outlasts this many seconds, so a change that makes
-          # pyright itself slow fails its own PR instead of `main`. #8077 made pyright slow and
-          # nothing caught it (see #8177): pyright ran 328 to 490 s over the five `main` runs
-          # between those two. The budget was 110 (1.1x the p99 of 60 main runs, derived in
-          # https://github.com/pydantic/pydantic-ai/issues/8182#issuecomment-5575016259), but by
-          # 2026-09-23 pyright ran 66 to 111 s on the same day's main runs (runner variance alone
-          # spans about 30 s); the pyright 1.1.414 bump (#8690) and type-checking docs examples (#8646)
-          # probably lifted the baseline to about 105 to 111 s, and a 110.6 s passing run failed main;
-          # 150 leaves room for that variance while still failing a regression like #8077's 328 to
-          # 490 s. Type-checking `pydantic-ai-harness` and `pydantic-ai-pax` took a passing run to
-          # 156 s, so 200 kept the same headroom. By 2026-10-16 the step ran 117 to 206 s over 98 `main`
-          # runs (median 184 s, p90 197 s) and failed four of them; 260 is about 1.25x that maximum and
-          # still fails a regression like #8077's.
-          # Only pull requests enforce it: that is where a slowdown has to fail, and by 2026-10-26 runner
-          # variance alone spread 18 merge-queue and `main` runs over 149 to 279 s, so enforcing it there
-          # bounced queued PRs and reddened `main` without catching anything their PR had not.
-          # On 2026-10-27 the step ran 127 to 292 s over 375 pull request runs (median 236 s, p90 259 s),
-          # and 23 of them failed only on the budget, with zero type errors, on diffs as small as a
-          # docstring; 320 is about 1.1x that maximum and still fails a regression like #8077's.
-          # After #11806 set the worker count and heap above, 181 passing runs from 2026-10-29 to 30
-          # (146 pull request, 20 merge queue, 15 `main`) ran 145 to 288 s (median 231 s, p95 254 s,
-          # p99 274 s); 280 keeps about 10% above that p95, and 1 of the 146 pull request runs
-          # exceeded it.
-          # From 2026-11-09 to 12 the step ran 169 to 335 s over 100 `main` push runs (median 249 s,
-          # p95 300 s), and three pull request runs failed on the 280 s budget at 291 to 307 s with
-          # zero type errors. No change is known to explain the rise from the 2026-10-29 to 30 median
-          # of 231 s. 370 is about 1.1x the `main` maximum. Passing `main` runs now reach the 328 s of
-          # #8077's fastest regressed run, so the budget no longer fails that absolute range; #8077 took
-          # the median from 88.5 s to at least 3.7x that, and a run 1.5x today's median fails 370.
-          # A pull request reaches this step only when pyright-rs did not run or did not pass. The
-          # budget times this step alone, so a pyright-rs run before it never counts against it.
-          # From 2026-11-28 to 30 the 23 pull request runs that reached this step took 125 to 598 s
-          # (median about 360 s), so 370 failed runs with zero type errors at 378 to 538 s. 600 is just
-          # above that maximum. pyright-rs's own budget above is the first check for a slowdown now,
-          # since a pull request only gets here when pyright-rs did not pass.
-          PYRIGHT_TIME_BUDGET: ${{ github.event_name == 'pull_request' && '600' || '' }}
           UV_NO_SYNC: "1"
         run: make typecheck-changed
 
@@ -763,6 +717,7 @@ jobs:
   # version-specific miss is low-impact and easy to repair, while multiplying this job across
   # the support matrix would recreate much of the CI cost this reduced path avoids.
   # A harness-only change runs it too: its reduced `test-all-extras` cells skip the docs tests.
+  # The core skill's Markdown counts as docs here, so this job also lints its examples.
   docs-only:
     name: docs-only checks on Python 3.13
     needs: classify
@@ -811,6 +766,7 @@ jobs:
           tests/harness/test_doc_snippets.py
           tests/harness/test_workspace_quickstarts.py
           tests/pax/test_docs_parity.py
+          tests/test_skill_examples.py
           -n logical --dist=loadgroup
 
   content-checks:
@@ -1035,11 +991,10 @@ jobs:
   # module size). The REST fetch costs about 20 calls from the repository's `GITHUB_TOKEN` budget,
   # so only the first `main` push run of each UTC hour makes it, and caches the result; every other
   # run restores the newest cached baseline, which costs no REST calls, and fetches only when there
-  # is none. Keep the shard counts in step with `SPLITS` in the jobs below (3.11's is briefly
-  # behind; see the fetch step). It runs alongside `classify`, not after it, to stay off the
-  # critical path, so it also runs (and its result goes unused) on content-only and clai2-only
-  # changes, where the sharded jobs are skipped. That costs a few API calls; don't add
-  # `needs: classify` to save them.
+  # is none. Keep the shard counts in step with `SPLITS` in the jobs below. It runs alongside
+  # `classify`, not after it, to stay off the critical path, so it also runs (and its result goes
+  # unused) on content-only and clai2-only changes, where the sharded jobs are skipped. That costs
+  # a few API calls; don't add `needs: classify` to save them.
   test-durations-baseline:
     name: fetch test durations baseline
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
@@ -1091,10 +1046,9 @@ jobs:
           baselines=()
           for python in 3.11 3.12 3.13 3.14 3.15; do
             all_extras_shards=2
-            # 3.11 runs four shards, but `fetch` merges every shard it finds once these are in, so three
-            # also accepts the three-shard `main` runs from before the split. It also accepts a run
-            # whose fourth shard is still going; raise this to 4 once `main` has four-shard runs.
-            if [[ "$python" == 3.11 ]]; then all_extras_shards=3; fi
+            # 3.11 runs four shards. `fetch` skips a run that has not uploaded all of them, such as
+            # one whose fourth shard is still going.
+            if [[ "$python" == 3.11 ]]; then all_extras_shards=4; fi
             baselines+=(--prefix "test-durations-$python-all-extras-"
               --shards "$all_extras_shards" --output "test-durations/$python-all-extras.json")
             # No 3.15 lowest-versions shards exist to fetch: like `test-durable-exec`'s `lowest` leg, they
@@ -1176,12 +1130,16 @@ jobs:
       # instrumentation noise. 8s sits above the fresh-interpreter tests (4-6s on these runners) with headroom for runner
       # jitter; the per-test report on the same cells surfaces anything new over 1s. List the tests over a budget from a
       # run's `--durations` with `scripts/list_over_budget_tests.py`.
-      PYTEST_TEST_BUDGET_SECONDS: ${{ matrix.python-version == '3.13' && '8' || '' }}
+      # Only pull requests enforce it and the collection budget below: a slow test or module has to fail its own pull
+      # request, and in the merge queue or on `main` one slow runner reading would only eject or redden code a pull
+      # request run already passed.
+      PYTEST_TEST_BUDGET_SECONDS: ${{ github.event_name == 'pull_request' && matrix.python-version == '3.13' && '8' || '' }}
       # Per-module collection budget, also enforced by `tests/cost_guards.py`. With it set, the guard imports the
       # dependencies in its `SHARED_DEPENDENCIES` before collection, so each module is charged only for its own
-      # imports, not for being the first in its shard to import a shared one. 8s leaves headroom for runner jitter,
-      # and sits well below the 11-16s a module paid for importing `torch` at collection.
-      PYTEST_COLLECT_BUDGET_SECONDS: ${{ matrix.python-version == '3.13' && '8' || '' }}
+      # imports, not for being the first in its shard to import a shared one. Every pytest-xdist worker collects every
+      # module in its shard, and the guard judges each module by its fastest worker. 8s leaves headroom for runner
+      # jitter, and sits well below the 11-16s a module paid for importing `torch` at collection.
+      PYTEST_COLLECT_BUDGET_SECONDS: ${{ github.event_name == 'pull_request' && matrix.python-version == '3.13' && '8' || '' }}
       # `tests/harness/absurd` runs on Absurd's schema; an unreachable server fails rather than skips.
       ABSURD_REQUIRE_LIVE: "1"
       ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
@@ -1923,8 +1881,8 @@ jobs:
   # `xclip` on Linux. Every other job runs on Linux and skips the opt-in native clipboard test, which
   # replaces the system clipboard: safe here, where each runner's clipboard belongs to this job alone.
   # Skipped on tags: a clipboard regression is caught on its PR and on `main`, and must not hold a release.
-  test-clai2-clipboard:
-    name: test clai2 clipboard on ${{ matrix.os }}
+  test-pax-clipboard:
+    name: test Pax clipboard on ${{ matrix.os }}
     needs: classify
     if: >-
       github.ref_type != 'tag'
@@ -1984,7 +1942,7 @@ jobs:
     env:
       CI: true
       COVERAGE_FILE: ${{ github.workspace }}/.coverage/.coverage.windows-workspace
-      # See `test-clai2-clipboard`: no Git-sourced dependency is installed here.
+      # See `test-pax-clipboard`: no Git-sourced dependency is installed here.
       GIT_CONFIG_COUNT: "0"
       GIT_CONFIG_KEY_0: ""
       GIT_CONFIG_VALUE_0: ""
@@ -2029,13 +1987,13 @@ jobs:
           path: .coverage
           include-hidden-files: true
 
-  test-clai2-web:
-    name: test clai2 web UI
+  test-pax-web:
+    name: test Pax web UI
     needs: classify
     if: >-
       needs.classify.outputs.content_only != 'true'
       && needs.classify.outputs.clai2_web_changed == 'true'
-    uses: ./.github/workflows/clai2-web.yml
+    uses: ./.github/workflows/pax-web.yml
     with:
       # `release-build` ships the bundle this builds on a tag.
       use-caches: ${{ github.ref_type == 'tag' && 'false' || 'true' }}
@@ -2731,9 +2689,9 @@ jobs:
     permissions: *cancel-permissions
     steps: *cancel-steps
 
-  cancel-after-test-clai2-clipboard:
-    needs: test-clai2-clipboard
-    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-clai2-clipboard.result == 'failure' || needs.test-clai2-clipboard.result == 'cancelled') }}
+  cancel-after-test-pax-clipboard:
+    needs: test-pax-clipboard
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-pax-clipboard.result == 'failure' || needs.test-pax-clipboard.result == 'cancelled') }}
     runs-on: *cancel-runner
     permissions: *cancel-permissions
     steps: *cancel-steps
@@ -2745,9 +2703,9 @@ jobs:
     permissions: *cancel-permissions
     steps: *cancel-steps
 
-  cancel-after-test-clai2-web:
-    needs: test-clai2-web
-    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-clai2-web.result == 'failure' || needs.test-clai2-web.result == 'cancelled') }}
+  cancel-after-test-pax-web:
+    needs: test-pax-web
+    if: ${{ !cancelled() && github.event_name == 'merge_group' && (needs.test-pax-web.result == 'failure' || needs.test-pax-web.result == 'cancelled') }}
     runs-on: *cancel-runner
     permissions: *cancel-permissions
     steps: *cancel-steps
@@ -2841,9 +2799,9 @@ jobs:
       - test-examples
       - test-fastmcp-3
       - test-harness-browser-use
-      - test-clai2-clipboard
+      - test-pax-clipboard
       - test-windows-workspace
-      - test-clai2-web
+      - test-pax-web
       - harness-integration-changes
       - harness-localstack-integration
       - harness-mongodb-integration
@@ -2863,28 +2821,28 @@ jobs:
           # non-test content. Workflow and configuration changes keep the full test matrix.
           # Each reduced path must run its selected checks.
           # The harness integration jobs run only when their paths change (always on tags), and
-          # LocalStack also skips where its secret is unreadable. `test-clai2-clipboard` runs only when
+          # LocalStack also skips where its secret is unreadable. `test-pax-clipboard` runs only when
           # a change reaches `pydantic-ai-pax` (always on pushes to `main`), and never on tags.
-          # `test-clai2-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
+          # `test-pax-web` also follows its workflow, `pyproject.toml`, and `uv.lock`; it runs on tags.
           # A `pydantic-ai-harness`-only change runs `docs-only` exactly when it changes documentation.
           allowed-skips: >-
             ${{
               needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-clai2-clipboard,test-windows-workspace,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
+              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,content-checks'
               || needs.classify.outputs.content_only == 'true'
               && needs.classify.outputs.docs_changed != 'true'
-              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-clai2-clipboard,test-windows-workspace,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
+              && 'quality,complexity,mypy,test,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-pax-clipboard,test-windows-workspace,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration,coverage,docs-only,docs-assets'
               || needs.classify.outputs.clai2_only == 'true'
               && 'docs-only,content-checks,mypy,test-all-extras,test-durable-exec,test-lowest-versions,test-temporal-latest,test-examples,test-fastmcp-3,test-harness-browser-use,test-windows-workspace,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
               && needs.classify.outputs.docs_changed == 'true'
-              && 'content-checks,mypy,test-temporal-latest,test-examples,test-clai2-clipboard,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || needs.classify.outputs.harness_only == 'true'
-              && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-clai2-clipboard,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,mypy,test-temporal-latest,test-examples,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
               || github.ref_type == 'tag'
-              && 'docs-only,content-checks,test-clai2-clipboard,harness-integration-changes,harness-localstack-integration'
-              || 'docs-only,content-checks,test-clai2-clipboard,test-clai2-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
+              && 'docs-only,content-checks,test-pax-clipboard,harness-integration-changes,harness-localstack-integration'
+              || 'docs-only,content-checks,test-pax-clipboard,test-pax-web,harness-integration-changes,harness-localstack-integration,harness-mongodb-integration,harness-postgres-integration,harness-redis-integration,harness-azure-durable-task-integration,harness-kubernetes-integration,harness-bubblewrap-integration'
             }}
           jobs: ${{ toJSON(needs) }}
 
@@ -2922,7 +2880,7 @@ jobs:
   # `pypi-publish` against the already-built artifacts.
   release-build:
     name: build release artifacts
-    needs: [check, test-clai2-web]
+    needs: [check, test-pax-web]
     if: ${{ !cancelled() && github.repository == 'pydantic/pydantic-ai' && github.ref_type == 'tag' && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
 
@@ -2940,8 +2898,8 @@ jobs:
         with:
           enable-cache: false
 
-      # The committed bundle lags a web UI change until `clai2-web-bundle.yml` lands its rebuild, so
-      # ship the bundle `test-clai2-web` built and tested from this commit. Building it here would run
+      # The committed bundle lags a web UI change until `pax-web-bundle.yml` lands its rebuild, so
+      # ship the bundle `test-pax-web` built and tested from this commit. Building it here would run
       # the web UI's npm dependencies in the job that builds every wheel. Replaced rather than
       # overlaid, so a file the build no longer writes goes too.
       - run: rm -rf src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
@@ -2949,7 +2907,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # `none` fails the download; an empty ID would download every artifact of the run.
-          artifact-ids: ${{ needs.test-clai2-web.outputs.artifact-id || 'none' }}
+          artifact-ids: ${{ needs.test-pax-web.outputs.artifact-id || 'none' }}
           path: src/pydantic_ai_pax/pydantic_ai_pax/builtin_plugins/web/static
 
       - run: uv build --all-packages --no-sources
