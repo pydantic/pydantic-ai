@@ -287,6 +287,20 @@ async def test_another_session_follows_the_setting_from_its_next_turn(
         await others.close('exit')
 
 
+async def test_the_turn_start_refresh_validates_the_saved_setting(folder: Path, tmp_path: Path) -> None:
+    store = SettingsStore(tmp_path / 'settings.db')
+    plugins = sandbox_loader(store, Commands(), folder)
+    declaration = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'sandbox')
+    try:
+        await plugins.load_all()
+        for saved, expected in (({'bubblewrap': 'true'}, True), ({'bubblewrap': 'maybe'}, False)):
+            store.save_plugin(declaration.model_copy(update={'settings': saved}))
+            await loaded_entry(plugins).dispatch(TurnStart(text='go'))
+            assert loaded_plugin(plugins).bubblewrap() is expected
+    finally:
+        await plugins.close('exit')
+
+
 async def test_a_build_without_the_feature_uses_the_default(folder: Path, tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / 'settings.db')
     store.save_plugin(

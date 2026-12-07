@@ -32,7 +32,7 @@ from typing import Self
 import anyio
 import anyio.lowlevel
 from anyio import to_thread
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from rich.console import RenderableType
 
 from pydantic_ai import AgentStreamEvent, RunContext
@@ -671,7 +671,10 @@ BUBBLEWRAP_OFF = '/sandbox bubblewrap off turns it off.'
 
 def _saved_bubblewrap(database: Path, name: str) -> bool:
     saved = next((plugin for plugin in SettingsStore(database).plugins() if plugin.id == name), None)
-    return saved is not None and saved.settings.get('bubblewrap') is True
+    try:
+        return saved is not None and SandboxSettings.model_validate(saved.settings).bubblewrap
+    except ValidationError:
+        return False
 
 
 _SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
