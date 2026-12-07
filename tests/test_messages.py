@@ -2,6 +2,7 @@ import gc
 import inspect
 import json
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -4232,6 +4233,23 @@ def test_capability_load_delta_round_trips_and_leaves_tool_deltas_unchanged():
             {'tools_added': ['refund_status'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'},
         ]
     )
+
+
+def test_a_reveal_pickled_before_removals_existed_loads_with_no_removals():
+    """A durable engine's codec pickles parts, so a reveal a workflow stored before the upgrade has no `tools_removed`."""
+    old = object.__new__(ToolAvailabilityDeltaPart)
+    old.__dict__.update({'tools_added': ['look'], 'tool_call_id': 'open', 'part_kind': 'tool-availability-delta'})
+
+    loaded = pickle.loads(pickle.dumps(old))
+
+    assert loaded == ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open')
+    assert loaded.tools_removed == []
+    assert repr(loaded) == repr(ToolAvailabilityDeltaPart(tools_added=['look'], tool_call_id='open'))
+    request = ModelRequest(parts=[loaded])
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json([request])) == [request]
+    # A part pickled after the upgrade round-trips as it is.
+    removal = ToolAvailabilityDeltaPart(tools_removed=['look'])
+    assert pickle.loads(pickle.dumps(removal)) == removal
 
 
 def test_tool_removal_is_left_out_of_a_serialized_delta_while_empty():

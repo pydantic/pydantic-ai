@@ -3866,6 +3866,11 @@ class ToolAvailabilityDeltaPart:
         changes = ', '.join([*(f'+{name}' for name in self.tools_added), *(f'-{name}' for name in self.tools_removed)])
         return [_otel_messages.TextPart(type='text', content=f'Tool availability changed: {changes}')]
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A part pickled before `tools_removed` existed, as a durable engine's codec or a stored workflow input holds
+        # it, has no entry for it, and a `default_factory` field has no class default to fall back on.
+        self.__dict__.update({'tools_removed': [], **state})
+
     __repr__ = _utils.dataclasses_no_defaults_repr
 
 
