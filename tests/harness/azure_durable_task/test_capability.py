@@ -1376,7 +1376,10 @@ def test_unbound_capability_cannot_register() -> None:
 
 
 def test_engine_spec_declares_how_orchestrator_code_runs() -> None:
-    """Orchestrator code replays on a loop other threads can't wake, and nothing stops it when it blocks."""
+    """Orchestrator code replays on a loop other threads can't wake, and nothing stops it when it blocks.
+
+    Not a VCR test: the spec is a static configuration value that involves no provider request for a cassette to cover.
+    """
     spec = AzureDurableTaskDurability.engine_spec
     assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
         True,

@@ -121,9 +121,12 @@ sandbox, how that code must behave there:
 
 - [`replays_orchestrator_code`][pydantic_ai.durable_exec.DurabilityEngineSpec.replays_orchestrator_code]: set it to `True` when the engine replays container code and each replay
   must take the recorded path. Such code then can't use an elapsed-time limit, because a limit that
-  fires on one execution but not the other would make them diverge. Temporal and Azure Durable Task
-  set it. DBOS and AWS Lambda also re-run workflow code but keep the default for now
-  ([#12539](https://github.com/pydantic/pydantic-ai/issues/12539)).
+  fires on one execution but not the other would make them diverge. Temporal, Azure Durable Task,
+  DBOS, Hatchet, AWS Lambda, Absurd, and pgtask set it: each re-runs container code on recovery and
+  matches its durable units to the recorded ones by position, or for Absurd by name and occurrence
+  count.
+  Prefect keeps the default because it caches task results by input rather than by position, and
+  Render because a retried run starts over with no recorded progress.
 - [`thread_wakeable_loop`][pydantic_ai.durable_exec.DurabilityEngineSpec.thread_wakeable_loop]: set it to `False` when the container's event loop doesn't run callbacks
   scheduled from other threads with `call_soon_threadsafe()`. Work that completes on a thread of its
   own must then be called through a blocking portal, with the container's thread waiting for each
