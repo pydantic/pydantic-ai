@@ -21,11 +21,9 @@ let cachedChars = 0
 let cachedStorageLength = -1
 let cachedOldestAt = 0
 
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', (event) => {
-    if (event.key === null || event.key.startsWith(DRAFT_PREFIX)) cachedLengths = null
-  })
-}
+window.addEventListener('storage', (event) => {
+  if (event.key === null || event.key.startsWith(DRAFT_PREFIX)) cachedLengths = null
+})
 
 function syncCache(kept: readonly StoredDraft[]): void {
   try {
