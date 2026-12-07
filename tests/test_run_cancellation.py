@@ -3128,3 +3128,28 @@ async def test_cancel_from_a_tool_is_delivered_at_the_tools_next_await():
         await agent.run('go')
 
     assert tool_awaits_raised == [True]
+
+
+async def test_cancel_from_before_model_request_without_awaiting_skips_the_request():
+    """A `before_model_request` hook that calls `RunContext.cancel()` and returns without awaiting still stops the
+    request, even when the model wouldn't suspend before answering (#16334)."""
+    model_calls: list[int] = []
+
+    class StopBeforeRequest(AbstractCapability[None]):
+        async def before_model_request(
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            ctx.cancel()
+            return request_context
+
+    async def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        # Never suspends, so only a check before dispatch can keep it from running.
+        model_calls.append(len(messages))
+        return ModelResponse(parts=[TextPart('never sent')])
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[StopBeforeRequest()])
+    with pytest.raises(RunCancelled) as exc_info:
+        await agent.run('go')
+
+    assert model_calls == []
+    assert [type(message) for message in exc_info.value.all_messages()] == [ModelRequest]

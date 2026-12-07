@@ -211,12 +211,12 @@ class RunCancellation:
             if self._finished or task is self._owner or task.get_loop() is not self._loop:
                 return
         # Deferred to the next loop iteration: a caller that suspends at an `await` is cancelled there, while one that
-        # returns without awaiting finishes first and keeps its result, as before, leaving the teardown to the driver.
+        # returns without awaiting finishes first and keeps its result; the driving task tears the run down.
         task.get_loop().call_soon(self._deliver_to_run_work, task)
 
     def _deliver_to_run_work(self, task: asyncio.Task[object]) -> None:
         with self._lock:
-            if self._finished or task.done() or task in self._issued:
+            if self._finished or task.done() or task is self._owner or task in self._issued:
                 return
             self._issue(task)
 

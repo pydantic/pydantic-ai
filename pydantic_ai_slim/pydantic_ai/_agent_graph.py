@@ -3213,6 +3213,16 @@ def _output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, 
     return (submission := ctx.deps.run_submission) is not None and submission.status == 'accepted'
 
 
+async def _deliver_requested_cancellation(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
+    """Let a cancellation requested by a `before_model_request` hook land before the request is dispatched.
+
+    A hook that calls `ctx.cancel()` and returns without awaiting would otherwise reach the model before the run's
+    task, or the hook's own, next suspends.
+    """
+    if ctx.deps.cancellation.cancel_requested:
+        await anyio.lowlevel.checkpoint()
+
+
 def _raise_if_output_submitted(ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[Any, Any]]) -> None:
     if _output_submitted(ctx):
         raise _OutputSubmitted
@@ -3513,6 +3523,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 before_model_request_context[:] = _context_changes(context_before_hooks, context_after_hooks)
             _handler_request_context = req_ctx
             _raise_if_output_submitted(ctx)
+            await _deliver_requested_cancellation(ctx)
             baseline = _AttemptBaseline.capture(
                 req_ctx,
                 self._step_model_settings,
@@ -3948,6 +3959,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
                 ctx, run_context, req_ctx, original_request_context=request_context
             )
             _raise_if_output_submitted(ctx)
+            await _deliver_requested_cancellation(ctx)
             return await self._request_attempts(ctx, run_context, req_ctx, state)
 
         root_capability = ctx.deps.root_capability
