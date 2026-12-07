@@ -275,9 +275,12 @@ def _lowered_skills(tmp_path: Path) -> list[AbstractCapability[None]]:
 
 
 def _permissions(tmp_path: Path) -> list[AbstractCapability[None]]:
-    """`Permissions` in `'auto'` mode, with a rule that denies `git push`, over a file system and a shell."""
+    """`Permissions` in `'auto'` mode, with a rule that denies `git push`, over a file system and a shell.
+
+    The shell allows only `echo`, so a route that bypasses the rule still can't push from a checkout above `tmp_path`.
+    """
     rules = [PermissionRule[None]('deny', command='git push', reason='Pushing is for people.')]
-    return [Permissions('auto', rules=rules), FileSystem(), Shell(), LocalWorkspace(tmp_path)]
+    return [Permissions('auto', rules=rules), FileSystem(), Shell(allowed_commands=['echo']), LocalWorkspace(tmp_path)]
 
 
 def _read_file_key(call: ToolCallPart) -> str | None:
