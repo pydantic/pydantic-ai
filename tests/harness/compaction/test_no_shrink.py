@@ -24,6 +24,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
     FallbackCompaction,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -209,6 +210,31 @@ class TestSummarizingCompaction:
                 await compact_now(compaction, _history(), model=FunctionModel(_imitate_tool_call))
             else:
                 await compacted(compaction, _history())
+
+    async def test_a_failed_summary_the_model_asked_for_does_not_fail_the_run(self, capfire: CaptureLogfire) -> None:
+        """Only a `'manual'` compaction raises a failed summary: one the model asked for is skipped, as a threshold's is."""
+        calls = 0
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(parts=[ToolCallPart('compact_context', {'focus': 'the plan'})])
+            return ModelResponse(parts=[TextPart('done')])
+
+        compaction = SummarizingCompaction[None](model=FunctionModel(_imitate_tool_call), keep_messages=2)
+        agent = Agent(FunctionModel(answer), capabilities=[compaction, CompactOnRequest()])
+        agent.instrument = InstrumentationSettings()
+
+        result = await agent.run('Next?', message_history=_history())
+
+        assert result.output == 'done'
+        assert result.compactions == []
+        [span] = _compact_spans(capfire)
+        assert span['attributes']['compaction.skipped'] == 'summary_failed'
+        assert span['attributes']['error.type'] == 'pydantic_ai.exceptions.UnexpectedModelBehavior'
+        with pytest.raises(UnexpectedModelBehavior, match="Tool 'lookup' exceeded max retries count of 1"):
+            await compacted(compaction, _history(), reason='manual')
 
     async def test_a_failed_attempt_discards_its_receipts(self, capfire: CaptureLogfire) -> None:
         class FailsAfterWritingReceipt(SummarizingCompaction[None]):

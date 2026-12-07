@@ -96,9 +96,10 @@ agent = Agent(
 ```
 
 A `'manual'` compaction is yours to see fail: a summary that fails raises, and one that [isn't
-smaller](#a-summary-that-isnt-smaller) is applied anyway. On any other reason, the strategy records
-the failure on its [span](#tracing) and leaves the request to the next capability, or sends it
-uncompacted. `ClampOversizedMessages` is the exception to all of this: it clamps on its own
+smaller](#a-summary-that-isnt-smaller) is applied anyway. On any other reason, `'model_requested'`
+included, so a model asking through [`CompactOnRequest`](#compactonrequest-let-the-model-choose-the-moment)
+doesn't fail its run, the strategy records the failure on its [span](#tracing) and leaves the request
+to the next capability, or sends it uncompacted. `ClampOversizedMessages` is the exception to all of this: it clamps on its own
 per-*part* trigger (`max_part_tokens` / `max_part_chars`) before each request, since its failure is
 one oversized part, not a large total.
 
@@ -789,8 +790,8 @@ client sends back, which carries no capability parts.
 trigger was removed: use a token or fraction threshold.
 
 **Repeats.** After a reset it declines, leaving the request to the next capability, until the model
-has added a response beyond what the reset kept; a `'manual'` compaction resets regardless. If the
-kept history alone is over the threshold, though, it resets after every new response. The kept user
+has added a response beyond what the reset kept, also when the model asked for the compaction
+(`'model_requested'`); a `'manual'` compaction resets regardless. If the kept history alone is over the threshold, though, it resets after every new response. The kept user
 turns share one request, but their text adds to the size with every turn
 ([#14959](https://github.com/pydantic/pydantic-ai/issues/14959)). Set the threshold well above what
 `keep_messages` keeps, and add [`ToolOutputLimits`](../tool_output_limits/), which reduces a large

@@ -34,6 +34,7 @@ from pydantic_ai_harness._work_log_kinds import WORK_LOG_READ_KIND, WORK_LOG_SEA
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     handler_result,
+    latest_compaction,
     reject_trigger_fields,
     split_standing_prompt,
     traced_compaction,
@@ -47,6 +48,7 @@ from pydantic_ai_harness.compaction._shared import (
     is_user_part,
     iter_tool_pairs,
     record_span_attributes,
+    safe_cutoff_from,
     user_turn_starts,
 )
 from pydantic_ai_harness.planning import Planning
@@ -280,8 +282,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """Clear all but the first request, the notice, pins, the user's later turns and the tail. A `focus` is ignored.
 
-        Unless asked for by hand, returns `None` when the model hasn't responded since the last reset, which would
-        only clear what it kept.
+        Unless asked for by hand (`'manual'`), returns `None` when the model hasn't responded since the last reset,
+        which would only clear what it kept: a `'model_requested'` compaction declines then too.
         """
         new_responses = responses_past_kept(request.messages)
         if request.reason != 'manual' and new_responses is not None and new_responses <= 0:
@@ -305,6 +307,12 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
         cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
             return None
+        if (latest := latest_compaction(messages)) is not None and latest[0] >= cutoff:
+            # Every model is sent the history from the latest compaction on, so the notice can't go ahead of one in
+            # the tail, such as a provider's: that one is cleared with the rest.
+            cutoff = safe_cutoff_from(messages, latest[0] + 1)
+            if cutoff >= len(messages):
+                return None
         standing, _ = split_standing_prompt(messages)
         first = find_first_user_message(messages)
         if first is not None and not any(first is message for message in messages[:cutoff]):

@@ -13,6 +13,7 @@ from pydantic_ai._context_size import mark_context_window
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -209,6 +210,37 @@ The following is a summary of the earlier conversation, written by a separate su
         # Nothing new since the reset: an automatic reset would only clear what it kept.
         again = await agent.compact_history(first.all_messages(), reason='threshold')
         assert again.compactions == []
+        # Nor does one the model asked for: only a manual compaction resets regardless.
+        requested = await agent.compact_history(first.all_messages(), reason='model_requested')
+        assert requested.compactions == []
+        manual = await agent.compact_history(first.all_messages())
+        assert [record.handler for record in manual.compactions] == ['reset']
+
+
+class TestProviderCompactionInTheTail:
+    @pytest.mark.parametrize('handler', ['sliding_window', 'reset'])
+    async def test_a_provider_compaction_in_the_tail_is_left_out_with_the_rest(self, handler: str) -> None:
+        """The part can't go ahead of a later compaction, which every model is sent the history from."""
+        provider = CompactionPart(content=None, provider_name='anthropic')
+        history = [
+            *_tool_turns(3),
+            _user('more'),
+            ModelResponse(parts=[provider, TextPart('ok')]),
+            _user('next'),
+            _reply('fine'),
+        ]
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        capabilities: list[AbstractCapability[None]] = (
+            [SlidingWindowCompaction(keep_messages=3)]
+            if handler == 'sliding_window'
+            else [work_log, ResetCompaction(work_log, keep_messages=3)]
+        )
+        result = await Agent(TestModel(), capabilities=capabilities).compact_history(history)
+        [record] = result.compactions
+        assert record.handler == handler
+        compacted = result.all_messages()
+        assert not any(part is provider for message in compacted for part in message.parts)
+        assert compacted[record.kept_from :] == history[-2:]
 
 
 class TestSummaryUsage:

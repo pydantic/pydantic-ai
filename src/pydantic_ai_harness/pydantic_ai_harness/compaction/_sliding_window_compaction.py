@@ -12,6 +12,7 @@ from pydantic_ai_harness._warn import positional_args_deprecated
 from pydantic_ai_harness.compaction._handler import (
     TRIGGER_FIELDS,
     handler_result,
+    latest_compaction,
     left_out_note,
     reject_trigger_fields,
     split_standing_prompt,
@@ -32,6 +33,7 @@ from pydantic_ai_harness.compaction._shared import (
     find_safe_cutoff,
     find_token_cutoff,
     is_harness_data,
+    safe_cutoff_from,
 )
 
 
@@ -116,6 +118,12 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             cutoff = find_safe_cutoff(messages, self.keep_messages)
         if cutoff <= 0:
             return None
+        if (latest := latest_compaction(messages)) is not None and latest[0] >= cutoff:
+            # Every model is sent the history from the latest compaction on, so the note can't go ahead of one in the
+            # tail, such as a provider's: that one is left out with the rest.
+            cutoff = safe_cutoff_from(messages, latest[0] + 1)
+            if cutoff >= len(messages):
+                return None
         standing, _ = split_standing_prompt(messages)
         first = find_first_user_message(messages) if self.preserve_first_user_message else None
         if first is not None and not any(first is message for message in messages[:cutoff]):
