@@ -284,20 +284,19 @@ Only the first strategy runs in the background, so put the model-backed one firs
 
 ## `CompactOnRequest`: let the model choose the moment
 
-A size trigger can fire mid-sub-task and summarize away the file the model was about to edit, or stay quiet after a phase whose output is no longer needed. `CompactOnRequest` gives the model a `compact_context(focus=None)` tool and runs your strategy before the next model request of the same run:
+A size trigger can fire mid-sub-task and summarize away the file the model was about to edit, or stay quiet after a phase whose output is no longer needed. `CompactOnRequest` gives the model a `compact_context(focus=None)` tool, and an accepted call [requests compaction](https://pydantic.dev/docs/ai/capabilities/compaction/#requesting-compaction) before the run's next model request, with reason `'model_requested'` and the model's `focus`. The agent's compaction capabilities compact it, as they compact for a `CompactionThreshold`:
 
 ```python
 from pydantic_ai import Agent
-from pydantic_ai_harness import CompactOnRequest, SummarizingCompaction, TieredCompaction
+from pydantic_ai.capabilities import CompactionThreshold
+from pydantic_ai_harness import CompactOnRequest, SummarizingCompaction
 
 agent = Agent(
     '{{ openai:small }}',
     capabilities=[
-        # Automatic size-based compaction stays as is.
-        TieredCompaction(tiers=[SummarizingCompaction()], target_fraction=0.8),
+        CompactionThreshold(fraction=0.8),
+        SummarizingCompaction(keep_messages=6),
         CompactOnRequest(
-            # `compact` is called directly, so the strategy needs no trigger of its own.
-            SummarizingCompaction(keep_messages=6),
             min_tokens=30_000,  # refuse requests that would save little
             max_per_run=2,
         ),
@@ -305,17 +304,19 @@ agent = Agent(
 )
 ```
 
-The tool only records the request and acknowledges it. Compaction runs in the next `before_model_request`, with the same `messages` and context automatic compaction gets; the tool call and return, as the newest messages, stay paired in the kept tail, so the model sees that it asked. The model's `focus` reaches the strategy through `with_focus` if it implements `SupportsFocus` (`SummarizingCompaction`, `RelevanceCompaction`, `TieredCompaction`, `FallbackCompaction`), and is ignored otherwise.
+The tool compacts nothing itself: it acknowledges the request, and the tool call and its return, as the newest messages, stay paired in the kept tail, so the model sees that it asked. Strategies that write a summary, like `SummarizingCompaction` and `RelevanceCompaction`, give the `focus` particular weight; others pass it over.
 
 The tool return tells the model when a request is refused:
 
-- the history is below `min_tokens`, estimated the way the token triggers estimate;
-- `max_per_run` requests were already accepted in the run;
-- a request is already scheduled, such as from two parallel calls in one response.
+- the history is below `min_tokens`, estimated the way the context estimate is;
+- `max_per_run` requests were already accepted in the run.
 
-`CompactOnRequest` runs after the agent's automatic compaction capabilities, wherever you list it. If one already compacted for this request, the model's request is dropped rather than compacting twice, and does not count against `max_per_run`.
+Two calls in one response, or a call while a `CompactionThreshold` request is pending for the same model request, compact once: the requests merge, keeping the model's reason and both focuses.
 
-Under durable execution, the guards run in a capability hook, not the tool function, because the tool may run in an activity that sees neither the history nor the run's state. The strategy runs as the `compact` durable operation of `CompactOnRequest`, so a replay reuses the recorded history instead of calling the summarizer again. Under Temporal that operation is an activity whose run context omits `tracer` and `capabilities`, so strategies that read them fail there: `RelevanceCompaction`, and `receipts=True` on `SummarizingCompaction` or `SlidingWindowCompaction`. For the same reason, receipts recorded inside the activity, or skipped on a DBOS replay, add no `compaction.receipt` span events.
+Under durable execution, the guards and the request run in a capability hook in workflow code, not the tool function, because the tool may run in an activity that sees neither the history nor the run's state. The compaction is the run's own durable compaction step, so a strategy's model calls, like `SummarizingCompaction`'s `summarize`, run as its durable operations, with the run's capabilities and tracer, under Temporal too.
+
+!!! warning "Upgrading with durable runs in flight"
+    Earlier releases ran the strategy as a `compact` durable operation of `CompactOnRequest`, recorded as a Temporal activity or a DBOS step. That operation no longer exists, so a durable run that recorded it fails to replay. Finish or cancel in-flight durable runs that use `CompactOnRequest` before upgrading.
 
 ## `PruneToolResults`: let the model drop a result it just read
 
