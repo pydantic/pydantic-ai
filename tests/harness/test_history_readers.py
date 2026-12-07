@@ -11,8 +11,6 @@ import ast
 import re
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).parents[2]
 SOURCES = [
     ROOT / 'src' / 'pydantic_ai_harness' / 'pydantic_ai_harness',
@@ -32,7 +30,7 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/conversation_search/_toolset.py:_format_request_part': 'search excerpt returned to the agent as its own tool output',
     'pydantic_ai_harness/conversation_search/_toolset.py:_format_message': 'search excerpt returned to the agent as its own tool output',
     'pydantic_ai_harness/code_mode/_toolset.py:_describe_started_calls': 'names the nested calls a code run started',
-    'pydantic_ai_harness/step_persistence/conversations.py:conversation_text': 'stored search text; the namers use `naming_transcript`',
+    'pydantic_ai_harness/step_persistence/conversations.py:conversation_text': 'stored search text; the namers use `_naming_transcript`',
     'pydantic_ai_harness/compaction/_shared.py:_request_part_text': 'token estimate',
     'pydantic_ai_harness/compaction/_relevance_compaction.py:_user_text': 'the user prompts, escaped into the judge prompt',
     'pydantic_ai_harness/_message_text.py:user_prompt_texts': 'text of one part, a building block',
@@ -44,7 +42,8 @@ READERS: dict[str, str] = {
     'pydantic_ai_harness/guardrails/_capability.py:_history_replacement': 'redacts one prompt in the history, not a reader of it for a model',
     'pydantic_ai_harness/planning/_capability.py:_latest_plan': "reads the agent's own plan from its tool returns",
     'pydantic_ai_harness/planning/_capability.py:_returned_plan': "reads the agent's own plan from its tool returns",
-    'pydantic_ai_harness/step_persistence/conversations.py:naming_transcript': 'renders with `render_history_as_data`',
+    'pydantic_ai_harness/step_persistence/naming.py:_naming_transcript': 'renders with `render_history_as_data`',
+    'pydantic_ai_pax/runtime/session_naming.py:_naming_transcript': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/system_reminders/_capability.py:_first_user_text': 'the goal, quoted in a `reminder_goal` element',
     'pydantic_ai_harness/system_reminders/_capability.py:_recent_texts': 'renders with `render_history_as_data`',
     'pydantic_ai_harness/trajectory_judge/_capability.py:_steering_judge': 'names the judge a steering part came from',
@@ -105,6 +104,7 @@ def test_every_reader_that_turns_a_history_into_text_is_listed() -> None:
         '`render_history_as_data` instead; otherwise list it in READERS with the reason.'
     )
     assert sorted(READERS.keys() - found) == [], 'These listed readers no longer exist: remove them from READERS.'
+    assert all(reason.strip() for reason in READERS.values()), 'Say why each listed reader is not one.'
 
 
 def test_no_unlisted_code_writes_a_role_line() -> None:
@@ -128,8 +128,3 @@ def test_no_unlisted_code_writes_a_role_line() -> None:
         '`render_history_as_data` to hand a history to a model; otherwise list it in ROLE_LINES with the reason.'
     )
     assert sorted(ROLE_LINES.keys() - found) == [], 'These listed role lines no longer exist: remove them.'
-
-
-@pytest.mark.parametrize('reader', sorted(READERS))
-def test_a_listed_reader_says_why(reader: str) -> None:
-    assert READERS[reader].strip()

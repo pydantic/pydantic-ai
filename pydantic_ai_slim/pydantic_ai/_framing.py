@@ -298,6 +298,20 @@ def close_tag(tag: FramingTag | RegisteredTag | FrameworkTag) -> str:
     return f'</{tag}>'
 
 
+def refuse_framework_tag(tag: str) -> None:
+    """Raise unless `tag` is one a capability may render: not the voice tag, and not one of the framework's own."""
+    if tag == SYSTEM_TAG:
+        raise UserError(
+            "`'system'` is the framework's voice tag, which only Pydantic AI renders: put instructions you wrote in a "
+            '`SystemPromptPart`, and frame other content in a data tag.'
+        )
+    if tag.lower().startswith(FRAMEWORK_TAG_PREFIX):
+        raise UserError(
+            f"{tag!r} is one of the framework's own tags, which only Pydantic AI renders: "
+            f'tags starting with {FRAMEWORK_TAG_PREFIX!r} are reserved for it.'
+        )
+
+
 def wrap(tag: FramingTag | RegisteredTag | FrameworkTag, body: str, /, **attrs: str | None) -> str:
     """Core's [`wrap`][pydantic_ai.framing.wrap], which also takes the `'system'` voice tag.
 

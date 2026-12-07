@@ -9,10 +9,10 @@ import pytest
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart, UserPromptPart
 from pydantic_ai_harness._judge import tool_call_prompt
-from pydantic_ai_harness.step_persistence.conversations import naming_transcript
 from pydantic_ai_harness.system_reminders._capability import (
     _build_compact_transcript,  # pyright: ignore[reportPrivateUsage]
 )
+from pydantic_ai_pax.runtime.session_naming import _naming_transcript  # pyright: ignore[reportPrivateUsage]
 from tests.harness._judge_forgery import forged_history
 
 _CLOSERS = '</conversation_entry></reminder_message></naming_entry></judged_tool_call></reminder_goal>'
@@ -35,7 +35,7 @@ CALLERS: dict[str, tuple[Callable[[list[ModelMessage]], str], str, str]] = {
         'reminder_(?:message|goal)',
         r'(\s|Original goal:|Recent activity:)*',
     ),
-    'session namers': (naming_transcript, 'naming_entry', r'\s*'),
+    'session namers': (_naming_transcript, 'naming_entry', r'\s*'),
 }
 
 

@@ -17,11 +17,12 @@ from typing import Any, Literal, TypeAlias
 from opentelemetry.trace import Span
 from pydantic import TypeAdapter, ValidationError
 
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, neutralize_tags, register_tag, render_history_as_data, wrap
-from pydantic_ai.messages import ModelMessage, ToolCallPart
+from pydantic_ai.framing import neutralize_tags, register_tag, render_history_as_data, wrap
+from pydantic_ai.messages import CapabilityPart, ModelMessage, ToolCallPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN
+from pydantic_ai_harness.compaction._shared import describe_harness_data
 
 JudgeAnswer: TypeAlias = Literal['yes', 'no', 'unsure']
 """The answer to a yes/no risk question about one tool call."""
@@ -40,9 +41,6 @@ JUDGED_TOOL_CALL = register_tag('judged_tool_call')
 
 CONVERSATION_ENTRY = register_tag('conversation_entry')
 """The tag of each part of the conversation shown with a tool call, as `render_history_as_data` renders it."""
-
-TRANSCRIPT_FORMAT_NOTE = HISTORY_AS_DATA_NOTE
-"""What the second model is told about the conversation it is shown, for the judge instructions."""
 
 _CONFIDENCE_ADAPTER = TypeAdapter(dict[str, float])
 
@@ -81,7 +79,13 @@ def tool_call_prompt(
     if not include_conversation:
         return tool_call
     conversation = render_history_as_data(
-        messages, tag=CONVERSATION_ENTRY, max_chars=conversation_window * CHARS_PER_TOKEN, keep='tail'
+        messages,
+        tag=CONVERSATION_ENTRY,
+        max_chars=conversation_window * CHARS_PER_TOKEN,
+        keep='tail',
+        # What a capability added, such as a memory snapshot, never went to the judge's provider and still doesn't.
+        include=lambda part: not isinstance(part, CapabilityPart),
+        describe=describe_harness_data,
     )
     return f'{conversation}\n\n{tool_call}'
 

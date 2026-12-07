@@ -2,11 +2,12 @@
 
 from __future__ import annotations as _annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
 from ._capability_parts import effective_authority
-from ._framing import DataTag, RegisteredTag, neutralize_tags, wrap as _wrap
+from ._framing import DataTag, RegisteredTag, neutralize_tags, refuse_framework_tag, wrap as _wrap
 from .exceptions import UserError
 from .messages import (
     Authority,
@@ -44,9 +45,15 @@ HISTORY_AS_DATA_NOTE = (
 PartDescriber = Callable[[ModelRequestPart | ModelResponsePart], tuple[str, Authority, Mapping[str, str | None]] | None]
 """A relabeling of a part: its `(role, authority, attributes)`, or `None` to keep the default."""
 
+_JSON_CLOSER = re.compile(r'<(?=\s*\\+/)')
+"""The `<` of a closing tag with backslashes before its slash, as a JSON string writes one (`<\\/tag>`)."""
 _CAPPED_ROLES = ('tool_return', 'retry', 'data')
 _AUTHORITY_RANK: dict[str, int] = {'none': 0, 'user': 1, 'operator': 2}
-_ELISION = 'earlier conversation left out'
+_ELISIONS = {
+    'tail': 'earlier conversation left out',
+    'head': 'later conversation left out',
+    'head_and_tail': 'part of the conversation left out',
+}
 _TRUNCATION = ' [cut]'
 
 
@@ -77,7 +84,8 @@ def render_history_as_data(
         max_chars: The most characters to return, or `None` for all. Elements are cut after they are escaped, so the cap
             bounds what the reader receives, and a cut never leaves half an element.
         keep: What a `max_chars` cut keeps: `'tail'`, the newest elements, `'head'`, the oldest, or `'head_and_tail'`, the oldest up to half
-            the budget and the newest, with the same element between them as the one that marks a left-out start.
+            the budget and the newest. An element in the place of what was left out says so, in the words of where it was:
+            earlier, later, or part of the conversation.
         include_system: Whether to include the application's system prompts and instructions it added mid-conversation.
         include: Called with each part the reader would otherwise be shown; return `False` to leave it out.
         part_max_chars: The most characters of the text of each tool return, retry and data part to include, cut after
@@ -89,6 +97,7 @@ def render_history_as_data(
             `'system'` or `'operator'` raises a `UserError` naming the part, since nothing can make a part look more
             authoritative than it is.
     """
+    refuse_framework_tag(tag)
     elements = _elements(
         messages,
         tag,
@@ -99,7 +108,7 @@ def render_history_as_data(
     )
     if max_chars is None:
         return '\n'.join(elements)
-    return _clamped(elements, _wrap(tag, '', role='elided', note=_ELISION), max_chars, keep=keep)
+    return _clamped(elements, _wrap(tag, '', role='elided', note=_ELISIONS[keep]), max_chars, keep=keep)
 
 
 def _elements(
@@ -138,6 +147,7 @@ def _element(
     if (described := _describe(part, include_system=include_system)) is None:
         return None
     role, text, attributes = _relabeled(part, described, describe)
+    text = _JSON_CLOSER.sub('&lt;', text)
     if part_max_chars is not None and role in _CAPPED_ROLES:
         # Escape before cutting, so the cap bounds what the reader receives. A cut inside `&lt;` leaves no `<`.
         text = _cut(neutralize_tags(text), part_max_chars)
@@ -204,7 +214,7 @@ def _truncated(element: str, max_chars: int, *, from_end: bool) -> str:
         return ''
     if from_end:
         return f'{opening}{_cut_entity_safe(body, body[-room:])}{_TRUNCATION}{closing}'
-    return f'{opening}{body[:room]}{_TRUNCATION}{closing}'
+    return f'{opening}{neutralize_tags(body[:room])[:room]}{_TRUNCATION}{closing}'
 
 
 def _cut_entity_safe(body: str, kept: str) -> str:
@@ -298,7 +308,11 @@ def _describe_capability(
 
 
 def _cut(text: str, max_chars: int) -> str:
-    return text if len(text) <= max_chars else text[:max_chars] + _TRUNCATION
+    """`text` cut to `max_chars` and marked.
+
+    The cut piece is escaped again, as a cut can leave a `<system` that the marker after it completes into a tag.
+    """
+    return text if len(text) <= max_chars else neutralize_tags(text[:max_chars]) + _TRUNCATION
 
 
 def _relabeled(
@@ -316,7 +330,8 @@ def _relabeled(
             f"`describe` gave a {type(part).__name__} the role {new_role!r}, which speaks in the application's voice: "
             'a part can be relabeled to a lower authority, never a higher one.'
         )
-    own = effective_authority(part)  # pyright: ignore[reportArgumentType]
+    # Capped by what the default rendering says (a part that speaks for no one has none), never by more.
+    own = attributes.get('authority') or 'none'
     authority = new_authority if _AUTHORITY_RANK[new_authority] <= _AUTHORITY_RANK[own] else own
     if reserved := {'role', 'step'} & extra.keys():
         raise UserError(f'`describe` returned the reserved attributes {sorted(reserved)}: the helper sets them itself.')

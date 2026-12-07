@@ -30,6 +30,7 @@ from pydantic_ai._instructions import instruction_window_start, is_loaded_block,
 from pydantic_ai._utils import is_str_dict
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
+    Authority,
     CapabilityLoadDeltaPart,
     CapabilityPart,
     CompactionPart,
@@ -1155,6 +1156,15 @@ def _split_legacy_part(part: ModelRequestPart) -> list[ModelRequestPart]:
     if group:
         parts.append(replace(part, content=group))
     return parts
+
+
+def describe_harness_data(
+    part: ModelRequestPart | ModelResponsePart,
+) -> tuple[str, Authority, dict[str, str | None]] | None:
+    """The label `render_history_as_data` gives user-channel content a harness capability added: data, never the user's."""
+    if isinstance(part, UserPromptPart) and (origin := harness_data_origin(part)) is not None:
+        return 'data', 'none', {'origin': origin}
+    return None
 
 
 def is_harness_data(part: ModelRequestPart) -> bool:

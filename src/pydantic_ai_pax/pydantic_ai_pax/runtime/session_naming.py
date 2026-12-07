@@ -4,27 +4,46 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Literal
 
 import anyio
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.framing import HISTORY_AS_DATA_NOTE
-from pydantic_ai.messages import ModelResponse
+from pydantic_ai.framing import HISTORY_AS_DATA_NOTE, neutralize_tags, register_tag, render_history_as_data
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.step_persistence.conversations import (
-    ConversationSummary,
-    SqliteSessionStore,
-    naming_transcript,
-)
+from pydantic_ai_harness.compaction._shared import describe_harness_data
+from pydantic_ai_harness.step_persistence.conversations import ConversationSummary, SqliteSessionStore
 from pydantic_ai_pax.runtime.auxiliary_usage import AuxiliaryUsageStore, usage_from_messages
 from pydantic_ai_pax.runtime.imported_sessions import with_source_tags
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
+
+_NAMING_ENTRY = register_tag('naming_entry')
+"""The tag of each message in the conversation a session namer is shown."""
+
+
+def _naming_transcript(
+    messages: Sequence[ModelMessage], *, max_chars: int | None = None, keep: Literal['head', 'tail'] = 'tail'
+) -> str:
+    """The user and assistant text of `messages` as data for a session namer: one escaped element per message.
+
+    Tool output and reasoning are left out, so a tool's text can't pass for the user's. With `max_chars`, whole
+    elements are left out until it fits, from the start (`keep='tail'`) or from the end (`keep='head'`).
+    """
+    return render_history_as_data(
+        messages,
+        tag=_NAMING_ENTRY,
+        max_chars=max_chars,
+        keep=keep,
+        include=lambda part: isinstance(part, UserPromptPart | TextPart),
+        describe=describe_harness_data,
+    )
 
 
 class SessionName(BaseModel):
@@ -249,18 +268,21 @@ class SessionNamer:
             return None
         # A bounded current tail, rather than a message-count cursor, remains valid after
         # compaction and recovery. A generated name, or else the conversation's start, supplies older context.
-        digest = naming_transcript(saved.messages, max_chars=2400)
+        digest = _naming_transcript(saved.messages, max_chars=2400)
         if not digest.strip():
             return None
         if saved.summary.title_source == 'generated':
-            context = f'Previous title: {saved.summary.title}\nPrevious detail: {saved.summary.subtitle}\n'
+            context = (
+                f'Previous title: {neutralize_tags(saved.summary.title)}\n'
+                f'Previous detail: {neutralize_tags(saved.summary.subtitle)}\n'
+            )
         else:
             # A fallback title is a placeholder cut from the first prompt, not a name to keep stable: sessions
             # started from one template would all keep the same prefix. Their distinguishing detail, such as
             # an issue number, may lie past it and have left the tail, so the namer sees the start instead.
-            full = naming_transcript(saved.messages)
+            full = _naming_transcript(saved.messages)
             context = (
-                f'Conversation start:\n{naming_transcript(saved.messages, max_chars=400, keep="head")}\n'
+                f'Conversation start:\n{_naming_transcript(saved.messages, max_chars=400, keep="head")}\n'
                 if len(full) > len(digest)
                 else ''
             )
@@ -302,7 +324,7 @@ def _sibling_titles(siblings: list[ConversationSummary], *, client: NamingClient
     others = [sibling.title for sibling in siblings if client.may_see(sibling)]
     if not others:
         return ''
-    listed = ''.join(f'- {other}\n' for other in others[:10])
+    listed = ''.join(f'- {neutralize_tags(other)}\n' for other in others[:10])
     return f'Titles of other sessions in this workspace, which this title must differ from:\n{listed}'
 
 
