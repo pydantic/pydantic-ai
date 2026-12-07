@@ -3606,3 +3606,13 @@ def test_the_innermost_root_dir_wins(roots: tuple[str | None, ...], innermost: s
 def test_file_systems_that_cannot_conjoin_raise(first: FileSystem[None], second: FileSystem[None], match: str) -> None:
     with pytest.raises(UserError, match=match):
         _combined_file_system(first, second)
+
+
+@pytest.mark.parametrize(
+    'roots',
+    [('//srv/repo/..', '//srv/repo/'), ('//srv/repo/', '//srv/repo/..')],
+)
+def test_posix_double_slash_roots_are_not_read_as_windows_drives(roots: tuple[str, str]) -> None:
+    """`//srv/repo/..` is `/srv` and `//srv/repo/` is `/srv/repo` for POSIX, so neither contains the other."""
+    with pytest.raises(UserError, match='only be compared'):
+        _combined_file_system(*(FileSystem[None](root_dir=root) for root in roots))

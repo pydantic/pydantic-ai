@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import ntpath
 import posixpath
+import re
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.exceptions import UserError
@@ -338,13 +339,18 @@ class FileSystem(RecordsStated, AbstractCapability[AgentDepsT]):
         return self._toolset
 
 
+_DRIVE_LETTER = re.compile(r'^[A-Za-z]:')
+"""A Windows drive letter, which is what makes a root Windows-spelled rather than POSIX."""
+
+
 def _spelling(root: str | Path | None) -> str:
     """`root` as the workspace spells it, normalized; `None`, the working directory, as `.`."""
     if root is None:
         return '.'
     spelling = workspace_path(Path(root))
-    if PureWindowsPath(str(root)).drive:
+    if _DRIVE_LETTER.match(str(root)):
         # `C:/` is the drive's root and `C:` its working directory, which POSIX normalization would equate.
+        # Only a letter drive is Windows: `ntpath` reads POSIX `//srv/repo/..` as a UNC drive and keeps it.
         return ntpath.normpath(str(root)).replace('\\', '/')
     return posixpath.normpath(spelling)
 
@@ -363,7 +369,7 @@ def _innermost_root(roots: Sequence[str | Path | None]) -> str | Path | None:
     if len(distinct) == 1:
         return next(iter(distinct.values()))
     # A Windows path such as `C:/repo` is absolute too, as `root_spelling` reads it.
-    absolute = [spelling for spelling in distinct if posixpath.isabs(spelling) or PureWindowsPath(spelling).drive]
+    absolute = [spelling for spelling in distinct if posixpath.isabs(spelling) or _DRIVE_LETTER.match(spelling)]
     if absolute:
         raise UserError(
             'These `FileSystem` capabilities share an id, so every `root_dir` applies, but '
