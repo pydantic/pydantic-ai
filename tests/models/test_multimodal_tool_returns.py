@@ -267,7 +267,7 @@ the user channel as the developer wrote it, and to an `UploadedFile`, which only
 # values of that dimension.
 ERROR_OVERRIDES: dict[tuple[ProviderName, FileType, ContentSource | None, ReturnStyle | None], ExpectError] = {
     ('openai_responses', 'audio', 'binary', None): ExpectError(
-        NotImplementedError, r'(?i)audio.*openai responses|unsupported binary'
+        NotImplementedError, r'(?i)audio.*openai responses|unsupported binary', feature='audio_input'
     ),
     # Vertex AI can't crawl certain URLs blocked by robots.txt (gstatic.com, test-videos.co.uk).
     # force_download variants work since the client downloads locally before sending to Vertex.
