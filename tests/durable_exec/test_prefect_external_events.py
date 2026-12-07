@@ -227,6 +227,23 @@ async def test_a_value_not_stored_by_resolve_external_event_fails_the_wait() -> 
     assert records.deleted == []
 
 
+async def test_an_input_whose_key_only_starts_with_the_wait_key_is_ignored() -> None:
+    async def store_a_lookalike_then_approve(token: str) -> None:
+        flow_run_id, _, event_key = token.rpartition(':')
+        # Stored first, so Prefect's oldest-first prefix filter returns it ahead of the wait's own input.
+        await acreate_flow_run_input(
+            key=f'pydantic-ai-external-event-{event_key}-audit',
+            value={'error': 'not the decision'},
+            flow_run_id=uuid.UUID(flow_run_id),
+        )
+        await _approve(token)
+
+    records = _Records(respond=store_a_lookalike_then_approve)
+
+    assert await _run(_agent(records)) == 'success: deleted a.txt'
+    assert records.deleted == ['a.txt']
+
+
 async def test_a_retried_flow_replays_the_wait_without_asking_again() -> None:
     records = _Records(respond=_approve)
     agent = _agent(records)

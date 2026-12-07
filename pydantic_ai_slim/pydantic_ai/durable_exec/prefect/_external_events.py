@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 from anyio import sleep
 from prefect import task
+from prefect.client.schemas.objects import FlowRunInput
 from prefect.context import FlowRunContext
 from prefect.exceptions import PrefectHTTPStatusError
 from prefect.input.actions import acreate_flow_run_input, afilter_flow_run_input
@@ -130,16 +131,16 @@ async def _poll(flow_run_id: UUID, event_key: str, deadline: datetime | None) ->
     """The outcome stored under the wait's key, or `None` when `deadline` passes without one."""
     key = f'{_KEY_PREFIX}{event_key}'
     while True:
-        stored = await afilter_flow_run_input(key_prefix=key, limit=1, flow_run_id=flow_run_id)
+        stored = await _read(flow_run_id, key)
         # An input created after the deadline came too late, even when this poll only starts after it, as it does
         # in a flow retried after its process died mid-wait.
         # Prefect types `created` with its own datetime alias, which the type checker can't resolve.
-        created: datetime | None = getattr(stored[0], 'created', None) if stored else None
+        created: datetime | None = getattr(stored, 'created', None)
         if created is not None and deadline is not None and created > deadline:
             return None
-        if stored:
+        if stored is not None:
             try:
-                return _input_adapter.validate_python(loads(stored[0].value))
+                return _input_adapter.validate_python(loads(stored.value))
             except ValueError:
                 return {
                     'error': 'The flow run input stored to resolve the wait was not stored by '
@@ -152,6 +153,22 @@ async def _poll(flow_run_id: UUID, event_key: str, deadline: datetime | None) ->
         if remaining <= 0:
             return None
         await sleep(min(_POLL_INTERVAL_SECONDS, remaining))
+
+
+async def _read(flow_run_id: UUID, key: str) -> FlowRunInput | None:
+    """The flow run input stored under exactly `key`.
+
+    Prefect filters inputs by key prefix, so an input whose key only starts with `key` is skipped rather than
+    taken as the outcome or left to hide the input under `key` itself.
+    """
+    skipped: set[str] = set()
+    while stored := await afilter_flow_run_input(
+        key_prefix=key, limit=1, exclude_keys=skipped, flow_run_id=flow_run_id
+    ):
+        if stored[0].key == key:
+            return stored[0]
+        skipped.add(stored[0].key)
+    return None
 
 
 async def resolve_external_event(token: str, payload: object) -> None:
