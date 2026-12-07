@@ -416,12 +416,13 @@ def escape_sealed_copies(text: str) -> str:
     """
     if not any(char in text for char in _COULD_FOLD_TO_A_TAG):
         return text
-    tags = [(m, _comparable(m.group())) for m in _TAG_CANDIDATE.finditer(text)]
-    if not any(_is_seal_opener(folded) for _, folded in tags):
+    # Two passes, so a text with no copy keeps nothing: a candidate is folded and dropped while looking for an opener.
+    if not any(_is_seal_opener(_comparable(m.group())) for m in _TAG_CANDIDATE.finditer(text)):
         return text
     parts: list[str] = []
     end = 0
-    for match, folded in tags:
+    for match in _TAG_CANDIDATE.finditer(text):
+        folded = _comparable(match.group())
         if not (_is_seal_opener(folded) or _SEAL_COPY_CLOSER.match(folded)):
             continue
         tag = match.group()
