@@ -983,15 +983,12 @@ SUITE_ENGINES: tuple[Engine, ...] = ('dbos', 'temporal')
 there, and `untested` under the others."""
 
 ENGINE_SUPPORT: Mapping[str, Mapping[Engine, Support]] = {
-    **{
-        name: {
-            'temporal': Support(
-                'broken',
-                'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-                issue=14403,
-            )
-        }
-        for name in ('CompactOnRequest', 'PydanticAIDocs')
+    'CompactOnRequest': {
+        'temporal': Support(
+            'broken',
+            'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
+            issue=14403,
+        )
     },
     'Timers': {
         engine: Support(
