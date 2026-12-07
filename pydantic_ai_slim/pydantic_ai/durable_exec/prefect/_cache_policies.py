@@ -233,15 +233,17 @@ def _is_framework_class(cls: type) -> bool:
 def _framework_field_names(cls: 'type[DataclassInstance]') -> frozenset[str]:
     """The dataclass fields of `cls` that a `pydantic_ai` class introduces.
 
-    All of them for a `pydantic_ai` class. For a class defined elsewhere, those it inherits from a `pydantic_ai`
-    dataclass unchanged, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or
-    redeclares itself: a dataclass reuses the field objects it inherits, so a redeclared one is a different object.
+    All of them for a `pydantic_ai` class. For a class defined elsewhere, those it inherits unchanged from a message
+    dataclass, like the `timestamp` of a tool part subclassed with `kind=`, but not the fields it adds or redeclares
+    itself: a dataclass reuses the field objects it inherits, so a redeclared one is a different object. Only message
+    bases count: an application's subclass of another `pydantic_ai` class, such as a `Conversation` passed as `deps`,
+    keeps its identifiers in the key, since a tool may load data by them.
     """
     if _is_framework_class(cls):
         return frozenset(f.name for f in fields(cls))
     framework_names: set[str] = set()
     for base in cls.__mro__:
-        if _is_framework_class(base):
+        if base.__module__ == 'pydantic_ai.messages':
             base_fields = base.__dict__.get('__dataclass_fields__', {})
             framework_names.update(f.name for f in fields(cls) if base_fields.get(f.name) is f)
     return frozenset(framework_names)
