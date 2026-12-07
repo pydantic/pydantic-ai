@@ -371,7 +371,7 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 ### Find a new one: `/model add`
 
 `/model add` lists every provider, then that provider's models, with the context size and
-price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Ctrl</kbd>+<kbd>S</kbd> to change its
+price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)

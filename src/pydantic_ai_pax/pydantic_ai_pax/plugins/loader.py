@@ -61,6 +61,7 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     SidePanel,
     TaskCatalog,
+    TaskRenderer,
     TurnStart,
     bare_screen,
     collect,
@@ -423,7 +424,11 @@ class SessionPlugins(Generic[DepsT]):
 
     def renderers(self) -> list[Renderer]:
         """Consulted before the default display, in load order."""
-        return [loaded.plugin.render for loaded in self._loaded.values() if loaded.plugin.has_render]
+        return [loaded.plugin.render for loaded in self._loaded.values() if _has_render(loaded.plugin)]
+
+    def task_renderers(self) -> list[TaskRenderer]:
+        """Consulted for each delegated task's non-delta stream events, in load order."""
+        return [loaded.plugin.render_task for loaded in self._loaded.values() if _has_render_task(loaded.plugin)]
 
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""
@@ -996,7 +1001,7 @@ class SessionPlugins(Generic[DepsT]):
         """Open the plugin's settings menu, then load it again if its saved settings changed."""
         _requested('configure', name)
         async with self._settings_open(name) as loaded:
-            if not loaded.plugin.has_configure:
+            if not _has_configure(loaded.plugin):
                 raise ValueError(f'Plugin {name} has no settings menu; replace its declaration with /plugins add.')
             return await loaded.plugin.configure()
 
@@ -1074,7 +1079,7 @@ class SessionPlugins(Generic[DepsT]):
     def configurable(self, name: str) -> bool:
         """Whether the plugin is loaded and offers a settings menu by overriding `configure`."""
         loaded = self._entry(name).loaded
-        return loaded is not None and loaded.plugin.has_configure
+        return loaded is not None and _has_configure(loaded.plugin)
 
     async def _configure_new(self, name: str, message: str) -> str:
         """After enable or add, open a newly loaded plugin's settings menu, if it has one."""
@@ -1258,6 +1263,22 @@ def _check_not_included(entry: PluginEntry[DepsT]) -> None:
         raise ValueError(f'{entry.name} is included in {entry.included_in}; disable {entry.included_in} to use it.')
 
 
+def _has_configure(plugin: Plugin[BaseModel, DepsT]) -> bool:
+    """Whether `plugin` offers a settings menu, by overriding `settings_menu` or `configure`."""
+    cls = type(plugin)
+    return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
+
+
+def _has_render(plugin: Plugin[BaseModel, DepsT]) -> bool:
+    """Whether `plugin` overrides `render`."""
+    return type(plugin).render is not Plugin.render
+
+
+def _has_render_task(plugin: Plugin[BaseModel, DepsT]) -> bool:
+    """Whether `plugin` overrides `render_task`."""
+    return type(plugin).render_task is not Plugin.render_task
+
+
 def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
@@ -1273,7 +1294,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
         error=entry.error,
         notice=entry.ignored,
         provides=loaded.summary() if loaded is not None else '',
-        has_menu=loaded is not None and loaded.plugin.has_configure,
+        has_menu=loaded is not None and _has_configure(loaded.plugin),
         settings_menu=loaded is not None and loaded.plugin.settings_menu() is not None,
         settings_model=None if settings is None else model,
         settings=settings,

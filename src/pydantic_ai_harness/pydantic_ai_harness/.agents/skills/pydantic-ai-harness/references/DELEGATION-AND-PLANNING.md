@@ -16,6 +16,7 @@ independently run sessions), `DynamicWorkflow` (the model scripts sub-agent call
 | Fan-out, chaining, voting, or retry loops over sub-agents, where intermediate results should not enter the parent context | `DynamicWorkflow` |
 | A second opinion from another (often stronger) model, not a task hand-off | `Advisor` |
 | Keep a checklist across a long run, or hand a plan from a planner run to an executor run | `Planning` |
+| Explore and plan read-only until a person approves `exit_plan_mode`, then continue implementing in the same run | `PlanMode` |
 | A slow tool should not block the agent | `BackgroundTools` |
 
 Start with `SubAgents` when unsure; its sub-agents move to a `DynamicWorkflow` catalog unchanged.
@@ -99,6 +100,50 @@ Gotchas:
   `PlanDeletedEvent` from `pydantic_ai_harness.planning`, via `@agent.on_event(...)`. Only mutations
   made through the tools emit them; direct `PlanStore` calls do not. Store `event_emitter=` is deprecated.
 - The planner's "do not implement" discipline comes from its instructions and toolsets, not from `Planning`.
+
+## PlanMode and PlanModeGuard
+
+Read-only planning mode (`PlanMode` bundles `PlanModeGuard` with `Planning`) with an in-run approval gate
+(`exit_plan_mode`). While active, denies `FileSystem` writes (`write_file`, `edit_file`, `create_directory`),
+shell-declared commands, `IPythonCodeMode` cells, and non-`read_only` `SubAgents` delegations (plus
+`message_task`/`answer_task`), downgrades `CodeMode` `'read-write'` mounts to `'read-only'` (`'overlay'` mounts stay
+writable), and states `DEFAULT_PLAN_MODE_INSTRUCTIONS` via an append-only `InstructionPart` (`on_change='append'`).
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import HandleDeferredToolCalls, LocalWorkspace
+
+from pydantic_ai_harness import FileSystem, PlanMode, Shell
+from pydantic_ai_harness.plan_mode import (
+    PlanApprovalDecision,
+    PlanApprovalRequest,
+    plan_approval_ask,
+)
+
+
+async def approve(request: PlanApprovalRequest) -> PlanApprovalDecision:
+    return PlanApprovalDecision(approved=True)
+
+
+agent = Agent(
+    'test',
+    capabilities=[
+        LocalWorkspace('.'),
+        FileSystem(),
+        Shell(),
+        PlanMode(),
+        HandleDeferredToolCalls(plan_approval_ask(approve)),
+    ],
+)
+```
+
+Key parameters: `active=True` (`bool | Callable[[RunContext], bool]`), `planning=True` (`bool | Planning`),
+`instructions=DEFAULT_PLAN_MODE_INSTRUCTIONS`, `on_approve=None` (sync or async callback), `id='plan_mode'`.
+Approving `exit_plan_mode` turns plan mode off and continues the same run under normal `Permissions`;
+declining keeps plan mode active and sends `feedback` to the model. Without `HandleDeferredToolCalls`, include
+`DeferredToolRequests` in `output_type` so the run pauses and returns the held `exit_plan_mode` call instead of
+raising. On durable engines without external events (DBOS, Prefect), pass
+`HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approver))`.
 
 ## SubAgents
 
@@ -508,8 +553,11 @@ async def slow_research(query: str) -> str:
     return f'Findings for {query!r}'
 ```
 
-`BackgroundTools(tools={'background': True})` takes any `ToolSelector`: `'all'`, names, metadata
-dict, or `lambda ctx, td: ...`. `metadata={'background': 'optional'}` adds a `run_in_background`
+The default selects tools with `metadata={'background': True}`, or `long_running=True` in their
+`ToolAnnotations`; explicit `background` metadata wins over the annotation (`False` keeps a
+long-running tool in the foreground). `BackgroundTools(tools=...)` takes any `ToolSelector`
+instead: `'all'`, names, metadata dict, or `lambda ctx, td: ...`; it replaces the default, so the
+annotation only counts if it checks it. `metadata={'background': 'optional'}` adds a `run_in_background`
 argument the model sets per call (your function never receives it; a tool with its own
 `run_in_background` parameter raises `UserError`).
 
@@ -527,6 +575,9 @@ Gotchas:
   gives the model no background instructions, and emits one `UserWarning` per run naming the affected tools.
   With DBOS child-workflow toolsets, every other tool is marked `sequential` and runs in the foreground with
   no warning.
+- Inside an Absurd or pgtask task with `parallel_execution_mode='parallel_ordered_events'`, a run raises `UserError`
+  as soon as it prepares a tool that would run in the background (usually before the first model request, later if
+  the tool appears mid-run): suspending ends the run, which would cancel background tasks and lose their results.
 
 ## Timers
 
