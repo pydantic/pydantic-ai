@@ -48,11 +48,11 @@ flowchart TB
     cancelled["unfinished task cancelled<br/>on early stop"]:::blocked
 
     model -->|"slow_research(query)"| cap
-    cap -->|"starts background task"| tool
+    cap -->|"starts task"| tool
     cap -->|"started + task ID;<br/>model keeps working"| model
     tool -->|"finishes"| part
     part -->|"enqueued for next request"| model
-    tool -.-x|"run stops early"| cancelled
+    tool -.-x cancelled
 
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
@@ -153,24 +153,23 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
 - **History and UI adapters:** Find follow-ups in history by `BackgroundToolResultPart`; its
   `tool_name`, `tool_call_id`, and `outcome` fields identify the call. The Vercel AI and AG-UI
   message conversions omit capability parts, so follow-ups stay in server-side history.
-- **Framing and return values:** Each follow-up wraps returned text and files (adjacent text joined
-  on separate lines) in `<tool_result tool_name="..." tool_call_id="...">` tags, adding
-  `outcome="failed"` for handled failures, with a note that the tool wrote it (not the user or the
-  application) so the model reads it as the tool's output for that pending call rather than
-  something the user said. Text that looks like the frame's own tag or an application frame such as
-  `<system>` is left in place with a note naming the tool as its author, so it can't close the frame
-  early or speak as the application. Any `ToolReturn.content` follows the frame as data of its own,
-  as after a direct call's result, with a note naming the tool, or the capability that contributed
-  it. `ToolReturn.metadata` is discarded.
-- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` are
-  delivered as failed follow-ups, whether the tool raises them or a `before_tool_execute` or
-  `after_tool_execute` hook does. A `ValidationError` from such a hook is delivered the same way.
-  `ModelRetry` and `ValidationError` count toward `retries` when delivered, and a result resets the
-  count (the started message does neither, so `ctx.retry` and `ctx.last_attempt` match sequential
-  tools). Any other tool exception ends the run with the original exception; running out of retries
-  or raising `CancelledError` also ends the run. In all three cases, the run ends at its next step,
-  so a model request already in progress finishes first. A tool can call `ctx.cancel()` to stop the
-  run and its other background tools.
+- **Framing and return values:** Each follow-up wraps returned text and files (adjacent text joined on separate
+  lines) in `<tool_result tool_name="..." tool_call_id="...">` (adding `outcome="failed"` on handled
+  failures), with a note that the tool wrote it, so the model can tell it apart from user or
+  application text. Text imitating `<tool_result>` or an application frame such as `<system>` is
+  left in place with the same authorship note, so it cannot close the frame or spoof the
+  application. Any `ToolReturn.content` follows the frame as data of its own, as after a direct call's
+  result, with a note naming the tool, or the capability that contributed it.
+  `ToolReturn.metadata` is discarded.
+- **Errors and retries:** `ModelRetry`, `ToolFailed`, `ApprovalRequired`, and `CallDeferred` (from
+  the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
+  those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
+  `retries` on delivery, and a result resets the count (the started message does neither, so
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions and
+  `CancelledError` end the run with the original exception, as for a sequential tool; exhausted
+  retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
+  any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its
+  other background tasks.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history

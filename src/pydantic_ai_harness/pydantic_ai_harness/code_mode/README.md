@@ -78,7 +78,7 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 ## In practice
 
-Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, the [harness Quick start](../../README.md#quick-start) agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
+Asked for the most-discussed Hacker News story across three feeds, with its thread, submitter profile, and follow-up coverage, an agent with an MCP server and web search uses two `run_code` calls: one fetches the feeds in parallel and dedupes, filters, and ranks them in Python; the other batches `hn_get_thread`, `hn_get_user`, and `duckduckgo_search`.
 
 See [the full Logfire
 trace](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
