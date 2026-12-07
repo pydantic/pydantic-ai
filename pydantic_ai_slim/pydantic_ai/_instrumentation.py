@@ -743,6 +743,8 @@ def _redact_model_request_parameters(serialized_parameters: Any) -> dict[str, An
     if not isinstance(serialized_parameters, dict):
         return None
     parameters = cast('dict[str, Any]', serialized_parameters)
+    # The tags found in the application's prompt text; only the inferred shape holds them, as the schema excludes them.
+    parameters.pop('_lookalike_operator_tags', None)
     parts = parameters.get('instruction_parts')
     if isinstance(parts, list):
         # Each part is `InstructionPart` dumped through its own schema, so a mapping with `content`.

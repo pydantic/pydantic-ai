@@ -26,6 +26,7 @@ from pydantic_ai_harness import (
     ResetCompaction,
     SubAgents,
     SystemReminders,
+    Timers,
     TrajectoryJudge,
     WorkLog,
 )
@@ -59,6 +60,7 @@ CASES: dict[str, tuple[Callable[[], list[AbstractCapability[None]]], list[str]]]
         lambda: [SystemReminders[None](reminders=[Reminder('Be brief.', tag=None)])],
         ['generated_reminder'],
     ),
+    'Timers': (lambda: [Timers[None]()], ['scheduled_wakeup']),
     'TrajectoryJudge': (lambda: [TrajectoryJudge(model=TestModel())], ['judge_feedback']),
 }
 
