@@ -1944,7 +1944,11 @@ def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[
     offending: list[str] = []
     for name, raw_job in jobs.items():
         steps = _as_mapping(raw_job).get('steps')
-        for step in map(_as_mapping, steps if _is_object_sequence(steps) else ()):
+        pending: list[object] = [*steps] if _is_object_sequence(steps) else []
+        # `pending` grows while it is read, so the steps of a `parallel:` group are checked too.
+        for step in map(_as_mapping, pending):
+            group = step.get('parallel')
+            pending.extend(group if _is_object_sequence(group) else ())
             inputs = _as_mapping(step.get('with'))
             # The runner splits the action path on `/` and `\` and drops empty segments.
             path = str(step.get('uses', '')).partition('@')[0].casefold()

@@ -3413,3 +3413,15 @@ def test_at_claude_setup_checkout_matches_every_spelling_of_the_action(tmp_path:
     )
     (violation,) = check_at_claude_setup_checkout(workflows)
     assert violation.message.endswith('Jobs: `at-claude`.')
+
+
+@pytest.mark.parametrize('depth', [pytest.param(1, id='one-level'), pytest.param(2, id='two-levels')])
+def test_at_claude_setup_checkout_reads_parallel_groups(tmp_path: Path, depth: int):
+    """A checkout inside `parallel:` groups is checked at any depth."""
+    step: dict[str, object] = {'uses': 'actions/checkout@v7', 'with': {'ref': '${{ github.sha }}'}}
+    for _ in range(depth):
+        step = {'parallel': [step]}
+    workflows = tmp_path / '.github' / 'workflows'
+    _write(workflows / 'at-claude.yml', yaml.safe_dump({'jobs': {'at-claude': {'steps': [step]}}}))
+    (violation,) = check_at_claude_setup_checkout(workflows)
+    assert violation.message.endswith('Jobs: `at-claude`.')
