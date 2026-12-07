@@ -58,7 +58,8 @@ class PGTaskOperationBackend(JournalCallableOperationBackend[None]):
 
     def execution_attempt(self) -> int:
         steps = current_task_steps()
-        if steps is None:  # pragma: no cover - durable capabilities only wrap model requests inside a task
+        # Durable capabilities only wrap model requests inside a task.
+        if steps is None:  # pragma: no cover
             return 1
         # The task's attempt counts claims of the whole task (a resume after a sleep or signal is a new claim), so a
         # model step may skip numbers, and a `retry_after` wait adds to it.

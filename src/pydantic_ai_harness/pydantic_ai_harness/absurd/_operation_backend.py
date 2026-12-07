@@ -123,7 +123,8 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
 
     def execution_attempt(self) -> int:
         task_ctx = current_async_task_context()
-        if task_ctx is None:  # pragma: no cover - durable capabilities only wrap model requests inside a task
+        # Durable capabilities only wrap model requests inside a task.
+        if task_ctx is None:  # pragma: no cover
             return 1
         # Absurd has no public accessor for the claimed task's attempt. It counts attempts of the whole task (a durable
         # sleep keeps the attempt), so a model step may skip numbers, and a `retry_after` wait adds to it.
