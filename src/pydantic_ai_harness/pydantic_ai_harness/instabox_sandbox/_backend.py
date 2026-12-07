@@ -434,6 +434,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
         self._shell = _ShellFilesystem(self)
         self._lock = anyio.Lock()
         self._close_after_operation = False
+        self._pending_close = False
         self._operations = 0
 
     @property
@@ -608,7 +609,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
         if self._client is None or not self._owns_client:
             return
         if self._operations:
-            self._close_after_operation = True
+            self._pending_close = True
             return
 
         async def close() -> None:
@@ -633,7 +634,9 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             yield
         finally:
             self._operations -= 1
-            if self._operations == 0 and self._close_after_operation and self._owns_client and self._client is not None:
+            should_close = self._close_after_operation or self._pending_close
+            if self._operations == 0 and should_close and self._owns_client and self._client is not None:
+                self._pending_close = False
                 client = self._detach_client()
                 assert client is not None
                 await _run_shielded(lambda: _close_quietly(client))

@@ -61,6 +61,24 @@ def _not_running(machine: FakeMachine) -> ConflictError:
     )
 
 
+def _start_stdin_thread(
+    proc: subprocess.Popen[bytes], stdin: str | bytes | bytearray | memoryview | None
+) -> threading.Thread | None:
+    if stdin is None or proc.stdin is None:
+        return None
+    raw_stdin = stdin.encode('utf-8') if isinstance(stdin, str) else bytes(stdin)
+
+    def _write_stdin(pipe: Any, data: bytes) -> None:
+        with suppress(BrokenPipeError, OSError):
+            if data:
+                pipe.write(data)
+            pipe.close()
+
+    thread = threading.Thread(target=_write_stdin, args=(proc.stdin, raw_stdin), daemon=True)
+    thread.start()
+    return thread
+
+
 def _base_env() -> dict[str, str]:
     env = {key: value for key in _SAFE_HOST_ENV_KEYS if (value := os.environ.get(key)) is not None}
     env.setdefault('PATH', '/usr/local/bin:/usr/bin:/bin')
@@ -272,9 +290,8 @@ class FakeMachines:
         machine.state = 'deleted'
         machine.ready = False
         for proc in machine.processes:
-            if proc.poll() is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
         return Operation(
             id=f'op_del_{machine.id}',
             machine_id=machine.id,
@@ -336,19 +353,13 @@ class FakeMachines:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
 
-        if stdin is not None and proc.stdin is not None:
-            raw_stdin = stdin.encode('utf-8') if isinstance(stdin, str) else bytes(stdin)
-            with suppress(BrokenPipeError, OSError):
-                if raw_stdin:
-                    proc.stdin.write(raw_stdin)
-                proc.stdin.close()
-
         stdout_buf = bytearray()
         stderr_buf = bytearray()
         out_thread = threading.Thread(target=_read_pipe, args=(proc.stdout, stdout_buf), daemon=True)
         err_thread = threading.Thread(target=_read_pipe, args=(proc.stderr, stderr_buf), daemon=True)
         out_thread.start()
         err_thread.start()
+        in_thread = _start_stdin_thread(proc, stdin)
 
         timed_out = False
         sig_name = ''
@@ -363,8 +374,9 @@ class FakeMachines:
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=2)
 
-        out_thread.join(timeout=_DRAIN_GRACE)
-        err_thread.join(timeout=_DRAIN_GRACE)
+        for thread in (in_thread, out_thread, err_thread):
+            if thread is not None:
+                thread.join(timeout=_DRAIN_GRACE)
 
         if machine.state in ('deleted', 'deleting', 'error'):
             raise APIConnectionError(f'lost connection to sandbox {machine.id}: sandbox was {machine.state}')
@@ -689,9 +701,8 @@ class FakeInstabox:
         deadline = time.monotonic() + 5.0
         for machine in self.machines.values():
             for proc in machine.processes:
-                if proc.poll() is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 remaining = max(0.05, deadline - time.monotonic())
                 with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=remaining)

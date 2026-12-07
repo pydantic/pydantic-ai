@@ -648,3 +648,25 @@ async def test_destroy_machine_retries_operation_conflict(host: FakeInstabox, mo
     host.delete_errors.append(instabox.ConflictError('bad confirm', code='delete_confirmation_required', status=409))
     with pytest.raises(instabox.ConflictError):
         await destroy_machine(None, machine2.id)
+
+
+async def test_deferred_aclose_resets_flag_so_reused_backend_retains_client(host: FakeInstabox) -> None:
+    backend = InstaboxSandboxBackend()
+    await backend.working_dir()
+    first_client = host.clients[0]
+
+    # Defer aclose() while an operation is active; the first client closes once that op ends.
+    async with backend._operation():  # pyright: ignore[reportPrivateUsage]
+        await backend.aclose()
+        assert not first_client.closed
+    assert first_client.closed
+
+    # Reusing the backend opens a second client and keeps it open across multiple operations.
+    await backend.run(['true'])
+    second_client = host.clients[1]
+    assert not second_client.closed
+    await backend.run(['true'])
+    assert len(host.clients) == 2
+    assert not second_client.closed
+    await backend.aclose()
+    assert second_client.closed
