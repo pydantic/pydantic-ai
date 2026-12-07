@@ -30,6 +30,29 @@ jobs:
       # later push should keep the full tier.
       pull-requests: write
     steps:
+      # Cancelling and rerunning runs needs write access, so the label's sender must hold it too, as `bots.yml`
+      # requires for `douwebot`: a Triage user can add labels.
+      - name: Require a sender with write access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SENDER: ${{ github.event.sender.login }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+        run: |
+          if [[ "$SENDER_TYPE" != 'User' ]]; then
+            echo '::error::Only a GitHub User can request the full CI tier.'
+            exit 1
+          fi
+          if ! PERMISSION=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${SENDER}/permission" --jq '.permission' 2>/dev/null); then
+            echo '::error::Could not verify the label sender permission.'
+            exit 1
+          fi
+          case "$PERMISSION" in
+            write | admin) ;;
+            *)
+              echo '::error::The label sender must have write or admin permission.'
+              exit 1
+              ;;
+          esac
       - name: Keep the full tier after `douwebot` is removed
         if: github.event.label.name == 'douwebot'
         env:
@@ -41,9 +64,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=1" \
-            --jq '.workflow_runs[0] // empty | "\(.id) \(.status)"')
+          # Another open pull request can share this head commit, so take only a run from this one's branch in this
+          # repository. Runs are listed newest first.
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_branch == env.HEAD_REF and .head_repository.full_name == env.GITHUB_REPOSITORY)][0] // empty | \"\\(.id) \\(.status)\"")
           if [ -z "$run" ]; then
             # The next push runs `ci.yml`, whose `classify` sees the label.
             echo "No CI run for $HEAD_SHA yet; nothing to rerun."

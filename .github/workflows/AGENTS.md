@@ -797,7 +797,8 @@ API read. `check` allows a skip of exactly the jobs the fast tier skips (`allowe
 tier, so a full run still fails on a job it runs today that ends skipped. Merge groups, pushes and tags are always
 `full`.
 
-Adding either label starts `ci-full-tier.yml`, which reruns the latest `CI` run for the head commit (cancelling and
+Adding either label starts `ci-full-tier.yml`. When the sender has write access, as cancelling and rerunning runs
+requires, it reruns this pull request's latest `CI` run for the head commit (cancelling and
 waiting for it first when in progress), so `classify` re-reads the labels. It does nothing without a run, since the
 next push already reads the label, and does nothing for a fork's pull request, which is `full` already and has no
 write token. When the label is `douwebot`, it also adds `ci:full`, because the bot removes `douwebot` once it has
