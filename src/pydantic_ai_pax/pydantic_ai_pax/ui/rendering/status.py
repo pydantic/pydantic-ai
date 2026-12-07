@@ -127,7 +127,7 @@ class Status:
 
     `workspace` shortens to its last folder and `context` to its bare figure. `activity` is never
     hidden, nor is `context`'s figure: they say whether Pax is working, for which agent, and how
-    full the conversation is.
+    full the conversation is. `model` goes last because it says whose model the figures measure.
     """
 
     def clear_conversation(self) -> None:

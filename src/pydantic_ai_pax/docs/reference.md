@@ -2133,7 +2133,7 @@ Every field is independently selectable and reorderable:
 
 | Field | Shows |
 |---|---|
-| `model` | Selected model, including the focused subagent's name and short task ID when its figures are shown |
+| `model` | Selected model, or the focused subagent's model when its figures are shown |
 | `workspace` | Working directory, abbreviated to its tail, with its `trusted` / `untrusted` state when folder trust applies; hidden when empty |
 | `permissions` | The `/permissions` mode: `full access` (in the warning colour), `auto mode`, or `read-only` |
 | `context` | Used and maximum context tokens, with `?` for unknown figures |
@@ -2213,11 +2213,11 @@ its streamed output estimate, and its activity followed by its name and short
 task ID, such as `claude-sonnet-4-5 | context: 8k/200k tokens | ~1,204 streamed
 tokens | running: grep (Explore [abcd1234])`. An activity with no name is the
 main run's own, and the web UI's activity names a subagent the same way. The
-newest such subagent wins, so a nested child takes the row from its parent. When it settles, the row returns to the
-next one still running, then to the main conversation, with its figures as they
-were. Background tasks, and children below one, stay in the task panel and
-leave the footer to the main run. A subagent's figures show `?` until its model
-reports them.
+newest such subagent wins, so a nested child takes the row from its parent.
+When it settles, the row returns to the next one still running, then to the
+main conversation, with its figures as they were. Background tasks, and
+children below one, stay in the task panel and leave the footer to the main
+run. A subagent's figures show `?` until its model reports them.
 
 The shell owns a pinned editor below a Termflow live transcript panel. It uses
 Termflow's cell buffer and changed-cell painter, not a second terminal canvas or
