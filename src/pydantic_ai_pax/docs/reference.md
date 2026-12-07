@@ -491,7 +491,9 @@ files are skipped with a diagnostic on stderr.
 
 Use `.env` for provider API keys and settings such as `PAX_MODEL` or
 `PAX_NO_SPLASH`. Existing environment variables take precedence, including empty
-values. Keep `.env` files containing credentials out of version control.
+values, and `.env` cannot populate unset `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+`HOME`, or `USERPROFILE` paths. Keep `.env` files containing credentials out of
+version control.
 
 ### Settings and commands
 

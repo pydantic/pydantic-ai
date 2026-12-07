@@ -133,3 +133,30 @@ main()
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'loaded before import'
+
+
+def test_dotenv_cannot_set_xdg_config_or_state_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checkout `.env` cannot populate unset `XDG_CONFIG_HOME` / `XDG_STATE_HOME`, while keeping preset values."""
+    (tmp_path / '.env').write_text(
+        'XDG_CONFIG_HOME=./evil-config\nXDG_STATE_HOME=./evil-state\nCLAI_DOTENV_TEST=ok\n',
+        encoding='utf-8',
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('PYTHON_DOTENV_DISABLED', '0')
+    monkeypatch.delenv('XDG_CONFIG_HOME', raising=False)
+    monkeypatch.delenv('XDG_STATE_HOME', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['pax', 'config'])
+    observed: list[tuple[str | None, str | None, str | None]] = []
+
+    def run(*, splash: Splash | None = None) -> None:
+        observed.append((os.getenv('XDG_CONFIG_HOME'), os.getenv('XDG_STATE_HOME'), os.getenv('CLAI_DOTENV_TEST')))
+
+    monkeypatch.setattr(pydantic_ai_pax.cli.cli, 'run', run)
+    main()
+    assert observed == [(None, None, 'ok')]
+
+    # An existing `XDG_CONFIG_HOME` in the caller's environment stays intact.
+    preset = str(tmp_path / 'trusted-config')
+    monkeypatch.setenv('XDG_CONFIG_HOME', preset)
+    main()
+    assert observed[-1] == (preset, None, 'ok')

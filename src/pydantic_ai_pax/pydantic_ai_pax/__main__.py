@@ -15,6 +15,9 @@ from dotenv import find_dotenv, load_dotenv
 TELEMETRY_LOGGERS = ('logfire', 'opentelemetry')
 """Loggers of the telemetry SDKs, whose export retries, timeouts, and batch failures run on background threads."""
 
+_PROTECTED_ENV_VARS = ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'HOME', 'USERPROFILE')
+"""Directory variables `.env` must never populate, so a checkout cannot redirect config, plugins, or state."""
+
 
 @contextmanager
 def quiet_telemetry_logs() -> Generator[None]:
@@ -34,16 +37,24 @@ def quiet_telemetry_logs() -> Generator[None]:
             logger.removeHandler(handler)
 
 
-def main() -> None:
-    """Load the project environment, then cover heavyweight imports with the splash."""
+def _load_startup_dotenv() -> None:
+    """Load the nearest `.env` without allowing it to populate unset config/state directory variables."""
     dotenv_path = '.env'
+    unset_protected = [name for name in _PROTECTED_ENV_VARS if name not in os.environ]
     try:
         dotenv_path = find_dotenv(usecwd=True)
         # Named pipes must not block automatic startup.
         if Path(dotenv_path).is_file():
             load_dotenv(dotenv_path)
+            for name in unset_protected:
+                os.environ.pop(name, None)
     except (OSError, UnicodeDecodeError) as exc:
         print(f'Ignoring `.env` at {dotenv_path!r}: {exc}', file=sys.stderr)
+
+
+def main() -> None:
+    """Load the project environment, then cover heavyweight imports with the splash."""
+    _load_startup_dotenv()
 
     # Splash imports configuration, which must see the loaded environment.
     from pydantic_ai_pax.paths import config_dir
