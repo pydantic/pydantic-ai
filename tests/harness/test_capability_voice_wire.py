@@ -115,6 +115,8 @@ def _matrix() -> Iterator[ParameterSet]:
             marks: list[pytest.MarkDecorator] = []
             if calls.moves_cache_prefix is not None:
                 marks.append(pytest.mark.moves_cache_prefix(reason=calls.moves_cache_prefix))
+            if calls.launches_python is not None:
+                marks.append(pytest.mark.subprocess(reason=calls.launches_python, conditional=True))
             if (known := KNOWN.get((name, provider))) is not None:  # pragma: lax no cover
                 marks.append(pytest.mark.xfail(strict=True, raises=AssertionError, reason=known))
             yield pytest.param(name, provider, marks=marks, id=f'{name}-{provider}')
