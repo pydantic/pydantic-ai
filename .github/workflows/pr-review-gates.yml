@@ -165,10 +165,54 @@ jobs:
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
         run: python3 .github/scripts/review_gates.py verify
 
+  durable-exec-classify:
+    name: Classify durable-exec changes
+    needs: review-target
+    # Merge groups treat areas as admission-only.
+    if: needs.review-target.outputs.group == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # `scripts/durable_exec_contract.py` is outside `.github/`, so a change to it passes the maintainer-only gate.
+    # It runs here, with no environment, no secret and only read permissions, so it can never read the status token.
+    # `review-statuses` uses the output only for the head it recomputes, and fails the lane closed without it.
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      durable-exec: ${{ steps.classify.outputs.durable-exec }}
+    steps:
+      - name: Checkout trusted default-branch classifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/pr_gates.py
+            .github/scripts/review_gates.py
+            .github/scripts/pr_review_checks.py
+            .github/scripts/publish_douwebot_review.py
+            .github/scripts/publish_pr_review_checks.py
+            .github/scripts/check_api_compatibility.py
+            .github/scripts/requirements.txt
+            scripts/durable_exec_contract.py
+            scripts/durable_exec_contract.json
+          sparse-checkout-cone-mode: false
+      - name: Install pinned script dependencies
+        run: python3 -m pip install --quiet --require-hashes --no-deps -r .github/scripts/requirements.txt
+      - name: Classify the durable-exec changes
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.review-target.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ needs.review-target.outputs.head }}
+        run: python3 .github/scripts/review_gates.py classify
+
   review-statuses:
     name: Publish review gates
-    needs: [review-target, merge-group-verify]
+    needs: [review-target, merge-group-verify, durable-exec-classify]
     # A skipped verification job is fine outside merge groups; inside one, a missing result fails the gate closed.
+    # The same holds for a skipped or failed classification job and the durable-exec lane.
     if: ${{ !cancelled() && needs.review-target.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -248,8 +292,6 @@ jobs:
             .github/scripts/pr_size.sh
             .github/scripts/check_api_compatibility.py
             .github/scripts/requirements.txt
-            scripts/durable_exec_contract.py
-            scripts/durable_exec_contract.json
           sparse-checkout-cone-mode: false
       - name: Install pinned script dependencies
         if: steps.pending.outputs.active == 'true'
@@ -265,4 +307,5 @@ jobs:
           MERGE_GROUP_SHA: ${{ needs.review-target.outputs.group }}
           MERGE_VERIFICATION: ${{ needs.merge-group-verify.outputs.merges }}
           VERIFY_RESULT: ${{ needs.merge-group-verify.result }}
+          DURABLE_EXEC_CLASSIFICATION: ${{ needs.durable-exec-classify.outputs.durable-exec }}
         run: python3 .github/scripts/review_gates.py

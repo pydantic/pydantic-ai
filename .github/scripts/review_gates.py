@@ -338,6 +338,15 @@ class DurableExecSignoff(NamedTuple):
     detail: str
 
 
+class DurableExecClassification(BaseModel):
+    """The `durable-exec-classify` job's output: `DurableExecSignoff` for the pull request head it ran on."""
+
+    head: str
+    touched: int
+    signed_off: bool
+    detail: str
+
+
 _LOGIN = re.compile(r'[A-Za-z0-9-]{1,39}')
 _WRITE_PERMISSIONS = frozenset({'admin', 'maintain', 'write'})
 
@@ -1110,9 +1119,15 @@ class ReviewGhCli(GhCli):
     """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
     def __init__(
-        self, repo: str, number: int, status_token: str, verified: dict[int, VerifiedMerge] | None = None
+        self,
+        repo: str,
+        number: int,
+        status_token: str,
+        verified: dict[int, VerifiedMerge] | None = None,
+        durable_classification: str = '',
     ) -> None:
         super().__init__(repo, number)
+        self._durable_classification = durable_classification
         self._owner, self._name = repo.split('/')
         self._verified = verified
         self._number = number
@@ -1137,7 +1152,9 @@ class ReviewGhCli(GhCli):
 
     def for_pull(self, number: int) -> ReviewGhCli:
         """The same reads and status token, for another pull request."""
-        return ReviewGhCli(f'{self._owner}/{self._name}', number, self._status_token, self._verified)
+        return ReviewGhCli(
+            f'{self._owner}/{self._name}', number, self._status_token, self._verified, self._durable_classification
+        )
 
     def merge_queue(self, branch: str) -> MergeQueue:
         """Read the queue's entries and the branch head in one query, so the chain is judged on one snapshot."""
@@ -1341,16 +1358,26 @@ class ReviewGhCli(GhCli):
         return [comment for page in pages for comment in page]
 
     def durable_exec_signoff(self, pull: ReviewPullRequest, *, labelled: bool) -> DurableExecSignoff:
+        """The `durable-exec-classify` job's verdict for this head; a missing, unreadable or stale one raises.
+
+        The classifier runs a script that is not under `.github/`, so it runs in a job that holds no token.
+        """
+        try:
+            result = DurableExecClassification.model_validate_json(self._durable_classification)
+        except ValidationError as error:
+            raise GateError('The durable-exec classification job did not succeed.') from error
+        if result.head != pull.head.sha:
+            raise GateError(f'The durable-exec classification is for {result.head}, not {pull.head.sha}.')
+        return DurableExecSignoff(result.touched, result.signed_off, result.detail)
+
+    def classify_durable_exec(self, pull: ReviewPullRequest, *, labelled: bool) -> DurableExecSignoff:
         """Run the default branch's classifier on the pull request; anything it cannot classify raises."""
-        # An allowlist: the classifier only reads through `gh`, and must not see the status-app token.
-        env = {key: os.environ[key] for key in ('PATH', 'HOME', 'GH_TOKEN') if key in os.environ}
         script = Path(__file__).resolve().parents[2] / 'scripts' / 'durable_exec_contract.py'
         arguments = [f'{self._owner}/{self._name}', str(self._number), pull.base.sha, pull.head.sha]
 
         def classify(command: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
                 [sys.executable, '-I', str(script), command, *arguments],
-                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1440,13 +1467,35 @@ def main() -> int:
         with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
             output.write(f'merges={merges}\n')
         return 0
+    if sys.argv[1:] == ['classify']:
+        # Runs in a job with no secret: the classifier executes a script that the `.github/` gate does not cover.
+        github = ReviewGhCli(repo, int(env['PR_NUMBER']), '')
+        pull = github.pull_request()
+        if pull.state != 'open' or pull.head.sha != env['EXPECTED_HEAD_SHA']:
+            print('Observed PR head is no longer open/current; nothing classified.')
+            return 1
+        lane = next(lane for lane in AREA_LANES if lane.fingerprint == 'durable-manifest')
+        labelled = lane.label is not None and any(label.name == lane.label for label in pull.labels)
+        result = github.classify_durable_exec(pull, labelled=labelled)
+        classification = DurableExecClassification(
+            head=pull.head.sha, touched=result.touched, signed_off=result.signed_off, detail=result.detail
+        )
+        with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            output.write(f'durable-exec={classification.model_dump_json()}\n')
+        return 0
     verified = None
     if env.get('MERGE_GROUP_SHA') and env.get('VERIFY_RESULT') == 'success':
         try:
             verified = _VERIFIED_MERGES.validate_json(env['MERGE_VERIFICATION'])
         except ValidationError as error:
             print(f'Unreadable merge verification: {error.error_count()} errors.')
-    github = ReviewGhCli(repo, int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'], verified)
+    github = ReviewGhCli(
+        repo,
+        int(env.get('PR_NUMBER') or '0'),
+        env['GATE_STATUS_TOKEN'],
+        verified,
+        env.get('DURABLE_EXEC_CLASSIFICATION', ''),
+    )
     return reconcile_reviews(github, env)
 
 

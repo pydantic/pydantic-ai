@@ -347,6 +347,12 @@ match the pull request's head in mode and blob; when it does not, update the pul
 change has merged. A pull request with no protected change in its own diff, or one that has already failed, needs no
 merge.
 
+`scripts/durable_exec_contract.py` is outside `.github/`, so a pull request can change it without a maintainer. It runs
+only in the `durable-exec-classify` job, which has no environment, no secret and only read permissions, because a
+child process of the token-holding job could read the parent's environment. `review-statuses` runs no classifier: it
+reads the job's `{head, touched, signed_off, detail}` output, and fails the `area: durable-exec` status when the output
+is missing, unreadable, or for another head.
+
 Git runs on contributor-controlled objects only in the `merge-group-verify` job, which has no environment, no
 secret and only read permissions. It fetches objects into a bare repository with no checkout, takes no hooks, config,
 merge driver or attributes from fetched content, and passes git no token. It outputs, for each carried pull request

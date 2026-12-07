@@ -319,11 +319,26 @@ def test_the_merge_verification_job_has_no_environment_no_secret_and_only_read_p
     assert checkout.settings['ref'] == '${{ github.event.repository.default_branch }}'
     assert checkout.settings['persist-credentials'] == 'false'
     publisher = workflow.jobs['review-statuses']
-    assert publisher.needs == ['review-target', 'merge-group-verify']
+    assert publisher.needs == ['review-target', 'merge-group-verify', 'durable-exec-classify']
     assert publisher.condition == "${{ !cancelled() && needs.review-target.result == 'success' }}"
     evaluate = publisher.steps[-1].model_dump()['env']
     assert evaluate['MERGE_VERIFICATION'] == '${{ needs.merge-group-verify.outputs.merges }}'
     assert evaluate['VERIFY_RESULT'] == '${{ needs.merge-group-verify.result }}'
+    assert evaluate['DURABLE_EXEC_CLASSIFICATION'] == '${{ needs.durable-exec-classify.outputs.durable-exec }}'
+    # The token-holding job runs no classifier, so it does not even check it out.
+    assert 'durable_exec_contract' not in REVIEW_WORKFLOW.read_text().split('  review-statuses:')[1]
+
+
+def test_the_durable_exec_classification_job_has_no_environment_no_secret_and_only_read_permissions():
+    workflow = _Workflow.model_validate(yaml.load(REVIEW_WORKFLOW.read_text(), Loader=yaml.BaseLoader))
+    classify = workflow.jobs['durable-exec-classify']
+    assert classify.environment == ''
+    assert classify.permissions == {'contents': 'read', 'pull-requests': 'read', 'issues': 'read'}
+    assert classify.condition == "needs.review-target.outputs.group == ''"
+    assert classify.needs == 'review-target'
+    for step in classify.steps:
+        assert 'secrets.' not in step.model_dump_json() and 'status-token' not in step.model_dump_json()
+        assert 'GATE_STATUS_TOKEN' not in step.model_dump()['env']
 
 
 def test_the_review_gates_environment_has_one_user():
@@ -1757,7 +1772,11 @@ def stub_main(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, merged_files: dic
     )
 
     def build(
-        repo: str, number: int, status_token: str, verified: dict[int, review_gates.VerifiedMerge] | None = None
+        repo: str,
+        number: int,
+        status_token: str,
+        verified: dict[int, review_gates.VerifiedMerge] | None = None,
+        durable_classification: str = '',
     ) -> ReviewGitHub:
         verifications.append(verified)
         return github
@@ -3058,11 +3077,10 @@ def test_every_lane_is_published_and_the_admission_gates_include_it(patch_lane: 
     assert review_gates.admission_only_gates()[-1] == 'memory-lane'
 
 
-def test_gh_cli_reads_issue_comments_and_runs_the_classifier_with_a_minimal_env(monkeypatch: pytest.MonkeyPatch):
+def test_gh_cli_reads_issue_comments_and_runs_the_classifier(monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple[list[str], dict[str, str] | None]] = []
     monkeypatch.setenv('PATH', '/bin')
     monkeypatch.setenv('GH_TOKEN', 'reader')
-    monkeypatch.setenv('GATE_STATUS_TOKEN', 'writer')
     monkeypatch.delenv('HOME', raising=False)
     answers = {'--touched': (0, '{"a.py": {"f": {}, "g": {}}}'), '--signed-off': (0, 'signed\n')}
 
@@ -3079,20 +3097,100 @@ def test_gh_cli_reads_issue_comments_and_runs_the_classifier_with_a_minimal_env(
     github = review_gates.ReviewGhCli('o/r', 7, 'writer')
     pull = ReviewGitHub().pull_request()
     assert github.issue_comments()[0].body == 'hi'
-    assert github.durable_exec_signoff(pull, labelled=False) == review_gates.DurableExecSignoff(2, True, 'signed')
+    assert github.classify_durable_exec(pull, labelled=False) == review_gates.DurableExecSignoff(2, True, 'signed')
     command, env = calls[-1]
     assert command[-4:] == ['o/r', '7', OLD_HEAD, HEAD]
-    assert env == {'PATH': '/bin', 'GH_TOKEN': 'reader'}
+    assert env is None
 
     answers['--touched'] = (0, '{}')
-    assert github.durable_exec_signoff(pull, labelled=False) == review_gates.DurableExecSignoff(0, False, '')
-    assert github.durable_exec_signoff(pull, labelled=True) == review_gates.DurableExecSignoff(0, True, 'signed')
+    assert github.classify_durable_exec(pull, labelled=False) == review_gates.DurableExecSignoff(0, False, '')
+    assert github.classify_durable_exec(pull, labelled=True) == review_gates.DurableExecSignoff(0, True, 'signed')
     answers['--signed-off'] = (1, '')
-    assert github.durable_exec_signoff(pull, labelled=True) == review_gates.DurableExecSignoff(0, False, '')
+    assert github.classify_durable_exec(pull, labelled=True) == review_gates.DurableExecSignoff(0, False, '')
 
     answers['--touched'] = (1, '')
     with pytest.raises(GateError, match='--touched` failed: boom'):
-        github.durable_exec_signoff(pull, labelled=False)
+        github.classify_durable_exec(pull, labelled=False)
     answers['--touched'] = (0, 'not json')
     with pytest.raises(GateError, match='printed no manifest'):
-        github.durable_exec_signoff(pull, labelled=False)
+        github.classify_durable_exec(pull, labelled=False)
+
+
+def classification(head: str = HEAD) -> str:
+    return review_gates.DurableExecClassification(
+        head=head, touched=2, signed_off=True, detail='signed'
+    ).model_dump_json()
+
+
+def test_the_publisher_reads_the_classification_of_its_own_head():
+    pull = ReviewGitHub().pull_request()
+    github = review_gates.ReviewGhCli('o/r', 7, 'writer', None, classification())
+    assert github.durable_exec_signoff(pull, labelled=False) == review_gates.DurableExecSignoff(2, True, 'signed')
+    assert github.for_pull(8).durable_exec_signoff(pull, labelled=False).touched == 2
+
+
+@pytest.mark.parametrize(
+    ('payload', 'problem'),
+    [('', 'did not succeed'), ('not json', 'did not succeed'), (classification(OLD_HEAD), 'is for')],
+    ids=['missing', 'unreadable', 'other-head'],
+)
+def test_the_publisher_fails_closed_without_a_classification_of_its_own_head(payload: str, problem: str):
+    github = review_gates.ReviewGhCli('o/r', 7, 'writer', None, payload)
+    with pytest.raises(GateError, match=problem):
+        github.durable_exec_signoff(ReviewGitHub().pull_request(), labelled=False)
+
+
+class Classified(ReviewGitHub):
+    def classify_durable_exec(
+        self, pull: review_gates.ReviewPullRequest, *, labelled: bool
+    ) -> review_gates.DurableExecSignoff:
+        return review_gates.DurableExecSignoff(3, labelled, 'detail')
+
+
+real_gh_cli = review_gates.ReviewGhCli
+
+
+def run_classify_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, github: ReviewGitHub, head: str = HEAD) -> int:
+    built: list[tuple[str, int, str]] = []
+
+    def build(repo: str, number: int, status_token: str) -> ReviewGitHub:
+        built.append((repo, number, status_token))
+        return github
+
+    monkeypatch.setattr(review_gates, 'ReviewGhCli', build)
+    monkeypatch.setattr(sys, 'argv', ['review_gates.py', 'classify'])
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'o/r')
+    monkeypatch.setenv('PR_NUMBER', '7')
+    monkeypatch.setenv('EXPECTED_HEAD_SHA', head)
+    monkeypatch.setenv('GITHUB_OUTPUT', str(tmp_path / 'output'))
+    code = review_gates.main()
+    assert built == [('o/r', 7, '')]
+    return code
+
+
+def test_the_classify_job_output_feeds_the_publisher(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    assert run_classify_job(monkeypatch, tmp_path, Classified(labels=['size: M'])) == 0
+    name, _, payload = (tmp_path / 'output').read_text().rstrip('\n').partition('=')
+    assert name == 'durable-exec'
+    github = real_gh_cli('o/r', 7, 'writer', None, payload)
+    result = github.durable_exec_signoff(ReviewGitHub().pull_request(), labelled=False)
+    assert result == review_gates.DurableExecSignoff(3, False, 'detail')
+
+
+def test_the_classify_job_passes_the_lane_label_to_the_classifier(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, patch_lane: AreaLane
+):
+    lane = replace(DURABLE, label='area:durable-exec')
+    monkeypatch.setattr(review_gates, 'AREA_LANES', (lane, patch_lane))
+    github = Classified(labels=['size: M', 'area:durable-exec'])
+    assert run_classify_job(monkeypatch, tmp_path, github) == 0
+    assert '"signed_off":true' in (tmp_path / 'output').read_text()
+
+
+@pytest.mark.parametrize('github', [ReviewGitHub(closed=True), ReviewGitHub()], ids=['closed', 'moved-on'])
+def test_the_classify_job_writes_nothing_for_a_head_that_is_gone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, github: ReviewGitHub
+):
+    head = HEAD if github.closed else OLD_HEAD
+    assert run_classify_job(monkeypatch, tmp_path, github, head) == 1
+    assert not (tmp_path / 'output').exists()
