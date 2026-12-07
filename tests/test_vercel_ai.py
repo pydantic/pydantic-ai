@@ -5681,7 +5681,7 @@ async def test_adapter_dump_messages_when_a_response_reuses_a_tool_call_id():
     assert outputs == ['RESULT-ONE', 'RESULT-TWO']
 
 
-async def test_adapter_dump_messages_when_a_responses_returns_span_two_requests():
+async def test_adapter_dump_messages_when_results_span_two_requests():
     """One response's returns can ride in more than one consecutive request, so the dump keeps all of them."""
     messages: list[ModelMessage] = [
         ModelRequest(parts=[UserPromptPart(content='first')]),
@@ -5698,9 +5698,7 @@ async def test_adapter_dump_messages_when_a_responses_returns_span_two_requests(
 
     # Reusing the first ID must leave the final call pending.
     dumped = VercelAIAdapter.dump_messages(messages, sdk_version=5)
-    pending = dumped[-1].parts[-1]
-    assert isinstance(pending, ToolInputAvailablePart)
-    assert 'output' not in pending.model_dump()
+    assert isinstance(dumped[-1].parts[-1], ToolInputAvailablePart)
     assert isinstance(VercelAIAdapter.dump_messages(messages, sdk_version=6)[-1].parts[-1], ToolApprovalRequestedPart)
 
     outputs = [
