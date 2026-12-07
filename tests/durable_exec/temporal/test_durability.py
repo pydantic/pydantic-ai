@@ -76,6 +76,7 @@ from pydantic_ai import (
     WebSearchUserLocation,
     XSearchTool,
 )
+from pydantic_ai._egress import current_egress_proxy
 from pydantic_ai._ssrf import DownloadTooLargeError
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import WrapperAgent
@@ -103,7 +104,6 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.capabilities.egress import current_egress_proxy
 from pydantic_ai.durable_exec._operation import ToolsetCallToolId
 from pydantic_ai.exceptions import (
     ContentFilterError,

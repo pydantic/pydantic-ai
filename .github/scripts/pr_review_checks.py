@@ -71,7 +71,7 @@ SPECIALIST_CHECKS: tuple[SpecialistCheck, ...] = (
         title='URL fetch and egress',
         scope='URL fetching, downloads, provider file references and browser egress',
         paths=re.compile(
-            r'pydantic_ai_slim/pydantic_ai/((_http|_ssrf)\.py|common_tools/web_fetch\.py'
+            r'pydantic_ai_slim/pydantic_ai/((_egress|_http|_ssrf)\.py|common_tools/web_fetch\.py'
             r'|capabilities/(egress|web_fetch|file_understanding)\.py)'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/(_browser_egress|_egress_tunnel)\.py'
             r'|src/pydantic_ai_harness/pydantic_ai_harness/(playwright|browser_use|cdp_browser)/.*'

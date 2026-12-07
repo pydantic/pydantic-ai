@@ -13,10 +13,10 @@ from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ModelMessage, ModelResponse, models
 from pydantic_ai._context_size import mark_context_window
+from pydantic_ai._egress import restore_run_egress_proxy
 from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai._run_context import get_current_run_context
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities.egress import restore_run_egress_proxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelResponsePart, repair_messages
 from pydantic_ai.models import (

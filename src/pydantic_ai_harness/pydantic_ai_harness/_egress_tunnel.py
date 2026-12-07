@@ -23,6 +23,10 @@ from urllib.parse import unquote, urlsplit
 
 import anyio
 
+from pydantic_ai._ssrf import (
+    _decode_zone_id,  # pyright: ignore[reportPrivateUsage]
+    is_cloud_metadata_ip,
+)
 from pydantic_ai._utils import run_in_executor
 from pydantic_ai.capabilities.egress import EgressProxy
 from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest, url_host
@@ -46,9 +50,9 @@ Dialer = Callable[[str, int], Awaitable[Connection | None]]
 def proxied_chromium_args(http_socks_port: int, ws_socks_port: int | None = None) -> list[str]:
     """The Chrome flags that send a launched browser's traffic through the listener on `http_socks_port`.
 
-    With `ws_socks_port` (`CDPBrowser`, whose WebSocket listener applies the full egress policy), `http` and `https`
-    go to `http_socks_port` and `ws` and `wss` to `ws_socks_port`. Without it (`PlaywrightBrowser`, whose route guard
-    covers WebSockets too), every scheme goes to `http_socks_port`.
+    With `ws_socks_port` (`CDPBrowser` and `PlaywrightBrowser`, whose WebSocket listeners apply the full egress policy),
+    `http` and `https` go to `http_socks_port` and `ws` and `wss` to `ws_socks_port`. Without it, every scheme goes to
+    `http_socks_port`.
     """
     if ws_socks_port is None:
         proxy_server = f'socks5://127.0.0.1:{http_socks_port}'
@@ -62,6 +66,7 @@ def proxied_chromium_args(http_socks_port: int, ws_socks_port: int | None = None
         # destinations are relayed too. The proxy's own address is never proxied.
         '--proxy-bypass-list=<-loopback>',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--disable-quic',
     ]
 
@@ -84,21 +89,11 @@ async def egress_proxy_tunnel(
     The policy's address rules never apply here: the hostname goes to the upstream proxy, which resolves it and
     decides whether it may be reached.
     """
+    checked_policy = _tunnel_policy(policy, enforce_policy_on_all=enforce_policy_on_all)
 
     async def dial(host: str, port: int) -> Connection | None:
-        if policy is not None:
-            request = EgressRequest(
-                url=_websocket_url(host, port), kind='data', resource_type='websocket', top_level=False
-            )
-            host_name = url_host(request.url)
-            if host_name is None or host_name != host.lower():
-                return None
-            if enforce_policy_on_all:
-                checked = replace(policy, block_private_addresses=False)
-            else:
-                checked = replace(policy, allowed_domains=None, block_private_addresses=False)
-            if checked.refuse(request) is not None:
-                return None
+        if not _allows_tunnel_destination(checked_policy, host, port):
+            return None
         try:
             return await open_via_egress_proxy(egress_proxy, host, port)
         except OSError:
@@ -107,6 +102,26 @@ async def egress_proxy_tunnel(
 
     async with socks5_relay(dial, name='egress-proxy-relay') as port:
         yield port
+
+
+def _tunnel_policy(policy: EgressPolicy | None, *, enforce_policy_on_all: bool) -> EgressPolicy | None:
+    """Return the policy enforced at the tunnel's socket layer, or `None` when none is."""
+    if policy is None:
+        return None
+    if enforce_policy_on_all or {'subframe', 'subresource'} <= set(policy.allowlist_reach):
+        return replace(policy, block_private_addresses=False)
+    return replace(policy, allowed_domains=None, block_private_addresses=False)
+
+
+def _allows_tunnel_destination(checked_policy: EgressPolicy | None, host: str, port: int) -> bool:
+    """Whether `host`:`port` clears the unconditional metadata check and any socket-layer `checked_policy`."""
+    if is_cloud_metadata_ip(_decode_zone_id(host.rstrip('.'))):
+        return False
+    if checked_policy is None:
+        return True
+    request = EgressRequest(url=_websocket_url(host, port), kind='data', resource_type='websocket', top_level=False)
+    host_name = url_host(request.url)
+    return host_name is not None and host_name == host.lower() and checked_policy.refuse(request) is None
 
 
 def _websocket_url(host: str, port: int) -> str:

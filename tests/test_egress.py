@@ -12,6 +12,7 @@ import asyncio
 import base64
 import importlib.util
 import ssl
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -23,13 +24,15 @@ import httpx2
 import pytest
 
 import pydantic_ai._ssrf
+import pydantic_ai.capabilities.egress as egress_module
 from pydantic_ai import Agent, EgressProxy
-from pydantic_ai.capabilities import CapabilityOrdering, CombinedCapability, Egress, WebFetch, WrapperCapability
-from pydantic_ai.capabilities.egress import (
+from pydantic_ai._egress import (
     current_egress_proxy,
+    egress_proxy_cache_key,
     restore_run_egress_proxy,
     set_current_egress_proxy,
 )
+from pydantic_ai.capabilities import CapabilityOrdering, CombinedCapability, Egress, WebFetch, WrapperCapability
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.durable_exec import DurableRunContext
 from pydantic_ai.exceptions import UserError
@@ -197,7 +200,10 @@ class Origin:
     pages: dict[str, bytes] = field(
         default_factory=lambda: {'/hello': b'<html><body><p>proxied hello</p></body></html>'}
     )
+    redirects: dict[str, str] = field(default_factory=dict[str, str])
+    keep_alive: bool = False
     hits: list[str] = field(default_factory=list[str])
+    received_headers: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     connections: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]])
     server: asyncio.Server | None = None
     port: int = 0
@@ -225,15 +231,25 @@ class Origin:
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            _, target, _ = _parse_head(await _read_head(reader))
-            self.hits.append(target)
-            body = self.pages.get(target, b'<html><body><p>default</p></body></html>')
-            writer.write(
-                b'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n'
-                + f'content-length: {len(body)}\r\n\r\n'.encode()
-                + body
-            )
-            await writer.drain()
+            while True:
+                _, target, headers = _parse_head(await _read_head(reader))
+                self.hits.append(target)
+                self.received_headers.append(headers)
+                if location := self.redirects.get(target):
+                    writer.write(
+                        f'HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\n\r\n'.encode('latin-1')
+                    )
+                    await writer.drain()
+                else:
+                    body = self.pages.get(target, b'<html><body><p>default</p></body></html>')
+                    writer.write(
+                        b'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n'
+                        + f'content-length: {len(body)}\r\n\r\n'.encode()
+                        + body
+                    )
+                    await writer.drain()
+                if not self.keep_alive:
+                    break
         except (ConnectionResetError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -338,16 +354,45 @@ class TestEgressProxyRouting:
         assert origin.hits == ['/hello']
 
     async def test_proxy_headers_and_basic_auth_reach_the_proxy(self) -> None:
-        """`EgressProxy.headers` and URL credentials are sent to the proxy, to the proxy alone."""
-        async with proxied_origin() as (proxy, _):
-            url = proxy.url.replace('http://', 'http://user:p%40ss@')
-            await pydantic_ai._ssrf.safe_download(
-                'http://origin.internal/hello', proxy=EgressProxy(url, headers={'X-Egress-Token': 'secret'})
-            )
+        """`EgressProxy.headers` and URL credentials stay strictly on the proxy `CONNECT` hop, even over plain `http://` and redirects."""
+        from pydantic_ai.models import create_async_httpx2_client
 
-        (recorded,) = proxy.requests
-        assert recorded.headers['x-egress-token'] == 'secret'
-        assert recorded.headers['proxy-authorization'] == 'Basic ' + base64.b64encode(b'user:p@ss').decode()
+        async with proxied_origin() as (proxy, origin):
+            origin.redirects['/start'] = 'http://origin.internal/hello'
+            url = proxy.url.replace('http://', 'http://user:p%40ss@')
+            egress_proxy = EgressProxy(url, headers={'X-Egress-Token': 'secret'})
+            response = await pydantic_ai._ssrf.safe_download('http://origin.internal/start', proxy=egress_proxy)
+
+            # Reuse a single pooled `_AsyncPlainTunnelHTTPConnection` across two consecutive requests.
+            origin.keep_alive = True
+            before_keepalive = len(proxy.requests)
+            async with create_async_httpx2_client(proxy=egress_proxy) as client:
+                r1 = await client.get('http://origin.internal/hello')
+                r2 = await client.get('http://origin.internal/hello')
+            assert r1.status_code == 200 and r2.status_code == 200
+            assert len(proxy.requests) - before_keepalive == 1
+
+        assert response.status_code == 200
+        expected_auth = 'Basic ' + base64.b64encode(b'user:p@ss').decode()
+        for recorded in proxy.requests:
+            assert recorded.method == 'CONNECT'
+            assert recorded.target == 'origin.internal:80'
+            assert recorded.headers['x-egress-token'] == 'secret'
+            assert recorded.headers['proxy-authorization'] == expected_auth
+        assert origin.hits == ['/start', '/hello', '/hello', '/hello']
+        for origin_headers in origin.received_headers:
+            assert 'x-egress-token' not in origin_headers
+            assert 'proxy-authorization' not in origin_headers
+
+        async with proxied_origin(connect_status=403) as (refusing_proxy, refusing_origin):
+            custom_proxy = EgressProxy(refusing_proxy.url, headers={'X-Egress-Token': 'secret'})
+            with pytest.raises(httpx2.RequestError, match='403'):
+                await pydantic_ai._ssrf.safe_download('http://origin.internal/hello', proxy=custom_proxy)
+            with pytest.raises(httpx2.RequestError, match='403'):
+                await pydantic_ai._ssrf.safe_download('https://origin.internal/hello', proxy=custom_proxy)
+
+        assert [r.method for r in refusing_proxy.requests] == ['CONNECT', 'CONNECT']
+        assert refusing_origin.hits == []
 
     async def test_nothing_is_resolved_locally_in_proxy_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A name only the proxy can resolve is exactly the case this covers, so no lookup happens here."""
@@ -362,15 +407,64 @@ class TestEgressProxyRouting:
         assert origin.hits == ['/hello']
 
     async def test_the_domain_lists_still_apply_before_the_proxy_is_asked(self) -> None:
-        """A host the allowlist refuses never reaches the proxy."""
+        """A host the allowlist or blocklist refuses never reaches the proxy, including percent-encoded spellings."""
         async with proxied_origin() as (proxy, origin):
             with pytest.raises(ValueError, match='not in the allowed domains list'):
                 await pydantic_ai._ssrf.safe_download(
                     'http://origin.internal/hello', proxy=proxy.url, allowed_domains=['other.internal']
                 )
+            with pytest.raises(ValueError, match='is blocked'):
+                await pydantic_ai._ssrf.safe_download(
+                    'http://%65vil.internal/hello', proxy=proxy.url, blocked_domains=['evil.internal']
+                )
+            with pytest.raises(ValueError, match='is blocked'):
+                await pydantic_ai._ssrf.safe_download(
+                    'http://%45vil.internal/hello', proxy=proxy.url, blocked_domains=['evil.internal']
+                )
+            for bad_url in ('http://evil.internal%2f/', 'http://evil.internal%25x/', 'http://evil.internal%00/'):
+                with pytest.raises(ValueError, match='invalid hostname'):
+                    await pydantic_ai._ssrf.safe_download(bad_url, proxy=proxy.url)
 
         assert proxy.requests == []
         assert origin.hits == []
+
+        async with proxied_origin() as (proxy, origin):
+            origin.redirects['/to-blocked'] = 'http://%65vil.internal/hello'
+            with pytest.raises(ValueError, match='is blocked'):
+                await pydantic_ai._ssrf.safe_download(
+                    'http://origin.internal/to-blocked', proxy=proxy.url, blocked_domains=['evil.internal']
+                )
+
+        assert [r.target for r in proxy.requests] == ['http://origin.internal/to-blocked']
+        assert origin.hits == ['/to-blocked']
+
+    async def test_cloud_metadata_ip_literals_stay_blocked_in_proxy_mode_while_private_ips_route_to_proxy(self) -> None:
+        """Cloud-metadata IP literals fail closed client-side in proxy mode; private IP literals route to the proxy."""
+        async with proxied_origin() as (proxy, origin):
+            for metadata_url in (
+                'http://169.254.169.254/latest/meta-data/',
+                'http://169.254.%31%36%39.254/latest/meta-data/',
+                'http://100.100.100.200/latest/meta-data/',
+                'http://[::ffff:169.254.169.254]/latest/meta-data/',
+                'http://[fd00:ec2::254%25eth0]/latest/meta-data/',
+            ):
+                with pytest.raises(ValueError, match='Access to cloud metadata service'):
+                    await pydantic_ai._ssrf.safe_download(metadata_url, proxy=proxy.url)
+
+            assert proxy.requests == []
+
+            origin.redirects['/to-imds'] = 'http://169.254.169.254/latest/meta-data/'
+            with pytest.raises(ValueError, match='Access to cloud metadata service'):
+                await pydantic_ai._ssrf.safe_download('http://origin.internal/to-imds', proxy=proxy.url)
+            assert [r.target for r in proxy.requests] == ['http://origin.internal/to-imds']
+
+            proxy.origins[('10.0.0.5', 80)] = ('127.0.0.1', origin.port)
+            proxy.origins[('127.0.0.1', 80)] = ('127.0.0.1', origin.port)
+            private_resp = await pydantic_ai._ssrf.safe_download('http://10.0.0.5/hello', proxy=proxy.url)
+            loopback_resp = await pydantic_ai._ssrf.safe_download('http://127.0.0.1/hello', proxy=proxy.url)
+
+        assert private_resp.status_code == 200
+        assert loopback_resp.status_code == 200
 
 
 class TestEgressOptOut:
@@ -546,6 +640,10 @@ class TestEgressConstruction:
         with pytest.raises(UserError, match=r'httpx2\[socks\]'):
             EgressProxy('socks5h://proxy.internal:1080').to_httpx2_proxy()
 
+    def test_public_egress_module_exports_only_egress_and_egress_proxy(self) -> None:
+        assert egress_module.__all__ == ('Egress', 'EgressProxy')
+
+    @pytest.mark.skipif(importlib.util.find_spec('socksio') is None, reason='socksio is not installed')
     async def test_socks5h_proxy_routes_safe_download_with_remote_hostname(self) -> None:
         """`safe_download` sends the original hostname over a `socks5h://` `EgressProxy`."""
         origin = await Origin().start()
@@ -608,11 +706,15 @@ class TestEgressConstruction:
             Egress(EgressProxy('http://proxy.internal:3128', headers={'Bad Name': '1'}))
 
     def test_a_native_only_web_fetch_cannot_take_a_proxy(self) -> None:
-        """Native fetching runs on the provider's servers, where a local proxy cannot apply."""
-        with pytest.raises(UserError, match='local=True'):
+        """Native fetching runs on the provider's servers, where a local proxy or `proxy=False` cannot apply."""
+        with pytest.raises(UserError, match='provider-native web fetch runs on the model'):
             WebFetch(proxy='http://127.0.0.1:4750')
-        with pytest.raises(UserError, match='local=True'):
+        with pytest.raises(UserError, match='provider-native web fetch runs on the model'):
             WebFetch(local=False, proxy='http://127.0.0.1:4750')
+        with pytest.raises(UserError, match='only configures the bundled local web fetch tool'):
+            WebFetch(proxy=False)
+        with pytest.raises(UserError, match='only configures the bundled local web fetch tool'):
+            WebFetch(local=False, proxy=False)
 
     def test_web_fetch_proxy_rejects_unconfigured_or_mismatched_local_tool(self) -> None:
         """`WebFetch(proxy=...)` rejects a custom local callable or a `web_fetch_tool` with a different `proxy`."""
@@ -656,7 +758,74 @@ class TestEgressConstruction:
         ca_ctx = EgressProxy('https://proxy.internal:8443', verify=certifi.where()).to_httpx2_proxy().ssl_context
         assert isinstance(ca_ctx, ssl.SSLContext) and ca_ctx.verify_mode == ssl.CERT_REQUIRED
 
-    async def test_safe_download_loads_ca_bundle_off_the_event_loop(self) -> None:
-        """`safe_download` loads a `verify=<path>` CA bundle in an executor so the event loop never blocks."""
-        prepared = await EgressProxy('https://proxy.internal:8443', verify=certifi.where()).prepare_for_async()
-        assert isinstance(prepared.verify, ssl.SSLContext)
+    async def test_safe_download_loads_ca_bundle_off_the_event_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """`safe_download` loads a `verify=<path>` CA bundle on a worker thread so the event loop never blocks."""
+        real_create = ssl.create_default_context
+        loader_threads: list[int] = []
+        ca_path = certifi.where()
+
+        def tracked_create(
+            purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH,
+            *,
+            cafile: str | None = None,
+            capath: str | None = None,
+            cadata: str | bytes | None = None,
+        ) -> ssl.SSLContext:
+            if cafile == ca_path:
+                loader_threads.append(threading.get_ident())
+            return real_create(purpose, cafile=cafile, capath=capath, cadata=cadata)
+
+        monkeypatch.setattr(ssl, 'create_default_context', tracked_create)
+        loop_thread = threading.get_ident()
+        with pytest.raises(httpx2.RequestError):
+            await pydantic_ai._ssrf.safe_download(
+                'http://origin.internal/hello',
+                proxy=EgressProxy('https://127.0.0.1:1', verify=ca_path),
+                timeout=1,
+            )
+
+        assert loader_threads
+        assert all(tid != loop_thread for tid in loader_threads)
+
+    def test_egress_proxy_cache_key_distinguishes_proxies_without_leaking_credentials(self) -> None:
+        base = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
+        same = EgressProxy('HTTP://user:secret-pass@proxy.internal:3128', headers={'x-token': 'alpha'})
+        diff_auth = EgressProxy('http://user:other-pass@proxy.internal:3128', headers={'X-Token': 'alpha'})
+        diff_hdr = EgressProxy('http://user:secret-pass@proxy.internal:3128', headers={'X-Token': 'beta'})
+        ctx_a = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx_b = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls_a = EgressProxy('https://proxy.internal:8443', verify=ctx_a)
+        tls_b = EgressProxy('https://proxy.internal:8443', verify=ctx_b)
+
+        key_base = egress_proxy_cache_key(base)
+        assert key_base == egress_proxy_cache_key(same)
+        assert 'secret-pass' not in key_base
+        assert 'alpha' not in key_base
+        assert key_base != egress_proxy_cache_key(diff_auth)
+        assert key_base != egress_proxy_cache_key(diff_hdr)
+        assert egress_proxy_cache_key(tls_a) != egress_proxy_cache_key(tls_b)
+
+    @pytest.mark.skipif(importlib.util.find_spec('prefect') is None, reason='prefect is not installed')
+    def test_prefect_run_context_projection_includes_egress_proxy_digest(self) -> None:
+        from pydantic_ai.durable_exec.prefect._cache_policies import (
+            _project_run_context,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        plain_agent = Agent(TestModel())
+        proxy_a_agent = Agent(TestModel(), capabilities=[Egress('http://user:secret@proxy-a.internal:3128')])
+        proxy_b_agent = Agent(TestModel(), capabilities=[Egress('http://user:secret@proxy-b.internal:3128')])
+
+        plain_proj = _project_run_context(
+            RunContext(deps=None, model=TestModel(), usage=RunUsage(), root_capability=plain_agent.root_capability)
+        )
+        proj_a = _project_run_context(
+            RunContext(deps=None, model=TestModel(), usage=RunUsage(), root_capability=proxy_a_agent.root_capability)
+        )
+        proj_b = _project_run_context(
+            RunContext(deps=None, model=TestModel(), usage=RunUsage(), root_capability=proxy_b_agent.root_capability)
+        )
+
+        assert 'egress_proxy' not in plain_proj
+        assert 'egress_proxy' in proj_a
+        assert 'secret' not in proj_a['egress_proxy']
+        assert proj_a['egress_proxy'] != proj_b['egress_proxy']

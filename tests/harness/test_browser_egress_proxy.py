@@ -20,10 +20,10 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from pydantic_ai import EgressProxy
-from pydantic_ai.capabilities.egress import set_current_egress_proxy
+from pydantic_ai import EgressProxy, ModelRetry
+from pydantic_ai._egress import set_current_egress_proxy
 from pydantic_ai.exceptions import UserError
-from pydantic_ai_harness._browser_egress import EgressPolicy, EgressRequest
+from pydantic_ai_harness._browser_egress import PRIVATE_ADDRESS_REASON, EgressPolicy, EgressRequest
 from pydantic_ai_harness._egress_tunnel import (
     REPLY_CONNECTED,
     REPLY_NOT_ALLOWED,
@@ -648,6 +648,48 @@ class TestEgressProxyTunnel:
                 writer.close()
                 await writer.wait_closed()
 
+            full_reach_policy = EgressPolicy(
+                allowed_domains=['allowed.test'],
+                allowlist_reach=frozenset({'navigation', 'subframe', 'data', 'subresource'}),
+            )
+            async with egress_proxy_tunnel(EgressProxy(upstream.url), full_reach_policy) as port:
+                _, writer, reply = await socks5_connect(port, 'other.test', 443)
+                assert reply == REPLY_NOT_ALLOWED
+                writer.close()
+                await writer.wait_closed()
+
+                _, writer, reply = await socks5_connect(port, 'allowed.test', 443)
+                assert reply == REPLY_CONNECTED
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_cloud_metadata_ip_literals_are_refused_in_proxy_mode(self) -> None:
+        """Cloud-metadata IP literals fail closed in `EgressPolicy` and `egress_proxy_tunnel` even with private-IP blocking off."""
+        relaxed = EgressPolicy(block_private_addresses=False)
+        assert relaxed.refuse(EgressRequest(url='http://10.0.0.5/', kind='navigation')) is None
+        assert relaxed.refuse(EgressRequest(url='http://169.254.169.254/', kind='navigation')) == PRIVATE_ADDRESS_REASON
+        assert (
+            relaxed.refuse(EgressRequest(url='http://[fd00:ec2::254%25eth0]/', kind='navigation'))
+            == PRIVATE_ADDRESS_REASON
+        )
+
+        async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
+            async with egress_proxy_tunnel(EgressProxy(upstream.url)) as port:
+                for metadata_host in ('169.254.169.254', '100.100.100.200', 'fd00:ec2::254', '::ffff:169.254.169.254'):
+                    _, writer, reply = await socks5_connect(port, metadata_host, 80)
+                    assert reply == REPLY_NOT_ALLOWED
+                    writer.close()
+                    await writer.wait_closed()
+
+                assert upstream.requests == []
+
+                _, writer, reply = await socks5_connect(port, '10.0.0.5', 80)
+                assert reply == REPLY_CONNECTED
+                writer.close()
+                await writer.wait_closed()
+
+        assert [target for target, _ in upstream.requests] == ['10.0.0.5:80']
+
     async def test_a_socket_that_asks_for_no_name_is_refused(self) -> None:
         """The policy check reads the same host that would be dialed, so a nameless socket never reaches the proxy."""
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
@@ -676,6 +718,7 @@ class TestEgressProxyTunnel:
             '--proxy-server=socks5://127.0.0.1:4321',
             '--proxy-bypass-list=<-loopback>',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            '--webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--disable-quic',
         ]
 
@@ -684,6 +727,7 @@ class TestEgressProxyTunnel:
             '--proxy-server=http=socks5://127.0.0.1:4321;https=socks5://127.0.0.1:4321;socks=socks5://127.0.0.1:8765',
             '--proxy-bypass-list=<-loopback>',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            '--webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--disable-quic',
         ]
 
@@ -701,6 +745,10 @@ class TestPlaywrightBrowserEgressProxy:
 
         browser = PlaywrightBrowser(cdp_url='http://localhost:9222', proxy=False)
         assert browser.proxy is False
+        # Positional parameter order prior to `proxy` stays backward-compatible.
+        positional = PlaywrightBrowser(False, ['example.com'])
+        assert positional.headless is False
+        assert positional.allowed_domains == ['example.com']
 
     async def test_a_run_egress_proxy_cannot_route_a_cdp_browser(self) -> None:
         """The refusal reaches a run that attaches a browser while `Egress` is active, not just the constructor."""
@@ -720,13 +768,46 @@ class TestPlaywrightBrowserEgressProxy:
         from pydantic_ai_harness.playwright import PlaywrightBrowserSession, _toolset as playwright_toolset
 
         launch_flags: list[str] = []
+        installed_routes: list[str] = []
+        installed_ws_routes: list[str] = []
+
+        class FakePage:
+            url = 'about:blank'
+            frames: Sequence[object] = ()
+
+            def on(self, event: str, handler: object) -> None:
+                return None
+
+        class FakeContext:
+            pages: Sequence[FakePage] = ()
+
+            async def route(self, pattern: str, handler: object) -> None:
+                installed_routes.append(pattern)
+
+            async def route_web_socket(self, pattern: str, handler: object) -> None:
+                installed_ws_routes.append(pattern)  # pragma: no cover
+
+            async def add_init_script(self, *, script: str) -> None:
+                return None
+
+            async def new_page(self) -> FakePage:
+                return FakePage()
+
+        class FakeBrowser:
+            contexts: Sequence[FakeContext] = ()
+
+            async def new_context(self, **kwargs: object) -> FakeContext:
+                return FakeContext()
+
+            async def close(self) -> None:
+                return None
 
         class Chromium:
             executable_path = __file__
 
-            async def launch(self, *, args: Sequence[str] = (), **kwargs: object) -> object:
+            async def launch(self, *, args: Sequence[str] = (), **kwargs: object) -> FakeBrowser:
                 launch_flags.extend(args)
-                raise RuntimeError('stop here: the flags are what this test is about')
+                return FakeBrowser()
 
         class Driver:
             chromium = Chromium()
@@ -739,18 +820,72 @@ class TestPlaywrightBrowserEgressProxy:
                 return None
 
         monkeypatch.setattr(playwright_toolset, 'async_playwright', DriverCM)
-        session = PlaywrightBrowserSession(proxy='http://127.0.0.1:4750')
-        await session.__aenter__()
-        try:
-            with pytest.raises(RuntimeError, match='stop here'):
+        async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
+            session = PlaywrightBrowserSession(
+                policy=EgressPolicy(allowed_domains=['allowed.internal']),
+                proxy=upstream.url,
+            )
+            await session.__aenter__()
+            try:
+                # Before `ensure_page()` launches Chromium, `decide()` already honors the proxy policy.
+                assert await session.decide(EgressRequest(url='http://allowed.internal/x', kind='navigation')) is None
+                assert (
+                    await session.decide(EgressRequest(url='http://169.254.169.254/x', kind='navigation'))
+                    == PRIVATE_ADDRESS_REASON
+                )
                 await session.ensure_page()
-            # The address block is the proxy's now, so a private literal passes here rather than being refused.
-            assert await session.decide(EgressRequest(url='http://127.0.0.1/x', kind='navigation')) is None
-        finally:
-            await session.__aexit__(None)
+                assert installed_routes == ['**/*']
+                # `route_web_socket` is deliberately omitted under proxy mode so `connect_to_server()` never dials direct.
+                assert installed_ws_routes == []
 
-        assert any(flag.startswith('--proxy-server=socks5://127.0.0.1:') for flag in launch_flags)
+                (proxy_flag,) = [flag for flag in launch_flags if flag.startswith('--proxy-server=')]
+                http_port = int(proxy_flag.split('http=socks5://127.0.0.1:')[1].split(';')[0])
+                ws_port = int(proxy_flag.split('socks=socks5://127.0.0.1:')[1])
+
+                _, blocked_ws, blocked_reply = await socks5_connect(ws_port, 'blocked.internal', 443)
+                assert blocked_reply == REPLY_NOT_ALLOWED
+                blocked_ws.close()
+                await blocked_ws.wait_closed()
+
+                _, meta_ws, meta_reply = await socks5_connect(ws_port, '169.254.169.254', 80)
+                assert meta_reply == REPLY_NOT_ALLOWED
+                meta_ws.close()
+                await meta_ws.wait_closed()
+
+                ws_reader, ws_writer, ws_reply = await socks5_connect(ws_port, 'allowed.internal', 443)
+                assert ws_reply == REPLY_CONNECTED
+                ws_writer.write(b'ws-ping')
+                await ws_writer.drain()
+                assert await ws_reader.readexactly(7) == b'ws-ping'
+                ws_writer.close()
+                await ws_writer.wait_closed()
+
+                http_reader, http_writer, http_reply = await socks5_connect(http_port, 'cdn.internal', 80)
+                assert http_reply == REPLY_CONNECTED
+                http_writer.write(b'http-ping')
+                await http_writer.drain()
+                assert await http_reader.readexactly(9) == b'http-ping'
+                http_writer.close()
+                await http_writer.wait_closed()
+            finally:
+                await session.__aexit__(None)
+
+        assert [target for target, _ in upstream.requests] == ['allowed.internal:443', 'cdn.internal:80']
+        assert origin.received == [b'ws-ping', b'http-ping']
         assert '--proxy-bypass-list=<-loopback>' in launch_flags
+        assert '--webrtc-ip-handling-policy=disable_non_proxied_udp' in launch_flags
+
+    async def test_lazy_decide_honors_run_egress_proxy_before_launch(self) -> None:
+        from pydantic_ai_harness.playwright import PlaywrightBrowserSession
+
+        session = PlaywrightBrowserSession()
+        with set_current_egress_proxy(EgressProxy('http://127.0.0.1:4750')):
+            assert await session.decide(EgressRequest(url='http://10.0.0.5/x', kind='navigation')) is None
+            assert await session.decide(EgressRequest(url='http://origin.internal/x', kind='navigation')) is None
+            assert (
+                await session.decide(EgressRequest(url='http://169.254.169.254/x', kind='navigation'))
+                == PRIVATE_ADDRESS_REASON
+            )
 
     async def test_a_retried_launch_reuses_the_tunnel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A launch that failed is retried on the next call, and a second tunnel would leak the first."""
@@ -786,7 +921,7 @@ class TestPlaywrightBrowserEgressProxy:
             await session.__aexit__(None)
 
         assert len(attempts) == 2
-        tunnel_flags = {flag for flags in attempts for flag in flags if flag.startswith('--proxy-server=socks5://')}
+        tunnel_flags = {flag for flags in attempts for flag in flags if flag.startswith('--proxy-server=')}
         assert len(tunnel_flags) == 1
 
 
@@ -842,24 +977,85 @@ class TestCDPBrowserEgressProxy:
             launched: list[str] = []
 
             @asynccontextmanager
-            async def refuse(*, extra_args: Sequence[str] = (), **kwargs: object) -> AsyncGenerator[object]:
+            async def probe_tunnels_then_stop(
+                *, extra_args: Sequence[str] = (), **kwargs: object
+            ) -> AsyncGenerator[object]:
                 launched.extend(extra_args)
-                raise OSError('stop here: the flags are what this test is about')
+                (proxy_flag,) = [flag for flag in extra_args if flag.startswith('--proxy-server=')]
+                http_port = int(proxy_flag.split('http=socks5://127.0.0.1:')[1].split(';')[0])
+                ws_port = int(proxy_flag.split('socks=socks5://127.0.0.1:')[1])
+
+                _, blocked_ws, blocked_reply = await socks5_connect(ws_port, 'blocked.internal', 443)
+                assert blocked_reply == REPLY_NOT_ALLOWED
+                blocked_ws.close()
+                await blocked_ws.wait_closed()
+
+                _, meta_http, meta_reply = await socks5_connect(http_port, '169.254.169.254', 80)
+                assert meta_reply == REPLY_NOT_ALLOWED
+                meta_http.close()
+                await meta_http.wait_closed()
+
+                ws_reader, ws_writer, ws_reply = await socks5_connect(ws_port, 'allowed.internal', 443)
+                assert ws_reply == REPLY_CONNECTED
+                ws_writer.write(b'ws')
+                await ws_writer.drain()
+                assert await ws_reader.readexactly(2) == b'ws'
+                ws_writer.close()
+                await ws_writer.wait_closed()
+
+                http_reader, http_writer, http_reply = await socks5_connect(http_port, 'cdn.internal', 80)
+                assert http_reply == REPLY_CONNECTED
+                http_writer.write(b'http')
+                await http_writer.drain()
+                assert await http_reader.readexactly(4) == b'http'
+                http_writer.close()
+                await http_writer.wait_closed()
+
+                raise OSError('stop here: tunnels verified')
                 yield  # pragma: no cover
 
-            monkeypatch.setattr(cdp_toolset, 'launch_chrome', refuse)
-            toolset = cdp_toolset.CDPBrowserToolset[None](proxy=EgressProxy(upstream.url))
+            monkeypatch.setattr(cdp_toolset, 'launch_chrome', probe_tunnels_then_stop)
+            toolset = cdp_toolset.CDPBrowserToolset[None](
+                policy=EgressPolicy(allowed_domains=['allowed.internal']),
+                proxy=EgressProxy(upstream.url),
+            )
             assert '(private/internal addresses blocked)' not in toolset._describe_tool()  # pyright: ignore[reportPrivateUsage]
             with pytest.raises(OSError, match='stop here'):
                 async with toolset:
                     pass  # pragma: no cover
 
-        (proxy_server,) = [flag for flag in launched if flag.startswith('--proxy-server=')]
-        http_port = proxy_server.split('http=socks5://127.0.0.1:')[1].split(';')[0]
-        ws_port = proxy_server.split('socks=socks5://127.0.0.1:')[1]
-        assert http_port.isdigit() and ws_port.isdigit()
+        assert [target for target, _ in upstream.requests] == ['allowed.internal:443', 'cdn.internal:80']
+        assert origin.received == [b'ws', b'http']
         assert '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' in launched
+        assert '--webrtc-ip-handling-policy=disable_non_proxied_udp' in launched
         assert '--disable-quic' in launched
+
+    async def test_lazy_cdp_browser_navigation_precheck_honors_run_egress_proxy_before_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pydantic_ai_harness.cdp_browser import _toolset as cdp_toolset
+
+        launch_calls = 0
+
+        @asynccontextmanager
+        async def fail_on_launch(**kwargs: object) -> AsyncGenerator[object]:
+            nonlocal launch_calls
+            launch_calls += 1
+            raise OSError('chrome launch reached')
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(cdp_toolset, 'launch_chrome', fail_on_launch)
+        toolset = cdp_toolset.CDPBrowserToolset[None]()
+        toolset._lazy = True  # pyright: ignore[reportPrivateUsage]
+        async with toolset:
+            with set_current_egress_proxy(EgressProxy('http://127.0.0.1:4750')):
+                with pytest.raises(ModelRetry, match=PRIVATE_ADDRESS_REASON):
+                    await toolset.browser_cdp('Page.navigate', {'url': 'http://169.254.169.254/latest/meta-data/'})
+                assert launch_calls == 0
+
+                with pytest.raises(ModelRetry, match='Could not start Chrome: chrome launch reached'):
+                    await toolset.browser_cdp('Page.navigate', {'url': 'http://origin.internal/'})
+                assert launch_calls == 1
 
 
 @pytest.mark.skipif(not WEBSOCKETS_INSTALLED, reason='websockets is not installed')

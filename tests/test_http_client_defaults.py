@@ -7,10 +7,11 @@ transport without a public accessor, so the tests record what the client hands i
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import anyio
 import httpx
@@ -81,6 +82,37 @@ def test_httpx2_client_rejects_transport_and_proxy_together() -> None:
             transport=httpx2.MockTransport(lambda _: httpx2.Response(200)),
             proxy='http://127.0.0.1:3128',
         )
+
+
+async def test_httpx2_client_routes_string_proxy_and_ignores_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Passing a proxy URL string routes requests through that proxy and ignores `NO_PROXY`."""
+    monkeypatch.setenv('NO_PROXY', '*')
+    monkeypatch.setenv('no_proxy', '*')
+    received: list[str] = []
+
+    async def handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b'\r\n\r\n')
+            received.append(head.decode('latin-1').split('\r\n', 1)[0])
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+            await writer.drain()
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    proxy_server = await asyncio.start_server(handle_proxy, '127.0.0.1', 0)
+    port = proxy_server.sockets[0].getsockname()[1]
+    try:
+        async with create_async_httpx2_client(proxy=f'http://127.0.0.1:{port}') as client:
+            response = await client.get('http://origin.internal/hello')
+    finally:
+        proxy_server.close()
+        await proxy_server.wait_closed()
+
+    assert response.status_code == 200
+    assert response.text == 'ok'
+    assert received == ['GET http://origin.internal/hello HTTP/1.1']
 
 
 async def test_httpx2_client_concurrent_first_requests_configure_tls_one_at_a_time(monkeypatch: pytest.MonkeyPatch):

@@ -17,7 +17,11 @@ from urllib.parse import urlparse
 
 import idna
 
-from pydantic_ai._ssrf import is_cloud_metadata_ip, is_private_ip
+from pydantic_ai._ssrf import (
+    _decode_zone_id,  # pyright: ignore[reportPrivateUsage]
+    is_cloud_metadata_ip,
+    is_private_ip,
+)
 from pydantic_ai.exceptions import UserError
 
 PRIVATE_ADDRESS_REASON = 'blocked private or link-local address'
@@ -306,6 +310,8 @@ class EgressPolicy:
         if request.url == BLANK_PAGE:
             return None
         host = url_host(request.url)
+        if host is not None and is_cloud_metadata_ip(_decode_zone_id(host.rstrip('.'))):
+            return PRIVATE_ADDRESS_REASON
         if host is not None and self.block_private_addresses and is_blocked_address(host):
             return PRIVATE_ADDRESS_REASON
         if self.block_private_addresses and request.resolution_failed:

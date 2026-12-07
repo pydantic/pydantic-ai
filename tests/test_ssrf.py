@@ -2405,14 +2405,22 @@ class TestIpv6ZoneIdAndDirectValidationOrder:
         headers = _hop_request_headers({}, host_pct, 80, False, max_bytes=None)
         assert headers['Host'] == '[fe80::1%25eth%25250]'
 
-    async def test_https_ip_literal_omits_sni_hostname(self) -> None:
-        from pydantic_ai._ssrf import _hop_target  # pyright: ignore[reportPrivateUsage]
+    async def test_https_ip_literal_omits_sni_hostname(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
+        """Direct-mode `safe_download` omits `sni_hostname` for IPv4 and zone-scoped IPv6 literals while keeping it for DNS names."""
+        mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
+        client = MagicMock()
 
-        hop = await _hop_target(
-            'https://[2606:4700:4700::1111]/',
-            allow_local=False,
-            proxy=None,
-            allowed_domains=None,
-            blocked_domains=None,
-        )
-        assert hop.extensions == {}
+        async def get(url: str, **_: object) -> httpx2.Response:
+            return httpx2.Response(200, content=b'ok', request=httpx2.Request('GET', url))
+
+        client.get = AsyncMock(side_effect=get)
+        mock_ssrf_client.return_value = client
+
+        await safe_download('https://93.184.215.14/')
+        await safe_download('https://[fe80::1%25eth0]/', allow_local=True)
+        await safe_download('https://example.com/')
+
+        calls = client.get.call_args_list
+        assert calls[0].kwargs['extensions'] == {}
+        assert calls[1].kwargs['extensions'] == {}
+        assert calls[2].kwargs['extensions'] == {'sni_hostname': 'example.com'}

@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic_ai._egress import EgressProxyParam
 from pydantic_ai._warnings import suppress_provider_field_warnings
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool
@@ -12,7 +13,7 @@ from pydantic_ai.tools import AgentDepsT, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
 
 from ._native_restrictions import NativeRestriction, same_restriction
-from .egress import EgressProxy, EgressProxyParam
+from .egress import EgressProxy
 from .native_or_local import NativeOrLocalTool
 
 
@@ -104,11 +105,16 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         if isinstance(self.proxy, EgressProxy):
             # A malformed proxy fails where it is written, not on the first fetch.
             self.proxy.validate()
-        if self.proxy is not None and (self.local is None or self.local is False):
+        if isinstance(self.proxy, EgressProxy) and (self.local is None or self.local is False):
             raise UserError(
                 '`WebFetch(proxy=...)` requires `local=True`: provider-native web fetch runs on the model '
                 "provider's servers, where a local proxy does not apply. Pass `native=False` too to route every "
                 'fetch through the proxy.'
+            )
+        if self.proxy is False and (self.local is None or self.local is False):
+            raise UserError(
+                '`WebFetch(proxy=False)` requires `local=True`: `proxy` only configures the bundled local web fetch '
+                'tool.'
             )
         if self._local_lacks_proxy():
             raise UserError(

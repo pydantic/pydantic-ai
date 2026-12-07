@@ -7,7 +7,7 @@ from temporalio import activity, workflow
 from temporalio.workflow import ActivityConfig
 
 from pydantic_ai import ToolsetTool
-from pydantic_ai.capabilities.egress import restore_run_egress_proxy
+from pydantic_ai._egress import restore_run_egress_proxy
 from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DurableDynamicToolset,

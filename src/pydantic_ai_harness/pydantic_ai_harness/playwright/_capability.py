@@ -12,8 +12,9 @@ from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai import AgentRunResult, RunContext
+from pydantic_ai._egress import EgressProxyParam, resolve_egress_proxy
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
-from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam, resolve_egress_proxy
+from pydantic_ai.capabilities.egress import EgressProxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
@@ -173,13 +174,6 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     `from_spec`, since a policy can carry arbitrary code.
     """
 
-    proxy: EgressProxyParam = None
-    """An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every connection goes through, `False` to connect
-    directly even when the run has one, or `None` to use the run's.
-
-    Incompatible with `cdp_url`, which cannot be routed from Python: that combination raises `UserError` unless `proxy=False`.
-    """
-
     block_private_addresses: bool = True
     """Refuse addresses that are not globally routable, for every request kind in every frame.
 
@@ -262,6 +256,13 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     run. At run end the capability only disconnects, so a browser the function
     created is the app's to delete, for example from a handle it kept on
     `ctx.deps`. A function cannot be supplied through a serializable spec.
+    """
+
+    proxy: EgressProxyParam = None
+    """An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every connection goes through, `False` to connect
+    directly even when the run has one, or `None` to use the run's.
+
+    Incompatible with `cdp_url`, which cannot be routed from Python: that combination raises `UserError` unless `proxy=False`.
     """
 
     _: KW_ONLY

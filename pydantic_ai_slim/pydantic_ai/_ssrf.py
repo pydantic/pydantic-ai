@@ -21,7 +21,8 @@ from ._http import create_async_httpx2_client, legacy_httpx as _legacy_httpx
 from ._utils import run_in_executor
 
 if TYPE_CHECKING:
-    from .capabilities.egress import EgressProxy, EgressProxyParam
+    from ._egress import EgressProxyParam
+    from .capabilities.egress import EgressProxy
 
 __all__ = ['safe_download']
 
@@ -428,6 +429,13 @@ def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
     parsed = urlparse(url)
     hostname = parsed.hostname
 
+    if hostname and '[' not in parsed.netloc:
+        # `httpx2` percent-decodes reg-name hostnames when parsing the request URL, so decode and lowercase here first
+        # so domain lists, IP-literal checks, origin comparisons, and the dialed authority observe the exact same host.
+        hostname = unquote(hostname).lower()
+        if any(ord(c) <= 0x20 or ord(c) == 0x7F or c in '/?#@:[]\\%' for c in hostname):
+            raise ValueError(f'Invalid URL: invalid hostname in "{url}"')
+
     if hostname:
         hostname = _normalized_host(hostname)
 
@@ -699,10 +707,10 @@ async def safe_download(
     8. Keeps server-set cookies isolated by original hostname rather than the
        resolved-IP URL used for the network request
 
-    With a `proxy`, steps 3 to 6 become the proxy's: the request goes to the proxy with the hostname the URL
+    With a `proxy`, steps 3, 4 and 6 become the proxy's: the request goes to the proxy with the hostname the URL
     names, so nothing is resolved here and a name that only resolves on the proxy's network still works.
-    Protocol, domain-list, redirect and `max_bytes` checks are unchanged, and `allow_local` no longer applies,
-    since the destination's address is the proxy's to judge.
+    Protocol, domain-list, literal cloud-metadata IP, redirect and `max_bytes` checks are unchanged, and `allow_local`
+    no longer applies, since non-metadata addresses and DNS resolution are the proxy's to judge.
 
     Args:
         url: The URL to download from.
@@ -745,8 +753,8 @@ async def safe_download(
     if max_bytes is not None and max_bytes < 0:
         raise ValueError('max_bytes must be non-negative')
 
-    # Imported here: `pydantic_ai.capabilities` is imported while `pydantic_ai` itself is still initializing.
-    from .capabilities.egress import resolve_egress_proxy
+    # Imported here: `pydantic_ai._egress` imports `pydantic_ai.capabilities` while `pydantic_ai` is initializing.
+    from ._egress import resolve_egress_proxy
 
     effective_proxy: EgressProxy | None = resolve_egress_proxy(proxy)
 
@@ -842,12 +850,15 @@ async def _hop_target(
     """
     hostname, path, port, is_https = extract_host_and_port(current_url)
     _check_domain(hostname, allowed_domains=allowed_domains, blocked_domains=blocked_domains)
+    decoded_host = _decode_zone_id(hostname)
+    if is_cloud_metadata_ip(decoded_host):
+        raise ValueError(f'Access to cloud metadata service ({decoded_host}) is blocked for security reasons.')
     url = _build_url(hostname, path, port, is_https)
     if proxy is not None:
         return _HopTarget(hostname, port, is_https, url, {}, httpx2.Request('GET', url))
     resolved = await validate_and_resolve_url(current_url, allow_local)
     # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names; IP literals carry no SNI extension.
-    is_ip_literal = _parse_ip(_decode_zone_id(hostname)) is not None
+    is_ip_literal = _parse_ip(decoded_host) is not None
     extensions = {'sni_hostname': hostname} if is_https and not is_ip_literal else {}
     return _HopTarget(
         hostname,

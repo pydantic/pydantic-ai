@@ -10,8 +10,9 @@ from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from pydantic_ai._egress import EgressProxyParam
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
+from pydantic_ai.capabilities.egress import EgressProxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT

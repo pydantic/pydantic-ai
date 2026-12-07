@@ -34,6 +34,7 @@ from pydantic_core import PydanticSerializationError
 
 from pydantic_ai import FunctionToolset, ToolsetTool
 from pydantic_ai._agent_graph import set_agent_graph_sleep
+from pydantic_ai._egress import restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai._enqueue import recording_unit_side_effects, unit_bodies_run_here
 from pydantic_ai._instrumentation import ContentPolicy, open_request_policy, request_policy_scope
 from pydantic_ai._run_context import get_current_run_context, set_current_run_context
@@ -51,7 +52,6 @@ from pydantic_ai.capabilities.abstract import (
     select_workspace,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
-from pydantic_ai.capabilities.egress import restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import (
     UserError,

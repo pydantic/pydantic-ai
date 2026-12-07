@@ -14,7 +14,7 @@ import anyio
 from pydantic import Field
 
 from pydantic_ai import RunContext
-from pydantic_ai.capabilities.egress import EgressProxyParam, resolve_egress_proxy
+from pydantic_ai._egress import EgressProxyParam, resolve_egress_proxy
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent, ToolReturn
 from pydantic_ai.tools import AgentDepsT
@@ -176,8 +176,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.policy = policy if policy is not None else EgressPolicy()
         self.proxy: EgressProxyParam = proxy
         """The proxy every connection goes through, or `None` to connect directly (or use the run's)."""
-        self._request_policy: EgressPolicy = self.policy
-        """What a paused request is judged by: `policy`, without the address block when a proxy owns it."""
+        self._proxied: bool = False
         # CDP mistakes are common and cheap to correct, so allow a few in a row
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
@@ -199,6 +198,13 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._start_lock = anyio.Lock()
         self._tab_lock = anyio.Lock()
         self._active_driver: PageDriver | None = None
+
+    @property
+    def _request_policy(self) -> EgressPolicy:
+        """What a paused request or navigation pre-check is judged by: `policy`, without the private-address block when proxied."""
+        if self._proxied or resolve_egress_proxy(self.proxy) is not None:
+            return replace(self.policy, block_private_addresses=False)
+        return self.policy
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
@@ -241,10 +247,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
                 http_port = await stack.enter_async_context(egress_proxy_tunnel(effective_proxy, self.policy))
                 ws_port = await stack.enter_async_context(websocket_proxy(self.policy, upstream_proxy=effective_proxy))
                 args = [*proxied_chromium_args(http_port, ws_port), *GUARD_ARGS]
-                # The proxy resolves and classifies the destination, so the policy keeps only its domain lists:
-                # a lookup here would decide on an address the proxy may never use, and could refuse a name that
-                # only resolves on its network.
-                self._request_policy = replace(self.policy, block_private_addresses=False)
+                self._proxied = True
             self._client = await stack.enter_async_context(
                 launch_chrome(
                     extra_args=args,
@@ -288,7 +291,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._entered -= 1
         if self._entered == 0 and self._exit_stack is not None:
             stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
-            self._request_policy = self.policy
+            self._proxied = False
             self._targets.clear()
             await stack.aclose()
         return None

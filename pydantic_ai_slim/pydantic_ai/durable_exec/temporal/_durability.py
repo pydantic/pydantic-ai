@@ -16,12 +16,12 @@ from temporalio.workflow import ActivityCancellationType, ActivityConfig, LocalA
 
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._durable_replay import replay_scope
+from pydantic_ai._egress import restore_run_egress_proxy
 from pydantic_ai._run_context import dispatch_event_ahead
 from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler
-from pydantic_ai.capabilities.egress import restore_run_egress_proxy
 from pydantic_ai.durable_exec._base import (
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
     REJECTED_EVENT_DISPATCH_PATCH,

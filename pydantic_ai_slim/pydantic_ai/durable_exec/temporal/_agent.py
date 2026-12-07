@@ -25,6 +25,7 @@ from pydantic_ai import (
     models,
     usage as _usage,
 )
+from pydantic_ai._egress import restore_run_egress_proxy, root_egress_proxy
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
 from pydantic_ai.agent import (
     AbstractAgent,
@@ -45,7 +46,7 @@ from pydantic_ai.agent.abstract import (
 )
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
 from pydantic_ai.capabilities.abstract import reject_durable_unsupported
-from pydantic_ai.capabilities.egress import EgressProxy, restore_run_egress_proxy, root_egress_proxy
+from pydantic_ai.capabilities.egress import EgressProxy
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model

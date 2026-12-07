@@ -84,6 +84,7 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
+from .._egress import has_deferred_egress
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
 from .._run_context import (
@@ -125,7 +126,6 @@ from ..capabilities.abstract import (
     select_workspace,
 )
 from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
-from ..capabilities.egress import has_deferred_egress
 from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability

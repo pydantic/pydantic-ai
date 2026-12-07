@@ -80,8 +80,9 @@ With a proxy, the destination is its call. Pydantic AI still applies what it kno
 
 - The scheme has to be `http` or `https`, and a redirect is resolved per
   [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986.html#section-5) and checked again on every hop.
-- `allowed_domains` and `blocked_domains` still apply, to the hostname the URL named.
-- Credentials are still stripped from a redirect that crosses origins.
+- `allowed_domains` and `blocked_domains` still apply, to the percent-decoded hostname the URL named.
+- Literal cloud-metadata IP addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, and IPv6 transition forms) remain blocked client-side.
+- Credentials are still stripped from a redirect that crosses origins, and custom `EgressProxy.headers` are sent on `CONNECT` handshakes so they never reach plain `http://` destinations.
 - The size limit from `max_bytes` still applies.
 
 `allow_local`, and the browsers' `block_private_addresses`, no longer decide anything: an address check needs a
