@@ -4668,8 +4668,9 @@ async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> 
 
     assert type(exc_info.value) is ModelConnectionError
     assert exc_info.value.phase == 'read'
-    assert 'connection reset' in str(exc_info.value.message)
-    assert isinstance(exc_info.value.__cause__, APIConnectionError | httpx2.ReadError)
+    assert 'connection reset' in exc_info.value.message
+    cause = exc_info.value.__cause__
+    assert isinstance(cause.__cause__ if isinstance(cause, APIConnectionError) else cause, httpx2.ReadError)
 
 
 async def test_count_tokens_connection_error(allow_model_requests: None) -> None:
