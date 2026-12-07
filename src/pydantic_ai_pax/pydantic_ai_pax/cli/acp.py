@@ -212,7 +212,7 @@ async def _context_window(store: SettingsStore, model: Model | str | None) -> in
 def _acp_commands(registry: Commands) -> tuple[ACPCommand, ...]:
     """Map Pax `Command`s onto harness `ACPCommand`s, surfacing usage errors as message text."""
 
-    async def _dispatch(text: str) -> str:
+    async def _dispatch(_session_id: str, text: str) -> str:
         try:
             return await registry.execute_async(text)
         except (ValueError, UserError) as exc:

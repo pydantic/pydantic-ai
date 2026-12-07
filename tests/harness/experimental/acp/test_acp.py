@@ -2737,7 +2737,7 @@ class TestCommandsAndUsageUpdate:
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def slow(_text: str) -> str:
+        async def slow(_session_id: str, _text: str) -> str:
             started.set()
             try:
                 await asyncio.Event().wait()
@@ -2752,8 +2752,8 @@ class TestCommandsAndUsageUpdate:
             seen_usage.append(usage)
             return schema.UsageUpdate(session_update='usage_update', used=usage.input_tokens, size=100_000)
 
-        async def echo(text: str) -> str:
-            return f'got: {text}'
+        async def echo(session_id: str, text: str) -> str:
+            return f'got {session_id}: {text}'
 
         store = InMemorySessionStore()
         adapter: PydanticAIACPAgent[None, str] = PydanticAIACPAgent(
@@ -2781,7 +2781,7 @@ class TestCommandsAndUsageUpdate:
         assert any(
             isinstance(u, schema.AgentMessageChunk)
             and isinstance(u.content, schema.TextContentBlock)
-            and u.content.text == 'got: /echo hi'
+            and u.content.text == f'got {session.session_id}: /echo hi'
             for u in client.updates
         )
 
@@ -2820,14 +2820,14 @@ class TestCommandsAndUsageUpdate:
         assert any(
             isinstance(u, schema.AgentMessageChunk)
             and isinstance(u.content, schema.TextContentBlock)
-            and u.content.text == 'got: /echo hi'
+            and u.content.text == f'got {session.session_id}: /echo hi'
             for u in reloaded_client.updates
         )
 
     async def test_close_drains_available_commands_task_without_close_session(self, tmp_path: Path) -> None:
         from pydantic_ai_harness.experimental.acp import ACPCommand
 
-        async def ping(_text: str) -> str:  # pragma: no cover
+        async def ping(_session_id: str, _text: str) -> str:  # pragma: no cover
             return 'pong'
 
         before = set(asyncio.all_tasks())
@@ -2845,7 +2845,7 @@ class TestCommandsAndUsageUpdate:
     def test_invalid_or_duplicate_command_names_rejected(self, names: tuple[str, ...]) -> None:
         from pydantic_ai_harness.experimental.acp import ACPCommand
 
-        async def _noop(_text: str) -> str:  # pragma: no cover
+        async def _noop(_session_id: str, _text: str) -> str:  # pragma: no cover
             return ''
 
         with pytest.raises(ValueError):

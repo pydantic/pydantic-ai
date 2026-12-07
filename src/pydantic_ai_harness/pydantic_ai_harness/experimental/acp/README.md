@@ -239,13 +239,13 @@ To advertise ids Pydantic AI's `infer_model` does not understand (for example OA
 
 ## Slash commands
 
-Pass `commands` (each an `ACPCommand(name, description, handler)`) to advertise slash commands to the client via `available_commands_update` when a session opens and dispatch matching `/name ...` prompts before invoking the model:
+Pass `commands` (each an `ACPCommand(name, description, handler)`, where `handler(session_id, text)` returns the reply text) to advertise slash commands to the client via `available_commands_update` when a session opens and dispatch matching `/name ...` prompts before invoking the model:
 
 ```python
 from pydantic_ai_harness.experimental.acp import ACPCommand, run_acp_stdio_sync
 
 
-async def ping(_text: str) -> str:
+async def ping(_session_id: str, _text: str) -> str:
     return 'pong'
 
 

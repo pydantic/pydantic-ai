@@ -630,7 +630,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         prompt: list[PromptContentBlock],
         text: str,
     ) -> schema.PromptResponse:
-        output = await cmd.handler(text)
+        output = await cmd.handler(state.session_id, text)
         if self._sessions.get(state.session_id) is state:
             chunk = acp.update_agent_message_text(output) if output else None
             if chunk is not None and self._conn is not None:

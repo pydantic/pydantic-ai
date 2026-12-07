@@ -47,13 +47,13 @@ SessionUpdate: TypeAlias = (
 class ACPCommand:
     """A slash command advertised via `availableCommandsUpdate` and dispatched in `prompt`.
 
-    `handler` is an async callable that receives the full prompt text (e.g. `'/ping world'`) and returns
-    the response text (or an empty string for no output).
+    `handler` is an async callable receiving `(session_id, text)`, where `text` is the full prompt text
+    (e.g. `'/ping world'`), and returning the response text (or an empty string for no output).
     """
 
     name: str
     description: str
-    handler: Callable[[str], Awaitable[str]]
+    handler: Callable[[str, str], Awaitable[str]]
 
 
 @dataclass(frozen=True, kw_only=True)
