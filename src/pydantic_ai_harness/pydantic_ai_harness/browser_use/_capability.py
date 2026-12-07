@@ -323,7 +323,7 @@ class BrowserUse(AbstractCapability[AgentDepsT]):
         Such a unit may run in another process, and its run context has no `model` for the browser agent.
         """
         if self.llm is None and spec.toolset_lifecycles.get('function') == 'enter-outside-durable':
-            return f"without `llm`, `browse_web` needs the run's model, which a {spec.durable_unit_noun} doesn't carry"
+            return f"without `llm`, `browse_web` needs the run's model, which the tool's {spec.durable_unit_noun} doesn't carry"
         return None
 
     def get_toolset(self) -> BrowserUseToolset[AgentDepsT]:
