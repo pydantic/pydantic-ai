@@ -15470,13 +15470,19 @@ async def test_agent_capability_for_run_called_once_per_run():
     assert for_run_calls == {'agent': 1, 'run': 1}
 
 
-async def test_no_workspace_for_run_keeps_unresolved_root_capability() -> None:
+async def test_for_run_sees_the_pre_run_root_capability_without_a_workspace() -> None:
+    seen: list[bool] = []
+
     class InspectCapability(AbstractCapability):
         async def for_run(self, ctx: RunContext) -> AbstractCapability:
-            assert ctx.root_capability is None
+            assert ctx.root_capability is not None
+            found: list[AbstractCapability] = []
+            ctx.root_capability.apply(found.append)
+            seen.append(any(capability is self for capability in found))
             return self
 
     await Agent(TestModel(), capabilities=[InspectCapability()]).run('Hello')
+    assert seen == [True]
 
 
 async def test_no_workspace_preserves_history_response_identity() -> None:
