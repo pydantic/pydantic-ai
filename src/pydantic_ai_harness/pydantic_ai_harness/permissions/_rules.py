@@ -373,18 +373,31 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
     return any(fnmatchcase(form, glob) or fnmatchcase(form, f'*/{glob}') for form in forms)
 
 
-_WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate', 'mv'})
-_WRITE_LAST_OPERAND = frozenset({'cp', 'install', 'ln'})
+_WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate'})
+_WRITE_DESTINATION = frozenset({'cp', 'install', 'ln', 'mv'})
 _WRITE_IN_PLACE = frozenset({'sed', 'perl'})
 _IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i.*|--in-place.*')
+_TARGET_DIRECTORY = re.compile(r'--target-directory(?:=(.*))?|-[A-Za-z]*t(.*)')
+
+
+def _destinations(args: Sequence[str], operands: Sequence[str]) -> list[str]:
+    """What `cp`, `install`, `ln` or `mv` writes: each operand in a `-t` directory, else the last one, also as a directory."""
+    for arg, following in itertools.pairwise([*args, '']):
+        if match := _TARGET_DIRECTORY.fullmatch(arg):
+            directory = match[1] or match[2] or following
+            return [posixpath.join(directory, posixpath.basename(operand)) for operand in operands]
+    if not operands:
+        return []
+    *sources, last = operands
+    return [last, *(posixpath.join(last, posixpath.basename(source)) for source in sources)]
 
 
 def shell_write_targets(command: str) -> list[str] | None:
     """Best effort: the files a POSIX command writes, or `None` when it is too complex to split.
 
     That is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
-    or `perl -i`, and the last operand of `cp`, `install` and `ln`, also joined with each source's name, as for a
-    directory. Scripts, `cd`, and commands that run other commands, such as `git apply` or `python x.py`, are not
+    or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last operand, also
+    joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other commands, such as `git apply` or `python x.py`, are not
     seen through.
     """
     segments = _segments(command)
@@ -401,9 +414,8 @@ def shell_write_targets(command: str) -> list[str] | None:
                 name in _WRITE_IN_PLACE and any(_IN_PLACE_OPTION.fullmatch(arg) for arg in rest)
             ):
                 targets += operands
-            elif name in _WRITE_LAST_OPERAND and operands:
-                *sources, last = operands
-                targets += [last, *(posixpath.join(last, posixpath.basename(source)) for source in sources)]
+            elif name in _WRITE_DESTINATION:
+                targets += [*(operands if name == 'mv' else ()), *_destinations(rest, operands)]
             else:
                 continue
             break
