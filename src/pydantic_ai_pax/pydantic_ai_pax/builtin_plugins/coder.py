@@ -463,6 +463,11 @@ class _WrapUpAfterCompaction(WrapperCapability[DepsT]):
         )
 
 
+async def _repository(directory: Path) -> tuple[Path, ...]:
+    """`directory`, resolved, then its parents up to the git root."""
+    return tuple(await anyio.to_thread.run_sync(repository_directories, directory))
+
+
 class CoderPlugin(Plugin[CoderSettings, DepsT]):
     """Harness `Coder` and `Skills`, a `/command` per skill, and a field editor for the preferences."""
 
@@ -481,7 +486,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
         super().__init__(host, settings)
         self._skills: Skills[DepsT] | None = None
-        self._skills_by_directory: dict[Path, Skills[DepsT] | None] = {}
+        self._skills_by_repository: dict[tuple[Path, ...], Skills[DepsT] | None] = {}
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
@@ -503,7 +508,7 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if not self.settings.skill_folders or not supports_local_workspace():
             return
         directory = self.host.workspace
-        self._skills, catalog = await self._read_skills(directory)
+        self._skills, catalog = await self._read_skills(await _repository(directory))
         self._skill_workspace = LocalWorkspaceBackend(directory)
         if isinstance(catalog, str):
             self._skill_notices = (catalog,)
@@ -513,14 +518,14 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         # the skill folders, so naming them at every launch would be a warning nobody can act on.
         self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
 
-    async def _read_skills(self, directory: Path) -> tuple[Skills[DepsT], SkillCatalog | str]:
-        """The model's `Skills` for `directory` and its parents up to the git root, and every skill they hold.
+    async def _read_skills(self, directories: tuple[Path, ...]) -> tuple[Skills[DepsT], SkillCatalog | str]:
+        """The model's `Skills` for a directory and its parents up to the git root, and every skill they hold.
 
         A misconfigured or unreadable folder would otherwise fail every turn there, so the catalog is then why
         skills are off, and runs in `directory` leave them out while the file and shell tools still load.
         """
         # The directory itself stays relative, resolved by the run's workspace.
-        here, *parents = await anyio.to_thread.run_sync(repository_directories, directory)
+        here, *parents = directories
         libraries = self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
         # The model's skills leave out the ones turned off. The setting is the same in every project, so a
         # name this project lacks is skipped. The commands and the settings menu read every skill.
@@ -533,20 +538,20 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         )
         listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
         try:
-            catalog: SkillCatalog | str = await listed.load(LocalWorkspaceBackend(directory))
+            catalog: SkillCatalog | str = await listed.load(LocalWorkspaceBackend(here))
         except (UserError, ValueError, OSError) as exc:
             catalog = f'Skills are off: {exc}'
-        self._skills_by_directory[here] = None if isinstance(catalog, str) else skills
+        self._skills_by_repository[directories] = None if isinstance(catalog, str) else skills
         return skills, catalog
 
     async def _skills_in(self, directory: Path) -> Skills[DepsT] | None:
-        """The model's `Skills` for a run in `directory`, read once per directory; `None` where they fail to load."""
-        here = Path(await anyio.Path(directory).resolve())
-        if here not in self._skills_by_directory:
-            _, catalog = await self._read_skills(here)
+        """The model's `Skills` for a run in `directory`, read once per git root; `None` where they fail to load."""
+        directories = await _repository(directory)
+        if directories not in self._skills_by_repository:
+            _, catalog = await self._read_skills(directories)
             if isinstance(catalog, str):
-                warnings.warn(f'{catalog} (in {here})', UserWarning, stacklevel=2)
-        return self._skills_by_directory[here]
+                warnings.warn(f'{catalog} (in {directories[0]})', UserWarning, stacklevel=2)
+        return self._skills_by_repository[directories]
 
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
