@@ -254,7 +254,7 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
     os.mkfifo(ready)
     await shell(
         tmp_path,
-        {'command': f'sleep 60 & printf x > {shlex.quote(str(ready))}; wait', 'mode': 'background'},
+        {'command': f'sleep 60 & printf $! > {shlex.quote(str(ready))}; wait', 'mode': 'background'},
         capabilities=[recorder],
     )
     workspace = Workspace(LocalWorkspaceBackend(tmp_path))
@@ -262,7 +262,7 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
     pid, pgid = _read_handle(handle.directory)
     try:
         with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            assert await run_sync(ready.read_bytes) == b'x'
+            child = int(await run_sync(ready.read_bytes))
         assert await handle.status() == CommandStatus(state='running')
         # Kill only the wrapper; the sleep child stays in the process group with no leader.
         os.kill(pid, signal.SIGKILL)
@@ -273,10 +273,8 @@ async def test_leaderless_process_group_legacy_identity_and_deleted_directory(tm
         assert await handle.status() == CommandStatus(state='running')
         await _kill_job(pid, pgid)
         # The orphaned child lingers as a zombie until init reaps it.
-        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
-            while (status := await handle.status()) == CommandStatus(state='running'):
-                await anyio.sleep(0.01)  # pragma: lax no cover
-        assert status == CommandStatus(state='lost')
+        await wait_for_exit(child)
+        assert await handle.status() == CommandStatus(state='lost')
     finally:
         await _kill_job(pid, pgid)
 
