@@ -102,7 +102,7 @@ GEMINI_API_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]], ..
     # https://ai.google.dev/gemini-api/docs/image-generation
     ('gemini-3.1-flash-image', frozenset(('MINIMAL', 'HIGH'))),
     # The Gemini API 400s `LOW` for both ids, on GenerateContent and `/interactions`. Google Cloud accepts it for
-    # `gemini-nano-banana-2.1`.
+    # `gemini-nano-banana-2.1` (verified live 2026-12-07); `gemini-nano-banana-3` is not probed there.
     ('gemini-nano-banana-2.1', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
     ('gemini-nano-banana-3', frozenset(('MINIMAL', 'MEDIUM', 'HIGH'))),
 )

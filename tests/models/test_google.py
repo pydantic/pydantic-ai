@@ -1072,6 +1072,20 @@ async def test_google_cloud_sends_penalties(allow_model_requests: None, vertex_p
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'supports_json_mode'),
+    [('gemini-3.1-flash-image', True), ('gemini-nano-banana-2.1', False), ('gemini-nano-banana-3', False)],
+)
+def test_google_json_mode_support_by_image_model(model_name: str, supports_json_mode: bool):
+    """Nano Banana models don't honor JSON mode: 3 rejects it and 2.1 answers with an image.
+
+    A unit test, since with the flags off no JSON mode request is ever sent.
+    """
+    model = GoogleModel(model_name, provider=GoogleProvider(api_key='key'))
+    assert model.profile.get('supports_json_schema_output') is supports_json_mode
+    assert model.profile.get('supports_json_object_output') is supports_json_mode
+
+
+@pytest.mark.parametrize(
     'model_name,supports_penalties',
     [
         ('gemini-2.5-flash', True),

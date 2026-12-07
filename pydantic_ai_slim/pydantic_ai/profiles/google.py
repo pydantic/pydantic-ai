@@ -307,6 +307,13 @@ _REALTIME_MODEL_THINKING_LEVELS: tuple[tuple[str, frozenset[GoogleThinkingLevel]
 """Live model name prefixes mapped to the thinking levels they accept."""
 
 
+_NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
+"""Image models whose ids don't say `image`.
+
+Unlike the `*-image` models, they call function tools and think by default. They don't honor JSON mode.
+"""
+
+
 _GOOGLE_CLOUD_PENALTY_REJECTING_MODELS = ('gemini-3.5-flash-lite', 'gemini-3.6', 'gemini-3.7', 'gemini-3.8', 'gemini-4')
 """The models Google Cloud rejects `presence_penalty` and `frequency_penalty` for (verified live 2026-11-04).
 
@@ -322,13 +329,6 @@ def _google_cloud_supports_penalties(model_name: str) -> bool:
     if model_name.startswith(_NANO_BANANA_MODELS):
         return False
     return not ('image' in model_name and model_name.startswith('gemini-3'))
-
-
-_NANO_BANANA_MODELS = ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
-"""Image models whose ids don't say `image`.
-
-Unlike the `*-image` models, they call function tools and think by default. They don't honor JSON mode.
-"""
 
 
 _GEMINI_IMAGE_MEDIA_TYPES = KNOWN_IMAGE_MEDIA_TYPES | {'image/heic', 'image/heif', 'image/avif', 'image/bmp'}

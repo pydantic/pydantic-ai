@@ -307,7 +307,7 @@ ratio and answers for itself. Every Grok Imagine dash is the transport rather th
 `ImageAspectRatio` enum `xai-sdk` generates has no member for `1:4`, `1:8`, `4:1`, `4:5`, `5:4`, `8:1` or `21:9`, so
 the request cannot carry them.
 
-| Ratio | GPT Image 1.x | GPT Image 2 and 2.6 | Gemini 2.5 Flash | Gemini 3.1 Flash / Flash Lite, Nano Banana 2.1 | Gemini 3.1 Flash / Flash Lite | Nano Banana 3 | Grok Imagine |
+| Ratio | GPT Image 1.x | GPT Image 2 and 2.6 | Gemini 2.5 Flash | Gemini 3 Pro | Gemini 3.1 Flash / Flash Lite, Nano Banana 2.1 | Nano Banana 3 | Grok Imagine |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `1:1` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` | `1024×1024` |
 | `1:2` | — | `704×1408` | — | — | — | — | `704×1408` |
