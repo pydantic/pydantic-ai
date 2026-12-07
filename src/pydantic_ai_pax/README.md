@@ -33,11 +33,12 @@ Pax is batteries included, and most of what it ships is the Harness's
 - [`ToolOutputLimits`](https://pydantic.dev/docs/ai/harness/tool-output-limits/) and [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/) for the
   rough edges of real tool use
 
-Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, model
-and account switching, and two things worth knowing you can turn on.
-[`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) asks you before an action rather than after, which Pax does
-**not** do by default, and a [sandbox](https://pydantic.dev/docs/ai/pax/#sandboxes) puts the agent's commands off your machine, from a
-local micro-VM with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/) to [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
+Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
+model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
+actions without asking you first**; [`Permissions`](https://pydantic.dev/docs/ai/harness/permissions/) is the capability that adds an
+approval step when you compose an agent yourself. And Pax works in the directory you started it in until
+you run [`/sandbox`](https://pydantic.dev/docs/ai/pax/#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
+on your own machine with [smol](https://pydantic.dev/docs/ai/harness/smol-sandbox/), or a cloud sandbox with [Modal](https://pydantic.dev/docs/ai/harness/modal-sandbox/).
 
 The same pieces are available one at a time if you are building your own agent instead, which is what the
 [Harness](https://pydantic.dev/docs/ai/harness/) is for.

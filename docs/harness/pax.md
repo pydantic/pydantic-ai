@@ -32,11 +32,12 @@ Pax is batteries included, and most of what it ships is the Harness's
 - [`ToolOutputLimits`](tool-output-limits.md) and [`RepairToolArguments`](repair-tool-arguments.md) for the
   rough edges of real tool use
 
-Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, model
-and account switching, and two things worth knowing you can turn on.
-[`Permissions`](permissions.md) asks you before an action rather than after, which Pax does
-**not** do by default, and a [sandbox](#sandboxes) puts the agent's commands off your machine, from a
-local micro-VM with [smol](smol-sandbox.md) to [Modal](modal-sandbox.md).
+Pax adds what a terminal session needs around that: the TUI and its plugins, sessions you can resume, and
+model and account switching. Two things it does not do by default are worth knowing. **Pax runs the agent's
+actions without asking you first**; [`Permissions`](permissions.md) is the capability that adds an
+approval step when you compose an agent yourself. And Pax works in the directory you started it in until
+you run [`/sandbox`](#sandboxes), which starts a conversation somewhere isolated instead: a micro-VM
+on your own machine with [smol](smol-sandbox.md), or a cloud sandbox with [Modal](modal-sandbox.md).
 
 The same pieces are available one at a time if you are building your own agent instead, which is what the
 [Harness](index.md) is for.
