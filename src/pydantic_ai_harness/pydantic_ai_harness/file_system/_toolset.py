@@ -2504,6 +2504,14 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
                 refusal := await self._check_destination(scope, ctx, source_real, real, resolved, destination)
             ) is not None:
                 return refusal
+            if ctx is not None:
+                # The parents' announcements may have waited on a listener: check both paths again before the
+                # source is read for the diff, so a source retargeted meanwhile is never shown to one.
+                await self._recheck_source(
+                    scope, source, (source_resolved, source_real), moving=moving, guards=(expected_hash,)
+                )
+                if await self._safe_resolve_real(scope, destination, write=True) != (resolved, real):
+                    raise ModelRetry(f'Path {destination!r} was replaced while the change was announced. Retry.')
             if (
                 ctx is not None
                 and (
@@ -2549,8 +2557,6 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         expected_hash: str | None,
     ) -> str | None:
         """Announce a move or copy, then recheck it once approved; return a listener's refusal, or `None`."""
-        moving = operation == 'move'
-        tool = f'{operation}_file'
         source_resolved = source_resolution[0]
         change, source_guard, destination_guard = await self._transfer_change(
             scope, operation, source_entry, source_resolved, resolved
@@ -2559,17 +2565,32 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             return refusal
         # A listener may take a while: the source must still be the file that was checked and announced, and the
         # destination must still hold what the diff was made from.
+        await self._recheck_source(
+            scope, source, source_resolution, moving=operation == 'move', guards=(expected_hash, source_guard)
+        )
+        if destination_guard is not None:
+            await self._check_guard(scope, resolved, destination, destination_guard)
+        return None
+
+    async def _recheck_source(
+        self,
+        scope: _Scope,
+        source: str,
+        source_resolution: tuple[str, str],
+        *,
+        moving: bool,
+        guards: tuple[str | None, ...],
+    ) -> None:
+        """Refuse a move or copy whose source is no longer the file that was checked, after a listener was asked."""
+        tool = 'move_file' if moving else 'copy_file'
+        source_resolved = source_resolution[0]
         if await self._safe_resolve_real(scope, source, write=moving) != source_resolution:
             raise ModelRetry(f'Path {source!r} was replaced while the change was announced. Retry.')
         await self._require_file(scope, source_resolved, source, tool=tool)
         await self._refuse_symlink(scope, source_resolved, source, tool=tool)
-        # Both: the source was read for the diff after the parents' announcements, which may have changed it.
-        for guard in (expected_hash, source_guard):
+        for guard in guards:
             if guard is not None:
                 await self._check_guard(scope, source_resolved, source, guard)
-        if destination_guard is not None:
-            await self._check_guard(scope, resolved, destination, destination_guard)
-        return None
 
     async def _transfer_change(
         self,
@@ -2582,9 +2603,9 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         """A move or copy announced as the write it makes, and the source's and destination's hashes that guard it.
 
         The diff runs from what the destination holds to the source. A source that is binary or past the diff
-        bound is announced as headers alone, like a large write, and only a source that was read is guarded. The
-        destination is guarded as `write_file` guards its file: a missing one as absent, and an unreadable one not
-        at all.
+        bound, or that a move can't read, is announced as headers alone, like a large write, and only a source
+        that was read is guarded. The destination is guarded as `write_file` guards its file: a missing one as
+        absent, and an unreadable one not at all.
         """
         exists = await self._stat(scope, resolved) is not None
         current, destination_guard = await self._announced_state(
@@ -2593,8 +2614,7 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
         old: str | None = None
         new = ''
         source_guard: str | None = None
-        if source_entry.size is not None and source_entry.size <= _DIFF_SOURCE_BYTES:
-            raw = await scope.workspace.read_bytes(source_resolved)
+        if (raw := await self._diffed_source(scope, operation, source_entry, source_resolved)) is not None:
             source_guard = bytes_hash(raw)
             if not is_binary(raw):
                 new = raw.decode('utf-8', errors='replace')
@@ -2607,6 +2627,20 @@ class FileSystemToolset(FunctionToolset[AgentDepsT]):
             source=self._event_location(scope, source_resolved)['path'],
         )
         return change, source_guard, destination_guard
+
+    async def _diffed_source(
+        self, scope: _Scope, operation: Literal['move', 'copy'], source_entry: FileEntry, source_resolved: str
+    ) -> bytes | None:
+        """The source's content for the diff, or `None` past the diff bound or, for a move, when it can't be read."""
+        if source_entry.size is None or source_entry.size > _DIFF_SOURCE_BYTES:
+            return None
+        try:
+            return await scope.workspace.read_bytes(source_resolved)
+        except PermissionError as error:
+            # The workspace can move a file it can't read, and the diff is only for listeners; a copy reads it.
+            if operation == 'copy' or isinstance(error, WorkspaceReadOnlyError):
+                raise
+            return None
 
     async def _refuse_symlink(self, scope: _Scope, resolved: str, path: str, *, tool: str) -> None:
         """Refuse a `move_file` or `copy_file` source that is itself a symlink.

@@ -285,8 +285,10 @@ lands, without parsing tool arguments:
   A `move_file` or `copy_file` is announced as the write it makes: `path` is the
   destination and `source` the file it comes from (which a move also
   removes), so a path-based listener checks both. The diff runs from what the
-  destination holds to the source's content. Once the listener returns, the
-  source is resolved and checked again before the move or copy.
+  destination holds to the source's content, or is the headers alone for a
+  source a move can't read. The source is resolved and checked again after
+  the parents' announcements, before it is read for the diff, and once the
+  listener returns, before the move or copy.
 - **Re-check after the listener**: a listener may take a while (a human
   approving the diff, say), so once the request returns the path is resolved
   and checked again, and a write or edit re-reads the file just before writing

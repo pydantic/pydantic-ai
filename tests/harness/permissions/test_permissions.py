@@ -176,7 +176,7 @@ class TestPermissions:
         assert 'Read-only mode' in person.asked[0].reason
 
     async def test_read_only_asks_before_deleting_moving_and_copying(self, tmp_path: Path) -> None:
-        """A move removes its source too, so it is asked about by both paths."""
+        """A move removes its source and a copy's content comes from it, so both are asked about by both paths."""
         (tmp_path / 'a.txt').write_text('a')
         person = _Person(*[PermissionDecision(approved=False)] * 3)
         agent = Agent[None, 'str | DeferredToolRequests'](
@@ -200,7 +200,7 @@ class TestPermissions:
         assert [(request.action, request.subject) for request in person.asked] == [
             ('write', 'a.txt'),
             ('write', '"a.txt" -> "b.txt"'),
-            ('write', 'c.txt'),
+            ('write', '"a.txt" -> "c.txt"'),
         ]
         assert sorted(path.name for path in tmp_path.iterdir()) == ['a.txt']
 
@@ -228,6 +228,71 @@ class TestPermissions:
 
         assert [request.subject for request in person.asked] == ['"a" -> "b -> c.txt"', '"a -> b" -> "c.txt"']
         assert sorted(path.name for path in tmp_path.iterdir()) == ['a -> b', 'b -> c.txt']
+
+    async def test_a_remembered_copy_does_not_approve_copying_another_file_there(self, tmp_path: Path) -> None:
+        (tmp_path / 'report.txt').write_text('report')
+        (tmp_path / 'secrets.txt').write_text('secrets')
+        person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('copy_file', {'source': 'report.txt', 'destination': 'export.txt'}),
+                ('copy_file', {'source': 'secrets.txt', 'destination': 'export.txt'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                FileSystem(tools=[*DEFAULT_TOOL_NAMES, *FILE_MANAGEMENT_TOOL_NAMES]),
+                Permissions('read-only'),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        await agent.run('go')
+
+        assert [request.subject for request in person.asked] == [
+            '"report.txt" -> "export.txt"',
+            '"secrets.txt" -> "export.txt"',
+        ]
+        assert (tmp_path / 'export.txt').read_text() == 'report'
+
+    @pytest.mark.parametrize('verdict', ['deny', 'ask'])
+    async def test_a_directory_rule_applies_to_a_parent_a_write_creates(
+        self, tmp_path: Path, verdict: PermissionVerdict
+    ) -> None:
+        """`create_parents` creates directories without a `create_directory` call, so its rules are applied there."""
+        person = _Person(PermissionDecision(approved=True))
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(
+                ('write_file', {'path': 'out/sub/note.txt', 'content': 'x'}),
+                ('write_file', {'path': 'out/sub/other.txt', 'content': 'y'}),
+            ),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            capabilities=[
+                LocalWorkspace(tmp_path),
+                # Without its own `create_directory` tool, the rules naming that tool still apply.
+                FileSystem(create_parents=True, tools=['write_file'] if verdict == 'deny' else DEFAULT_TOOL_NAMES),
+                Permissions(rules=[PermissionRule(verdict, tools=['create_directory'], args={'path': 'out'})]),
+                HandleDeferredToolCalls[None](approval_ask(person)),
+            ],
+        )
+
+        result = await agent.run('go')
+
+        if verdict == 'deny':
+            assert not (tmp_path / 'out').exists()
+            assert result.output == (
+                'A permission rule denied this file write, so it did not run. Do not retry it. '
+                "Reason: A permission rule applies to creating 'out'."
+            )
+            assert person.asked == []
+        else:
+            # Asked once: the second write's parent exists by then.
+            assert sorted(path.name for path in (tmp_path / 'out' / 'sub').iterdir()) == ['note.txt', 'other.txt']
+            assert [(request.call.tool_name, request.subject, request.reason) for request in person.asked] == [
+                ('write_file', 'out/sub/note.txt', "A permission rule applies to creating 'out'.")
+            ]
 
     async def test_remember_skips_asking_again_in_the_conversation_only(self, tmp_path: Path) -> None:
         person = _Person(PermissionDecision(approved=True, remember=True), PermissionDecision(approved=False))

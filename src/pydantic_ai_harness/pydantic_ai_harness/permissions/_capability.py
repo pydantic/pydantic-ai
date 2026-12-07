@@ -27,7 +27,14 @@ from pydantic_ai.tools import (
 )
 from pydantic_ai_harness._durable import in_durable_context
 from pydantic_ai_harness._shell_command import shell_command, shell_command_arg
-from pydantic_ai_harness.file_system._tool_kinds import WRITE_TOOL_KINDS, written_paths
+from pydantic_ai_harness.file_system._tool_kinds import (
+    COPY_FILE_KIND,
+    CREATE_DIRECTORY_KIND,
+    MOVE_FILE_KIND,
+    WRITE_FILE_KIND,
+    WRITE_TOOL_KINDS,
+    written_paths,
+)
 from pydantic_ai_harness.permissions._rules import PermissionRule, PermissionRuleSpec, PermissionVerdict, decide
 
 PermissionMode = Literal['full', 'auto', 'read-only']
@@ -124,7 +131,7 @@ class PermissionRequest:
 
     subject: str
     """The command, or the path written: `'"source" -> "destination"'`, each quoted as a JSON string, for a move,
-    which removes its source."""
+    which removes its source, and for a copy, whose content comes from it."""
 
     reason: str
     """Why the current mode or a rule asks about this call, for the person deciding."""
@@ -300,6 +307,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
         rules = [rule for rule in self.rules if await matches_tool_selector(rule.tools, ctx, tool_def)]
         posix = ctx.workspace.platform != 'windows'
         rule = decide(rules, command=command, command_arg=shell_command_arg(tool_def), args=args, posix=posix)
+        parent = await self._parent_rule(ctx, tool_def, args, posix=posix)
+        if parent is not None and (rule is None or _VERDICT_RANK[parent.verdict] > _VERDICT_RANK[rule.verdict]):
+            rule = parent
         if rule is not None and rule.verdict != 'allow':
             subject = _subject(tool_def, args, command)
             if rule.verdict == 'ask':
@@ -309,6 +319,43 @@ class Permissions(AbstractCapability[AgentDepsT]):
         if asked is not None:
             return _Decision('ask', 'mode', asked, asked.reason)
         return _Decision('allow', 'mode') if rule is None else _Decision('allow', 'rule', reason=rule.reason)
+
+    async def _parent_rule(
+        self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, args: dict[str, Any], *, posix: bool
+    ) -> PermissionRule[AgentDepsT] | None:
+        """The rule that denies or asks about creating a missing parent of the file a write, move or copy makes.
+
+        With `create_parents`, `FileSystem` creates those directories without a `create_directory` call, so that
+        tool's rules are applied to each of them here, with a reason naming the directory. The workspace is only
+        checked when such a rule could apply.
+        """
+        name = _PARENT_CREATING_ARGS.get(tool_def.tool_kind)
+        if name is None or not isinstance(path := args.get(name), str):
+            return None
+        directory_tool = ctx.tool_name_for_kind(CREATE_DIRECTORY_KIND)
+        directory_def = (
+            ctx.tools[directory_tool]
+            if directory_tool is not None
+            else ToolDefinition(name='create_directory', tool_kind=CREATE_DIRECTORY_KIND.id)
+        )
+        rules = [
+            rule
+            for rule in self.rules
+            if rule.verdict != 'allow' and await matches_tool_selector(rule.tools, ctx, directory_def)
+        ]
+        if not rules:
+            return None
+        paths = ctx.workspace.paths
+        asked: PermissionRule[AgentDepsT] | None = None
+        parent = paths.dirname(path)
+        while parent and parent != paths.dirname(parent) and not await ctx.workspace.exists(parent):
+            if (rule := decide(rules, command=None, command_arg=None, args={'path': parent}, posix=posix)) is not None:
+                rule = replace(rule, reason=rule.reason or f'A permission rule applies to creating {parent!r}.')
+                if rule.verdict == 'deny':
+                    return rule
+                asked = asked or rule
+            parent = paths.dirname(parent)
+        return asked
 
     def _mode_asks(
         self,
@@ -342,6 +389,16 @@ class Permissions(AbstractCapability[AgentDepsT]):
         return None
 
 
+_PARENT_CREATING_ARGS: dict[str | None, str] = {
+    WRITE_FILE_KIND.id: 'path',
+    MOVE_FILE_KIND.id: 'destination',
+    COPY_FILE_KIND.id: 'destination',
+}
+"""The argument naming the file written, for each `FileSystem` tool that can create missing parent directories."""
+
+_VERDICT_RANK: dict[PermissionVerdict, int] = {'allow': 0, 'ask': 1, 'deny': 2}
+
+
 def _subject(
     tool_def: ToolDefinition, args: dict[str, Any], command: str | None
 ) -> tuple[PermissionAction, str] | None:
@@ -354,14 +411,19 @@ def _subject(
 
 
 def _written(tool_def: ToolDefinition, args: dict[str, Any]) -> str | None:
-    """The path a file write changes, or `'"source" -> "destination"'` for a move; `None` for any other call."""
+    """The path a file write changes, or `'"source" -> "destination"'` for a move or copy; `None` for any other call.
+
+    A copy's source is part of it, so a remembered copy doesn't approve copying another file to the same path.
+    """
     paths = written_paths(tool_def.tool_kind, args)
     if paths is None:
         return None
+    if tool_def.tool_kind == COPY_FILE_KIND.id and isinstance(source := args.get('source'), str):
+        paths = (source, *paths)
     if len(paths) == 1:
         return paths[0]
-    # Quoted as JSON strings, so no two moves share a subject, and with it a remembered approval, even when a path
-    # holds ` -> `.
+    # Quoted as JSON strings, so no two moves or copies share a subject, and with it a remembered approval, even
+    # when a path holds ` -> `.
     return ' -> '.join(json.dumps(path, ensure_ascii=False) for path in paths)
 
 

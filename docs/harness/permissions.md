@@ -96,7 +96,7 @@ In a [durable](../durable_execution/overview.md) run, `approval_ask` takes a res
 
 ## Which calls are checked
 
-- **File writes** are the `FileSystem` tools `write_file`, `edit_file`, `create_directory`, and the opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run.
+- **File writes** are the `FileSystem` tools `write_file`, `edit_file`, `create_directory`, and the opt-in `delete_file`, `move_file`, and `copy_file`, recognized by their tool kind, so a renamed or prefixed tool is still recognized. They only reach files inside the file system's root, so `'auto'` lets them run. A move or copy is asked about by both paths, `"source" -> "destination"`, so a remembered approval covers only that source and destination.
 - **Commands** are the tools whose metadata declares `code_arg_language='shell'` and a `code_arg_name`, the argument holding the command, as the `Shell` tools that take a command (`run_command`, `start_command`, and `shell`) do.
 - **Sub-agents** run only the capabilities that reach them. A delegate does not see a `Permissions` passed to the parent's run, so pass it in [`SubAgents(shared_capabilities=[permissions, handler])`](subagents.md) to check delegates too.
 - Every other tool runs in every mode, unless a [rule](#rules) matches it. Gate a tool of your own with `requires_approval=True`, a [`ToolGuardrail`](guardrails.md), or a [`ToolCallJudge`](tool-call-judge.md).
@@ -130,6 +130,8 @@ A `PermissionRule` matches a call when every field it sets matches:
 - `command` is the words of a shell command, described below. An allow rule that globs a shell tool's command argument through `args` never matches, since a glob would let `git status; python evil.py` through `git *`: use `command` to allow commands.
 
 When several rules match, `'deny'` beats `'ask'`, which beats `'allow'`, whatever their order, so a broad allow rule cannot override a deny rule.
+
+With `FileSystem(create_parents=True)`, `write_file`, `move_file`, and `copy_file` create missing parent directories without a `create_directory` call, so the ask and deny rules for `create_directory` are also checked against each missing parent, matched as its `path`: one that asks holds the call and one that denies refuses it, with a reason naming the directory.
 
 - **`'allow'`** runs the call without the `'read-only'` mode asking. A command that matches `ask_commands` still asks in `'auto'` and `'read-only'`: remove a pattern from `ask_commands` to let it run.
 - **`'ask'`** holds the call like the mode does. A file write or command goes to the approver of `approval_ask` or `ask_permissions` with the rule's `reason`. A call to any other tool is held with a plain [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired], like `requires_approval=True`, with the rule's `reason` in its metadata. The approver is not asked about it, which is left for another handler, so add one, as shown below.

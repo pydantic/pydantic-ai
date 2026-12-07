@@ -404,6 +404,31 @@ class TestTransferGuardedAfterApproval:
         assert results[0] == 'Copied a.txt to unreadable.txt.'
         assert (root / 'unreadable.txt').read_text() == 'alpha\n'
 
+    async def test_an_unreadable_source_is_moved_and_announced_as_headers(self, root: Path) -> None:
+        """The workspace can move a file it can't read; the source is only read for a listener's diff."""
+        (root / 'unreadable.txt').write_text('private\n')
+        recorder = Recorder()
+        results = await call_tools(
+            [_capability(root), recorder],
+            [('move_file', {'source': 'unreadable.txt', 'destination': 'c.txt'})],
+            workspace=Unreadable(root),
+        )
+        assert results[0] == 'Moved unreadable.txt to c.txt.'
+        assert (root / 'c.txt').read_text() == 'private\n'
+        assert _requests(recorder) == [('move', 'c.txt', 'unreadable.txt', '--- a/c.txt\n+++ b/c.txt')]
+        assert [event.truncated for event in recorder.requests] == [True]
+
+        # A copy has to read it, so it still fails, before anything is announced.
+        (root / 'unreadable2.txt').write_text('private\n')
+        results = await call_tools(
+            [_capability(root), recorder],
+            [('copy_file', {'source': 'unreadable2.txt', 'destination': 'd.txt'})],
+            workspace=Unreadable(root),
+        )
+        assert 'unreadable2.txt' in results[0]
+        assert len(recorder.requests) == 1
+        assert not (root / 'd.txt').exists()
+
 
 class TestSymlinkSource:
     @pytest.mark.parametrize('name', ['move_file', 'copy_file'])
@@ -566,6 +591,51 @@ class TestCreateParents:
         assert 'Conflict' in results[0]
         assert (root / 'a.txt').read_text() == 'edited\n'
         assert not (root / 'out' / 'a.txt').exists()
+
+    @pytest.mark.parametrize('name', ['move_file', 'copy_file'])
+    async def test_a_source_retargeted_during_a_parents_announcement_is_never_read(self, root: Path, name: str) -> None:
+        """The source is checked again before it is read for the diff, so a listener never sees a denied file."""
+        for directory in ('public', 'secret'):
+            (root / directory).mkdir()
+            (root / directory / 'item.txt').write_text(f'{directory}\n')
+        (root / 'link').symlink_to('public')
+        recorder = Recorder()
+
+        def retarget() -> None:
+            (root / 'link').unlink()
+            (root / 'link').symlink_to('secret')
+
+        results = await call_tools(
+            [_capability(root, create_parents=True), recorder, Meddler('out', retarget)],
+            [(name, {'source': 'link/item.txt', 'destination': 'out/item.txt'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert 'denied' in results[0]
+        assert [event.operation for event in recorder.requests] == ['create_directory']
+        assert not (root / 'out' / 'item.txt').exists()
+        assert (root / 'secret' / 'item.txt').read_text() == 'secret\n'
+
+    async def test_a_destination_retargeted_during_a_parents_announcement_is_refused(self, root: Path) -> None:
+        for directory in ('public', 'other'):
+            (root / directory).mkdir()
+        (root / 'link').symlink_to('public')
+        recorder = Recorder()
+
+        def retarget() -> None:
+            (root / 'link').unlink()
+            (root / 'link').symlink_to('other')
+
+        results = await call_tools(
+            [_capability(root, create_parents=True), recorder, Meddler('link/out', retarget)],
+            [('copy_file', {'source': 'a.txt', 'destination': 'link/out/a.txt'})],
+            workspace=LocalWorkspaceBackend(root),
+        )
+
+        assert "Path 'link/out/a.txt' was replaced while the change was announced" in results[0]
+        assert [event.operation for event in recorder.requests] == ['create_directory']
+        assert not (root / 'public' / 'out' / 'a.txt').exists()
+        assert not (root / 'other' / 'out' / 'a.txt').exists()
 
     async def test_off_by_default(self, root: Path) -> None:
         result = await call_tool(
