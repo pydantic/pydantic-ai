@@ -25,6 +25,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from time import monotonic
 from typing import Self
 
@@ -74,6 +75,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend, Snapsho
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.config.api_keys import load_keys
+from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import gh_token, gh_user
 from pydantic_ai_pax.models.profiles import KEY_NAME
 from pydantic_ai_pax.plugins import (
@@ -347,6 +349,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         super().__init__(host, settings)
         self._sandboxes: dict[WorkspaceRef, _Sandbox] = {}
         """Each sandbox this session made or opened."""
+        self._bubblewrap_on = settings.bubblewrap
+        """The saved `bubblewrap`, read again at each turn start, so a session follows `/sandbox bubblewrap` in another."""
         self._armed_for: str | None = None
         """The conversation whose next `/sandbox PROVIDER` gets a desktop, as `/computer-use` ran before it."""
         self._minting: dict[WorkspaceRef, asyncio.Task[None]] = {}
@@ -442,6 +446,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
+        if (database := self.host.settings_database) is not None:
+            self._bubblewrap_on = await to_thread.run_sync(_saved_bubblewrap, database, self.host.name)
         self._mint_in_background(reached_only=False)
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
@@ -468,8 +474,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         return computer_use_on(self.host.conversation.messages)
 
     def bubblewrap(self) -> bool:
-        """Whether the saved `bubblewrap` is on, read live: `/sandbox bubblewrap` saves it without reloading the plugin."""
-        return self.current_settings().bubblewrap
+        """Whether `bubblewrap` is on: `/sandbox bubblewrap` saves it without reloading the plugin."""
+        return self._bubblewrap_on
 
     def _armed(self) -> bool:
         return self._armed_for == self.host.conversation.conversation_id
@@ -532,6 +538,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if self.host.plugins is None:
             raise ValueError('/sandbox bubblewrap needs a Pax session.')
         self.host.save_settings(self.current_settings().model_copy(update={'bubblewrap': on}))
+        self._bubblewrap_on = on
         if not on:
             return "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         return (
@@ -660,6 +667,12 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
 
 BUBBLEWRAP_OFF = '/sandbox bubblewrap off turns it off.'
+
+
+def _saved_bubblewrap(database: Path, name: str) -> bool:
+    saved = next((plugin for plugin in SettingsStore(database).plugins() if plugin.id == name), None)
+    return saved is not None and saved.settings.get('bubblewrap') is True
+
 
 _SET_BY_CLAI = frozenset({'GH_TOKEN', *SANDBOX_ENV})
 """What `request_env` refuses: `GH_TOKEN` is Pax's GitHub login (a proxy's stand-in, or unset so the saved token is used)."""

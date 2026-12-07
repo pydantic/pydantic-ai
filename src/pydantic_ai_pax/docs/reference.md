@@ -3775,7 +3775,8 @@ its folder:
 
 - Commands and file tools can write only inside the folder. They see the rest of the machine read-only, and
   each command gets its own empty `/tmp` and `/run`.
-- They share this machine's network, so `/permissions auto` still asks before commands that reach it.
+- They share this machine's network. `/permissions auto` asks before commands that match known network-command
+  patterns; it does not block network access from other commands.
 - They still run as you: they can read every file you can, such as SSH keys and cloud credentials, and see
   and signal your other processes.
 - Files a command writes in the folder, such as Git hooks or a `Makefile`, run unwrapped when you run them later.

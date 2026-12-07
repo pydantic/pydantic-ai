@@ -32,7 +32,7 @@ from pydantic_ai_pax.config import PERMISSIONS_SETTING, Settings, features
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, Transcript, load_plugin
+from pydantic_ai_pax.plugins import LoadedPlugin, PluginHost, SessionStart, Transcript, TurnStart, load_plugin
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.session import ConversationWorkspace, runs_unwrapped, shell_line_workspace
 from pydantic_ai_pax.runtime.session_runtime import create_shell
@@ -266,6 +266,25 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert await commands.execute_async('/sandbox bubblewrap off') == 'Bubblewrap is already off.'
     finally:
         await plugins.close('exit')
+
+
+async def test_another_session_follows_the_setting_from_its_next_turn(
+    folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
+    store = SettingsStore(tmp_path / 'settings.db')
+    here, other = Commands(), Commands()
+    plugins, others = sandbox_loader(store, here, folder), sandbox_loader(store, other, folder)
+    try:
+        await plugins.load_all()
+        await others.load_all()
+        await here.execute_async('/sandbox bubblewrap')
+        assert loaded_plugin(others).bubblewrap() is False
+        await loaded_entry(others).dispatch(TurnStart(text='go'))
+        assert loaded_plugin(others).bubblewrap() is True
+    finally:
+        await plugins.close('exit')
+        await others.close('exit')
 
 
 async def test_a_build_without_the_feature_uses_the_default(folder: Path, tmp_path: Path) -> None:
