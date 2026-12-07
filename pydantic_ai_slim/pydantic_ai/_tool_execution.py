@@ -1179,7 +1179,11 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 except BaseException as e:
                     # Cancel any still-running sibling tasks so they don't become orphaned asyncio tasks
                     # when cancellation or an exception (e.g. RuntimeError) propagates out of `_settle_call`.
-                    await cancel_and_drain(*tasks_by_index.values(), msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks_by_index.values(),
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_calls(tasks_by_index, tool_calls, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks_by_index.clear()
@@ -1730,7 +1734,11 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
                         elif event := self._settle_payload(*item.result(), results, ordered_events=ordered_events):
                             yield event
                 except BaseException as e:
-                    await cancel_and_drain(*tasks, msg=_cancel_message(e))
+                    await cancel_and_drain(
+                        *tasks,
+                        msg=_cancel_message(e),
+                        already_cancelled=self.ctx.deps.cancellation.issued_tasks(),
+                    )
                     self._record_completed_results(tasks, results)
                     # Drop task owners from the escaping traceback after preserving partial results.
                     tasks.clear()

@@ -220,7 +220,9 @@ class RunCancellation:
 
     def _deliver_to_run_work(self, task: asyncio.Task[object]) -> None:
         with self._lock:
-            if self._finished or task.done() or task is self._owner or task in self._issued:
+            # A task already being cancelled, by teardown for one, gets it at its next `await` anyway, and a second
+            # native cancel would cut its cleanup.
+            if self._finished or task.done() or task is self._owner or task.cancelling():
                 return
             self._issue(task)
 
@@ -273,6 +275,11 @@ class RunCancellation:
             if self._finished or owner is None or owner.done() or owner in self._issued:
                 return
             self._issue(owner)
+
+    def issued_tasks(self) -> frozenset[asyncio.Task[object]]:
+        """The tasks this controller has cancelled and not yet released, which teardown shouldn't cancel again."""
+        with self._lock:
+            return frozenset(self._issued)
 
     def _issue(self, task: asyncio.Task[object]) -> None:
         self._issued[task] = self._issued.get(task, 0) + 1

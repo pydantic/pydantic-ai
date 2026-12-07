@@ -21,6 +21,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Container,
     Generator,
     Iterable,
     Iterator,
@@ -338,16 +339,21 @@ async def gather(*coros: Awaitable[T]) -> list[T]:
     return final_results
 
 
-async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> None:
+async def cancel_and_drain(
+    *tasks: asyncio.Task[Any], msg: object = None, already_cancelled: Container[asyncio.Task[Any]] = ()
+) -> None:
     """Cancel any tasks still running and wait for them to finish unwinding.
 
     Cleanup-only: results and exceptions from `tasks` are intentionally discarded so a
     cancelled child cannot replace an exception already propagating in the caller.
     Use after `asyncio.create_task` when an outer cancel/exception means the spawned
     tasks must be torn down before the caller exits.
+
+    Tasks in `already_cancelled` are only drained: a second native cancel would cut their cleanup, even under an
+    `anyio` shield.
     """
     for task in tasks:
-        if not task.done():
+        if not task.done() and task not in already_cancelled:
             task.cancel(msg=msg)
 
     # Pydantic Graph runs nodes under AnyIO cancel scopes. Once the outer scope

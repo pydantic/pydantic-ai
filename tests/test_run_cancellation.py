@@ -3171,3 +3171,40 @@ async def test_cancel_from_a_request_hook_without_awaiting_skips_the_request(cap
 
     assert model_calls == []
     assert [type(message) for message in exc_info.value.all_messages()] == [ModelRequest]
+
+
+async def test_cancel_from_a_tool_lets_its_shielded_cleanup_finish():
+    """A tool that calls `RunContext.cancel()` is cancelled once: the run's teardown doesn't cancel it again, which
+    would cut cleanup the tool shields from cancellation (#16334)."""
+    log: list[str] = []
+    sibling_torn_down = anyio.Event()
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart('stop', {}), ToolCallPart('wait', {})])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def stop(ctx: RunContext) -> str:
+        ctx.cancel()
+        try:
+            await asyncio.sleep(0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                # Still running when the teardown cancels the sibling, as cleanup that outlasts it would be.
+                await sibling_torn_down.wait()
+                log.append('cleanup finished')
+        return 'never returned'  # pragma: no cover
+
+    @agent.tool_plain
+    async def wait() -> str:
+        try:
+            await anyio.Event().wait()
+        finally:
+            sibling_torn_down.set()
+        return 'never returned'  # pragma: no cover
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert log == ['cleanup finished']
