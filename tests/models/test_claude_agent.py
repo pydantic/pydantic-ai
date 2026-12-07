@@ -888,6 +888,35 @@ async def test_a_new_conversation_is_not_kept_while_every_session_is_busy(monkey
     assert all(session.closed for session in fake.sessions)
 
 
+async def test_a_request_cancelled_while_making_room_leaves_no_process_running(monkeypatch: pytest.MonkeyPatch):
+    """The Agent SDK closes the evicted session shielded, so the cancellation reaches the request once its session
+    is kept, and the request's own cleanup closes it."""
+    monkeypatch.setattr(_claude_agent_sessions, '_MAX_SESSIONS', 1)
+    model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse([text('Two.')]))
+    agent = Agent(model)
+    closing, closed = asyncio.Event(), asyncio.Event()
+
+    async with agent:
+        await agent.run('First conversation.')
+        evicted = fake.sessions[0]
+        close = evicted.close
+
+        async def slow_close() -> None:
+            closing.set()
+            await closed.wait()
+            await close()
+
+        evicted.close = slow_close
+        second = asyncio.create_task(agent.run('Second conversation.'))
+        await closing.wait()
+        second.cancel()
+        closed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+    assert all(session.closed for session in fake.sessions)
+
+
 async def test_a_session_whose_process_exited_is_replaced():
     model, fake = claude_agent(FakeResponse([text('One.')]), FakeResponse(exit=True), FakeResponse([text('Two.')]))
     agent = Agent(model)
