@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -84,6 +84,7 @@ class ClampOversizedMessages(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_part_tokens: int | None = None
     """Clamp a part whose estimated token count exceeds this value. `None` disables this trigger."""
 

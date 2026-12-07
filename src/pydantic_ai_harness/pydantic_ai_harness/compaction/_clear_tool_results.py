@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -62,6 +62,7 @@ class ClearToolResults(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_messages: int | None = None
     """Trigger clearing when the messages since the last cleared tool result exceed this value. `None` disables.
 

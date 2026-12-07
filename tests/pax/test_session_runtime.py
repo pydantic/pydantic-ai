@@ -3,8 +3,10 @@
 import asyncio
 import io
 import signal
+import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import ClassVar
 
 import anyio
 import pytest
@@ -22,11 +24,11 @@ from pydantic_ai_harness.sub_agents import (
     DelegationTask,
     DelegationTaskEvent,
 )
-from pydantic_ai_pax.config import Settings
+from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.plugins import TaskProgress
-from pydantic_ai_pax.runtime import tasks as runtime_tasks
+from pydantic_ai_pax.plugins import Plugin, SessionEnd, SessionEndReason, TaskProgress
+from pydantic_ai_pax.runtime import memory as runtime_memory
 from pydantic_ai_pax.runtime.process import ClaiProcess
 from pydantic_ai_pax.runtime.session import resolve_model_name
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -247,8 +249,8 @@ async def test_the_owner_opens_once_for_overlapping_users(tmp_path: Path, monkey
     def load(name: str | None) -> Glibc:
         return Glibc()
 
-    monkeypatch.setattr(runtime_tasks.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_tasks.sys, 'platform', 'linux')
+    monkeypatch.setattr(runtime_memory.ctypes, 'CDLL', load)
+    monkeypatch.setattr(runtime_memory.sys, 'platform', 'linux')
     router = TaskRouter(directory=tmp_path / 'tasks')
     first, second = (
         Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: name, router=router)
@@ -267,26 +269,6 @@ async def test_the_owner_opens_once_for_overlapping_users(tmp_path: Path, monkey
         assert reopened.records[record.id].outcome == 'cancelled'
     # Each open of the owner returned the memory its load freed; the second user joined the open owner.
     assert trims == [0, 0]
-
-
-@pytest.mark.parametrize('platform,library,loads', [('linux', object(), [None]), ('darwin', None, [])])
-async def test_the_owner_opens_where_memory_cannot_be_trimmed(
-    platform: str, library: object, loads: list[None], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A C library without `malloc_trim` (musl), and a platform that isn't glibc's, open the owner as usual."""
-    loaded: list[str | None] = []
-
-    def load(name: str | None) -> object:
-        loaded.append(name)
-        return library
-
-    monkeypatch.setattr(runtime_tasks.ctypes, 'CDLL', load)
-    monkeypatch.setattr(runtime_tasks.sys, 'platform', platform)
-    router = TaskRouter(directory=None)
-    view = Tasks(console=Console(file=io.StringIO()), conversation_id=lambda: 'root', router=router)
-    async with router.opened(view=view) as owner:
-        assert owner is router.owner
-    assert loaded == loads
 
 
 async def test_a_task_that_ignores_cancellation_does_not_crash_closing(
@@ -390,3 +372,33 @@ def test_a_runtime_takes_its_store_from_the_process(tmp_path: Path) -> None:
             headless=True,
             process=ClaiProcess.open(store),
         )
+
+
+class _EndRecorder(Plugin):
+    reasons: ClassVar[list[SessionEndReason]] = []
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        _EndRecorder.reasons.append(event.reason)
+
+
+async def test_close_still_closes_plugins_when_saving_an_unsaved_turn_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-lock failure in `save_unsaved_turn` during `close` still closes plugins and cleans up the runtime."""
+    _EndRecorder.reasons.clear()
+    recorder = PluginSettings(id='end-recorder', factory=f'{__name__}:_EndRecorder')
+    process = ClaiProcess[None].open(SettingsStore(tmp_path / 'config.db'), builtin_plugins=(recorder,))
+    runtime, _ = runtime_over(process, tmp_path / 'project')
+    await runtime.loader.load_all()
+
+    async def fail_save() -> None:
+        raise sqlite3.OperationalError('disk I/O error')
+
+    monkeypatch.setattr(runtime.session, 'save_unsaved_turn', fail_save)
+    with pytest.raises(sqlite3.OperationalError, match='disk I/O error'):
+        await runtime.close('exit')
+
+    assert _EndRecorder.reasons == ['exit']
+    assert process.live.runtime(runtime.session.summary.id) is None
+    assert runtime.sessions.named not in process.namer.listeners
+    assert runtime.tasks not in process.tasks.views

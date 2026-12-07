@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from typing import Any
 
 import anyio
@@ -63,6 +63,7 @@ class Shell(AbstractCapability[AgentDepsT]):
     whatever `FileSystem`'s `root_dir` says. Isolate untrusted work with a sandbox workspace.
     """
 
+    _: KW_ONLY
     allowed_commands: Sequence[str] = field(default_factory=list[str])
     """If non-empty, only these command names may be executed (allowlist)."""
 

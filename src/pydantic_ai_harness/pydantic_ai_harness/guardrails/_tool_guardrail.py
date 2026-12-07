@@ -27,7 +27,7 @@ import warnings
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeGuard, assert_never, cast
 
@@ -229,6 +229,7 @@ class ToolGuardrail(AbstractCapability[AgentDepsT]):
     guard: ToolGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool call before it executes."""
 
+    _: KW_ONLY
     result_guard: ToolResultGuardrailFunc[AgentDepsT] | None = None
     """Callable that decides what to do with a tool result before the model sees it."""
 

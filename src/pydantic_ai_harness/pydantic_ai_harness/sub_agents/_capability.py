@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -141,6 +141,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     per-delegate run controls. See `SubAgent`. These take precedence over any
     disk-loaded agents of the same name."""
 
+    _: KW_ONLY
     models: Mapping[str, Model | KnownModelName | str | ModelOption] = field(
         default_factory=dict[str, 'Model | KnownModelName | str | ModelOption']
     )
@@ -207,9 +208,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
     tool_name: str = 'delegate_task'
     """Name of the delegate tool exposed to the model."""
 
-    # Keyword-only on the field rather than through a `KW_ONLY` marker: a marker applies to every
-    # field after it, which would take `tool_retries` and `contain_errors` off the positional
-    # contract they already have.
     id: str | None = field(default='sub_agents', kw_only=True)
     """Fixed, since an agent exposes a single delegate tool. Durable execution requires one.
 
@@ -790,7 +788,7 @@ class SubAgents(AbstractCapability[AgentDepsT]):
             forward_deferred_calls=self.forward_deferred_calls,
             deferred_state_store=self._deferred_state_store,
             _record_delegation=self._delegate
-            if self.dynamic_agents is not None or self.task_control is not None
+            if self.include_self or self.dynamic_agents is not None or self.task_control is not None
             else None,
         )
 

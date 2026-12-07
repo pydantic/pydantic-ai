@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 from pydantic_ai.tools import AgentDepsT, RunContext
@@ -13,17 +13,29 @@ from pydantic_ai_harness.repo_context._inventory import AgentContextInventory, s
 class RepoContextToolset(FunctionToolset[AgentDepsT]):
     """Exposes a single tool that reports where the repo's coding-assistant assets live."""
 
-    def __init__(self, asset_roots: Sequence[str], tool_name: str, *, id: str | None = None) -> None:
+    def __init__(
+        self,
+        asset_roots: Sequence[str],
+        tool_name: str,
+        *,
+        id: str | None = None,
+        loaded_files: Callable[[RunContext[AgentDepsT]], Awaitable[list[str]]] | None = None,
+    ) -> None:
         super().__init__(id=id)
         self._asset_roots = asset_roots
+        self._loaded_files = loaded_files
         self.add_function(self.inventory_agent_context, name=tool_name)
 
     async def inventory_agent_context(self, ctx: RunContext[AgentDepsT]) -> AgentContextInventory:
-        """Report where this repo's coding-assistant setup lives.
+        """Report where this repo's coding-assistant setup lives and which instruction files were autoloaded.
 
         Returns the locations of instruction dirs (`.claude`, `.agents`,
         `.codex`, `.grok`) and, within each, the `skills/`, `agents/`, and
-        `settings.json` (hooks) it contains. This locates assets for inspection;
-        it does not parse their contents.
+        `settings.json` (hooks) it contains, plus the display paths of autoloaded
+        instruction files. This locates assets for inspection; it does not parse
+        their contents.
         """
-        return await scan_assets(ctx.workspace, Path(await ctx.workspace.working_dir()), self._asset_roots)
+        inventory = await scan_assets(ctx.workspace, Path(await ctx.workspace.working_dir()), self._asset_roots)
+        if self._loaded_files is not None:
+            inventory.loaded_files = await self._loaded_files(ctx)
+        return inventory

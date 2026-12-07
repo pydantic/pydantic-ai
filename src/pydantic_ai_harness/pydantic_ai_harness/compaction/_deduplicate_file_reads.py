@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -56,6 +56,7 @@ class DeduplicateFileReads(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     file_key: Callable[[ToolCallPart], str | None]
     """Map a tool call to a stable file key, or `None` if it is not a file read."""
 

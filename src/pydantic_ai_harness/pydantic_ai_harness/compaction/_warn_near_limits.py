@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai.capabilities import AbstractCapability
@@ -81,6 +81,7 @@ class WarnNearLimits(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_iterations: int | None = None
     """Maximum allowed requests for the run."""
 

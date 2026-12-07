@@ -89,6 +89,10 @@ Gotchas:
   on the host while the agent works in a sandbox, pass
   `FileMemoryStore('.', workspace=LocalWorkspaceBackend('/var/lib/app/memory'))` (a backend, not the
   `LocalWorkspace` capability). With a read-only run workspace, write/delete tools are hidden.
+- Put a rule that changes between runs of a conversation in its own `@agent.instructions` function, not in
+  `instructions=`, so its current version comes after `Memory`'s guidance; ahead of it, some models keep
+  following the earlier version. Give it `on_change='append'`, the recommended mode for operator state that
+  changes partway through a conversation.
 - Writes use optimistic compare-and-swap plus an idempotency id derived from run and tool call;
   a stale write returns a conflict to the model instead of overwriting. Custom stores must
   implement `MemoryStore` mutations atomically.
@@ -291,8 +295,11 @@ conversation ends), `FileWorkLogStore(directory)` (one JSONL file per conversati
 (`append`, `read`, `locate`).
 
 Gotchas:
-- Not logged: deferred or approval-gated calls until they run, argument-validation failures, the
-  work log's own tool calls, user prompts, and files (a placeholder names the media type).
+- Also logged: native (provider-run) tool calls with their results, and output tool calls with
+  the output the model wrote (never an output function's return value).
+- Not logged: approval-gated calls until they run, external results passed in `DeferredToolResults`,
+  argument-validation failures, the work log's own tool calls, user prompts, files (a placeholder
+  names the media type), and history the run is given that this log never recorded.
 - It can't be loaded from an agent spec (`get_serialization_name()` returns `None`); build it in Python.
 - A search with a `query` scores only the newest `max_scanned_entries` entries that pass the
   filters, and its `unsearched_entries` counts the older ones skipped. Queries over 1,000

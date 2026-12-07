@@ -1,5 +1,5 @@
 {
-  "against": "v2.70.0",
-  "reason": "Harness 1.0 removes the 0.x deprecation shims (#12997): `pydantic_ai_harness.repo_context._capability`, RepoContext.__init__(expose_inventory_tool): Parameter kind was changed: positional or keyword -> keyword-only. Each removed path emitted a `HarnessDeprecationWarning` naming its replacement during 0.x. The options after a removed positional field are keyword-only, so an old positional call fails instead of shifting onto the next field.",
-  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/13687"
+  "against": "v2.77.0",
+  "reason": "Makes `RepoContext(expose_inventory_tool=...)` keyword-only, so only a capability's subject stays positional (#12986). A positional call still works, with a `HarnessDeprecationWarning`, until harness 1.0.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15611"
 }

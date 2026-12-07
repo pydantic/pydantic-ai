@@ -49,6 +49,7 @@ class Macroscope(AbstractCapability[AgentDepsT]):
     binary or a review that never starts raises `UserError` telling the user what to fix.
     """
 
+    _: KW_ONLY
     base: str | None = None
     """Git ref to diff against. When `None`, `--base` is omitted and the CLI
     auto-detects the base branch itself (and creates its own review worktree).
@@ -70,7 +71,6 @@ class Macroscope(AbstractCapability[AgentDepsT]):
     Leave as `None` for the default validate-then-fix guidance, or set `''` to
     contribute no instructions at all."""
 
-    _: KW_ONLY
     id: str | None = 'macroscope'
     """Stable capability ID, so its instructions are addressable and `defer_loading=True` needs none.
 

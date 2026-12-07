@@ -9,6 +9,27 @@ Tell the model today's date, or the current hour, in a time zone you pick. Use i
 
 > While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
 
+```mermaid
+flowchart TB
+    accTitle: Announce Current Time: tell the model the date
+    accDescr: For each model request, AnnounceCurrentTime reads the timestamp the run gives the request and states the date, or the hour, in the configured time zone. On the first request the line goes in the instructions. When the date or hour moves on, the new value is appended to the message history and the earlier instructions are not rewritten, so the provider can keep serving the conversation so far from its prompt cache.
+    req["model request<br/>timestamp"]
+    ct["AnnounceCurrentTime(<br/>timezone=...)<br/>date or hour in that zone"]:::capability
+    instr["instructions<br/>Today's date is ..."]
+    hist["message history<br/>new value appended"]
+    rewrite["rewrite earlier<br/>instructions"]:::blocked
+    model(["model, prompt cache"]):::external
+    req --> ct
+    ct -->|"first request"| instr
+    ct -->|"date or hour moved on"| hist
+    ct -.-x rewrite
+    instr --> model
+    hist --> model
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
 ## Usage
 
 ```bash

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from pydantic_ai._capability_loads import deferred_capability_ids, keep_loaded_state
@@ -62,6 +62,7 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
         ```
     """
 
+    _: KW_ONLY
     max_messages: int | None = None
     """Trigger trimming when message count exceeds this value. `None` disables."""
 

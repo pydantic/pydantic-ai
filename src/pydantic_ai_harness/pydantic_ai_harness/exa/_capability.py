@@ -66,6 +66,7 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     request again.
     """
 
+    _: KW_ONLY
     max_results: int = EXA_DEFAULT_MAX_RESULTS
     """Number of results `web_search` returns per query (1 to 100, the Exa API range)."""
 
@@ -141,7 +142,6 @@ class ExaSearch(AbstractCapability[AgentDepsT]):
     options and no `get_page`, pass `WebSearch(local=ExaSearch().web_search_tool())`.
     """
 
-    _: KW_ONLY
     id: str | None = 'exa_search'
     """Stable identity for durable execution, which records each Exa request under it."""
 

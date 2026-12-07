@@ -125,6 +125,7 @@ class Memory(AbstractCapability[AgentDepsT]):
 
     `FileMemoryStore` keeps Markdown files in the run's workspace, or in a workspace of its own."""
 
+    _: KW_ONLY
     store_resolver: Callable[[RunContext[AgentDepsT]], MemoryStore] | None = None
     """Optional per-run store resolver. Resolver failures always propagate."""
 
@@ -170,7 +171,6 @@ class Memory(AbstractCapability[AgentDepsT]):
     """Whether store failures during automatic injection are ignored or raised."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'memory'
 
     write_metadata: Mapping[str, str] | WriteMetadataFunc[AgentDepsT] | None = None

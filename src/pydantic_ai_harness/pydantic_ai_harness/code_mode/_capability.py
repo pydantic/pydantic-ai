@@ -48,6 +48,7 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeResourceLimits,
     CodeModeToolset,
     check_external_modules,
+    downgrade_read_write_mounts,
     in_durable_execution,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
@@ -144,10 +145,9 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     from `run_code` then needs a `HandleDeferredToolCalls` capability to resolve it inline.
     """
 
+    _: KW_ONLY
     max_retries: int = 3
     """Maximum number of retries for the `run_code` tool (syntax errors count as retries)."""
-
-    _: KW_ONLY
 
     id: str | None = 'code_mode'
     """Stable capability ID, so its instructions are addressable, `defer_loading=True` needs none, and a
@@ -364,7 +364,7 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         """
         return cls(
             tools,
-            max_retries,
+            max_retries=max_retries,
             id=id,
             description=description,
             defer_loading=defer_loading,
@@ -461,7 +461,11 @@ class CodeMode(AbstractCapability[AgentDepsT]):
                     pool,
                     request,
                     os_policy=session_os_policy(self.os_policy),
-                    mount=self.mount,
+                    mount=(
+                        downgrade_read_write_mounts(self.mount)
+                        if request.read_only_mounts and self.mount is not None
+                        else self.mount
+                    ),
                     external_modules=self.external_modules,
                 )
         except Exception as error:

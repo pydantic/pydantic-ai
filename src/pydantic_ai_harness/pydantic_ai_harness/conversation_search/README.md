@@ -1,8 +1,30 @@
 # Conversation Search
 
-Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists -- earlier turns that compaction dropped from the live context, and past runs in the same conversation by default.
+Give the model a `search_conversation_history` tool that BM25-ranks the history a `StepPersistence` capability already persists: earlier turns that compaction dropped from the live context, and past runs in the same conversation by default.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/conversation_search/)
+
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
+
+```mermaid
+flowchart TB
+    accTitle: Conversation Search: recall what compaction dropped
+    accDescr: The model sends a query to search_conversation_history, the tool of the ConversationSearch capability, and gets BM25-ranked excerpts. StepPersistence saves the full history to a step store, which holds snapshots of each step, from before compaction too, and ConversationSearch replays complete snapshots from it. With scope='conversation', other conversations are not searched.
+    model(["model"])
+    search["ConversationSearch()<br/>search_conversation_history"]:::capability
+    persist["StepPersistence"]
+    store[("step store<br/>snapshots of each step,<br/>before compaction too")]:::external
+    other["other conversations<br/>scope='conversation'"]:::blocked
+    model <-->|"query,<br/>BM25-ranked excerpts"| search
+    persist -->|"saves the full history"| store
+    search -->|"replays complete<br/>snapshots"| store
+    search -.-x|"not searched"| other
+    classDef capability stroke:#E520E9,stroke-width:2px
+    classDef external stroke:#0E9C86,stroke-width:2px
+    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
+```
+
+## Usage
 
 ```python
 from pydantic_ai import Agent
@@ -24,24 +46,6 @@ agent = Agent(
 async def ask(question: str, conversation_id: str) -> str:
     result = await agent.run(question, conversation_id=conversation_id)
     return result.output
-```
-
-```mermaid
-flowchart TB
-    accTitle: Conversation Search: recall what compaction dropped
-    accDescr: The model sends a query to search_conversation_history, the tool of the ConversationSearch capability, and gets BM25-ranked excerpts. StepPersistence saves the full history to a step store, which holds snapshots of each step, from before compaction too, and ConversationSearch replays complete snapshots from it. With scope='conversation', other conversations are not searched.
-    model(["model"])
-    search["ConversationSearch()<br/>search_conversation_history"]:::capability
-    persist["StepPersistence"]
-    store[("step store<br/>snapshots of each step,<br/>before compaction too")]:::external
-    other["other conversations<br/>scope='conversation'"]:::blocked
-    model <-->|"query,<br/>BM25-ranked excerpts"| search
-    persist -->|"saves the full history"| store
-    search -->|"replays complete<br/>snapshots"| store
-    search -.-x|"not searched"| other
-    classDef capability stroke:#E520E9,stroke-width:2px
-    classDef external stroke:#0E9C86,stroke-width:2px
-    classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
 ```
 
 ## Why
@@ -67,7 +71,7 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 `SnapshotHistorySource` replays a run's `complete` snapshots in order, drops summary artifacts, and appends only what each snapshot adds past its longest overlap with what it has collected so far. `interrupted` snapshots (unsettled tool work, synthesized tool returns) stay out. Overlap is matched on a content hash of each message, because durable executors (Temporal, DBOS) re-instantiate messages between steps. The hash leaves out what core adds to a message after it is first saved (timestamps, run ids, instruction changes appended by `on_change='append'`), and the later copy is kept.
 
-`HistorySource` is the seam: a substrate that keeps an append-only entry log can implement it by replay and replace the snapshot adapter without touching the search layer.
+`SnapshotHistorySource` is one implementation of `HistorySource`. A store that keeps an append-only message log can implement `HistorySource` by replaying that log instead; the search works unchanged.
 
 ## Scope
 
@@ -108,16 +112,14 @@ Scoping applies to the `RunRecord`s a `HistorySource` returns, so a custom sourc
 
 `ConversationSearch` emits no spans of its own. Each search is a tool call, so core's tool-execution span already records its duration, the query, and the result (content behind the usual instrumentation settings).
 
-## Two of them
+## Multiple instances
 
-`ConversationSearch` declares the default `id` `'conversation_search'`. The `id` keys the capability's instructions, so they
-can be addressed, and lets `defer_loading=True` work without one. Two `ConversationSearch`s on one agent that
-share it are one search stated twice: they become one when they agree, and the agent raises a
-`UserError` when it's built if they differ. Merging them instead could widen the corpus one of them was given. The `id` is separate from `tool_id`, which names the toolset. To keep two, give each its own `id` and wrap them
-in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `search_conversation_history`.
+`ConversationSearch` has the default `id` `'conversation_search'`, which keys its instructions and lets
+`defer_loading=True` work without setting one. The `id` is separate from `tool_id`, which names the toolset.
 
-Earlier releases declared no default `id`, so two always failed on the tool name when the run
-started. Two identical ones now become one, and two that differ fail when the agent is built.
+Two `ConversationSearch` capabilities with the same `id` must match: identical ones become one, and differing ones
+raise a `UserError` when the agent is built, since merging them could widen the corpus one of them was given. To
+use two, give each its own `id` and wrap them in [PrefixTools](https://pydantic.dev/docs/ai/capabilities/prefix-tools/), since both register `search_conversation_history`.
 
 ## Limitations
 
@@ -132,6 +134,6 @@ started. Two identical ones now become one, and two that differ fail when the ag
 ## Further reading
 
 - [Pydantic AI capabilities](https://pydantic.dev/docs/ai/capabilities/overview/)
-- [Step Persistence](../step_persistence/) -- the substrate this capability reads
-- [Compaction](../compaction/) -- the capabilities whose drops this one recovers from
-- [Work Log](../work_log/) -- a log of tool calls with their full results
+- [Step Persistence](../step_persistence/): stores the history this capability searches
+- [Compaction](../compaction/): the capabilities whose dropped messages this one recovers
+- [Work Log](../work_log/): a log of tool calls with their full results

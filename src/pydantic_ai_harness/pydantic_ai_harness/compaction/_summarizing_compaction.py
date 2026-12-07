@@ -6,7 +6,7 @@ import copy
 import html
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from string import Formatter
@@ -53,6 +53,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai_harness._inherited_settings import (
+    inherit_run_model_settings,
+    inherited_settings_adapter,
+)
 from pydantic_ai_harness._message_text import capability_part_text, tool_return_text, user_prompt_text, with_text
 from pydantic_ai_harness._provenance import harness_origin
 from pydantic_ai_harness._usage import reserved_usage_limits
@@ -96,6 +100,7 @@ from pydantic_ai_harness.compaction._summary import (
 )
 
 if TYPE_CHECKING:
+    from pydantic_ai.agent.abstract import AgentModelSettings
     from pydantic_ai.messages import AgentStreamEvent, ModelRequestPart, ModelResponsePart, UserContent
     from pydantic_ai.models import AbstractModel, ModelRequestContext
 
@@ -673,11 +678,17 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     `ModelRequestContext.model`; set this explicitly to pin the summarizer regardless.
     """
 
+    _: KW_ONLY
     model_settings: ModelSettings | None = field(default=None, kw_only=True)
     """Settings for the dedicated summary model call.
 
     These merge over defaults carried by `model`, allowing the summary call to use a
-    policy that differs from the running agent without mutating the model.
+    policy that differs from the running agent without mutating the model. When `model` is
+    `None`, they also merge over allowlisted data-handling settings from the request being
+    compacted (such as `openai_store=False` and `extra_headers`, plus explicit tools-off
+    `tool_choice` normalized to `'none'`), scoped to the originating model. Output-shaping,
+    timeout, retry, reasoning, enabled tool, and server-side conversation settings are not
+    inherited.
     """
 
     event_stream_handler: EventStreamHandler[object] | None = field(default=None, kw_only=True)
@@ -809,9 +820,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """Per-message character cap for `keep_user_messages`; oversized messages are truncated
     with an explicit marker (the shared truncation-marker convention)."""
 
-    tool_return_max_chars: int | None = field(default=500, kw_only=True)
-    """Per-return character cap when rendering tool results for the summarizer. `None` renders
-    them whole."""
+    tool_return_max_chars: int | None = field(default=None, kw_only=True)
+    """Per-return character cap when rendering tool results, retry feedback and harness data for the
+    summarizer. `None`, the default, renders them whole.
+
+    Facts that only a tool result carries reach the summary only if the summarizer sees them. Set a cap
+    to bound summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a
+    summarizer whose context window is unknown."""
 
     preserve_loaded_capabilities: bool = field(default=True, kw_only=True)
     """When `True`, a deferred capability loaded in the summarized messages stays loaded.
@@ -830,7 +845,6 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     """
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'summarizing_compaction'
 
     def __post_init__(self) -> None:
@@ -902,7 +916,13 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
             return messages
 
         previous_summary = extract_previous_summary(messages) if self.incremental else None
-        written = await self._summarize(to_summarize, ctx, previous_summary=previous_summary)
+        inherited_settings = inherit_run_model_settings(ctx.model_settings) if self.model is None else None
+        written = await self._summarize(
+            to_summarize,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
+        )
         record_summary_calls(written)
         # A durable engine replays the time with the text, so the summary's metadata, which later requests
         # and tools are keyed on, is the same on a retry. A result recorded before the time was kept is a `str`.
@@ -1133,12 +1153,46 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         *,
         previous_summary: str | None = None,
+        inherited_settings: dict[str, object] | None = None,
     ) -> WrittenSummary | str:
         """Generate a summary for the given messages using the configured model.
 
         The return type keeps the `str` an earlier version recorded, so a durable run started before it replays.
+        `inherited_settings` is a plain dict so provider-specific keys survive operation validation (which would
+        drop subclass fields on `ModelSettings`) and defaults to `None` so older recorded histories still replay.
         """
-        return await write_summary(self, messages, ctx, previous_summary=previous_summary)
+        return await write_summary(
+            self,
+            messages,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
+        )
+
+
+def _unwrap_model(model: AbstractModel) -> AbstractModel:
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    return model
+
+
+def _scope_summary_settings(
+    origin_model: AbstractModel,
+    inherited_settings: ModelSettings,
+    summarizer_settings: ModelSettings | None,
+) -> Callable[[RunContext[None]], ModelSettings]:
+    """Scope inherited run settings to *origin_model* so a summary fallback keeps its own model defaults."""
+    origin = _unwrap_model(origin_model)
+    merged_for_origin = merge_model_settings(inherited_settings, summarizer_settings)
+    assert merged_for_origin is not None
+    fallback_settings = summarizer_settings or ModelSettings()
+
+    def _for_model(summary_ctx: RunContext[None]) -> ModelSettings:
+        if _unwrap_model(summary_ctx.model) is origin:
+            return merged_for_origin
+        return fallback_settings
+
+    return _for_model
 
 
 async def write_summary(
@@ -1147,6 +1201,7 @@ async def write_summary(
     ctx: RunContext[AgentDepsT],
     *,
     previous_summary: str | None = None,
+    inherited_settings: Mapping[str, object] | None = None,
 ) -> WrittenSummary:
     """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
 
@@ -1178,6 +1233,15 @@ async def write_summary(
             f'{ctx.model.model_name!r}, which cannot produce text. Set `model=` on SummarizingCompaction '
             'to a language model to summarize with.'
         )
+    # The run's settings were resolved for the run's model, so only a summary written with that model inherits them.
+    if summarizer.model is None and inherited_settings:
+        model_settings: AgentModelSettings[None] | None = _scope_summary_settings(
+            ctx.model,
+            inherited_settings_adapter().validate_python(inherited_settings),
+            summarizer.model_settings,
+        )
+    else:
+        model_settings = summarizer.model_settings
     # `isinstance` narrows the generic `Model` to `Model[Unknown]`; `cast` recovers
     # `Model[Any]`, mirroring core's own `reinject_system_prompt` idiom.
     agent: Agent[None, str] = Agent(
@@ -1186,7 +1250,7 @@ async def write_summary(
         deps_type=type(None),
         output_type=TextOutput(_non_empty_summary),
         instructions=summarizer.instructions,
-        model_settings=summarizer.model_settings,
+        model_settings=model_settings,
         capabilities=list(summarizer.summarization_capabilities),
         retries=summarizer.retries,
     )

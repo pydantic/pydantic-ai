@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
@@ -100,6 +100,7 @@ class StepPersistence(AbstractCapability[AgentDepsT]):
     store: StepStore = field(default_factory=InMemoryStepStore)
     """Backend that records events, snapshots, and tool effects."""
 
+    _: KW_ONLY
     agent_name: str | None = None
     """Logical agent name (e.g. `code_librarian`, `reproducer`).
 

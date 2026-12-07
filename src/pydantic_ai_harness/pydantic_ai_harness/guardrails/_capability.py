@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, assert_never
 
 import anyio
@@ -316,6 +316,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
     ones after it inspect.
     """
 
+    _: KW_ONLY
     parallel: bool = False
     """Run the guard concurrently with the model request and cancel the model call on failure."""
 
