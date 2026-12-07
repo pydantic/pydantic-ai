@@ -158,6 +158,8 @@ When the stored response is in the `message_history`, only the messages after it
 
     Clearing `history_digest` also works: a response without one isn't continued from, and the full history is sent instead.
 
+With history a client holds, also pass a `history_digest_key`: without one, the client can compute a matching digest itself (see [loading untrusted history](../message-history.md#loading-untrusted-history)).
+
 Every model continuing the same conversations needs the same `history_digest_key`, including workers under [durable execution](../durable_execution/overview.md); a response recorded with a different key, or none, is resent rather than continued from.
 
 ## SDK retries {#sdk-retries}
