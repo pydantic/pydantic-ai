@@ -312,25 +312,29 @@ async def check_own_browser(client: CDPClient, process: Process) -> None:
 def reset_site_state(profile: Path) -> None:
     """Reset each sub-profile's `SITE_STATE` and remove its `STARTUP_STATE`, keeping cookies, sign-ins and storage.
 
-    A linked sub-profile is refused: Chrome would load it, but it is another profile's, not this one's to change.
+    Both preference files are reset, since on macOS and Windows Chrome keeps protected settings, such as the startup
+    pages, in `Secure Preferences`. A linked sub-profile is refused: Chrome would load it, but it is another profile's,
+    not this one's to change.
     """
-    for path in profile.glob('*/Preferences'):
-        if path.is_symlink() or path.parent.is_symlink():
+    for sub_profile in {path.parent for path in profile.glob('*/*Preferences')}:
+        prefs_files = [sub_profile / name for name in ('Preferences', 'Secure Preferences')]
+        if sub_profile.is_symlink() or any(path.is_symlink() for path in prefs_files):
             raise RuntimeError(
-                f'{path.parent.name} in {profile} is a link, so CDPBrowser cannot reset its site state: '
+                f'{sub_profile.name} in {profile} is a link, so CDPBrowser cannot reset its site state: '
                 'replace it with a directory, or use another user_data_dir.'
             )
         for name in STARTUP_STATE:
-            for state in path.parent.glob(f'{name}*'):
+            for state in sub_profile.glob(f'{name}*'):
                 if state.is_dir() and not state.is_symlink():
                     shutil.rmtree(state)
                 else:
                     state.unlink()
-        with suppress(OSError, ValueError):
-            prefs: object = json.loads(path.read_text(encoding='utf-8'))
-            dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
-            if any(value is not None for value in dropped):
-                write_replacing(path, json.dumps(prefs))
+        for path in prefs_files:
+            with suppress(OSError, ValueError):
+                prefs: object = json.loads(path.read_text(encoding='utf-8'))
+                dropped = [dict_at(prefs, *keys[:-1]).pop(keys[-1], None) for keys in SITE_STATE]
+                if any(value is not None for value in dropped):
+                    write_replacing(path, json.dumps(prefs))
 
 
 def dict_at(value: object, *keys: str) -> dict[str, object]:
