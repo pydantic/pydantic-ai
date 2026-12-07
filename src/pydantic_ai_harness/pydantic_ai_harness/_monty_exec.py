@@ -108,33 +108,34 @@ def in_durable_task_orchestration() -> bool:
 
 
 def unbounded_replay_engine(ctx: RunContext[object]) -> DurabilityEngineSpec | None:
-    """The engine running this code, when it replays the code on a loop of its own but doesn't stop it when it blocks.
+    """The engine running this code, when it's Azure Durable Task, which replays code on a loop that can't be stopped.
 
-    Sandboxed code there can't have an elapsed-time limit, since every replay must take the recorded
-    path, and nothing else stops a snippet that computes forever, so it must not run there. Engines that
-    replay code on an ordinary loop, such as DBOS, keep running it there as before.
+    The Azure Durable Task SDK replays the orchestrator on a loop of its own, and nothing stops orchestrator
+    code that blocks without yielding. Sandboxed code there can't have an elapsed-time limit, since every
+    replay must take the recorded path, so a snippet that computes forever must not run there.
+
+    Only Azure Durable Task is gated for now. Every other engine keeps its current behavior until Monty has
+    a deterministic step budget (https://github.com/pydantic/monty/issues/1457), which every engine will then apply.
     """
-    spec = next(
-        (
-            capability.engine_spec
-            for capability in ctx.capabilities.values()
-            if isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
-        ),
-        None,
-    )
-    if spec is None and in_durable_task_orchestration():
-        # An agent with no durability capability of its own, such as one an inline tool runs.
-        from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
-
-        spec = AzureDurableTaskDurability.engine_spec
-    if (
-        spec is None
-        or not spec.replays_orchestrator_code
-        or spec.thread_wakeable_loop
-        or spec.bounds_blocking_orchestrator_code
-    ):
+    azure = sys.modules.get('pydantic_ai_harness.azure_durable_task')
+    if azure is None:
+        # The optional extra isn't in use, so this can't be Azure Durable Task.
         return None
-    return spec
+    azure_spec: DurabilityEngineSpec = azure.AzureDurableTaskDurability.engine_spec
+    in_azure_capability = any(
+        isinstance(capability, BaseDurabilityCapability)
+        and capability.in_durable_context
+        and capability.engine_spec is azure_spec
+        for capability in ctx.capabilities.values()
+    )
+    if in_azure_capability:
+        return azure_spec
+    # An agent with no durability capability of its own, such as one an inline tool runs.
+    has_other_engine = any(
+        isinstance(capability, BaseDurabilityCapability) and capability.in_durable_context
+        for capability in ctx.capabilities.values()
+    )
+    return azure_spec if not has_other_engine and in_durable_task_orchestration() else None
 
 
 def replay_safe_limits(configured: ResourceLimits, *, replayed: bool) -> ResourceLimits:

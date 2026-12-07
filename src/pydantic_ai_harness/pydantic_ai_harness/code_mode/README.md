@@ -835,8 +835,8 @@ Durable Task replays the orchestrator from the start each time an activity finis
 that ran in orchestrator code couldn't have a time limit: measuring elapsed time could make replay
 diverge from the recorded history. Unlike Temporal, whose deadlock detector fails a workflow task
 that doesn't yield within 2 seconds, Durable Task also never stops orchestrator code that blocks, so
-nothing would stop a model-written `while True: pass`. Code Mode therefore never runs a snippet in
-orchestrator code. It runs each turn as an activity, as in [Remote turns as
+nothing would stop a model-written `while True: pass`. Under Azure Durable Task, Code Mode therefore never
+runs a snippet in orchestrator code. It runs each turn as an activity, as in [Remote turns as
 activities](#remote-turns-as-activities), where `max_duration_seconds` and `max_memory` apply, and
 that needs:
 
@@ -851,7 +851,8 @@ that needs:
 Any other configuration fails the run with a `UserError` on its first `run_code` call, naming the
 changes it needs, and so does a server that stores no sessions. Nested tool calls are activities,
 which `asyncio.gather` schedules concurrently, a sandbox sleep is a durable timer, and replay reads
-each turn's result from history. Turns use the `capability_options` retry policy you pass to
+each turn's result from history. Other durable engines are unchanged: this applies to Azure Durable Task only, until Monty has a
+deterministic step budget ([pydantic/monty#1457](https://github.com/pydantic/monty/issues/1457)). Turns use the `capability_options` retry policy you pass to
 `AzureDurableTaskDurability`. Durable Task doesn't stop a running activity, so `max_duration_seconds`
 is what bounds a turn; with `resource_limits='unlimited'`, only a pool factory's own
 `request_timeout` does.

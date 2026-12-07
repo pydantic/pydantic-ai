@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import NoReturn
+from types import SimpleNamespace
+from typing import Any, NoReturn, cast
 
 import pytest
 
@@ -20,6 +22,7 @@ with try_import() as imports_successful:
     from pydantic_monty import MountDir, OSAccess
 
     from pydantic_ai_harness import CodeMode
+    from pydantic_ai_harness._monty_exec import unbounded_replay_engine
     from pydantic_ai_harness.azure_durable_task import AzureDurableTaskDurability
     from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
 
@@ -262,3 +265,26 @@ def test_dynamic_workflow_is_refused(durable_worker: InMemoryWorker) -> None:
     message = _refusal(durable_worker, agent)
     assert "`DynamicWorkflow` can't run scripts in this Azure Durable Task orchestration" in message
     assert 'https://github.com/pydantic/pydantic-ai/issues/14974' in message
+
+
+def test_only_azure_durable_task_is_gated() -> None:
+    """Another engine that replays orchestrator code keeps running snippets there, until Monty has a step budget."""
+
+    class ReplayingEngine(AzureDurableTaskDurability):
+        engine_spec = dataclasses.replace(
+            AzureDurableTaskDurability.engine_spec, engine_name='Other', thread_wakeable_loop=False
+        )
+
+        @property
+        def in_durable_context(self) -> bool:
+            return True
+
+    azure = AzureDurableTaskDurability()
+    other = ReplayingEngine()
+    assert azure.engine_spec.replays_orchestrator_code and other.engine_spec.replays_orchestrator_code
+
+    def gated(capability: AbstractCapability[None]) -> object:
+        return unbounded_replay_engine(cast(Any, SimpleNamespace(capabilities={'durability': capability})))
+
+    assert gated(other) is None
+    assert gated(azure) is None  # Not inside an orchestration.
