@@ -19,6 +19,7 @@ from uuid import uuid4
 from anyio.to_thread import run_sync
 from pydantic import TypeAdapter
 
+from pydantic_ai.framing import register_tag, render_history_as_data
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -198,6 +199,27 @@ class SavedConversation:
 
     summary: ConversationSummary
     messages: list[ModelMessage]
+
+
+NAMING_ENTRY = register_tag('naming_entry')
+"""The tag of each message in the conversation a session namer is shown."""
+
+
+def naming_transcript(
+    messages: Sequence[ModelMessage], *, max_chars: int | None = None, keep: Literal['head', 'tail'] = 'tail'
+) -> str:
+    """The user and assistant text of `messages` as data for a session namer: one escaped element per message.
+
+    Tool output and reasoning are left out, so a tool's text can't pass for the user's. With `max_chars`, whole
+    elements are left out until it fits, from the start (`keep='tail'`) or from the end (`keep='head'`).
+    """
+    return render_history_as_data(
+        messages,
+        tag=NAMING_ENTRY,
+        max_chars=max_chars,
+        keep=keep,
+        include=lambda part: isinstance(part, UserPromptPart | TextPart),
+    )
 
 
 def conversation_text(messages: Sequence[ModelMessage]) -> str:
