@@ -9,13 +9,16 @@ a kept `user_data_dir` profile; the model showing the window; and the model hand
 """
 
 import shutil
+import zipfile
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Generic
 
 import anyio
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
 
 from pydantic_ai import RunContext
@@ -29,13 +32,15 @@ from pydantic_ai_harness.cdp_browser import CDPBrowser
 from pydantic_ai_harness.cdp_browser._client import find_chrome
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_pax.builtin_plugins.chrome_download import chrome_for_testing_platform, download_chrome_for_testing
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.models.decision_model import decision_model
 from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost
-from pydantic_ai_pax.plugins.menus import FieldRow, SettingsMenu
+from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, SettingsMenu
 from pydantic_ai_pax.runtime.permissions import require_tool_approval
 from pydantic_ai_pax.ui.menus.field_menu import first_error
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 CAPABILITY_ID = 'cdp_browser'
 _DESCRIPTION = (
@@ -269,10 +274,13 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
         )
 
     def settings_menu(self) -> SettingsMenu:
-        return SettingsMenu(source=CDPBrowserSource(self.host))
+        source = CDPBrowserSource(self.host)
+        return SettingsMenu(source=source, actions={DOWNLOAD_CHROME: partial(download_chrome, source)})
 
 
 _BOOL_CHOICES = ('true', 'false')
+DOWNLOAD_CHROME = 'download_chrome'
+"""The row that downloads Chrome for Testing, an action rather than a setting."""
 
 _ROWS: tuple[FieldRow, ...] = (
     FieldRow(
@@ -288,6 +296,12 @@ _ROWS: tuple[FieldRow, ...] = (
         key='chrome_path',
         label='Chrome path',
         description='Path to the Chrome or Chromium binary. Reset to use CHROME_PATH or auto-detect.',
+        default='',
+    ),
+    FieldRow(
+        key=DOWNLOAD_CHROME,
+        label='Download Chrome',
+        description="Download Google's Chrome for Testing into Pax's state directory and use it as the Chrome path.",
         default='',
     ),
     FieldRow(
@@ -362,6 +376,7 @@ _ROWS: tuple[FieldRow, ...] = (
 _CURRENT: dict[str, Callable[[CDPBrowserSettings], str]] = {
     'headless': lambda settings: str(settings.headless).lower(),
     'chrome_path': lambda settings: settings.chrome_path or '',
+    DOWNLOAD_CHROME: lambda settings: _download_label(),
     'chrome_sandbox': lambda settings: str(settings.chrome_sandbox).lower(),
     'user_data_dir': lambda settings: settings.user_data_dir or '',
     'drive': lambda settings: str(settings.drive).lower(),
@@ -404,6 +419,8 @@ class CDPBrowserSource(Generic[DepsT]):
         return f'Saved {row.label}.'
 
     def reset(self, row: FieldRow) -> str:
+        if row.key == DOWNLOAD_CHROME:
+            return 'Nothing to reset.'
         data = self.settings.model_dump(mode='json')
         del data[row.key]
         try:
@@ -425,3 +442,38 @@ class CDPBrowserSource(Generic[DepsT]):
             value = raw == 'true'
         data[row.key] = value
         return CDPBrowserSettings.model_validate(data)
+
+
+def _download_label() -> str:
+    try:
+        return f'install ({chrome_for_testing_platform()})'
+    except RuntimeError:
+        return 'not available on this system'
+
+
+async def download_chrome(source: CDPBrowserSource[DepsT], dialogs: Dialogs) -> list[str]:
+    """Download Chrome for Testing for this system and save it as the Chrome path."""
+    try:
+        plat = chrome_for_testing_platform()
+    except RuntimeError as exc:
+        return [str(exc)]
+    dest = state_dir() / 'chrome-for-testing'
+    downloaded: list[Path] = []
+
+    async def task(show: Callable[[str], None]) -> None:
+        downloaded.append(await download_chrome_for_testing(dest, on_status=show))
+
+    try:
+        finished = await dialogs.wait(
+            title='Download Chrome',
+            description=f'Downloading Chrome for Testing ({plat}) into {terminal_text(str(dest), keep="")}. Press Esc to cancel.',
+            task=task,
+        )
+    except (RuntimeError, ValueError, httpx.HTTPError, OSError, zipfile.BadZipFile) as exc:
+        return [f'Download failed: {exc}']
+    if not finished:
+        return ['Download cancelled.']
+    source.save(source.settings.model_copy(update={'chrome_path': str(downloaded[0])}))
+    return [
+        f'Downloaded Chrome for Testing to {terminal_text(str(downloaded[0]), keep="")} and saved it as the Chrome path.'
+    ]

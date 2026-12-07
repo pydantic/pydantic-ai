@@ -4025,7 +4025,10 @@ can use them; **Model shows window** lets the model pass `headless=False`;
 `keep_open=True`, which reopens its page's site in a plain Chrome window after the
 turn, for example so you can sign in: that window has no DevTools port and is
 outside the egress guard, and browser calls on the profile fail until you close
-it. The built-in
+it. Without a local Chrome, **Download Chrome** there downloads Google's
+[Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/)
+for your system over HTTPS into Pax's state directory, with no checksum to verify
+since Google publishes none, and saves it as the Chrome path. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable

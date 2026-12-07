@@ -452,6 +452,7 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert list(rows) == [
         'headless',
         'chrome_path',
+        'download_chrome',
         'chrome_sandbox',
         'user_data_dir',
         'drive',
