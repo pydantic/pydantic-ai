@@ -19,6 +19,7 @@ from pydantic_ai.capabilities import CompactionRequest, CompactionResult
 from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelRequest, SystemPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._receipts import (
     RECEIPT_EVENT_NAME,
     ReceiptInfo,
@@ -86,6 +87,7 @@ def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None
                     raise TypeError(message)
             init(self, *args, **kwargs)
 
+        register_init_shim(__init__.__code__)
         setattr(cls, '__init__', __init__)
         return cls
 
