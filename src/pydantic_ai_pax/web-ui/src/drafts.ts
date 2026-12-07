@@ -121,6 +121,15 @@ function pruneDrafts(entries: readonly StoredDraft[]): StoredDraft[] {
   return kept
 }
 
+/** The draft stored for `id`, or `null` when none is stored or storage is unreadable. */
+export function storedDraft(id: string): string | null {
+  try {
+    return parseDraft(id, localStorage.getItem(draftKey(id)))?.text ?? null
+  } catch {
+    return null
+  }
+}
+
 /** Load saved per-session text drafts from `localStorage`, ignoring unreadable or invalid entries. */
 export function loadDrafts(): Drafts {
   const entries = readStoredDrafts()

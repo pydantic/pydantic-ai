@@ -2092,14 +2092,15 @@ async def test_stale_and_deleted_session_drafts_are_removed(page: Page, web_ui: 
     await page.goto(f'{web_ui.url}/?token={TOKEN}')
     await _open_draft_session(page, 'Browser Beta')
     month = 30 * 24 * 60 * 60 * 1000
-    # Seeded a minute ago: `stale` is already past 30 days, `expiring` passes them while the tab stays open.
+    hour = 60 * 60 * 1000
+    # `stale` is already past 30 days; `expiring` passes them once the open tab's clock moves on an hour.
     await _seed_drafts(
-        page, [('stale', 'abandoned', -month), ('expiring', 'old', 61_000 - month), (web_ui.moved, 'moved draft', 0)]
+        page, [('stale', 'abandoned', -month), ('expiring', 'old', hour - month), (web_ui.moved, 'moved draft', 0)]
     )
     await page.reload()
     await _open_draft_session(page, 'Browser Beta')
     assert await _saved_drafts(page) == {'expiring': 'old', web_ui.moved: 'moved draft'}
-    await page.wait_for_timeout(1_500)
+    await page.evaluate('hour => { const now = Date.now; Date.now = () => now() + 2 * hour }', hour)
     composer = page.get_by_role('combobox', name='Message Pax')
     await composer.fill('beta edit')
     await composer.fill('')
@@ -2296,6 +2297,30 @@ async def test_concurrent_tabs_preserve_each_others_drafts(page: Page, web_ui: W
         gamma_large = 'g' * 30_000
         await tab1_composer.fill(gamma_large)
         assert await _saved_drafts(page) == {web_ui.gamma: gamma_large}
+
+        # A send that fails after another tab cleared the same draft leaves it cleared in storage.
+        await tab1_composer.fill('Gamma to clear')
+        await second.reload()
+        await _open_draft_session(second, 'Browser Gamma')
+        await expect(tab2_composer).to_have_value('Gamma to clear')
+        release = asyncio.Event()
+
+        async def hold_then_reject(route: Route) -> None:
+            await release.wait()
+            await route.fulfill(status=503, json={'detail': 'Rejected'})
+
+        await page.route(f'**/api/sessions/{web_ui.gamma}/input', hold_then_reject)
+        try:
+            async with page.expect_request(f'**/api/sessions/{web_ui.gamma}/input'):
+                await tab1_composer.press('Enter')
+            await tab2_composer.fill('')
+            async with page.expect_response(f'**/api/sessions/{web_ui.gamma}/input'):
+                release.set()
+        finally:
+            release.set()
+            await page.unroute(f'**/api/sessions/{web_ui.gamma}/input', hold_then_reject)
+        await expect(tab1_composer).to_have_value('Gamma to clear')
+        assert web_ui.gamma not in await _saved_drafts(page)
     finally:
         await second.close()
 

@@ -35,7 +35,7 @@ import {
   type Chat,
 } from './state'
 import { WorkersContext } from './workers'
-import { loadDrafts, saveSessionDraft, setSessionDraft, type Drafts } from './drafts'
+import { loadDrafts, saveSessionDraft, setSessionDraft, storedDraft, type Drafts } from './drafts'
 
 type Theme = 'dark' | 'light'
 /** What the main pane shows: the session, or the orchestrator chat. */
@@ -191,6 +191,7 @@ export function App() {
       const key = draftKey
       const revision = (draftRevisions.current.get(key) ?? 0) + 1
       draftRevisions.current.set(key, revision)
+      const stored = id === null ? null : storedDraft(id)
       // Clear the composer immediately, but keep `localStorage` until the server accepts the send.
       setDrafts((all) => setSessionDraft(all, key, ''))
       try {
@@ -199,7 +200,8 @@ export function App() {
       } catch (error) {
         if (draftRevisions.current.get(key) === revision) {
           setDrafts((all) => setSessionDraft(all, key, submitted))
-          if (id !== null) saveSessionDraft(id, submitted)
+          // Another tab may have changed or cleared the stored draft meanwhile; keep its choice.
+          if (id !== null && storedDraft(id) === stored) saveSessionDraft(id, submitted)
         }
         throw error
       }
