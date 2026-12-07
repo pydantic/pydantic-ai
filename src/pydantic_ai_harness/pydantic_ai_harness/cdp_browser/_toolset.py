@@ -116,6 +116,15 @@ RESERVED_FLAGS = frozenset(
 """Flags `extra_args` may not pass: `CDPBrowser` sets them, and a later one would replace the egress guard's set-up."""
 
 
+def check_keep_open(allow_keep_open: bool, user_data_dir: str | Path | None) -> None:
+    """Refuse `allow_keep_open` without `user_data_dir`, the profile the window is opened on."""
+    if allow_keep_open and user_data_dir is None:
+        raise UserError(
+            'allow_keep_open reopens the page in a window on the profile, for a later run to keep what the user '
+            'does there: set user_data_dir.'
+        )
+
+
 def check_extra_args(extra_args: Sequence[str]) -> tuple[str, ...]:
     """Refuse a flag in `RESERVED_FLAGS` and anything that is not a flag, and return the flags as a tuple."""
     if positional := [index for index, arg in enumerate(extra_args) if not arg.strip().startswith('--')]:
@@ -274,6 +283,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         super().__init__(id=id, instructions=self._describe_tool, max_retries=3)
         self.headless = headless
         self.allow_headless_override = allow_headless_override
+        check_keep_open(allow_keep_open, user_data_dir)
         self.allow_keep_open = allow_keep_open
         self.chrome_path = chrome_path
         self.chrome_sandbox = chrome_sandbox

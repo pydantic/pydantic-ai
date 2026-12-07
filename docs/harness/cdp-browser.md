@@ -230,8 +230,9 @@ browser = CDPBrowser(
 That window is an ordinary Chrome for the person: it has no DevTools port, so no run can control or read it, and
 none of the run's guards apply to it, nor to where the site sends it. It opens only the page's origin, since its URL
 goes on Chrome's command line, which other local users can read, and only if the egress policy allows that URL, and
-`about:blank` otherwise. While it is open it holds the profile, so a run on the same `user_data_dir` fails until the
-person closes it. A run that attached to another run's Chrome cannot keep it open.
+`about:blank` otherwise, and runs with Chrome's sandbox even under `chrome_sandbox=False`. While it is open it
+holds the profile, so a run on the same `user_data_dir` fails until the person closes it. A run that attached to
+another run's Chrome cannot keep it open.
 
 ## Two of them
 

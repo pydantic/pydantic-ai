@@ -172,7 +172,7 @@ class FakeChrome:
             process.exit(self.exit_code)
         return process
 
-    async def start_window(self, args: list[str]) -> None:
+    async def start_window(self, args: list[str], profile: Path) -> None:
         """Replaces `start_window`."""
         self.windows.append(args)
 

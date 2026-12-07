@@ -18,7 +18,12 @@ from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._browser_egress import EgressPolicy
 from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness.cdp_browser._driver_config import CDPDriver
-from pydantic_ai_harness.cdp_browser._toolset import DEFAULT_ALLOWED_CDP_METHODS, CDPBrowserToolset, check_extra_args
+from pydantic_ai_harness.cdp_browser._toolset import (
+    DEFAULT_ALLOWED_CDP_METHODS,
+    CDPBrowserToolset,
+    check_extra_args,
+    check_keep_open,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.durable_exec import DurabilityEngineSpec
@@ -166,11 +171,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
                 'Pass either policy or the allowed_domains/block_private_addresses shorthands, not both: '
                 'set those fields on the policy instead, so one object decides.'
             )
-        if self.allow_keep_open and self.user_data_dir is None:
-            raise UserError(
-                'allow_keep_open reopens the page in a window on the profile, for a later run to keep what the user '
-                'does there: set user_data_dir.'
-            )
+        check_keep_open(self.allow_keep_open, self.user_data_dir)
         if self.overlay and self.headless:
             raise UserError(
                 'overlay shows a person watching the browser where it acts, which needs a window: set headless=False.'

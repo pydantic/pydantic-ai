@@ -37,7 +37,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -171,7 +171,9 @@ async def launch_chrome(
         if user_data_dir is not None and (url := reopen_at()) is not None:
             # So the window opens only `url`, not a session or startup pages the profile saved.
             await anyio.to_thread.run_sync(reset_site_state, profile)
-            await start_window([executable, *sandbox_args, *profile_args, url])
+            # Always sandboxed: `sandbox=False` is for the agent's Chrome where the sandbox cannot start, not for a
+            # browser a person keeps using.
+            await start_window([executable, *profile_args, url], profile)
     finally:
         if user_data_dir is None:
             await remove_profile(profile)
@@ -230,8 +232,14 @@ async def connect_or_launch_chrome(
         except BaseException:
             await stack.aclose()
             raise
-    async with stack:
+    try:
         yield client, attached
+    finally:
+        # A launching run holds the lock while its Chrome closes and a hand-off window takes the profile, so no launch
+        # on it starts in between.
+        with anyio.CancelScope(shield=True):
+            async with nullcontext() if attached else PROFILE_LOCKS[profile]:
+                await stack.aclose()
 
 
 async def _attach_or_launch(
@@ -457,9 +465,9 @@ async def start_process(args: list[str]) -> Process:  # pragma: no cover
 
 
 # The suite replaces this with a fake.
-async def start_window(args: list[str]) -> None:  # pragma: no cover
-    """Start a Chrome that outlives this process, in its own session, for a person to use."""
-    await anyio.to_thread.run_sync(
+async def start_window(args: list[str], profile: Path) -> None:  # pragma: no cover
+    """Start a Chrome that outlives this process, in its own session, and wait until it holds `profile`."""
+    process = await anyio.to_thread.run_sync(
         partial(
             subprocess.Popen,
             args,
@@ -469,6 +477,14 @@ async def start_window(args: list[str]) -> None:  # pragma: no cover
             start_new_session=True,
         )
     )
+    # Chrome's `SingletonLock` link names the host and process holding the profile; Windows has none to read.
+    claimed = f'-{process.pid}'
+    with anyio.move_on_after(STARTUP_TIMEOUT_SECONDS):
+        while sys.platform != 'win32' and process.poll() is None:
+            with suppress(OSError):
+                if os.readlink(profile / 'SingletonLock').endswith(claimed):
+                    return
+            await anyio.sleep(0.05)
 
 
 async def read_devtools_url(profile: Path, process: Process) -> str:

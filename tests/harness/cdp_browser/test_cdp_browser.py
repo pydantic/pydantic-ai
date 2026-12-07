@@ -1709,7 +1709,6 @@ class TestCDPBrowserWindow:
         assert chrome.windows == [
             [
                 '/fake/chrome',
-                '--no-sandbox',
                 f'--user-data-dir={profile}',
                 '--no-first-run',
                 '--no-default-browser-check',
@@ -1751,6 +1750,28 @@ class TestCDPBrowserWindow:
             (profile / 'Default' / 'Preferences').write_text(json.dumps({'session': {'restore_on_startup': 1}}))
         assert len(chrome.windows) == 1
         assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {}
+
+    async def test_a_launch_on_the_profile_waits_for_the_hand_off(
+        self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Otherwise Chrome could hand the window's URL to the new launch, or the launch to the window."""
+        profile = tmp_path / 'profile'
+        handing_off, release = anyio.Event(), anyio.Event()
+
+        async def slow_window(args: list[str], profile: Path) -> None:
+            handing_off.set()
+            await release.wait()
+
+        monkeypatch.setattr(client_module, 'start_window', slow_window)
+        keeping = CDPBrowser(user_data_dir=profile, allow_keep_open=True)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(Agent(calls_then_reply(evaluate('1', keep_open=True)), capabilities=[keeping]).run, 'a')
+            await handing_off.wait()
+            tg.start_soon(Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run, 'b')
+            await anyio.wait_all_tasks_blocked()
+            assert len(chrome.launches) == 1
+            release.set()
+        assert len(chrome.launches) == 2
 
     async def test_a_failed_or_cancelled_run_hands_off_nothing(self, chrome: FakeChrome, tmp_path: Path):
         toolset = CDPBrowser(user_data_dir=tmp_path / 'profile', allow_keep_open=True).get_toolset()
@@ -1885,6 +1906,8 @@ class TestCDPBrowserWindow:
     def test_keep_open_needs_a_profile(self):
         with pytest.raises(UserError, match='allow_keep_open reopens the page'):
             CDPBrowser(allow_keep_open=True)
+        with pytest.raises(UserError, match='allow_keep_open reopens the page'):
+            CDPBrowserToolset(allow_keep_open=True)
         capability = CDPBrowser[None].from_spec(
             allow_headless_override=True, allow_keep_open=True, user_data_dir='~/profile'
         )
