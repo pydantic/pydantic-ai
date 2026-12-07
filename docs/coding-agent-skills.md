@@ -76,6 +76,8 @@ It works from the current documentation, release notes, and upgrade guide, read 
 Use the advising-pydantic-ai-repos skill to review this repository.
 ```
 
+Run it on a repository you trust: like any task, your coding agent also loads the repository's own instructions (`AGENTS.md`, `CLAUDE.md`) before the skill.
+
 ## Next steps
 
 With the skill installed, ask your coding agent to build your first agent, or read the [Agents guide](agent.md) to see what it will write.
