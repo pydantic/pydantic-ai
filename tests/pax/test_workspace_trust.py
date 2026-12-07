@@ -274,7 +274,9 @@ async def test_the_question_defaults_to_untrusted(
         assert shell.session.trust.decided is (saved is not None)
     finally:
         await shell.close('exit')
-    shown = Text.from_ansi(terminal.file.getvalue()).plain  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
+    # The prompt paints CRLF rows, and Rich 15.0.0's `from_ansi` blanks each one:
+    # https://github.com/Textualize/rich/issues/4090
+    shown = Text.from_ansi(terminal.file.getvalue().replace('\r\n', '\n')).plain  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownArgumentType]
     assert f'Trust {tmp_path.resolve()}? Yes / No' in shown
     assert 'No keeps this folder untrusted; /trust changes it.' in shown
     recorded = [
@@ -889,4 +891,6 @@ async def test_trust_prompt_run_handles_transcript_keys_and_default_target(monke
         monkeypatch.setattr('pydantic_ai_pax.ui.prompt.question_input.create_input', lambda: pipe)
         pipe.send_text('n')
         assert await ask_trust('No keeps this folder untrusted.', console=compat_console) is False
-    assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue()).plain
+    # The prompt paints CRLF rows, and Rich 15.0.0's `from_ansi` blanks each one:
+    # https://github.com/Textualize/rich/issues/4090
+    assert 'Trust this folder? Yes / No' in Text.from_ansi(compat_output.getvalue().replace('\r\n', '\n')).plain
