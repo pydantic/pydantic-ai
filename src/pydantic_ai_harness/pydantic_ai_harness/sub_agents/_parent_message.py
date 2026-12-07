@@ -67,6 +67,9 @@ def parent_message(text: str, *, source: str | None = None) -> ParentMessagePart
 
     `source` names who wrote it, as the note about its text does: `'orchestrating agent'` reads "the orchestrating
     agent". The default is the agent that delegated the task, which is who a sub-agent hears from.
+
+    The label goes into a note in the application's voice, so it must be an application-defined label, never text a
+    model or a user supplied.
     """
     return ParentMessagePart(content=text, source=_DELEGATING_AGENT if source is None else ModelSource(source))
 
