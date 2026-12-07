@@ -1547,7 +1547,7 @@ def _document_format(media_type: str) -> str | None:
     (`MEDIA_TYPE_EXTENSIONS`), so a document of any type in it can be sent, and a model that doesn't read it rejects
     it. The table holds one canonical extension per media type. An `application/*` type the table doesn't list is
     still a document, under the generic `bin` format, so an explicit media type works without a table entry; a `+yaml`
-    type is not, so adapters that can inline it as text.
+    type is not, so adapters that can inline it as text do.
     """
     if format := _document_format_lookup.get(media_type):
         return format

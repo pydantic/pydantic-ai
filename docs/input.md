@@ -89,7 +89,7 @@ print(result.output)
 #> This document is the technical report introducing Gemini 1.5, Google's latest large language model...
 ```
 
-Which document formats are supported varies by model. Pydantic AI sends a document of any media type that Pydantic AI's own media type table has a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`), and a model that can't read a format rejects it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
+Which document formats are supported varies by model. Pydantic AI sends a document of any `application/*` media type, or any other media type its own media type table has a file extension for, carrying the media type and, where the API wants one, the extension (such as `pdf` or `pptx`, or `bin` for an `application/*` type the table doesn't list), and a model that can't read a format rejects it. Text-like content such as JSON or XML is inlined as text instead where the API has no file part.
 
 You can also use [`BinaryContent`][pydantic_ai.BinaryContent] to pass document data directly:
 
