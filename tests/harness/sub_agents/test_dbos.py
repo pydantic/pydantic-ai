@@ -26,6 +26,7 @@ from tests.harness.sub_agents._background import (
     background_worker,
     reset_worker,
 )
+from tests.harness.sub_agents._delegation import delegate_each, worker
 from tests.harness.sub_agents._dynamic import POET_CALLS, POET_RESULT, creator
 
 with try_import() as imports_successful:
@@ -225,3 +226,39 @@ async def test_parent_deny_unanswered_reaches_a_durable_child_in_the_workflow(db
 
     assert await workflow() == 'parent done'
     assert observed == [DEFAULT_QUESTION_MESSAGE]
+
+
+async def test_delegation_to_self_alongside_other_agents_survives_recovery(dbos: DBOS) -> None:
+    """With `include_self=True` next to other delegates, `worker` runs in the `delegate` step and `self` in the workflow."""
+    calls: list[str] = []
+    agent = Agent(
+        delegate_each(('worker', 'self'), calls),
+        name='subagents_mixed',
+        deps_type=type(None),
+        capabilities=[
+            SubAgents[None](agents=[SubAgent(worker(calls))], include_self=True, agent_folders=None),
+            DBOSDurability[None](),
+        ],
+    )
+
+    @DBOS.workflow(name='subagents_mixed')
+    async def workflow() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        assert await workflow() == 'lead got: from the worker, from the child'
+    assert calls == ['lead', 'worker', 'lead', 'child', 'lead']
+    steps = await dbos.list_workflow_steps_async(workflow_id)
+    assert [step['function_name'] for step in steps] == [
+        'subagents_mixed__model.request',
+        'subagents_mixed__capability__sub_agents.delegate',
+        'subagents_mixed__model.request',
+        'subagents_mixed__model.request',
+        'subagents_mixed__model.request',
+    ]
+
+    calls.clear()
+    handle = await DBOS.fork_workflow_async(workflow_id, len(steps) + 1)
+    assert await handle.get_result(polling_interval_sec=0.01) == 'lead got: from the worker, from the child'
+    assert calls == [], 'recovery ran the delegated agents again'

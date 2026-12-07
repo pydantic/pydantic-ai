@@ -79,6 +79,7 @@ from pydantic_ai._deferred_capabilities import parse_loaded_capabilities
 from pydantic_ai._run_context import RunContext, get_current_run_context
 from pydantic_ai.agent import Agent, AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability, Capability, PrepareTools, WrapModelRequestHandler
+from pydantic_ai.durable_exec import JSON_CODEC
 from pydantic_ai.exceptions import ApprovalRequired, CallDeferred, ToolFailed, UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -131,6 +132,7 @@ from .conftest import (
     message,
     message_part,
     server_history_agent,
+    tool_return_identities,
     try_import,
 )
 from .rejected_response_utils import ANNOUNCEMENT, ANSWER, announce_then_answer, reject_announcements
@@ -154,6 +156,7 @@ with try_import() as imports_successful:
         RunAgentInput,
         RunErrorEvent,
         RunStartedEvent,
+        StateDeltaEvent,
         StateSnapshotEvent,
         SystemMessage,
         TextInputContent,
@@ -216,8 +219,8 @@ with try_import():
 
 with try_import() as interrupts_imports_successful:
     # `ResumeEntry` and the interrupt-aware run lifecycle were added in ag-ui-protocol 0.1.19
-    # (PR #1569). On older installs, the dedicated interrupt tests below are skipped.
-    from ag_ui.core import ActivitySnapshotEvent, ResumeEntry
+    # (PR #1569), as were the activity events. On older installs, the tests using them are skipped.
+    from ag_ui.core import ActivityDeltaEvent, ActivitySnapshotEvent, ResumeEntry
 
 with try_import():
     # Retired in 1.0 and kept importable for one release; every test using it is `skip_if_ag_ui_1_0`.
@@ -2240,6 +2243,241 @@ async def test_tool_local_parts() -> None:
             },
         ]
     )
+
+
+def _send_events_model() -> FunctionModel:
+    async def stream_function(
+        messages: list[ModelMessage], agent_info: AgentInfo
+    ) -> AsyncIterator[DeltaToolCalls | str]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name='send_events', json_args='{}', tool_call_id='call_1')}
+        else:
+            yield 'Done'
+
+    return FunctionModel(stream_function=stream_function)
+
+
+@pytest.mark.parametrize('durable_round_trip', [False, True], ids=['in-memory', 'durable'])
+async def test_tool_metadata_events_survive_json_round_trip(durable_round_trip: bool) -> None:
+    """State and custom metadata events, extra keys included, are sent both directly and after the `JSON_CODEC` round trip a durable engine journals them through."""
+    agent = Agent(model=_send_events_model())
+
+    @agent.tool_plain
+    async def send_events() -> ToolReturn:
+        result = ToolReturn(
+            return_value='Events sent',
+            metadata=[
+                StateSnapshotEvent.model_validate(
+                    {'type': 'STATE_SNAPSHOT', 'snapshot': {'rows': 3}, 'source': 'tool'}
+                ),
+                StateDeltaEvent.model_validate(
+                    {'type': 'STATE_DELTA', 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]}
+                ),
+                CustomEvent(type=EventType.CUSTOM, name='progress', value={'done': 1}),
+            ],
+        )
+        if durable_round_trip:
+            result = JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+        return result
+
+    events = await run_and_collect_events(agent, create_input(UserMessage(id='msg_1', content='Send events')))
+
+    assert events == snapshot(
+        [
+            {
+                'type': 'RUN_STARTED',
+                'timestamp': IsInt(),
+                'threadId': (thread_id := IsSameStr()),
+                'runId': (run_id := IsSameStr()),
+            },
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (parent_message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': parent_message_id},
+            {
+                'type': 'TOOL_CALL_START',
+                'timestamp': IsInt(),
+                'toolCallId': 'call_1',
+                'toolCallName': 'send_events',
+                'parentMessageId': parent_message_id,
+            },
+            {'type': 'TOOL_CALL_ARGS', 'timestamp': IsInt(), 'toolCallId': 'call_1', 'delta': '{}'},
+            {'type': 'TOOL_CALL_END', 'timestamp': IsInt(), 'toolCallId': 'call_1'},
+            {
+                'type': 'TOOL_CALL_RESULT',
+                'timestamp': IsInt(),
+                'messageId': IsStr(),
+                'toolCallId': 'call_1',
+                'content': 'Events sent',
+                'role': 'tool',
+            },
+            {'type': 'STATE_SNAPSHOT', 'timestamp': IsInt(), 'snapshot': {'rows': 3}, 'source': 'tool'},
+            {'type': 'STATE_DELTA', 'timestamp': IsInt(), 'delta': [{'op': 'replace', 'path': '/rows', 'value': 4}]},
+            {'type': 'CUSTOM', 'timestamp': IsInt(), 'name': 'progress', 'value': {'done': 1}},
+            {
+                'type': 'TEXT_MESSAGE_START',
+                'timestamp': IsInt(),
+                'messageId': (message_id := IsSameStr()),
+                'role': 'assistant',
+            },
+            {'type': 'TEXT_MESSAGE_CONTENT', 'timestamp': IsInt(), 'messageId': message_id, 'delta': 'Done'},
+            {'type': 'TEXT_MESSAGE_END', 'timestamp': IsInt(), 'messageId': message_id},
+            {'type': 'RUN_FINISHED', 'timestamp': IsInt(), 'threadId': thread_id, 'runId': run_id},
+        ]
+    )
+
+
+@requires_ag_ui('0.1.19')
+async def test_tool_metadata_activity_events_survive_json_round_trip() -> None:
+    """Activity metadata events are sent after a `JSON_CODEC` round trip when the stream targets AG-UI 0.1.19 or later."""
+    agent = Agent(model=_send_events_model())
+
+    @agent.tool_plain
+    async def send_events() -> ToolReturn:
+        result = ToolReturn(
+            return_value='Events sent',
+            metadata=[
+                ActivitySnapshotEvent(message_id='activity_1', activity_type='progress', content={'done': 0}),
+                ActivityDeltaEvent.model_validate(
+                    {
+                        'type': 'ACTIVITY_DELTA',
+                        'messageId': 'activity_1',
+                        'activityType': 'progress',
+                        'patch': [{'op': 'replace', 'path': '/done', 'value': 1}],
+                    }
+                ),
+            ],
+        )
+        return JSON_CODEC.load(ToolReturn, JSON_CODEC.dump(ToolReturn, result))
+
+    adapter = AGUIAdapter(agent=agent, run_input=create_input(UserMessage(id='msg_1', content='Send events')))
+    events = [json.loads(event.removeprefix('data: ')) async for event in adapter.encode_stream(adapter.run_stream())]
+
+    assert [event for event in events if event['type'].startswith('ACTIVITY_')] == snapshot(
+        [
+            {
+                'type': 'ACTIVITY_SNAPSHOT',
+                'timestamp': IsInt(),
+                'messageId': 'activity_1',
+                'activityType': 'progress',
+                'content': {'done': 0},
+                **activity_replace(),
+            },
+            {
+                'type': 'ACTIVITY_DELTA',
+                'timestamp': IsInt(),
+                'messageId': 'activity_1',
+                'activityType': 'progress',
+                'patch': [{'op': 'replace', 'path': '/done', 'value': 1}],
+            },
+        ]
+    )
+
+
+_STATE_SNAPSHOT_DICT: dict[str, Any] = {'type': 'STATE_SNAPSHOT', 'snapshot': {'rows': 3}}
+_ACTIVITY_SNAPSHOT_DICT: dict[str, Any] = {
+    'type': 'ACTIVITY_SNAPSHOT',
+    'messageId': 'a',
+    'activityType': 'progress',
+    'content': {},
+}
+
+
+@pytest.mark.parametrize(
+    'part,ag_ui_version,expected',
+    [
+        pytest.param(
+            ToolReturnPart(tool_name='send_events', content='ok', tool_call_id='call_1', metadata=_STATE_SNAPSHOT_DICT),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='event-shaped-dict',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[
+                    _STATE_SNAPSHOT_DICT,
+                    {'type': 'RUN_FINISHED', 'threadId': 'thread_1', 'runId': 'run_1'},
+                    {'type': 'TEXT_MESSAGE_START', 'messageId': 'msg_1', 'role': 'assistant'},
+                    {'type': 'TOOL_CALL_START', 'toolCallId': 'call_2', 'toolCallName': 'other'},
+                ],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='lifecycle-dicts',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[
+                    _STATE_SNAPSHOT_DICT,
+                    {'type': 'MESSAGES_SNAPSHOT', 'messages': [{'id': 'msg_1', 'role': 'user', 'content': 'hi'}]},
+                ],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='messages-snapshot',
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[_STATE_SNAPSHOT_DICT, _ACTIVITY_SNAPSHOT_DICT],
+            ),
+            '0.1.18',
+            ['STATE_SNAPSHOT'],
+            id='activity-before-0.1.19',
+            marks=requires_ag_ui('0.1.18'),
+        ),
+        pytest.param(
+            ToolReturnPart(
+                tool_name='send_events',
+                content='ok',
+                tool_call_id='call_1',
+                metadata=[_STATE_SNAPSHOT_DICT, {'type': 'CUSTOM'}, {'type': ['CUSTOM']}, {'snapshot': {}}],
+            ),
+            '0.1.10',
+            ['STATE_SNAPSHOT'],
+            id='invalid-dicts',
+        ),
+        pytest.param(
+            ToolReturnPart(tool_name='send_events', content=_STATE_SNAPSHOT_DICT, tool_call_id='call_1'),
+            '0.1.10',
+            [],
+            id='event-shaped-content',
+        ),
+    ],
+)
+async def test_tool_metadata_dicts_rebuild_only_allowlisted_events(
+    part: ToolReturnPart, ag_ui_version: str, expected: list[str]
+) -> None:
+    """A metadata dict is sent only when it validates as a state, custom or (from AG-UI 0.1.19) activity event.
+
+    Lifecycle and message events, dicts that don't validate, and event-shaped tool content are never rebuilt.
+    Each case is decided by the event stream alone, with no model exchange involved, so the tool result is
+    fed to the stream directly; every metadata case carries a valid `STATE_SNAPSHOT` dict so it fails on a
+    stream that rebuilds nothing.
+    """
+
+    async def event_generator():
+        yield FunctionToolResultEvent(part=part)
+
+    run_input = create_input(UserMessage(id='msg_1', content='Send events'))
+    event_stream = AGUIEventStream(run_input=run_input, ag_ui_version=ag_ui_version)
+    events = [
+        json.loads(event.removeprefix('data: '))
+        async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
+    ]
+
+    assert [event['type'] for event in events] == ['RUN_STARTED', 'TOOL_CALL_RESULT', *expected, 'RUN_FINISHED']
 
 
 async def test_output_tool() -> None:
@@ -13327,6 +13565,63 @@ async def test_server_message_history_frontend_tool_result():
         )
     assert conversation_view(requests[-1]) == snapshot(
         ['user-prompt: where am I?', 'call loc-1', 'return loc-1: Paris', 'text: ok', 'user-prompt: and now?']
+    )
+
+
+_PLACE_KIND = ToolKind('ag_ui_test', 'place', content=dict[str, str])
+
+
+class PlaceReturnPart(ToolReturnPart[dict[str, str]], kind=_PLACE_KIND):
+    """A successful result of `_PLACE_KIND` loads as this class, so the test never names it.
+
+    Registering it is its use: it makes the `other-tool-kind` case's result load as a typed part, and the test then
+    checks that the result kept for the stored call is a plain `ToolReturnPart`, class included.
+    """
+
+
+@pytest.mark.parametrize('held', ['server message_history', 'conversation_store'])
+@pytest.mark.parametrize(
+    ('tool_name', 'tool_kind'),
+    [
+        pytest.param('get_location', None, id='same-call'),
+        pytest.param('other_tool', None, id='other-tool-name'),
+        pytest.param('get_location', _PLACE_KIND.id, id='other-tool-kind', marks=requires_ag_ui('0.1.11')),
+    ],
+)
+async def test_server_message_history_frontend_tool_result_is_rebuilt_from_the_stored_call(
+    held: str, tool_name: str, tool_kind: str | None
+):
+    """A frontend tool's result is rebuilt from the stored call it answers, whatever call the client's own message names.
+
+    The model and the stored history get the stored call's tool name. Not VCR-backed: no provider response changes
+    which parts the adapter keeps.
+    """
+    agent, requests, _ = server_history_agent()
+    tools = [Tool(name=name, description='', parameters={'type': 'object'}) for name in ('get_location', 'other_tool')]
+    where = UserMessage(id='u1', content='where am I?')
+    call = ToolCall(id='loc-1', function=FunctionCall(name=tool_name, arguments='{}'))
+    result = ToolMessage(id='t1', content='{"city": "Paris"}', tool_call_id='loc-1')
+    if tool_kind is not None:
+        encrypted_value = json.dumps({'pydantic_ai': {'tool_kind': tool_kind}})
+        call = call.model_copy(update={'encrypted_value': encrypted_value})
+        result = result.model_copy(update={'encrypted_value': encrypted_value})
+    answered = [where, AssistantMessage(id='a1', tool_calls=[call]), result]
+
+    if held == 'conversation_store':
+        store = InMemoryConversationStore()
+        await _stored_turn(agent, store, create_input(where, tools=tools, thread_id='chat'))
+        await _stored_turn(agent, store, create_input(*answered, tools=tools, thread_id='chat'))
+        entries = await store.load_entries('chat')
+        assert entries is not None
+        persisted = [entry.message for entry in entries]
+    else:
+        stored = await _server_history_turn(agent, create_input(where, tools=tools), None)
+        persisted = await _server_history_turn(agent, create_input(*answered, tools=tools), stored)
+
+    assert (
+        tool_return_identities(requests[-1])
+        == tool_return_identities(persisted)
+        == [(ToolReturnPart, 'get_location', None)]
     )
 
 

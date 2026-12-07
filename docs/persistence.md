@@ -43,7 +43,7 @@ print(result.usage.requests)  # (2)!
 ```
 
 1. JSON bytes for a `jsonb` column or equivalent, keyed by `result.conversation_id`.
-2. The second run counts on from the first, so a [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget covers the whole conversation rather than each run. Each run adds only what the provider billed during it, so this stays the conversation's true total when a run resumes a turn an earlier run left suspended.
+2. The second run counts on from the first, so a [`UsageLimits`][pydantic_ai.usage.UsageLimits] budget covers the whole conversation rather than each run. Each run adds only what the provider billed during it, so this stays the conversation's true total when a run resumes a turn an earlier run left suspended. To cap each run instead, see [Limiting each turn of a conversation](agent.md#limiting-each-turn-of-a-conversation).
 
 It round-trips with the same fidelity as the message history's own [`ModelMessagesTypeAdapter`](message-history.md#storing-and-loading-messages-to-json), including fields that are never sent to the model, like a part's application-only `metadata`. Because that field is typed `Any`, values with no JSON form are normalized on the way through: a `tuple` reloads as a `list`, a `datetime` as its ISO string, and raw `bytes` as their base64 string. The ["What survives a round-trip"](message-history.md#storing-and-loading-messages-to-json) note covers the edges. No schema migration is needed when Pydantic AI adds a message part, because a conversation serialized by an older version still deserializes.
 
@@ -114,7 +114,7 @@ A run that fails can still be stored, so the user can see what it did before it 
 
 Pass `scope=` to `save` to record whose conversation it is, such as a user ID, and [`list_conversations`][pydantic_ai.conversation_store.ConversationStore.list_conversations] by it, most recently saved first, with `limit=` for the newest few. Pass the same `scope=` to `load` and the other methods that read or change a conversation, to keep it to its owner: one saved with another scope is treated as one the store doesn't have, so a guessed `conversation_id` doesn't reach it.
 
-[`fork`][pydantic_ai.conversation_store.ConversationStore.fork] is the exception: its `scope=` is the scope of the new conversation, and it forks a conversation saved with any scope unless you also pass the owner's scope as `source_scope=`:
+[`fork`][pydantic_ai.conversation_store.ConversationStore.fork] checks the owner too: its `scope=` is the scope of the new conversation, and it only forks a conversation saved with that same scope. To copy a conversation into another owner's scope, pass the original owner's scope as `source_scope=`, or `source_scope=None` to fork one saved with any scope:
 
 ```python {title="conversation_store_fork.py"}
 from pydantic_ai import Conversation
@@ -128,14 +128,18 @@ async def main():
     conversation = Conversation(conversation_id='support-42', messages=[ModelRequest.user_text_prompt('Hello!')])
     await store.save(conversation, scope='alice')
 
-    fork = await store.fork('support-42', scope='alice', source_scope='alice')
+    fork = await store.fork('support-42', scope='alice')
     print(len(fork.messages))
     #> 1
     try:
-        await store.fork('support-42', scope='bob', source_scope='bob')
+        await store.fork('support-42', scope='bob')
     except UserError as e:
         print(e)
         #> Conversation 'support-42' is not in the store.
+
+    shared = await store.fork('support-42', scope='bob', source_scope='alice')
+    print(len(shared.messages))
+    #> 1
 ```
 
 A conversation's record also has a [`title`][pydantic_ai.conversation_store.ConversationRecord.title], for a list of conversations to show, and [`metadata`][pydantic_ai.conversation_store.ConversationRecord.metadata] for anything else the app keeps about it. Set them with [`update`][pydantic_ai.conversation_store.ConversationStore.update]. An update doesn't change the conversation's revision, so it never makes the next save conflict, and a save never undoes it. `metadata` is replaced whole, and of two updates at once the last one written wins, so keep a value that several writers change at once in a field of its own.

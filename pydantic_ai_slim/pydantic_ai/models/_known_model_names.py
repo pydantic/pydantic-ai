@@ -320,4 +320,7 @@ KnownModelName = TypeAliasType(
 `KnownModelName` is provided as a concise way to specify a model. It lists the models to pick from, not every
 model a provider accepts: per provider and model line, the newest model of the newest generation and of the
 previous one. Any other `'<provider>:<model>'` string works too.
+
+Being listed here does not make a model a good choice for your agent. Choose one with the
+[Pydantic AI Model Registry](https://pydantic.dev/models/), which has each model's prices and benchmark scores.
 """
