@@ -113,6 +113,12 @@ class JudgeSteeringPart(InstructionCapabilityPart, namespace='trajectory_judge',
     ref: str
     """The random id the note names the feedback's frame by, and that frame carries."""
 
+    def model_content(self) -> str:
+        # Built from `ref` each time, not read from `content`: a note saved before the feedback moved into a
+        # `<pyai:data>` frame names a `<judge_feedback>` element that no longer exists, and would let a copy of that tag
+        # carrying the ref pass for the judge's. The bytes only differ for such a saved note.
+        return _steering_note(self.ref)
+
 
 _JUDGE_FEEDBACK_NOTE = 'The accompanying {frame} is a course correction from a trajectory judge reviewing this run.'
 """What a `JudgeFeedbackPart` is for, which its `JudgeSteeringPart` says to follow.

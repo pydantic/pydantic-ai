@@ -176,7 +176,8 @@ def _background_result(messages: list[ModelMessage]) -> bool:
         and not isinstance(part.content, str)
         and any(
             isinstance(item, TextContent)
-            and item.content == '<tool_result tool_name="investigate" tool_call_id="investigate-call">'
+            and item.content
+            == '<pyai:data kind="background_tools.tool_result" tool_name="investigate" tool_call_id="investigate-call">'
             for item in part.content
         )
         for message in messages
