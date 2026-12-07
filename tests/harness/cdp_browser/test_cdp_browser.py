@@ -1205,30 +1205,35 @@ class TestCDPBrowserProfile:
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
 
-    async def test_a_launch_drops_the_host_grants_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_launch_resets_the_site_state_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'profile'
-        kept: dict[str, object] = {'geolocation': {}}
-        exceptions: dict[str, object] = {**kept, 'file_system_write_guard': {}, 'media_stream_mic': {}}
-        approvals = {'allowed_origin_protocol_pairs': {'https://a.example': {'zoommtg': True}}}
+        kept = {'browser': {'theme': 'dark'}}
+        reset: dict[str, object] = {
+            'profile': {'content_settings': {'exceptions': {'geolocation': {}}}, 'default_content_setting_values': {}},
+            'protocol_handler': {'allowed_origin_protocol_pairs': {'https://a.example': {'zoommtg': True}}},
+            'session': {'restore_on_startup': 1},
+        }
         preferences = {
-            'Default': json.dumps(
-                {'profile': {'content_settings': {'exceptions': exceptions}}, 'protocol_handler': approvals}
-            ),
-            'Profile 1': json.dumps({'protocol_handler': approvals}),
-            'Profile 2': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
-            'Profile 3': '[]',
-            'Profile 4': '{',
+            'Default': json.dumps({**kept, **reset}),
+            'Profile 1': json.dumps(kept),
+            'Profile 2': '[]',
+            'Profile 3': '{',
         }
         for name, text in preferences.items():
             (profile / name).mkdir(parents=True)
             (profile / name / 'Preferences').write_text(text)
+        (profile / 'Default' / 'Service Worker' / 'Database').mkdir(parents=True)
+        (profile / 'Default' / 'Reporting and NEL').write_text('reports')
+        (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
+        (profile / 'Default' / 'Cookies').write_text('kept')
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
-            'profile': {'content_settings': {'exceptions': kept}},
+            **kept,
+            'profile': {'content_settings': {}},
             'protocol_handler': {},
         }
-        assert json.loads((profile / 'Profile 1' / 'Preferences').read_text()) == {'protocol_handler': {}}
-        for name in ('Profile 2', 'Profile 3', 'Profile 4'):
+        assert sorted(path.name for path in (profile / 'Default').iterdir()) == ['Cookies', 'Preferences']
+        for name in ('Profile 1', 'Profile 2', 'Profile 3'):
             assert (profile / name / 'Preferences').read_text() == preferences[name]
 
     async def test_a_linked_sub_profile_is_refused(self, chrome: FakeChrome, tmp_path: Path):

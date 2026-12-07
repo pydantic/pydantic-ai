@@ -193,11 +193,12 @@ A kept profile holds whatever the agent signed in to. Anyone who can read the di
 so keep it private to the user the agent runs as.
 
 Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
-guard's. Each launch removes the access sites hold in the profile to the host's files, camera, microphone and other
-devices, and their remembered approvals to open desktop apps; a linked sub-profile such as `Default` fails the run.
-Tabs skip the service workers sites stored there, so their navigations go through the egress guard. That needs the
-`Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events of a domain
-`allowed_methods` has commands for.
+guard's. Each launch resets the profile's site settings: permissions and their defaults, remembered approvals to open
+desktop apps, and the pages to open at startup. It also removes the stored service workers, pending downloads and
+reports, and the last session's tabs, which Chrome would load outside the egress guard or before it is attached. A
+linked sub-profile such as `Default` fails the run. Tabs also skip service workers, which takes the `Network` domain,
+whose events can carry cookies, so `wait_for_event` then takes only events of a domain `allowed_methods` has commands
+for.
 
 ## Two of them
 
