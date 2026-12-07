@@ -223,6 +223,12 @@ class ModelProfile(TypedDict, total=False):
     the entry past intervening user turns and gives it a minimal user turn to follow when nothing
     legal precedes it.
 
+    Whether the API accepts the role is a fact about the provider, and whether the model gives it system authority
+    is a fact about the model, so a model profile can set this to `False` for a host that accepts the role. gpt-oss's
+    profile does, on every host: it gives a native mid-conversation `system` message little more weight than the
+    user's own words, so a user message written to look like an application frame can override the application's
+    rule, while `<system>` blocks in a user turn hold on every host measured.
+
     `Provider.model_profile` is resolved from the model name alone, so when support also turns on
     something it can't see — which SDK client the provider was built with, say — the adapter narrows
     this in its own `Model.profile` override. Narrowing the

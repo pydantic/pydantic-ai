@@ -5,11 +5,11 @@ because the pinned redirect URI makes every login a localhost callback, the one-
 catcher (`exchange_code_from_callback()`); browser opening and persistent credential storage
 belong to applications and harnesses.
 
-The authorization-code + PKCE redirect flow is the only login flow the public Codex client
-supports: its registration pins the redirect URI to `http://localhost:1455/auth/callback`
-(exact-match, probed live 2026-08-25), and the auth service serves no device-authorization
-endpoint. `exchange_code_from_callback()` serves this exact redirect URI and exchanges the
-authorization code.
+This module implements the authorization-code + PKCE redirect flow. The public Codex client's
+registration pins its redirect URI to `http://localhost:1455/auth/callback` (exact-match, probed live
+2026-08-25), and `exchange_code_from_callback()` serves this exact redirect URI and exchanges the
+authorization code. The auth service also serves a device-code login for the same client
+(`/api/accounts/deviceauth/usercode`, probed live 2026-11-30), which isn't implemented here yet.
 """
 
 from __future__ import annotations as _annotations
@@ -247,11 +247,11 @@ def _read_codex_cli_credentials() -> OpenAICodexCredentials:
 class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
     """Pure authorization-code + PKCE context for the OpenAI Codex public client.
 
-    This is the only login flow the public client supports (no device flow; redirect URI pinned to
-    `localhost:1455`, probed exact-match). Construction does no I/O: build the context anywhere,
-    send the user to `authorization_url()`, then let `exchange_code_from_callback()` receive the
-    redirect on localhost and exchange its code. The browser and credential storage stay
-    caller-owned.
+    The public client's redirect URI is pinned to `localhost:1455` (probed exact-match). The client
+    also supports a device-code login, which this class doesn't implement. Construction does no
+    I/O: build the context anywhere, send the user to `authorization_url()`, then let
+    `exchange_code_from_callback()` receive the redirect on localhost and exchange its code. The
+    browser and credential storage stay caller-owned.
     """
 
     def __init__(self, *, redirect_uri: str = _REDIRECT_URI, state: str | None = None) -> None:
@@ -386,6 +386,14 @@ class OpenAICodexProvider(OAuthCredentialsProvider[OpenAICodexCredentials]):
         super().__init__(
             credentials, credential_source=credential_source, openai_client=openai_client, http_client=http_client
         )
+
+    @classmethod
+    def from_spec(cls) -> Self:
+        """Create the provider from an agent spec, with the credentials from the Codex CLI's `auth.json`.
+
+        A spec can't hold the credentials themselves.
+        """
+        return cls()
 
     def _auth_headers(self, credentials: OpenAICodexCredentials) -> dict[str, str]:
         return {

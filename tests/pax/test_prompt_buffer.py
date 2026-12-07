@@ -141,6 +141,31 @@ def test_empty_history_and_line_end_movement() -> None:
     assert buffer.cursor == len(buffer.text)
 
 
+def test_rows_wrap_at_word_boundaries_with_character_fallback() -> None:
+    """A word that does not fit moves whole to the next row; only overlong words split."""
+    text = 'Best pick for persistence layer in a multi-agent app'
+    rows = PromptBuffer(text=text, cursor=len(text)).rows(width=40, limit=8)
+    assert rows == ['Best pick for persistence layer in a ', 'multi-agent app\x1b[7m \x1b[27m']
+
+    overlong = PromptBuffer(text='x' * 45, cursor=45)
+    assert overlong.rows(width=40, limit=8) == ['x' * 40, 'x' * 5 + '\x1b[7m \x1b[27m']
+
+    moved = PromptBuffer(text=text, cursor=text.index('multi'))
+    assert moved.rows(width=40, limit=8)[1] == '\x1b[7mm\x1b[27multi-agent app'
+
+    # A tab is four cells: the word it would push along doesn't fit with it, so only the tab moves.
+    tabbed = PromptBuffer(text='a abcdefg\t', cursor=10).rows(width=10, limit=4)
+    assert tabbed == ['a abcdefg', '    \x1b[7m \x1b[27m']
+    assert all(visible_length(row) <= 10 for row in tabbed)
+
+    # A word that fits keeps its row when the space or the cursor's blank after it overflows.
+    assert PromptBuffer(text='one two three', cursor=13).rows(width=7, limit=4) == [
+        'one two',
+        ' three\x1b[7m \x1b[27m',
+    ]
+    assert PromptBuffer(text='one two', cursor=7).rows(width=7, limit=4) == ['one two', '\x1b[7m \x1b[27m']
+
+
 @pytest.mark.parametrize('key', ['backspace', 'ctrl-w', 'x'])
 def test_any_edit_to_recalled_history_becomes_the_restored_draft(key: str) -> None:
     buffer = PromptBuffer(history=['older', 'recalled word'])
@@ -431,3 +456,12 @@ def test_a_history_walk_after_an_empty_undo_can_still_be_undone() -> None:
     assert buffer.text == 'older'
     buffer.undo()
     assert buffer.text == 'kept'
+
+
+def test_rows_keep_unpainted_end_and_cursor_newline_structure() -> None:
+    """The trailing blank only paints under the cursor, and a newline under it still ends its row."""
+    away = PromptBuffer(text='one abcdef', cursor=0)
+    assert away.rows(width=10, limit=1) == ['\x1b[7mo\x1b[27mne abcdef']
+
+    on_newline = PromptBuffer(text='ab\ncd', cursor=2)
+    assert on_newline.rows(width=10, limit=4) == ['ab\x1b[7m \x1b[27m', 'cd']

@@ -7,6 +7,7 @@ transport without a public accessor, so the tests record what the client hands i
 
 from __future__ import annotations
 
+import ssl
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ import anyio
 import httpx
 import httpx2
 import pytest
+import truststore
 from anyio.abc import SocketAttribute, SocketStream
 from truststore import _api as truststore_api  # pyright: ignore[reportPrivateUsage]
 
@@ -73,13 +75,16 @@ async def test_httpx2_client_custom_transport(transport_limits: list[httpx.Limit
 
 
 async def test_httpx2_client_concurrent_first_requests_configure_tls_one_at_a_time(monkeypatch: pytest.MonkeyPatch):
-    """Concurrent TLS handshakes on a cold pool don't configure the client's shared SSL context at the same time.
+    """Concurrent TLS handshakes on a cold pool don't configure a shared `truststore` SSL context at the same time.
 
-    The default client verifies with a `truststore.SSLContext`, whose `wrap_bio` anyio runs in a worker
-    thread. Before truststore 0.10.5 it reloaded the CA certificates into the shared context without a
-    lock, so concurrent handshakes could corrupt the heap and abort the process (#12530). This can't be
-    a VCR test: the race is in the TLS setup below HTTPX. The first configuration waits briefly for
-    another to start alongside it, so an unlocked context reliably shows an overlap.
+    `truststore.SSLContext.wrap_bio` is run by anyio in a worker thread. Before truststore 0.10.5 it
+    reloaded the CA certificates into the shared context without a lock, so concurrent handshakes could
+    corrupt the heap and abort the process (#12530). The client's default context is a `truststore`
+    one on macOS and Windows, but since httpcore2 2.15.1 on Linux it is a plain `ssl.SSLContext` that
+    loads the system CA files, so the test hands the client a `truststore` context explicitly to
+    exercise the dependency's locking on every platform and version. This can't be a VCR test: the race
+    is in the TLS setup below HTTPX. The first configuration waits briefly for another to start
+    alongside it, so an unlocked context reliably shows an overlap.
     """
     for var in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
         monkeypatch.delenv(var, raising=False)
@@ -109,7 +114,11 @@ async def test_httpx2_client_concurrent_first_requests_configure_tls_one_at_a_ti
 
     async with await anyio.create_tcp_listener(local_host='127.0.0.1') as listener:
         port = listener.extra(SocketAttribute.local_port)
-        async with anyio.create_task_group() as server, create_async_httpx2_client(timeout=5) as client:
+        transport = httpx2.AsyncHTTPTransport(verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+        async with (
+            anyio.create_task_group() as server,
+            create_async_httpx2_client(timeout=5, transport=transport) as client,
+        ):
             server.start_soon(listener.serve, close_connection)
 
             async def first_request() -> None:

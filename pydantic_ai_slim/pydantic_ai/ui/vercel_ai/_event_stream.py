@@ -51,11 +51,11 @@ from .._utils import TOOL_INTERRUPTED_BY_ERROR, client_error_text, client_tool_r
 from ._utils import (
     CAPABILITY_LOAD_DELTA_DATA_TYPE,
     COMPACTION_DATA_TYPE,
-    DATA_CHUNK_TYPES,
     ENQUEUED_MESSAGES_DATA_TYPE,
     MODEL_RESPONSE_REJECTED_DATA_TYPE,
     MODEL_SETTINGS_DELTA_DATA_TYPE,
     TOOL_AVAILABILITY_DELTA_DATA_TYPE,
+    DataCarryingChunk,
     dump_message_metadata,
     dump_provider_metadata,
     dump_text_metadata,
@@ -214,7 +214,9 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # `tool-input-available` would have the client run it through `onToolCall`. Its error text is
         # the synthetic closeout result, under the same visibility as the base class's closeout: nothing
         # is sent when that result is hidden, e.g. a `'private'` call took over the call's id.
-        for part in self._streamed_call_parts.values():
+        # A cancelled run whose `on_cancel` raised stopped these calls rather than failing them, so they're left as
+        # `on_cancelled` leaves them.
+        for part in () if self._on_cancel_failed else self._streamed_call_parts.values():
             if self.sdk_version < 6:
                 yield self._tool_input_available_chunk(part)
                 continue
@@ -545,7 +547,7 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
         # A data-carrying chunk payload (`DataChunk`, `SourceUrlChunk`, etc.) is passed through verbatim,
         # mirroring the tool-return metadata passthrough.
         payload = event.to_payload()
-        if isinstance(payload, DATA_CHUNK_TYPES):
+        if isinstance(payload, DataCarryingChunk):
             yield payload
         else:
             # The data is always the bare payload, whether or not the event is tool-scoped: a
