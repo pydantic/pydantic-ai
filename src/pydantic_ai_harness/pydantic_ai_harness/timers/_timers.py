@@ -21,7 +21,7 @@ register_tag('scheduled_wakeup')
 _EnqueuePart = Callable[['TimerFiredPart', PendingMessagePriority], str | None]
 """Callback that enqueues a fired wake-up part into an active run, returning its enqueue ID or `None` if closed."""
 
-_StartTimer = Callable[['ScheduledTimer', Callable[[], Coroutine[Any, Any, None]]], object]
+_StartTimer = Callable[['ScheduledTimer', Callable[[], Coroutine[Any, Any, None]]], None]
 """Callback that runs a timer's task."""
 
 
@@ -119,6 +119,7 @@ class _ActiveTimer:
 class _RunReceiver:
     enqueue: _EnqueuePart
     dequeue: Callable[[str], bool]
+    track: Callable[[ScheduledTimer], None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -148,10 +149,11 @@ class _RunState:
         conversation_id: str | None,
         enqueue: _EnqueuePart,
         dequeue: Callable[[str], bool],
+        track: Callable[[ScheduledTimer], None],
         get_on_wakeup: Callable[[], Callable[[str | None], None] | None],
     ) -> Generator[None]:
         """Register an active run to receive fired wake-ups for `conversation_id`, draining any already queued."""
-        receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue)
+        receiver = _RunReceiver(enqueue=enqueue, dequeue=dequeue, track=track)
         self.receivers[conversation_id] = receiver
         queued = self.pending.pop(conversation_id, [])
         for part in queued:
@@ -320,6 +322,8 @@ class TimerRegistry:
         active = _ActiveTimer(record=record, scope=anyio.CancelScope())
         self._active[timer_id] = active
         self._start(record, partial(self._run_timer, active))
+        if (receiver := self._state.receivers.get(conversation_id)) is not None:
+            receiver.track(record)
         return record
 
     def list_timers(
@@ -431,11 +435,13 @@ def bind_timer_run(
     conversation_id: str | None,
     enqueue: _EnqueuePart,
     dequeue: Callable[[str], bool],
+    track: Callable[[ScheduledTimer], None],
     start: _StartTimer | None = None,
 ) -> Generator[TimerRunBinding]:
     """Attach an active run to `registry`; drains queued wake-ups as `'asap'` and live fires as `'when_idle'`.
 
-    With `start`, the run runs an unopened `registry`'s timers.
+    `track` is called with each timer scheduled for the conversation while bound. With `start`, the run runs an
+    unopened `registry`'s timers.
     """
     state = registry._state  # pyright: ignore[reportPrivateUsage]
     if start is not None:
@@ -445,6 +451,7 @@ def bind_timer_run(
             conversation_id=conversation_id,
             enqueue=enqueue,
             dequeue=dequeue,
+            track=track,
             get_on_wakeup=lambda: registry.on_wakeup,
         ):
             yield TimerRunBinding(registry=registry, acknowledge=state.acknowledge, on_settled=state.on_settled)

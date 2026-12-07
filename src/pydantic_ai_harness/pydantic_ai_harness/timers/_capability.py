@@ -7,6 +7,7 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Self
 
 import anyio
@@ -143,8 +144,8 @@ class Timers(AbstractCapability[AgentDepsT]):
             registry = TimerRegistry(clock=self.clock, sleep=self.sleep)
             on_end = 'cancel' if self.keep_run_alive is False else 'drain'
 
-            def start_local(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> object:
-                return ctx.in_flight.start(run, kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
+            def start_local(record: ScheduledTimer, run: Callable[[], Coroutine[Any, Any, None]]) -> None:
+                ctx.in_flight.start(run, kind=_KIND, name=_work_name(record), id=record.id, on_end=on_end)
 
             start = start_local
 
@@ -153,6 +154,7 @@ class Timers(AbstractCapability[AgentDepsT]):
             conversation_id=self.conversation_id,
             enqueue=lambda part, priority: _enqueue_while_open(ctx, part, priority),
             dequeue=ctx.dequeue,
+            track=partial(self._track, ctx),
             start=start,
         ) as binding:
             self._binding = binding
@@ -202,7 +204,7 @@ class Timers(AbstractCapability[AgentDepsT]):
         def settle() -> None:
             # The handle may be collected while the registry is already calling its callbacks.
             in_flight, live_work = in_flight_ref(), work_ref()
-            if in_flight is not None and live_work is not None:
+            if in_flight is not None and live_work is not None:  # pragma: no branch
                 in_flight.settle(live_work)
 
         unsubscribe = self._binding.on_settled(record.id, settle)
@@ -251,7 +253,6 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
 
     async def schedule_timer(
         self,
-        ctx: RunContext[AgentDepsT],
         prompt: str,
         delay_seconds: float | None = None,
         interval_seconds: float | None = None,
@@ -264,7 +265,6 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
         `max_fires` to cap repetitions). When the timer fires, you are woken with `prompt`.
 
         Args:
-            ctx: The run context.
             prompt: Short message reminding yourself what to check when the timer fires.
             delay_seconds: Seconds to wait before firing (defaults to `interval_seconds` for recurring timers).
             interval_seconds: Repeat interval in seconds for a recurring timer; omit for a one-shot timer.
@@ -296,7 +296,6 @@ class _TimersToolset(FunctionToolset[AgentDepsT]):
             max_fires=effective_max_fires,
             conversation_id=cap.conversation_id,
         )
-        cap._track(ctx, record)  # pyright: ignore[reportPrivateUsage]
         return _format_scheduled(record)
 
     async def list_timers(self) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -900,25 +901,55 @@ async def test_pause_stops_waiting_for_external_timer() -> None:
         assert registry.cancel_all() == 1
 
 
-async def test_ended_run_does_not_keep_detached_timer_subscriptions() -> None:
+async def test_ended_runs_are_not_retained_by_detached_timers() -> None:
     clock = FakeClock()
     registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    run_registries: list[weakref.ref[object]] = []
+
+    async def remember(ctx: RunContext[None], *, result: AgentRunResult[str]) -> AgentRunResult[str]:
+        run_registries.append(weakref.ref(ctx.in_flight))
+        return result
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[TextPart('Done.')])
 
-    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry)])
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry), Hooks(after_run=remember)])
     async with registry.opened():
-        timer = registry.schedule(prompt='Later', delay_seconds=60)
+        registry.schedule(prompt='Later', delay_seconds=60)
         for _ in range(3):
             await agent.run('Hi')
         gc.collect()
-        assert registry._state.settlers[timer.id] == []  # pyright: ignore[reportPrivateUsage]
+        assert [ref() for ref in run_registries] == [None, None, None]
+        await clock.advance(60)
+        assert registry.waiting()
 
-        await agent.run('Hi')
-        # Collected while the registry is already calling the timer's callbacks.
-        callbacks = registry._state.settlers.pop(timer.id)  # pyright: ignore[reportPrivateUsage]
-        gc.collect()
-        for callback in callbacks:
-            callback()
-        assert registry.cancel_all() == 1
+
+async def test_run_waits_for_timer_host_schedules_mid_run() -> None:
+    clock = FakeClock()
+    registry = TimerRegistry(clock=clock, sleep=clock.sleep)
+    step = 0
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            registry.schedule(prompt='Host check', delay_seconds=30)
+            return ModelResponse(parts=[TextPart('Idle.')])
+        assert _rendered_wakeup_texts(messages)
+        return ModelResponse(parts=[TextPart('Woken by host timer.')])
+
+    agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry, keep_run_alive=True)])
+
+    async def drive_clock() -> None:
+        while step < 1:
+            await anyio.lowlevel.checkpoint()
+        for _ in range(30):
+            await anyio.lowlevel.checkpoint()
+        await clock.advance(30)
+
+    outputs: list[str] = []
+    async with registry.opened():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(drive_clock)
+            outputs.append((await agent.run('Go')).output)
+    assert outputs == ['Woken by host timer.']
