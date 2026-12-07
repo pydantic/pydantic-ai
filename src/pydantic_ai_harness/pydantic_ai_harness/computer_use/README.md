@@ -10,15 +10,15 @@ the result.
 
 ```mermaid
 flowchart TB
-    accTitle: Computer Use: the model acts on the workspace screen
-    accDescr: The model calls the computer tool from ComputerUse with mouse and keyboard actions. The tool runs them on the display of the run's workspace, such as DockerContainer(desktop=True), takes a screenshot, and returns the screenshot of the result to the model.
+    accTitle: Computer Use: control a workspace desktop through the computer tool
+    accDescr: The model sends mouse and keyboard actions to the computer tool provided by ComputerUse, which exposes either the provider's native computer use tool or a function tool. ComputerUse runs the actions on the workspace display, such as DockerContainer(desktop=True), captures a PNG screenshot, and returns that screenshot to the model.
     model(["model"])
-    tool["ComputerUse()<br/>computer tool"]:::capability
-    display["workspace display<br/>such as<br/>DockerContainer(desktop=True)"]:::external
-    model -->|"mouse and<br/>keyboard actions"| tool
-    tool -->|"actions"| display
-    display -->|"screenshot"| tool
-    tool -->|"screenshot of<br/>the result"| model
+    cap["ComputerUse()<br/>computer tool<br/>native or function"]:::capability
+    display["workspace display<br/>e.g. DockerContainer(desktop=True)"]:::external
+    model -->|"mouse and keyboard<br/>actions"| cap
+    cap -->|"act()"| display
+    display -->|"PNG screenshot"| cap
+    cap -->|"screenshot result"| model
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -123,8 +123,34 @@ async def ask_before_acting(ctx, *, call, tool_def, args):
 ```
 
 Gemini can flag an action for a person to approve. `ComputerUse` then asks for approval itself, after your hooks run,
-so no hook can skip it. If your own hook already asked and the call was approved, that approval counts. See
-[Google](https://pydantic.dev/docs/ai/models/google/#actions-that-need-approval).
+so no hook can skip it. If your own hook already asked and the call was approved, that approval counts.
+A Gemini agent without a way to resolve the approval fails at the first flagged action; see
+[Google](https://pydantic.dev/docs/ai/models/google/#actions-that-need-approval) for the handler to add.
+
+> [!WARNING]
+> An [`ApprovalReviewer`](https://pydantic.dev/docs/ai/harness/approval-reviewer/) whose `tools` include `computer`
+> (true for the default `'all'`) also answers approvals Gemini flagged for a person. If its model approves, Gemini is
+> told the action was confirmed even though no person saw it. On Gemini, pass a `tools` list excluding `computer` so
+> flagged actions still reach a person.
+
+A read-only workspace gets no `computer` tool, since actions on the screen can change anything the workspace holds.
+
+## Events
+
+`ComputerUse` emits two [capability events](https://pydantic.dev/docs/ai/capabilities/overview/#capability-events) in
+the `computer_use` namespace so your app can follow the screen. Each event's `tool_call_id` names its `computer` call.
+
+- `ActionsPerformedEvent`: a call finished with a screenshot.
+  `result` is the call's [`ComputerResult`](https://pydantic.dev/docs/ai/api/pydantic-ai/computer_use/#pydantic_ai.computer_use.ComputerResult).
+- `DisplayRestartedEvent`: the display restarted and open windows are gone. Emitted just before `ActionsPerformedEvent`
+  when the result sets `display_restarted` (the call that restarted the display, or the next succeeding call on the same
+  backend object). The model isn't told; it sees the new screen in the screenshot.
+
+Every sandbox above except boxd reports restarts; custom displays don't. Because the pending restart lives on the
+backend object, durable runs (fresh backend per step) report only restarts during a succeeding `computer` call, not
+those from a shell command or failed attempt. Daytona also requires the same backend object to have seen the desktop
+running, so durable runs report only restarts during a `computer` call. An image built from a snapshot of an X11 sandbox
+whose display already ran reports a restart on its first call.
 
 ## Durable execution
 
@@ -175,6 +201,8 @@ For the `zoom` and `cursor_position` actions, also implement
 ::: pydantic_ai_harness.computer_use.ComputerUse
 
 ::: pydantic_ai_harness.computer_use.ActionsPerformedEvent
+
+::: pydantic_ai_harness.computer_use.DisplayRestartedEvent
 
 ::: pydantic_ai_harness.computer_use.Display
 

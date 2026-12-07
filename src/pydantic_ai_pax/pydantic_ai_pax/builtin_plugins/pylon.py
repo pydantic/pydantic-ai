@@ -19,7 +19,6 @@ prompt; see `pydantic_ai_pax.plugins.sign_in`. Until then, runs get no Pylon too
 
 import json
 from collections.abc import Callable, Sequence
-from functools import partial
 from typing import Literal
 
 import anyio
@@ -29,15 +28,13 @@ from pydantic_ai.capabilities import AgentCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.pylon import Pylon
+from pydantic_ai_pax.builtin_plugins.key_slot import builtin_key_slot
 from pydantic_ai_pax.commands import Command
-from pydantic_ai_pax.config.api_keys import KeyReference, forget_connection, resolve_key, save_key_connection
-from pydantic_ai_pax.config.credential_store import load_codex_credentials
+from pydantic_ai_pax.config.api_keys import KeyReference
 from pydantic_ai_pax.mcp import OAuthSignIn
 from pydantic_ai_pax.plugins import DepsT, Plugin, PluginHost, SessionStart
-from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, Option, SettingsMenu
-from pydantic_ai_pax.plugins.sign_in import SUBCOMMANDS, run_subcommand, sign_in_now, status, warn_if_signed_out
-from pydantic_ai_pax.runtime.session import WorkspacelessCapability
+from pydantic_ai_pax.plugins.sign_in import is_signed_in, sign_in_now, sign_in_subcommands, status, warn_if_signed_out
 from pydantic_ai_pax.ui.menus import dialogs as menu_dialogs
 from pydantic_ai_pax.ui.menus.field_menu import first_error
 
@@ -57,12 +54,14 @@ SIGN_IN = OAuthSignIn(name=TOKEN_ACCOUNT, service='Pylon', setup='/pylon login',
 """The browser sign-in; its tokens are the keyring credential `mcp-plugin_pylon`."""
 
 NOT_CHOSEN = '(not chosen)'
-_WORDS = ('key', *SUBCOMMANDS)
 _HELP = (
     'Usage: /pylon (settings menu), /pylon key (choose the /keys entry), /pylon login or logout (browser sign-in), '
     'or /pylon status'
 )
 _KEY_LABEL = f'{KEY_NAME} (a Pylon OAuth access token; Pylon API keys are not accepted)'
+_KEY_SLOT = builtin_key_slot(
+    ACCOUNT, default_name=KEY_NAME, service='Pylon', setup='Choose a key again with /pylon key.'
+)
 
 
 class PylonSettings(BaseModel):
@@ -76,19 +75,9 @@ class PylonSettings(BaseModel):
     include_instructions: bool = Field(default=True, description="Pass Pylon's own server instructions to the agent.")
 
 
-class _Saved(BaseModel):
-    token: KeyReference
-
-
 def saved_key() -> KeyReference | None:
     """The key Pylon connects with, or `None` before one is chosen."""
-    raw = load_codex_credentials(account=ACCOUNT)
-    if raw is None:
-        return None
-    try:
-        return _Saved.model_validate_json(raw).token
-    except ValidationError:
-        raise UserError('The saved Pylon key reference is invalid. Choose a key again with /pylon key.') from None
+    return _KEY_SLOT.load()
 
 
 class PylonSource:
@@ -162,7 +151,7 @@ class PylonSource:
     def reset(self, row: FieldRow) -> str:
         """Restore a setting's default, or forget the key reference."""
         if row.key == 'key':
-            forget_connection(account=ACCOUNT)
+            _KEY_SLOT.clear()
             return 'Pylon no longer uses a /keys entry; runs get no Pylon tools until you choose one.'
         return self._store(self.settings.model_copy(update={row.key: PylonSettings.model_fields[row.key].default}), row)
 
@@ -201,18 +190,21 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         self.config = PylonSource(settings, host.save_settings)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
-        return (WorkspacelessCapability[DepsT](self._for_run),)
+        return (self._for_run,)
 
     def get_commands(self) -> Sequence[Command]:
         return (
-            Command(
-                name='pylon',
-                description='Pylon settings: sign-in, the /keys entry, and tool options '
+            Command.subcommands(
+                'pylon',
+                'Pylon settings: sign-in, the /keys entry, and tool options '
                 '(/pylon key, /pylon login|logout, /pylon status).',
-                handler=self._command,
-                complete=lambda args: (
-                    [word for word in _WORDS if word.startswith(args[0] if args else '')] if len(args) <= 1 else []
-                ),
+                {
+                    'key': self._key_command,
+                    **sign_in_subcommands(SIGN_IN),
+                    'status': lambda: anyio.to_thread.run_sync(_status, self.config, abandon_on_cancel=True),
+                },
+                default=self.configure,
+                usage=_HELP,
                 during_turn=True,
             ),
         )
@@ -228,14 +220,14 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         settings = self.config.settings
         if settings.auth == 'browser':
             # Checked per run, so signing in from the menu or `/pylon login` applies to the next prompt.
-            if not await anyio.to_thread.run_sync(SIGN_IN.signed_in, abandon_on_cancel=True):
+            if not await is_signed_in(SIGN_IN):
                 return None
             client, token = SIGN_IN.client(), None
         else:
-            reference = saved_key()
-            if reference is None:
+            token = _KEY_SLOT.resolve()
+            if token is None:
                 return None
-            client, token = None, resolve_key(token=reference)
+            client = None
         return Pylon[DepsT](
             defer_loading=True,
             auth=token,
@@ -254,23 +246,14 @@ class PylonPlugin(Plugin[PylonSettings, DepsT]):
         if picked is None:
             return []
         messages = [await anyio.to_thread.run_sync(self.config.apply, _AUTH, picked)]
-        if picked == 'browser' and not await anyio.to_thread.run_sync(SIGN_IN.signed_in, abandon_on_cancel=True):
+        if picked == 'browser' and not await is_signed_in(SIGN_IN):
             messages.append(await sign_in_now(SIGN_IN, dialogs))
         return messages
 
-    async def _command(self, args: list[str]) -> str:
-        if not args:
-            return await self.configure()
-        if args == ['key']:
-            # The module's `RUNNERS` is read here, not imported, so tests can script the terminal.
-            messages = await pick_key(menu_dialogs.TerminalDialogs(menu_dialogs.RUNNERS))
-            return '\n'.join(messages) or 'Pylon key unchanged.'
-        if args == ['status']:
-            return await anyio.to_thread.run_sync(_status, self.config, abandon_on_cancel=True)
-        message = await run_subcommand(SIGN_IN, args)
-        if message is None:
-            raise ValueError(_HELP)
-        return message
+    async def _key_command(self) -> str:
+        # The module's `RUNNERS` is read here, not imported, so tests can script the terminal.
+        messages = await pick_key(menu_dialogs.TerminalDialogs(menu_dialogs.RUNNERS))
+        return '\n'.join(messages) or 'Pylon key unchanged.'
 
 
 def _status(config: PylonSource) -> str:
@@ -286,14 +269,10 @@ def _status(config: PylonSource) -> str:
 
 async def pick_key(dialogs: Dialogs) -> list[str]:
     """Pick a saved key or enter a new masked one through `dialogs`; only the key's name is saved for Pylon."""
-    reference = await choose_key(name=KEY_NAME, label=_KEY_LABEL, dialogs=dialogs)
-    if reference is None:
-        return []
-    saved = json.dumps({'token': reference.model_dump()})
     try:
-        await anyio.to_thread.run_sync(
-            partial(save_key_connection, account=ACCOUNT, token=reference, value=saved), abandon_on_cancel=True
-        )
+        reference = await _KEY_SLOT.choose(dialogs, label=_KEY_LABEL)
     except UserError as exc:  # The picked key was deleted meanwhile.
         return [str(exc)]
+    if reference is None:
+        return []
     return [f'Pylon connects with {reference.name} from /keys.']

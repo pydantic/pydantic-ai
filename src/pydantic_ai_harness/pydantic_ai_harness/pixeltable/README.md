@@ -10,18 +10,18 @@ and [memory store source](https://github.com/pydantic/pydantic-ai/blob/main/src/
 
 ```mermaid
 flowchart TB
-    accTitle: Pixeltable: read allowlisted tables and keep memory in the catalog
-    accDescr: The model calls the read-only Pixeltable tools list_tables, describe_table, query_table and similarity_search, which read allowlisted tables and views in the Pixeltable catalog; tables outside the allowlist are refused. Separately, Memory with PixeltableMemoryStore writes the agent's notes to a memory table in the same catalog.
+    accTitle: Pixeltable: read-only catalog tools and optional memory table
+    accDescr: The model calls Pixeltable's four read-only tools (list_tables, describe_table, query_table, similarity_search) to read allowlisted tables and views in the Pixeltable catalog; tables outside the allowlist and version handles are refused. Optionally, Memory with PixeltableMemoryStore reads and writes the agent's notes in a memory table in the same catalog.
     model(["model"])
-    tools["Pixeltable(tables)<br/>list_tables, describe_table,<br/>query_table, similarity_search"]:::capability
-    mem["Memory(PixeltableMemoryStore())<br/>notes across runs"]:::capability
+    pxt["Pixeltable(tables)<br/>list_tables, describe_table,<br/>query_table, similarity_search"]:::capability
+    mem["Memory(PixeltableMemoryStore())<br/>optional notes across runs"]:::capability
     catalog[("Pixeltable catalog")]:::external
-    other["tables outside<br/>the allowlist"]:::blocked
-    model -->|"read-only tools"| tools
-    model -->|"memory tools"| mem
-    tools -->|"allowlisted tables<br/>and views"| catalog
-    tools -.-x other
-    mem -->|"memory table"| catalog
+    refused["tables outside allowlist,<br/>version handles"]:::blocked
+    model <-->|"tool calls, results"| pxt
+    model <-->|"memory tools"| mem
+    pxt -->|"read allowlisted<br/>tables and views"| catalog
+    pxt -.-x|"refused"| refused
+    mem <-->|"read and write<br/>memory table"| catalog
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -122,16 +122,16 @@ recalls it in a second run without the first run's chat history.
 `PixeltableMemoryStore(table_name='harness.memory')` implements `MemoryStore` and
 `SearchableMemoryStore`. The table is created on first use.
 
-- Writes use compare-and-set versions and operation receipts, so a retried tool call replays its
-  mutation instead of applying it twice. This holds with several writers, in one process or several,
-  and across a crash: an operation is applied at most once.
+- Writes use compare-and-set versions and operation receipts so a retried tool call replays its
+  mutation instead of applying it twice. This holds across concurrent writers (one or multiple
+  processes) and crashes: each operation applies at most once.
 - Paths are limited to 255 characters and operation ids to 248; the `__op__` path root is reserved.
 - It does not implement `MetadataMemoryStore`, so `Memory(write_metadata=...)` raises `UserError`.
 - `search_memory` uses the same lexical scoring and prefix isolation as the other stores.
 - `store.table` supports queries, joins, and computed columns; filter to `kind == 'file'` for memory
   rows. Route writes and deletes through the store to preserve versions and receipts.
-- Receipts are kept for replay and each write adds several table versions, so the table grows with
-  both operations and row versions.
+- Each write adds multiple table versions and receipts stay stored for replay, so the table grows
+  with both operations and row versions.
 - Deleted or overwritten memories stay readable through earlier table versions (for example
   `pxt.get_table('hr.memory:3')`). Pixeltable has no API to prune history, so the only way to purge a memory is to drop
   the table. Do not store data in it that must be erasable.

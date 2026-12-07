@@ -321,20 +321,21 @@ model as a structured message rather than raised, so the agent can decide how
 to proceed. Each result includes the run ID, which the model can pass back as
 `previous_run_id` to ask follow-up questions in the context of a previous run.
 
-Inline execution polls the runs one after another:
+Inline execution polls runs sequentially:
 
-- `timeout_ms` applies to each run, so a response that starts several runs can
-  wait up to `timeout_ms` per run.
-- A run whose polling times out keeps running on Exa, and the retry prompt
-  gives the model its run ID to follow up on.
-- When the agent run is cancelled while it polls, or polling fails with an
-  error the model can't fix, the capability cancels the Exa runs nothing will
-  read. This needs a `cancel` method on the `runs` client, as `exa_py`'s has,
-  and holds the agent run up to about 5 seconds. Under durable execution the
-  runs are left running, since the engine can resume the wait.
-- If creating a run fails in a way Exa may have acted on (a 5xx response, or a
-  network failure after the request was sent), the error is raised instead of
-  retried, so the model can't start a second run.
+- `timeout_ms` applies to each run, so a turn starting several runs can wait up
+  to `timeout_ms` per run.
+- A timed-out run keeps running on Exa, and the retry prompt gives the model its
+  run ID to follow up on.
+- If the agent run is cancelled while polling, or polling fails with an
+  unrecoverable error, the capability cancels Exa runs nothing will read (runs
+  not finished polling and runs left for the model to follow up on). This needs
+  a `cancel` method on `runs` (provided by `exa_py`) and waits up to about 5
+  seconds for Exa to accept the cancellations. Under durable execution, runs
+  stay active so the engine can resume waiting.
+- If creating a run fails after Exa may have accepted it (a 5xx response or a
+  post-send network error), the error is raised rather than retried so the model
+  cannot start a duplicate run.
 
 ## Multiple instances
 
@@ -396,17 +397,16 @@ in-flight runs then cannot find.
 
 ## Custom client
 
-The default client wraps an `exa_py.AsyncExa` configured from the
-`EXA_API_KEY` environment variable, and offers only the calls the capabilities
-make, not the rest of `AsyncExa`. When the variable is missing, building the
-`Agent` fails with a setup hint; the capability itself constructs without it.
-It builds a new `AsyncExa` when the agent runs on a new event loop after the
-previous one has stopped, such as a second `asyncio.run`, since a connection
-pool belongs to the loop that opened it.
+The default client wraps `exa_py.AsyncExa` from `EXA_API_KEY` and exposes only
+the methods the capabilities call. Without `EXA_API_KEY`, the capability still
+constructs, and building the `Agent` fails with a setup hint. Because an
+`AsyncExa` connection pool belongs to its event loop, the default client
+rebuilds `AsyncExa` on a new asyncio loop after the previous one stops (such as
+a second `asyncio.run`); under Trio it keeps the existing client.
 
-To configure authentication or the base URL explicitly, or to substitute a fake
-in tests, pass any object satisfying the `ExaClient` protocol (the subset of
-`AsyncExa` the toolset calls). A client you pass is used as is:
+Pass any object satisfying `ExaClient` (the subset of `AsyncExa` the toolset
+calls) to set authentication or the base URL explicitly, or to use a fake in
+tests. A passed client is used as is:
 
 ```python
 from exa_py import AsyncExa

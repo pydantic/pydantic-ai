@@ -6,26 +6,23 @@ of each hit, and full-page retrieval for digging into a specific URL.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/keenable/)
 
-It needs no API key and no extra install: Keenable's endpoints are keyless by
-default, and this capability talks to them over `httpx2`, which
-`pydantic-ai-harness` already depends on. `KeenableSearch()` works in a fresh
-environment with no signup and no configuration. The examples use an Anthropic
-model, so set `ANTHROPIC_API_KEY` for them.
-
 ```mermaid
 flowchart TB
     accTitle: Keenable Search: survey with excerpts, then read chosen pages
-    accDescr: The model calls web_search(query), which returns a title, URL and excerpt per result, to survey, and get_page(url), which returns one page as markdown, to read a chosen URL. Both tools belong to KeenableSearch() and call the Keenable API, which is keyless by default.
+    accDescr: The model calls web_search for titles, URLs and bounded excerpts, or get_page for one page as markdown, inside KeenableSearch. Both tools call the keyless-by-default Keenable API and pass metadata['sources'] to your app. A 401, 402 or 403 response from the API stops the run.
     model(["model"])
     subgraph keenable["KeenableSearch()"]
-        search["web_search(query)<br/>title, URL and excerpt<br/>per result"]:::capability
-        page["get_page(url)<br/>one page as markdown"]:::capability
+        direction LR
+        search["web_search<br/>titles, URLs,<br/>bounded excerpts"]:::capability
+        page["get_page<br/>one page as<br/>markdown"]:::capability
     end
     api["Keenable API<br/>keyless by default"]:::external
-    model -->|"survey"| search
-    model -->|"read a chosen URL"| page
-    search --> api
-    page --> api
+    app["your app"]
+    stopped["run stops"]:::blocked
+    model <-->|"tool call, result"| keenable
+    keenable <--> api
+    keenable -.->|"metadata['sources']"| app
+    api -.-x|"401, 402, 403"| stopped
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -33,8 +30,11 @@ flowchart TB
 
 ## Usage
 
-`KeenableSearch` adds both tools, caps what each returns, and adds short
-research guidance to the system prompt.
+`KeenableSearch` adds `web_search` and `get_page`, caps what each returns, and
+adds short research guidance to the system prompt. Keenable's endpoints are
+keyless by default, and the capability uses `httpx2` (already a
+`pydantic-ai-harness` dependency), so nothing extra needs to be installed or
+configured. The examples use an Anthropic model, so set `ANTHROPIC_API_KEY`.
 
 ```python
 from pydantic_ai import Agent
@@ -45,10 +45,10 @@ agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[KeenableSearch()])
 
 The capability adds two tools:
 
-- `web_search(query)`: returns the matching pages with title, URL, and a short
-  excerpt of each. Titles are cut at 300 characters, and a result whose URL is
-  longer than 2,048 characters or has whitespace inside is left out.
-- `get_page(url)`: retrieves one page as markdown.
+- `web_search(query)`: the matching pages, each with title, URL, and a short
+  excerpt. Titles are cut at 300 characters, and a result whose URL is longer
+  than 2,048 characters or has whitespace inside is left out.
+- `get_page(url)`: one page as markdown.
 
 Both return a `ToolReturn` whose `metadata['sources']` lists the URLs and
 titles behind the result, so an application can render citations from

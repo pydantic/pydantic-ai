@@ -16,17 +16,20 @@ of each hit, and full-page retrieval for digging into a specific URL.
 ```mermaid
 flowchart TB
     accTitle: Keenable Search: survey with excerpts, then read chosen pages
-    accDescr: The model calls web_search(query), which returns a title, URL and excerpt per result, to survey, and get_page(url), which returns one page as markdown, to read a chosen URL. Both tools belong to KeenableSearch() and call the Keenable API, which is keyless by default.
+    accDescr: The model calls web_search for titles, URLs and bounded excerpts, or get_page for one page as markdown, inside KeenableSearch. Both tools call the keyless-by-default Keenable API and pass metadata['sources'] to your app. A 401, 402 or 403 response from the API stops the run.
     model(["model"])
     subgraph keenable["KeenableSearch()"]
-        search["web_search(query)<br/>title, URL and excerpt<br/>per result"]:::capability
-        page["get_page(url)<br/>one page as markdown"]:::capability
+        direction LR
+        search["web_search<br/>titles, URLs,<br/>bounded excerpts"]:::capability
+        page["get_page<br/>one page as<br/>markdown"]:::capability
     end
     api["Keenable API<br/>keyless by default"]:::external
-    model -->|"survey"| search
-    model -->|"read a chosen URL"| page
-    search --> api
-    page --> api
+    app["your app"]
+    stopped["run stops"]:::blocked
+    model <-->|"tool call, result"| keenable
+    keenable <--> api
+    keenable -.->|"metadata['sources']"| app
+    api -.-x|"401, 402, 403"| stopped
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -34,12 +37,12 @@ flowchart TB
 
 ## Usage
 
-`KeenableSearch` is a [capability](../capabilities/overview.md) that adds both
-tools, caps what each returns, and adds short research guidance to the system
-prompt. Keenable's endpoints are keyless by default, and the capability talks
-to them over `httpx2`, which `pydantic-ai-harness` already depends on, so there
-is nothing to install or configure. The examples use an Anthropic model, so set
-`ANTHROPIC_API_KEY` for them.
+`KeenableSearch` is a [capability](../capabilities/overview.md) that adds
+`web_search` and `get_page`, caps what each returns, and adds short research
+guidance to the system prompt. Keenable's endpoints are keyless by default, and
+the capability uses `httpx2` (already a `pydantic-ai-harness` dependency), so
+nothing extra needs to be installed or configured. The examples use an Anthropic
+model, so set `ANTHROPIC_API_KEY`.
 
 ```python {title="keenable_search.py" test="skip" lint="skip"}
 from pydantic_ai import Agent
