@@ -42,6 +42,7 @@ from pydantic_ai_harness.compaction import (
     SummarizingCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.compaction._fallback_window import FallbackWindowThreshold
 from pydantic_ai_harness.compaction._summarizing_compaction import DEFAULT_INCREMENTAL_INSTRUCTION
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
@@ -394,3 +395,21 @@ class TestTargetWindow:
         mark_context_window(response, model.model_name, 1_000)
         result = await Agent(model, capabilities=[tiered]).compact_history(history, reason='threshold')
         assert [record.handler for record in result.compactions] == ['tiered']
+
+    @pytest.mark.parametrize(('recorded', 'compacts'), [(None, False), (1_000, True)])
+    async def test_the_fallback_window_threshold_reads_the_recorded_window_first(
+        self, recorded: int | None, compacts: bool
+    ) -> None:
+        """A replay whose model no longer reports a window decides with the recorded one, not the 200k fallback."""
+        history = _tool_turns(4)
+        response = history[-1]
+        assert isinstance(response, ModelResponse)
+        model = TestModel()
+        assert model.context_window is None
+        response.model_name = model.model_name
+        mark_context_window(response, model.model_name, recorded)
+        agent = Agent(
+            model, capabilities=[FallbackWindowThreshold(fraction=0.7), SlidingWindowCompaction(keep_messages=2)]
+        )
+        result = await agent.run('next', message_history=history)
+        assert [record.handler for record in result.compactions] == (['sliding_window'] if compacts else [])

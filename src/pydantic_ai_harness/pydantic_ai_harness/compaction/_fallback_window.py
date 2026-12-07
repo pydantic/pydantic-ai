@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from pydantic_ai._context_size import recorded_context_window
 from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import RunContext
@@ -17,8 +18,9 @@ class FallbackWindowThreshold(AbstractCapability[Any]):
 
     The threshold `Coder` and Pax add. `CompactionThreshold` doesn't compact when the window isn't known, and its
     `context_window` replaces even a known one, so this decides per attempt: a model with a known window is measured
-    by a plain `CompactionThreshold(fraction=...)` (which also reads the window a durable run recorded), and one
-    without by a `CompactionThreshold` with `fallback_window` as its window. Under `ModelFallback`, each candidate is
+    by a plain `CompactionThreshold(fraction=...)`, and one without by a `CompactionThreshold` with `fallback_window`
+    as its window. A window a durable model request recorded on the history counts as known, ahead of what the model
+    reports now, so a replay decides as the recorded run did. Under `ModelFallback`, each candidate is
     measured against its own window.
 
     It has no default `id`, so a `CompactionThreshold` added next to it isn't combined with it: each requests
@@ -45,5 +47,12 @@ class FallbackWindowThreshold(AbstractCapability[Any]):
     async def prepare_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        threshold = self._known if request_context.model.context_window is not None else self._fallback
+        model = request_context.model
+        # The recorded window first, as `CompactionThreshold` reads it: a replay decides as the recorded run did,
+        # even when the model, under another release or pricing data, no longer reports one.
+        known = (
+            recorded_context_window(request_context.messages, model.model_name) is not None
+            or model.context_window is not None
+        )
+        threshold = self._known if known else self._fallback
         return await threshold.prepare_model_request(ctx, request_context)
