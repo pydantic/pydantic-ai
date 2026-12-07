@@ -263,6 +263,7 @@ with workflow.unsafe.imports_passed_through():
     # https://github.com/temporalio/sdk-python/blob/3244f8bffebee05e0e7efefb1240a75039903dda/tests/test_client.py#L112C1-L113C1
 
     from ..._inline_snapshot import snapshot
+    from ...clock_utils import LONG_TIMEOUT, Clock
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsInt, IsList, IsSameStr, IsStr
@@ -1969,6 +1970,68 @@ async def test_durability_model_error_retry_after_delays_next_attempt(
     assert _retry_after_attempts[1] - _retry_after_attempts[0] < 10
 
 
+_fallback_retry_after_attempts: list[float] = []
+
+
+def _fallback_rate_limited_fn(retry_after: float) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if retry_after == 0.05:
+            _fallback_retry_after_attempts.append(time.monotonic())
+        raise ModelHTTPError.for_category(
+            ModelRateLimitError, status_code=429, model_name='test-model', retry_after=retry_after
+        )
+
+    return model_fn
+
+
+# Both models are rate-limited; the retry policy's own backoff would wait 30 seconds before the second attempt.
+fallback_retry_after_agent = Agent(
+    FallbackModel(FunctionModel(_fallback_rate_limited_fn(0.2)), FunctionModel(_fallback_rate_limited_fn(0.05))),
+    name='durability_fallback_retry_after',
+    capabilities=[
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=30)),
+            )
+        )
+    ],
+)
+
+
+@workflow.defn
+class FallbackRetryAfterWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            return (await fallback_retry_after_agent.run('hi')).output
+        except Exception as error:
+            cause: BaseException | None = error
+            while cause is not None and not isinstance(cause, ApplicationError):
+                cause = cause.__cause__
+            assert isinstance(cause, ApplicationError)
+            return f'{cause.type} {cause.next_retry_delay}'
+
+
+async def test_durability_fallback_group_waits_the_shortest_retry_after(client: Client):
+    """When every model in a `FallbackModel` chain asked for a wait, Temporal waits the shortest of them before
+    attempting the model request again, rather than the retry policy's backoff."""
+    _fallback_retry_after_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackRetryAfterWorkflow],
+        plugins=[AgentPlugin(fallback_retry_after_agent)],
+    ):
+        output = await client.execute_workflow(
+            FallbackRetryAfterWorkflow.run, id=FallbackRetryAfterWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert output == 'FallbackExceptionGroup 0:00:00.050000'
+    assert len(_fallback_retry_after_attempts) == 2
+    # Well before the policy's 30-second backoff.
+    assert _fallback_retry_after_attempts[1] - _fallback_retry_after_attempts[0] < 10
+
+
 # --- Subclasses of the framework's non-retryable errors aren't retried either ---
 
 
@@ -2846,16 +2909,22 @@ async def test_durability_does_not_retry_a_fallback_model_whose_models_all_ignor
 # --- `ModelSettings['first_event_timeout']` runs in the model activity, which sees the stream's events ---
 
 
+# The activity runs on the test's event loop, so the stream functions move its clock past the deadline rather than wait.
+first_event_clock = Clock()
+
+
 async def _stalls_before_first_event_fn(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
     yield {}  # opens the stream without producing an event
+    first_event_clock.advance()
     await asyncio.sleep(3600)
 
 
 async def _pauses_after_first_event_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'partial '
-    await asyncio.sleep(0.1)
+    first_event_clock.advance(2 * LONG_TIMEOUT)
+    await anyio.lowlevel.checkpoint()  # a first-event deadline that survived the first event would cancel here
     yield 'answer'
 
 
@@ -2865,7 +2934,7 @@ def _first_event_timeout_agent(name: str, stream_function: StreamFunctionDef) ->
         name=name,
         deps_type=type(None),
         capabilities=[ProcessEventStream(_drain_events), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-        model_settings={'first_event_timeout': 0.05},
+        model_settings={'first_event_timeout': LONG_TIMEOUT},
     )
 
 
@@ -2891,15 +2960,18 @@ class FirstEventTimeoutWorkflow:
 @pytest.mark.parametrize(
     ('agent', 'expected'),
     [
-        pytest.param(stalled_first_event_agent, 'ModelRequestTimeout first_event_timeout 0.05', id='stalled'),
+        pytest.param(
+            stalled_first_event_agent, f'ModelRequestTimeout first_event_timeout {LONG_TIMEOUT}', id='stalled'
+        ),
         pytest.param(paused_first_event_agent, 'partial answer', id='paused-after-first-event'),
     ],
 )
 async def test_durability_first_event_timeout_runs_in_the_model_activity(
-    client: Client, agent: Agent[None, str], expected: str
+    client: Client, monkeypatch: pytest.MonkeyPatch, agent: Agent[None, str], expected: str
 ):
     """The workflow only gets a streamed response once the activity has consumed it, so the activity enforces the
     deadline: a stream that stalls before its first event times out, and one that pauses after it doesn't."""
+    first_event_clock.install(monkeypatch)
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -6296,6 +6368,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -6347,6 +6420,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -6390,6 +6464,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='stop',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
             ]
         )

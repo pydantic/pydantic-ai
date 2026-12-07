@@ -69,7 +69,7 @@ Need structured data with Pydantic validation?
 
 Dynamic schema at runtime?
 ├── Pick one of a set of options built at runtime?
-│   └── Yes → Use Choices({key: description}) [Choice(description, value=...) to pick an action]
+│   └── Yes → Use Choices({key: description}) (2.46+) [Choice(description, value=...) to pick an action]
 └── Otherwise → Use StructuredDict(json_schema) [validate=True to check output against it; needs the jsonschema extra]
 ```
 
@@ -202,6 +202,7 @@ Need deterministic, fast tests?
 | Gemini API decisions endpoint (text and image input; structured output only) | `google-decisions:` | `google-decisions:gemini-decision-1` |
 | Decision models on the `/v1/systemone` API (CLM, Laya; structured output only; needs `SYSTEM_ONE_BASE_URL`) | `system-one:` | `system-one:clm-latest` |
 | Cloudflare Workers AI Clef (text and image input; structured output only; needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`) | `cloudflare-decisions:` | `cloudflare-decisions:@cf/cloudflare/clef-flash` |
+| OpenRouter's decision models (text input only in Pydantic AI; structured output only; needs `OPENROUTER_API_KEY`) | `openrouter-decisions:` | `openrouter-decisions:liquid/d1.2` |
 | AWS Bedrock | `bedrock:` | `bedrock:anthropic.claude-sonnet-4-6` |
 | AWS Bedrock Mantle | `bedrock-mantle:` | `bedrock-mantle:openai.gpt-oss-120b` |
 | Azure | `azure:` | `azure:gpt-5.2` |
@@ -221,7 +222,7 @@ Need deterministic, fast tests?
 | Crusoe | `crusoe:` | `crusoe:zai/GLM-5.2` |
 | Meta (Muse; Responses API) | `meta:` | `meta:muse-spark-1.3` |
 
-**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. For anything that isn't OpenAI-compatible, subclass `Model`. For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
+**Additional prefixes:** `litellm:`, `nebius:`, `otari:`, `ovhcloud:`, `alibaba:`, `sambanova:`, `stav:`, `vercel:`, `moonshotai:`. For any other OpenAI-compatible endpoint, point `OpenAIChatModel` at it with `provider=OpenAICompatibleProvider('<service-name>', base_url=..., api_key=...)` from `pydantic_ai.providers.openai_compatible`; keep `OpenAIProvider(base_url=...)` for OpenAI itself or a transparent proxy to it. A server whose responses deviate from the OpenAI schema can be repaired by overriding `OpenAIChatModel.validate_completion` (and `OpenAIStreamedResponse.validate_chunks` with `streamed_response_cls` for streams). For anything that isn't OpenAI-compatible, subclass `Model`. For a backend that answers typed yes/no, pick-one and rubric questions rather than writing text, like TypeSafe's Jev, subclass `DecisionModel` from `pydantic_ai.models.decision` and implement `decide`; see the [Decision models guide](https://pydantic.dev/docs/ai/models/decision/).
 
 For GitHub Copilot device login, use `GitHubCopilotOAuthFlow(client_id=...)` from `pydantic_ai.providers.github_copilot`. Call `start()`, display the returned `verification_uri` and `user_code`, then await `wait_for_authorization()`. Pass its `access_token` to `GitHubCopilotProvider(api_key=...)`. The application must have device flow enabled; GitHub authorization does not establish Copilot entitlement or acceptance of that application's token. Browser opening, credential storage, and renewal stay application-owned. See the [Copilot provider guide](https://pydantic.dev/docs/ai/models/github-copilot/#device-login).
 
@@ -254,6 +255,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Toolset` | Wraps an `AbstractToolset` | No |
 | `ProcessHistory` | Wraps a history processor function — a thin wrapper over the `before_model_request` hook | No |
 | `ModelFallback` | Attempts other models when a request fails or its response is rejected | Yes |
+| `ModelInstructions` | Adds a block of instructions per model: a mapping of name globs (first match wins, `'*'` for the rest) or a callable; a model switch appends a changed text and drops the block for a model with none; resolved again for each `ModelFallback` attempt | Yes (mapping) |
 | `RetryOnModelErrors` | Retries the same model on rate limits, overloaded or unavailable models, 5xx and connection errors, with backoff | Yes |
 | `Caching` | Prompt caching across providers; several providers cache nothing without it | Yes |
 | `BatchModelRequests` | Sends model requests through the OpenAI, Anthropic or Gemini batch API at batch prices; runs started together share batches | Yes |
@@ -269,6 +271,7 @@ To let the users of an open-source or local app run it on their own ChatGPT plan
 | `Instrumentation` | OpenTelemetry spans for the run, each model request and each tool call | Yes |
 | `XSearch` | Search over X posts; native on xAI models only, so on other models set `fallback_subagent_model` to an xAI model | Yes |
 | `NativeCompaction` | Compacts history on request with the serving model's own compaction API | Yes |
+| `CompactionThreshold` | Requests compaction (reason `'threshold'`) before an attempt whose estimated size passes `fraction` of the serving model's window (default 0.85) or `tokens`; pair it with a handler like `NativeCompaction` | Yes |
 | `OpenAICompaction` / `AnthropicCompaction` | Provider-side compaction when the provider's threshold is crossed (from `pydantic_ai.models.openai` / `.anthropic`) | Via `custom_capability_types` |
 
 ### When to Use Each Agent Method
