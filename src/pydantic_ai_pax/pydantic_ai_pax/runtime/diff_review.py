@@ -135,6 +135,8 @@ class ReviewNote:
     anchor: NoteAnchor
     text: str
     context: tuple[str, ...] = ()
+    line: str = ''
+    """The noted diff line's raw text; with `context`, it tells apart lines sharing a context on reload."""
 
 
 class ReviewError(RuntimeError):
@@ -285,12 +287,19 @@ def _format_note_block(note: ReviewNote) -> str:
     return f'{heading}\n{fence}diff\n{snippet}\n{fence}\n{body}'
 
 
-def editor_args(command: Sequence[str], path: Path, *, line: int | None = None) -> list[str]:
-    """Build the command arguments to open `path` in `command`, jumping to `line` when supported."""
+def editor_args(command: Sequence[str], path: Path, *, line: int | None = None) -> list[str] | None:
+    """Build the command arguments to open `path` in `command`, jumping to `line` when supported.
+
+    `None` when the editor would read a `:` in the file name as a line number and open another file.
+    """
     name = Path(command[0]).name.lower()
     for ext in ('.exe', '.cmd', '.bat'):
         name = name.removesuffix(ext)
     target = str(path)
+    if ':' in path.name and name in _COLON_LINE_EDITORS:
+        return None
+    if ':' in path.name and name in _GOTO_EDITORS:
+        return [*command, target]
     if line is None or line <= 0:
         return [*command, target]
     if name in _GOTO_EDITORS:
@@ -498,8 +507,15 @@ def _may_have_checkpoint_ref(workspace: Path, ref_name: str) -> bool:
 async def _try_repo_root(workspace: Path) -> Path | None:
     if not await to_thread.run_sync(workspace.is_dir):
         return None
-    root_text = await git_diff.try_git(workspace, 'rev-parse', '--show-toplevel', isolated=True)
-    return Path(root_text) if root_text else None
+    try:
+        return await _toplevel(workspace)
+    except (GitError, OSError):
+        return None
+
+
+async def _toplevel(workspace: Path) -> Path:
+    # Only Git's newline goes: a checkout's name may end in a space.
+    return Path((await git_diff.git(workspace, 'rev-parse', '--show-toplevel', isolated=True)).removesuffix('\n'))
 
 
 def _merge_skipped(
@@ -651,7 +667,7 @@ async def _empty_tree(root: Path) -> str:
 async def _repo_root(workspace: Path) -> Path:
     if not await to_thread.run_sync(workspace.is_dir):
         raise ReviewError(f'{workspace} no longer exists.')
-    return Path((await git_diff.git(workspace, 'rev-parse', '--show-toplevel', isolated=True)).strip())
+    return await _toplevel(workspace)
 
 
 async def _diff_view(root: Path, target: str, *, right: str) -> tuple[list[ReviewedFile], int, frozenset[str]]:

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Literal, TextIO
 
@@ -201,20 +201,19 @@ def _match_in_file(
     *,
     anchor: NoteAnchor,
     context: tuple[str, ...],
+    line: str,
     baseline: str,
 ) -> tuple[bool, set[NoteAnchor]]:
     """Check whether `anchor` still matches `context` in `file`, collecting shifted candidates."""
-    shifted: set[NoteAnchor] = set()
+    matches: set[NoteAnchor] = set()
     for idx in range(len(file.lines)):
         entry_anchor = anchor_for_entry(file.path, file.lines, idx, baseline=baseline)
         if entry_anchor.side != anchor.side or entry_anchor.baseline != anchor.baseline:
             continue
-        if diff_context_lines(file.lines, idx) != context:
-            continue
-        if entry_anchor == anchor:
-            return True, set()
-        shifted.add(entry_anchor)
-    return False, shifted
+        if file.lines[idx].raw == line and diff_context_lines(file.lines, idx) == context:
+            matches.add(entry_anchor)
+    # Several matching lines are ambiguous, even when one sits at the old line number.
+    return (True, set()) if matches == {anchor} else (False, matches)
 
 
 # Spawns an external terminal editor in real interactive sessions.
@@ -269,6 +268,7 @@ class DiffBrowser:
         self.input_cursor: int = 0
         self.editing_anchor: NoteAnchor | None = None
         self.editing_context: tuple[str, ...] = ()
+        self.editing_line = ''
         self.notes: dict[NoteAnchor, ReviewNote] = {}
         self._next_outdated_id = 0
         self.notice = self._omitted_notice()
@@ -451,7 +451,7 @@ class DiffBrowser:
                 continue
             matched = self._match_note_anchor(anchor, note)
             if matched is not None and matched not in updated:
-                updated[matched] = ReviewNote(anchor=matched, text=note.text, context=note.context)
+                updated[matched] = replace(note, anchor=matched)
             else:
                 self._next_outdated_id += 1
                 outdated = NoteAnchor(
@@ -462,7 +462,7 @@ class DiffBrowser:
                     outdated=True,
                     outdated_id=self._next_outdated_id,
                 )
-                updated[outdated] = ReviewNote(anchor=outdated, text=note.text, context=note.context)
+                updated[outdated] = replace(note, anchor=outdated)
         self.notes = updated
         return dropped
 
@@ -476,7 +476,9 @@ class DiffBrowser:
             file = next((item for item in snap.files if item.path == anchor.path), None)
             if file is None:
                 continue
-            exact, shifted = _match_in_file(file, anchor=anchor, context=note.context, baseline=baseline)
+            exact, shifted = _match_in_file(
+                file, anchor=anchor, context=note.context, line=note.line, baseline=baseline
+            )
             if exact:
                 return anchor
             candidates.update(shifted)
@@ -1005,32 +1007,36 @@ class DiffBrowser:
         self.notice = _with_dropped_notice(self._omitted_notice() or 'Refreshed.', dropped)
 
     def _start_note(self) -> None:
-        anchor, context = self._active_note_target()
+        anchor, context, line = self._active_note_target()
         if anchor is None:
             self.notice = 'Nothing selected to annotate.'
             return
         existing = self.notes.get(anchor)
         self.editing_anchor = anchor
-        self.editing_context = existing.context if existing is not None and not context else context
+        if existing is not None and not context:
+            context, line = existing.context, existing.line
+        self.editing_context, self.editing_line = context, line
         self.input_buffer = existing.text if existing is not None else ''
         self.input_cursor = len(self.input_buffer)
         self.mode = 'note'
         self.notice = ''
 
-    def _active_note_target(self) -> tuple[NoteAnchor | None, tuple[str, ...]]:
+    def _active_note_target(self) -> tuple[NoteAnchor | None, tuple[str, ...], str]:
         if self.focus == 'files':
             if self.selected_path is None:
-                return None, ()
-            return NoteAnchor(path=self.selected_path, side='file'), ()
+                return None, (), ''
+            return NoteAnchor(path=self.selected_path, side='file'), (), ''
         row = self._current_row()
         if row is None:
-            return None, ()
+            return None, (), ''
         if row.kind == 'note' and row.anchor is not None:
-            existing = self.notes.get(row.anchor)
-            return row.anchor, (existing.context if existing is not None else ())
+            if (existing := self.notes.get(row.anchor)) is None:
+                return row.anchor, (), ''
+            return row.anchor, existing.context, existing.line
         if row.kind == 'entry' and row.file is not None and row.entry_index is not None and row.anchor is not None:
-            return row.anchor, diff_context_lines(row.file.lines, row.entry_index)
-        return NoteAnchor(path=row.path, side='file'), ()
+            idx = row.entry_index
+            return row.anchor, diff_context_lines(row.file.lines, idx), row.file.lines[idx].raw
+        return NoteAnchor(path=row.path, side='file'), (), ''
 
     def _save_note(self) -> None:
         anchor = self.editing_anchor
@@ -1046,7 +1052,7 @@ class DiffBrowser:
             else:
                 self.notice = ''
             return
-        self.notes[anchor] = ReviewNote(anchor=anchor, text=text, context=self.editing_context)
+        self.notes[anchor] = ReviewNote(anchor=anchor, text=text, context=self.editing_context, line=self.editing_line)
         self.notice = f'Saved note on {anchor.label}.'
         self._rebuild_rows(keep_position=True)
 
@@ -1235,8 +1241,14 @@ class DiffBrowser:
         return None
 
     def _launch_editor(self, request: OpenInEditor) -> None:
+        args = editor_args(request.command, request.path, line=request.line)
+        if args is None:
+            self.notice = (
+                f"{_safe(request.command[0])} would read the ':' in {_safe(request.path.name)} as a line number."
+            )
+            return
         try:
-            self.run_editor(editor_args(request.command, request.path, line=request.line))
+            self.run_editor(args)
         except OSError as exc:
             self.notice = f'Could not start editor: {_safe(str(exc))}'
             return

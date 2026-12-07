@@ -33,6 +33,7 @@ from pydantic_ai_pax.runtime.diff_review import (
     ReviewError,
     ReviewNote,
     checkpoint_ref,
+    diff_context_lines,
     format_notes_for_prompt,
     load_review_bundle,
     parse_unified_diff,
@@ -43,6 +44,7 @@ from pydantic_ai_pax.ui.menus.diff_browser import (
     CloseReview,
     DiffBrowser,
     OpenInEditor,
+    _match_in_file,  # pyright: ignore[reportPrivateUsage]
     checkout_file,
     open_diff_browser,
 )
@@ -328,6 +330,16 @@ def test_old_side_notes_are_disambiguated_by_diff_baseline(tmp_path: Path) -> No
     all_text = plain_frame(browser.frame(width=100, height=20))
     assert 'Note: Main removal note' in all_text
     assert 'Head removal note' not in all_text
+
+
+def test_note_on_a_line_sharing_its_context_is_not_kept() -> None:
+    """Identical lines sharing a note's context are ambiguous, even when one keeps the note's line number."""
+    lines, _ = parse_unified_diff('--- a/x.py\n+++ b/x.py\n@@ -1,0 +10,5 @@\n' + '+x\n' * 5)
+    file = ReviewedFile(path='x.py', status='M', added=5, lines=lines)
+    at = partial(NoteAnchor, path='x.py', side='new')
+    match = partial(_match_in_file, file, line='+x', baseline='')
+    assert match(anchor=at(line=11), context=diff_context_lines(lines, 2)) == (False, {at(line=11), at(line=13)})
+    assert match(anchor=at(line=12), context=diff_context_lines(lines, 3)) == (True, set())
 
 
 def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:

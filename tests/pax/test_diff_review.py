@@ -416,6 +416,26 @@ async def test_snapshot_stages_only_checked_byte_exact_paths(repo: Path, monkeyp
         assert check.returncode != 0
 
 
+@pytest.mark.skipif(sys.platform in ('win32', 'darwin'), reason='needs non-UTF-8 file names')
+async def test_undecodable_and_replacement_char_names_keep_their_own_patches(repo: Path) -> None:
+    (repo / os.fsdecode(b'caf\xe9.py')).write_text('first = 1\n')
+    (repo / 'caf\ufffd.py').write_text('second = 2\n')
+    bundle = await load_review_bundle(repo, conversation_id='names-1', persistent=True)
+    texts = sorted(''.join(entry.text for entry in f.lines if entry.kind == 'add') for f in bundle.uncommitted.files)
+    assert [f.path for f in bundle.uncommitted.files] == ['caf\ufffd.py', 'caf\ufffd.py']
+    assert texts == ['first = 1', 'second = 2']
+
+
+async def test_checkout_name_ending_in_a_space_is_kept(tmp_path: Path) -> None:
+    root = tmp_path / 'project '
+    root.mkdir()
+    git(root, 'init', '-q', '-b', 'main')
+    (root / 'a.py').write_text('a = 1\n')
+    bundle = await load_review_bundle(root, conversation_id='space-1', persistent=True)
+    assert bundle.repo_root == root.resolve()
+    assert [f.path for f in bundle.uncommitted.files] == ['a.py']
+
+
 async def test_uncommitted_badge_survives_display_cap_and_snapshot_excludes_concurrent_edits(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -868,3 +888,7 @@ def test_editor_args_formats_line_numbers_by_editor() -> None:
     assert editor_args(['vim'], Path('-dash.py'), line=7) == ['vim', '+7', '--', '-dash.py']
     assert editor_args(['custom-ed'], target, line=42) == ['custom-ed', '/tmp/example.py']
     assert editor_args(['nvim'], target, line=None) == ['nvim', '/tmp/example.py']
+    colon = Path('/tmp/app.py:2')
+    assert editor_args(['code'], colon, line=7) == ['code', '/tmp/app.py:2']
+    assert editor_args(['hx'], colon, line=7) is None
+    assert editor_args(['nvim'], colon, line=7) == ['nvim', '+7', '/tmp/app.py:2']

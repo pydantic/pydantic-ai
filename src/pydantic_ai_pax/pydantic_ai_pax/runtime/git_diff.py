@@ -11,7 +11,7 @@ import re
 import shutil
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from subprocess import DEVNULL
@@ -309,7 +309,8 @@ async def diff_against(
     byte_limit = MAX_PATCH_BYTES if max_patch_bytes is None else max_patch_bytes
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     targets = (target, right) if right is not None else (target,)
-    listing = await git(
+    # Paths keep their exact bytes (surrogate-escaped) for patch lookup and become readable only on output.
+    raw_listing = await run_git(
         workspace,
         'diff',
         '--raw',
@@ -321,13 +322,17 @@ async def diff_against(
         timeout=cmd_timeout,
         isolated=isolated,
     )
-    entries = sorted(parse_diff_listing(listing), key=lambda entry: entry.path)
-    all_paths = frozenset(entry.path for entry in entries)
+    entries = sorted(parse_diff_listing(raw_listing.decode(errors='surrogateescape')), key=lambda entry: entry.path)
+    all_paths = frozenset(_readable(entry.path) for entry in entries)
     selected = entries[:file_limit]
     omitted = len(entries) - len(selected)
     text_paths = [entry.path for entry in selected if not entry.binary]
     if not diffs or not text_paths:
-        return DiffResult(files=tuple(selected), omitted=omitted, all_paths=all_paths)
+        return DiffResult(
+            files=tuple(replace(entry, path=_readable(entry.path)) for entry in selected),
+            omitted=omitted,
+            all_paths=all_paths,
+        )
     bodies, truncated_paths = await _fetch_patches(
         workspace,
         targets,
@@ -339,17 +344,22 @@ async def diff_against(
     )
     files = tuple(
         GitDiffFile(
-            path=entry.path,
+            path=_readable(entry.path),
             status=entry.status,
             added=entry.added,
             removed=entry.removed,
             binary=entry.binary,
-            diff='' if entry.binary else bodies.get(entry.path, ''),
+            diff='' if entry.binary else _readable(bodies.get(entry.path, '')),
             truncated=entry.path in truncated_paths,
         )
         for entry in selected
     )
     return DiffResult(files=files, omitted=omitted, all_paths=all_paths)
+
+
+def _readable(text: str) -> str:
+    """`text` decoded with `surrogateescape`, with its undecodable bytes shown as U+FFFD."""
+    return text.encode(errors='surrogateescape').decode(errors='replace')
 
 
 def batch_paths(paths: Sequence[str]) -> list[list[str]]:
@@ -397,7 +407,7 @@ async def _fetch_patches(
             isolated=isolated,
         )
         remaining = max(0, remaining - len(raw))
-        text = raw.decode(errors='replace')
+        text = raw.decode(errors='surrogateescape')
         if hit_limit and '\n' in text:
             text = text.rsplit('\n', 1)[0]
         batch_bodies = split_patches(text, set(batch))
@@ -474,8 +484,8 @@ def _unquote_git_path(raw: str) -> str:
     """Decode Git's C-quoted patch header path (including optional trailing tab after closing quote)."""
     candidate = raw[:-1] if raw.endswith('"\t') else raw
     if len(candidate) >= 2 and candidate.startswith('"') and candidate.endswith('"'):
-        unescaped = _GIT_ESCAPE_RE.sub(_decode_git_escape, candidate[1:-1].encode('utf-8'))
-        return unescaped.decode('utf-8', errors='replace')
+        unescaped = _GIT_ESCAPE_RE.sub(_decode_git_escape, candidate[1:-1].encode(errors='surrogateescape'))
+        return unescaped.decode(errors='surrogateescape')
     return raw
 
 
