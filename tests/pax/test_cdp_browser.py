@@ -15,6 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai_harness.cdp_browser import CDPBrowser, _client as client_module
@@ -28,12 +29,13 @@ from pydantic_ai_pax.builtin_plugins.cdp_browser import CDPBrowserPlugin, CDPBro
 from pydantic_ai_pax.commands import Commands
 from pydantic_ai_pax.config import PERMISSIONS_SETTING, PluginSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.models.decision_model import DECISION_MODEL
 from pydantic_ai_pax.plugins import PluginHost, SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader
 from pydantic_ai_pax.runtime.permissions import TOOL_UNANSWERED, approval_handler, session_permissions, unattended_only
 from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
-from tests.harness.cdp_browser._fake_chrome import FakeChrome
-from tests.pax.decision_models import NAME as DECISION_MODEL_NAME, StubDecisionModel, decision_host, load_prepared
+from tests.harness.cdp_browser._fake_chrome import PAGE_SESSION, FakeChrome
+from tests.pax.decision_models import NAME as DECISION_MODEL_NAME, StubDecisionModel, load_prepared
 
 BUILTIN = next(plugin for plugin in DEFAULT_PLUGINS if plugin.id == 'cdp_browser')
 
@@ -57,25 +59,26 @@ def _host(
     saved: list[dict[str, JsonValue]] | None = None,
     *,
     permission_mode: PermissionMode | None = 'full',
+    driver: Model | None = None,
 ) -> PluginHost[None]:
     def read_setting(key: str) -> JsonValue:
         if key == PERMISSIONS_SETTING and permission_mode is not None:
             return permission_mode
+        if key == DECISION_MODEL and driver is not None:
+            return DECISION_MODEL_NAME
         raise KeyError(key)
 
-    if saved is None:
-        return PluginHost[None](
-            name='cdp_browser',
-            console=Console(file=io.StringIO()),
-            settings=settings or {},
-            setting=read_setting,
-        )
+    async def resolve(model: str) -> Model | str:
+        assert driver is not None and model == DECISION_MODEL_NAME
+        return driver
+
     return PluginHost[None](
         name='cdp_browser',
         console=Console(file=io.StringIO()),
         settings=settings or {},
-        save_settings=saved.append,
+        save_settings=(lambda _settings: None) if saved is None else saved.append,
         setting=read_setting,
+        resolve_model=resolve,
     )
 
 
@@ -202,9 +205,8 @@ async def test_deferred_load_reveals_tool_and_launches_browser_on_use(fake_chrom
     assert seen_tools[0] == ['load_capability']
     assert 'browser_cdp' in seen_tools[1]
     assert len(fake_chrome.launches) == 1
-    # Pax keeps a profile, so the run drives a tab of its own rather than the one Chrome started with.
     assert (
-        'session-TAB-1',
+        PAGE_SESSION,
         'Runtime.evaluate',
         {'expression': 'document.title', 'returnByValue': True},
     ) in fake_chrome.received
@@ -337,7 +339,7 @@ async def test_disable_via_settings_persists_and_unloads(tmp_path: Path, monkeyp
         await reloaded.close('exit')
 
 
-async def test_settings_forwarded_to_cdp_browser(tmp_path: Path) -> None:
+async def test_settings_forwarded_to_cdp_browser() -> None:
     """Not a VCR test: forwarding plugin settings onto `CDPBrowser` fields makes no model request to record."""
     loaded = await load_prepared(
         CDPBrowserPlugin,
@@ -359,24 +361,37 @@ async def test_settings_forwarded_to_cdp_browser(tmp_path: Path) -> None:
     assert browser.chrome_sandbox is False
     assert browser.allowed_domains == ['example.com']
     assert browser.block_private_addresses is False
-    assert browser.user_data_dir == tmp_path / 'state' / 'pydantic-ai-pax' / 'chrome-profile'
-    assert (browser.allow_headless_override, browser.allow_keep_open) == (True, True)
+    assert browser.user_data_dir is None
+    assert (browser.allow_headless_override, browser.allow_keep_open) == (False, False)
     assert browser.driver is None
+    assert browser.description is not None and 'browser_drive' not in browser.description
     assert list(browser.get_toolset().tools) == ['browser_cdp']
 
-    loaded = await load_prepared(CDPBrowserPlugin, _host({'user_data_dir': '/srv/chrome-profile'}))
-    browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    loaded = await load_prepared(
+        CDPBrowserPlugin,
+        _host({'user_data_dir': '/srv/chrome-profile', 'headless_override': True, 'keep_open': True}),
+    )
+    browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
     [browser] = browsers
     assert browser.user_data_dir == '/srv/chrome-profile'
+    assert (browser.allow_headless_override, browser.allow_keep_open) == (True, True)
+
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'keep_open': True}))
+    browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.allow_keep_open is False, 'keep_open needs a profile to attach to'
 
 
-async def test_decision_model_adds_browser_drive() -> None:
+async def test_decision_model_adds_browser_drive_only_when_drive_is_on() -> None:
     """Not a VCR test: the plugin only hands `run.decision_model`'s model to `CDPBrowser`, sending no request."""
     stub = StubDecisionModel()
-    loaded = await load_prepared(
-        CDPBrowserPlugin, decision_host('cdp_browser', decision_model=DECISION_MODEL_NAME, judge=stub)
-    )
+    loaded = await load_prepared(CDPBrowserPlugin, _host(driver=stub))
     browsers: list[CDPBrowser[None]] = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
+    [browser] = browsers
+    assert browser.driver is None and list(browser.get_toolset().tools) == ['browser_cdp']
+
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'drive': True}, driver=stub))
+    browsers = [cap for cap in loaded.capabilities if isinstance(cap, CDPBrowser)]
     [browser] = browsers
     assert browser.driver is stub
     assert browser.description is not None and '`browser_drive`' in browser.description
@@ -393,7 +408,7 @@ async def test_a_decision_model_that_cannot_be_built_leaves_browser_cdp() -> Non
     host = PluginHost[None](
         name='cdp_browser',
         console=Console(file=output),
-        settings={},
+        settings={'drive': True},
         setting={'run.decision_model': DECISION_MODEL_NAME}.__getitem__,
         resolve_model=unresolvable,
     )
@@ -426,6 +441,9 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
         'chrome_path',
         'chrome_sandbox',
         'user_data_dir',
+        'drive',
+        'headless_override',
+        'keep_open',
         'allowed_domains',
         'block_private_addresses',
     ]
@@ -434,6 +452,8 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.current(rows['chrome_path']) == ''
     assert source.current(rows['chrome_sandbox']) == 'true'
     assert source.current(rows['user_data_dir']) == ''
+    assert source.current(rows['drive']) == source.current(rows['keep_open']) == 'false'
+    assert source.current(rows['headless_override']) == 'false'
     assert source.current(rows['allowed_domains']) == ''
     assert source.current(rows['block_private_addresses']) == 'true'
 
@@ -448,6 +468,8 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     source.apply(rows['chrome_path'], '/usr/bin/chromium')
     source.apply(rows['chrome_sandbox'], 'false')
     source.apply(rows['user_data_dir'], '/srv/chrome-profile')
+    for key in ('drive', 'headless_override', 'keep_open'):
+        source.apply(rows[key], 'true')
     source.apply(rows['allowed_domains'], 'example.com, docs.pydantic.dev')
     source.apply(rows['block_private_addresses'], 'false')
 
@@ -455,6 +477,7 @@ def test_settings_menu_edits_and_resets_every_field() -> None:
     assert source.current(rows['chrome_path']) == '/usr/bin/chromium'
     assert source.current(rows['chrome_sandbox']) == 'false'
     assert source.current(rows['user_data_dir']) == '/srv/chrome-profile'
+    assert source.settings.drive and source.settings.headless_override and source.settings.keep_open
     assert source.current(rows['allowed_domains']) == 'example.com, docs.pydantic.dev'
     assert source.current(rows['block_private_addresses']) == 'false'
 
@@ -608,3 +631,44 @@ async def test_approval_handler_prompts_with_browser_cdp_arguments_in_auto(fake_
     assert len(seen) == 1
     assert 'Runtime.evaluate' in seen[0].subject and 'document.title' in seen[0].subject
     assert len(fake_chrome.launches) == 1
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+@pytest.mark.parametrize(
+    ('mode', 'plan', 'outcome'),
+    [('full', False, 'success'), ('auto', False, 'denied'), ('read-only', False, 'retried'), ('full', True, 'retried')],
+)
+async def test_browser_drive_runs_in_full_held_in_auto_and_refused_when_planning(
+    fake_chrome: FakeChrome, mode: PermissionMode, plan: bool, outcome: str
+) -> None:
+    """`browser_drive` drives the page in `full`, is held in `auto`, and is refused in read-only and plan mode.
+
+    Not a VCR test: `FunctionModel`s drive the run and the page, against the in-process `FakeChrome`.
+    """
+    driver = FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('The title is Example.')]))
+    loaded = await load_prepared(CDPBrowserPlugin, _host({'drive': True}, permission_mode=mode, driver=driver))
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if 'browser_drive' not in {tool.name for tool in info.function_tools}:
+            return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+        if not any(
+            isinstance(part, ToolReturnPart) and part.tool_name == 'browser_drive' for part in messages[-1].parts
+        ):
+            return ModelResponse(parts=[ToolCallPart('browser_drive', {'goal': 'read the title'})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    extra: list[AbstractCapability[None]] = [PlanMode[None](planning=False)] if plan else []
+    result = await Agent(
+        FunctionModel(respond),
+        deps_type=type(None),
+        capabilities=[*loaded.capabilities, *extra, *session_permissions(lambda: mode), DenyUnanswered[None]()],
+    ).run('read the page title')
+    assert result.output == 'done'
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_drive'
+    ]
+    assert returned.outcome == outcome
+    assert len(fake_chrome.launches) == (outcome == 'success')
