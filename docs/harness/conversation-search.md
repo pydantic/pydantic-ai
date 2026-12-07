@@ -107,8 +107,7 @@ When the source is a `SnapshotHistorySource` over a `SqliteStepStore`, the searc
 - **Answers are the same.** The index holds each run's record as the scan builds it, one row per message, with the words the scan splits it into. FTS5 `MATCH` over those words only finds the messages that hold a query word; BM25 then scores them with the statistics of the in-scope messages alone, using `bm25_k1` and `bm25_b`. FTS5's own `bm25()` is not used, because it counts every conversation in the table, which would let other conversations change the scores. Scope, `run_id`, the inherited-history dedup, and excerpt clipping work as in the scan.
 - **Kept current on search.** Each search re-indexes the in-scope runs whose `complete` snapshots changed since they were indexed, so it sees everything persisted so far. The first search on an existing database indexes its in-scope runs once. Each run is written in its own short transaction, so indexing holds the database's write lock only briefly. Deleting a run's row removes its messages from the index.
 - **Query syntax is not interpreted.** The query is split into words exactly as the scan splits it, and each word is matched as a quoted FTS5 string. FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`, `*`, `^`, quotes, column filters) are searched as ordinary words or skipped as punctuation, the same as in the scan.
-- **Deleted text is overwritten.** The index uses FTS5's `secure-delete`, so a deleted message's words do not linger in its tables.
-- **Falls back to the scan.** When Python's SQLite library was built without FTS5 or is older than 3.42, the search logs a warning and scans, and that toolset stops trying the index. Any other SQLite error, such as `database is locked` after SQLite's busy timeout or a read-only file, makes that one search scan instead, and the next search tries the index again.
+- **Falls back to the scan.** When Python's SQLite library was built without FTS5, the search logs a warning and scans, and that toolset stops trying the index. Any other SQLite error, such as `database is locked` after SQLite's busy timeout or a read-only file, makes that one search scan instead, and the next search tries the index again.
 
 ### Migrating from the `scope='all'` default
 
@@ -159,6 +158,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 - Without the full-text index, the corpus is rebuilt on each call from every in-scope run's snapshots, and every run record in the store is listed to apply the scope. A large store or history makes each search proportionally slower, even though only the newest `max_scanned_messages` are scored ([#9361](https://github.com/pydantic/pydantic-ai/issues/9361)). With it, a search reads only the snapshots of runs that changed since the last one.
 - Reading snapshots restores externalized media even though the index only names files; stores with remote media backends pay that fetch per search, or per re-indexed run with the full-text index.
 - Once the full-text index exists, deleting a run's row needs FTS5, so a process whose SQLite lacks FTS5 cannot delete runs from that database.
+- Deleting a run removes its messages from search, but FTS5 can keep words of them in its own tables until it merges them away. `secure-delete` would erase them, but an older SQLite (before 3.42) could then no longer delete runs from that database.
 
 ## Further reading
 
