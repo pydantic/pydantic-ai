@@ -2913,7 +2913,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec | None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
         authority: _messages.Authority = 'operator',
-        instructions_id: str = 'run_spec',
+        instructions_layer: str = 'run',
     ) -> _ResolvedSpec | None:
         """Validate and instantiate capabilities from a spec, returning contributions.
 
@@ -2944,7 +2944,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         return _ResolvedSpec(
             capability=combined,
-            instructions_capability=_spec_instructions_capability(validated_spec, authority, instructions_id),
+            instructions_capability=_spec_instructions_capability(validated_spec, authority, instructions_layer),
             instructions=_instructions.normalize_instructions(validated_spec.instructions)
             if validated_spec.instructions and authority == 'operator'
             else [],
@@ -3067,7 +3067,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         override_output_retries: int | _utils.Unset = retry_overrides.get('output', _utils.UNSET)
         override_tool_retries: int | _utils.Unset = retry_overrides.get('tools', _utils.UNSET)
 
-        resolved = self._resolve_spec(spec, authority=spec_authority, instructions_id='override_spec')
+        resolved = self._resolve_spec(spec, authority=spec_authority, instructions_layer='override')
 
         # A capability override replaces the agent's root capability for the duration of the
         # override. Build it before resolving an overridden model so custom model IDs can
@@ -6219,6 +6219,12 @@ def _reject_nested_deferral(capability: AbstractCapability[Any]) -> None:
             )
 
 
+def _validate_capability_id(id: str, capability: AbstractCapability[Any]) -> None:
+    """Reject an `id` that can't be an instruction id segment, except the reserved one a spec's instructions carry."""
+    if not isinstance(capability, _SpecInstructions):
+        _instructions.validate_instruction_id_segment(id, kind='Capability id')
+
+
 def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) -> set[str]:
     """Validate capability `id`s and return the set of explicit ones.
 
@@ -6250,7 +6256,7 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
             _reject_nested_deferral(cap)
         if cap.id is None:
             continue
-        _instructions.validate_instruction_id_segment(cap.id, kind='Capability id')
+        _validate_capability_id(cap.id, cap)
         # Both classes decide, not just the one that happens to come second: whether an id can
         # repeat is a property of the pair, so reading it off the later capability alone would let
         # one order through and reject the other.
@@ -6537,20 +6543,33 @@ def _capabilities_from_spec(
         _agent_spec.capability_spec_context.reset(token)
 
 
+class _SpecInstructions(Capability[Any]):
+    """The capability that carries a spec's instructions below `'operator'` authority.
+
+    Its `id` is one no application's can be: a capability `id` can't contain `:`, and this one starts with it, as the
+    block id of a capability without an `id` does (see `lowered_block_id`). So it can't collide with, or displace, a
+    capability of the application's, whatever that one is called, and the block it states them in is its own.
+    """
+
+    def __init__(self, instructions: Sequence[Any], *, layer: str) -> None:
+        super().__init__(instructions=instructions)
+        self.id = f':spec_instructions.{layer}'
+
+
 def _spec_instructions_capability(
-    spec: AgentSpec, authority: _messages.Authority, id: str = 'agent_spec'
+    spec: AgentSpec, authority: _messages.Authority, layer: str = 'agent'
 ) -> AbstractCapability[Any] | None:
     """The capability that carries a spec's instructions below `'operator'` authority, or None.
 
     Framed data at `authority`, never the application's voice. It is kept apart from the capabilities the spec
     names, so that a spec with instructions only doesn't count as one that names capabilities. Each layer a spec
-    can be loaded at (the agent's own, an override, a run) has its own `id`, as the capability that carries a
+    can be loaded at (the agent's own, an override, a run) has its own id, as the capability that carries a
     duplicate id replaces the earlier one.
     """
     if authority == 'operator':
         return None
     if spec_instructions := _instructions.normalize_instructions(spec.instructions):
-        return Capability(id=id, instructions=spec_instructions).with_authority(authority)
+        return _SpecInstructions(spec_instructions, layer=layer).with_authority(authority)
     return None
 
 

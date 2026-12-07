@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
+from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability, Capability
 from pydantic_ai.messages import (
     Authority,
     CapabilityInstructionSource,
@@ -121,7 +121,11 @@ async def test_below_operator_a_specs_text_is_framed_data_at_its_authority(autho
     # Only the application's own instructions are in its voice.
     assert received.instructions == ['Application instructions.']
     assert [(s.id, s.content, s.authority) for s in statements(result.all_messages())] == [
-        (InstructionId(CapabilityInstructionSource('agent_spec')), 'Spec instructions.', authority),
+        (
+            InstructionId(CapabilityInstructionSource(''), name='spec_instructions.agent'),
+            'Spec instructions.',
+            authority,
+        ),
         (InstructionId(CapabilityInstructionSource(''), name='spec_notes'), 'Capability note.', authority),
     ]
     texts = last_request_texts(received.messages[-1])
@@ -321,3 +325,21 @@ async def test_an_override_spec_with_capabilities_and_instructions_carries_both(
         ('Spec instructions.', 'none'),
         ('Capability note.', 'none'),
     ]
+
+
+async def test_a_spec_instructions_carrier_never_displaces_an_application_capability_with_the_same_name() -> None:
+    """The carrier's id is one an application's can't be, so `Capability(id='run_spec')` stays and so does the spec's text."""
+    guard_ran: list[bool] = []
+
+    class Guard(Capability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            guard_ran.append(True)
+
+    model, _ = model_and_received()
+    agent = Agent(model, capabilities=[Guard(id='run_spec'), Guard(id='agent_spec'), Guard(id='override_spec')])
+
+    result = await agent.run('Hi', spec={'instructions': 'Spec instructions.'}, spec_authority='none')
+
+    assert guard_ran == [True, True, True]
+    [spec_statement] = statements(result.all_messages())
+    assert (spec_statement.content, spec_statement.authority) == ('Spec instructions.', 'none')
