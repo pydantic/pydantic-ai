@@ -38,6 +38,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RunUsage, UsageLimits
+from pydantic_ai_harness._inherited_settings import inherit_run_model_settings
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text, user_prompt_text
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW
@@ -540,7 +541,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         if previous is None and (earlier := _summary_parts(head)):
             # Without an anchor the earlier summary is summarized again, as `SummarizingCompaction` does.
             summarized = [ModelRequest(parts=earlier), *summarized]
-        written = await self._summarize(ctx, summarized, previous)
+        inherited_settings = inherit_run_model_settings(ctx.model_settings) if summarizer.model is None else None
+        written = await self._summarize(ctx, summarized, previous, inherited_settings=inherited_settings)
         record_summary_calls(written)
         # A result recorded before the write time was kept is a bare `str`, and its summary goes without one.
         text, created_at = (written, None) if isinstance(written, str) else (written.text, written.created_at)
@@ -642,19 +644,32 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
 
     @durable_operation('summarize')
     async def _summarize(
-        self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage], previous_summary: str | None
+        self,
+        ctx: RunContext[AgentDepsT],
+        messages: list[ModelMessage],
+        previous_summary: str | None,
+        *,
+        inherited_settings: dict[str, object] | None = None,
     ) -> WrittenSummary | str:
         """The summarizer's summary of the reduced steps, as a durable operation of this capability.
 
         The summarizer is not registered on the agent, so its own durable operation does not bind; this
         one does, and the summary is written inline within it. Going through the summarizer's own operation
         would hand the summary to a registered `SummarizingCompaction` that shares its `id`. The return
-        type keeps the `str` an earlier version recorded, so a durable run started before it replays.
+        type keeps the `str` an earlier version recorded, so a durable run started before it replays;
+        `inherited_settings` is a plain dict so provider-specific keys survive operation validation and
+        defaults to `None` for the same replay compatibility.
         """
         assert self.summarizer is not None
         # The time and request count are recorded with the text, so a replay restores the summary's metadata and span
         # attributes exactly.
-        return await write_summary(self.summarizer, messages, ctx, previous_summary=previous_summary)
+        return await write_summary(
+            self.summarizer,
+            messages,
+            ctx,
+            previous_summary=previous_summary,
+            inherited_settings=inherited_settings,
+        )
 
 
 def _split_steps(messages: Sequence[ModelMessage], counts: Sequence[int], start: int, end: int) -> list[_Step]:

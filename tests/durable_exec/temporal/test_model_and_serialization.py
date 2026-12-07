@@ -49,6 +49,7 @@ from pydantic_ai import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai._enqueue import recording_unit_side_effects
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai._instrumentation import model_request_parameters_attributes
 from pydantic_ai._model_request_attempts import AttemptTiming, attempt_timing, mark_attempt_timing
@@ -64,10 +65,17 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request_stream
-from pydantic_ai.durable_exec._utils import mark_streamed_before_failing, streamed_before_failing
+from pydantic_ai.durable_exec._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 from pydantic_ai.exceptions import (
+    FallbackExceptionGroup,
     ModelAPIError,
     ModelAuthenticationError,
+    ModelConnectionError,
     ModelContextWindowExceededError,
     ModelEmptyResponseError,
     ModelFeatureUnsupportedError,
@@ -113,6 +121,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
+from pydantic_ai.output import StructuredOutputMode
 from pydantic_ai.profiles import DEFAULT_PROFILE, ModelProfile, merge_profile
 from pydantic_ai.tools import ToolDefinition
 
@@ -170,8 +179,11 @@ try:
         retry_requests_as_application_errors,
     )
     from pydantic_ai.durable_exec.temporal._replay_safe_tracer_provider import ReplaySafeSDKTracerProvider
-    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
-    from pydantic_ai.durable_exec.temporal._toolset import with_non_retryable_errors
+    from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext, deserialize_run_context
+    from pydantic_ai.durable_exec.temporal._toolset import (
+        non_retryable_subclasses_as_application_errors,
+        with_non_retryable_errors,
+    )
     from pydantic_ai.durable_exec.temporal._transports import (
         _CompactMessagesParams,  # pyright: ignore[reportPrivateUsage]
         _CompactMessagesTransport,
@@ -233,6 +245,7 @@ with workflow.unsafe.imports_passed_through():
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsStr, try_import
+    from ...unbuildable_event import UNBUILDABLE_EVENT_WARNING, unbuildable_event_registered
     from ..responses_websocket import responses_reply, websocket_model
 
     # `_shared` loads the same sandbox-sensitive modules, so import it passed-through as well.
@@ -1226,6 +1239,7 @@ def test_temporal_run_context_serialization_is_exhaustive():
         '_capability',  # live capability instance used only while dispatching workflow-side hooks
         'realtime_session',  # live RealtimeSession, not serializable; realtime sessions don't run inside Temporal activities
         '_cancellation',  # runtime-only controller holding a live asyncio task reference; cannot cross the activity boundary
+        '_in_flight',  # runtime-only registry holding live tasks; `ctx.in_flight` raises inside an activity
         '_durable_operations',  # workflow-side callables cannot cross the activity boundary; worker dispatch is pre-registered
         '_run_capabilities_by_id',  # live per-run capability instances are recovered from the worker agent instead
         '_output_submitter',  # live view of the workflow's graph state; output can only be submitted from workflow code
@@ -1301,28 +1315,41 @@ class TemporalCapabilityProgressEvent(CapabilityEvent, namespace='temporal_test'
 
 
 async def test_temporal_run_context_rejects_emit_event():
-    """Emitting a custom event from a tool (inside an activity) raises a clear error.
+    """Emitting a custom event inside an activity whose result doesn't carry it raises a clear error.
 
-    Tools run inside activities where the run context is rebuilt without the run's event stream, so
-    `emit` can't reach it and must fail loudly rather than silently drop the event.
+    Activities rebuild the run context without the run's event stream. A tool call's activity records the
+    event in its result for the workflow to emit; any other activity, such as an event stream handler's,
+    must fail loudly rather than silently drop the event.
     """
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
+    ctx = RunContext(
+        deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123', tool_call_id='call-1', tool_name='sync'
+    )
     serialized = TemporalRunContext.serialize_run_context(ctx)
-    reconstructed = TemporalRunContext.deserialize_run_context(serialized, deps=None)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
     with pytest.raises(
-        UserError, match='Emitting events from a tool or event stream handler is not supported under Temporal yet'
+        UserError, match='Emitting events inside a Temporal activity is only supported from a tool call or a capability'
     ):
         await reconstructed.emit(TemporalProgressEvent())
 
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalProgressEvent())
+    assert effects.emitted == [event]
+    assert (event.tool_call_id, event.tool_name) == ('call-1', 'sync')
+
 
 async def test_temporal_run_context_rejects_emit_capability_event():
-    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is rejected as well."""
+    """A capability's own tool runs in an activity too, so its `CapabilityEvent` is only carried by a recording result."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run-123')
-    reconstructed = TemporalRunContext.deserialize_run_context(TemporalRunContext.serialize_run_context(ctx), deps=None)
+    serialized = TemporalRunContext.serialize_run_context(ctx)
+    reconstructed = deserialize_run_context(TemporalRunContext, serialized, deps=None, agent=None)
 
-    with pytest.raises(UserError, match='includes a capability emitting a `CapabilityEvent` from one of its own tools'):
+    with pytest.raises(UserError, match='Emitting events inside a Temporal activity is only supported'):
         await reconstructed.emit(TemporalCapabilityProgressEvent())
+
+    with recording_unit_side_effects() as effects:
+        event = await reconstructed.emit(TemporalCapabilityProgressEvent())
+    assert effects.emitted == [event]
 
 
 async def test_payload_converter_rebuilds_adapter_when_an_event_class_registers_late() -> None:
@@ -1464,6 +1491,53 @@ async def test_unknown_custom_event_recovers_across_workers() -> None:
         assert recovered.step == 'one'
     finally:
         CUSTOM_EVENT_TYPES.pop('temporal_cross_worker', None)
+
+
+unbuildable_event_agent = Agent(
+    TestModel(),
+    name='unbuildable_event_agent',
+    deps_type=type(None),
+    capabilities=[TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
+)
+
+
+@unbuildable_event_agent.tool_plain
+def charge() -> str:
+    return 'charged'
+
+
+@workflow.defn
+class UnbuildableEventWorkflow:
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        result = await unbuildable_event_agent.run(prompt)
+        return result.output
+
+
+# The workflow builds its adapters in the worker, outside the test's `pytest.warns`.
+@pytest.mark.filterwarnings(f'ignore:{UNBUILDABLE_EVENT_WARNING}:UserWarning')
+async def test_unbuildable_event_class_does_not_fail_the_workflow(client: Client) -> None:
+    """A registered event class whose schema can't be built doesn't fail decoding activity results (#16264).
+
+    Every tool activity's result carries the event family union, and the workflow decodes it in the sandbox. Before
+    the class was left out of that union, the decode failed the workflow task, which Temporal retries until the
+    `execution_timeout` fails the test.
+    """
+    with unbuildable_event_registered():
+        async with Worker(
+            client,
+            task_queue=TASK_QUEUE,
+            workflows=[UnbuildableEventWorkflow],
+            plugins=[AgentPlugin(unbuildable_event_agent)],
+        ):
+            output = await client.execute_workflow(
+                UnbuildableEventWorkflow.run,
+                args=['Charge it'],
+                id=UnbuildableEventWorkflow.__name__,
+                task_queue=TASK_QUEUE,
+                execution_timeout=timedelta(seconds=30),
+            )
+    assert output == snapshot('{"charge":"charged"}')
 
 
 # Multi-Model Support Tests
@@ -3968,6 +4042,32 @@ def test_what_a_stream_produced_before_failing_crosses_with_its_error():
     assert streamed_before_failing(rebuilt.value) == partial
 
 
+@pytest.mark.parametrize(
+    'output_mode',
+    [pytest.param(None, id='without-output-mode'), pytest.param('tool', id='with-output-mode')],
+)
+def test_the_output_mode_of_a_failed_stream_crosses_with_its_error(output_mode: StructuredOutputMode | None):
+    """The output mode a failed `FallbackModel` stream's answering model resolved `'auto'` to reaches the workflow.
+
+    Through JSON, as the details of the activity's failure are stored, so the run replays the partial response
+    against that mode. An error without one, like one recorded before the mode was carried, still loads without it.
+    """
+    partial = ModelResponse(parts=[TextPart('partial')], model_name='backup')
+    error = ModelAPIError('backup', 'stream broke')
+    mark_streamed_before_failing(error, partial)
+    if output_mode is not None:
+        mark_resolved_output_mode(error, output_mode)
+    with pytest.raises(ApplicationError) as raised:
+        with model_errors_as_application_errors():
+            raise error
+    wire = _through_json(raised.value)
+    with pytest.raises(ModelAPIError) as rebuilt:
+        with rebuilt_model_errors():
+            raise _activity_error(wire)
+    assert streamed_before_failing(rebuilt.value) == partial
+    assert resolved_output_mode(rebuilt.value) == output_mode
+
+
 def test_the_timing_of_a_failed_model_request_crosses_with_its_error():
     """When the activity's model request started and how long it ran reach the workflow with the error it raised.
 
@@ -4167,6 +4267,11 @@ def test_the_application_error_keeps_the_type_temporal_retries_on():
         ),
         pytest.param(ModelTimeoutError('gpt-test', 'timed out', phase='read'), 'ModelAPIError', id='timeout'),
         pytest.param(
+            ModelConnectionError('gpt-test', 'Failed to retrieve AWS credentials (`CredentialRetrievalError`)'),
+            'ModelAPIError',
+            id='aws-credentials',
+        ),
+        pytest.param(
             ModelServerError('gpt-test', 'server_error: failed', in_stream=True), 'ModelAPIError', id='server'
         ),
         pytest.param(ModelAPIError('gpt-test', 'boom'), 'ModelAPIError', id='base'),
@@ -4320,6 +4425,63 @@ def test_a_model_error_that_cannot_be_rebuilt_still_carries_its_retry_delay(
     with pytest.raises(ActivityError):
         with rebuilt_model_errors():
             raise _activity_error(raised.value)
+
+
+def _rate_limited(retry_after: float | None) -> ModelHTTPError:
+    return ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='m', retry_after=retry_after)
+
+
+@pytest.mark.parametrize(
+    ('retry_afters', 'next_retry_delay'),
+    [
+        pytest.param((7.0, 3.0), timedelta(seconds=3), id='shortest'),
+        # Outside an activity, the default retry policy's `maximum_interval` of 100 seconds caps the delay.
+        pytest.param((3600.0, 7200.0), timedelta(seconds=100), id='capped'),
+    ],
+)
+def test_a_fallback_group_waits_the_shortest_retry_after_of_its_retryable_errors(
+    retry_afters: tuple[float, float], next_retry_delay: timedelta
+):
+    """A chain whose retryable models all asked for a wait is retried once the soonest of them accepts a request.
+
+    The authentication error, which the model activity's `non_retryable_model_errors` lists, doesn't count, as no
+    retry is waiting on it.
+    """
+    first, second = retry_afters
+    group = FallbackExceptionGroup(
+        'All models from FallbackModel failed',
+        [
+            _rate_limited(first),
+            # Shorter than either retryable wait, so counting it would shorten the delay.
+            ModelHTTPError.for_category(ModelAuthenticationError, status_code=401, model_name='m', retry_after=1.0),
+            _rate_limited(second),
+        ],
+    )
+    with pytest.raises(ApplicationError) as raised:
+        with non_retryable_subclasses_as_application_errors((ModelAuthenticationError,)):
+            raise group
+    assert (raised.value.type, raised.value.non_retryable, raised.value.next_retry_delay) == (
+        'FallbackExceptionGroup',
+        False,
+        next_retry_delay,
+    )
+    assert raised.value.__cause__ is group
+
+
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param(_rate_limited(None), id='model-error-without-retry-after'),
+        pytest.param(ValueError('boom'), id='not-a-model-error'),
+    ],
+)
+def test_a_fallback_group_with_a_retryable_error_without_retry_after_retries_on_the_policy_backoff(other: Exception):
+    """A retryable error that asked for no wait may not recur sooner, so the group is retried on the policy's backoff."""
+    group = FallbackExceptionGroup('All models from FallbackModel failed', [_rate_limited(7.0), other])
+    with pytest.raises(FallbackExceptionGroup) as raised:
+        with non_retryable_subclasses_as_application_errors():
+            raise group
+    assert raised.value is group
 
 
 def test_a_non_retryable_model_error_gets_no_retry_delay():

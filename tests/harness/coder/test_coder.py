@@ -1,6 +1,8 @@
 import copy
 import importlib
+import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator
@@ -11,26 +13,31 @@ import pytest
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import LocalWorkspace, local_workspace
-from pydantic_ai.exceptions import ModelHTTPError, UserError
+from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded, UserError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
+    ModelMessagesTypeAdapter,
     ModelResponse,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceRef
 from pydantic_ai_harness import coder
 from pydantic_ai_harness.coder import FILE_TOOL_NAMES, Coder, coder_agent
+from pydantic_ai_harness.detect_loops import DetectLoops, LoopNudgePart
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_harness.sub_agents import DynamicAgents, SubAgents, TaskControl
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits, wrapped_up_by
 from tests.harness._strict_requests import PROVIDERS, capturing_model, strict_tools
 
 
@@ -115,7 +122,7 @@ def test_coder_uses_a_given_repo_context_in_place_of_the_bundled_one() -> None:
     mine = RepoContext[object](expose_inventory_tool=False)
     coder = Coder[object](repo_context=mine)
     names = [type(capability).__name__ for capability in coder.capabilities]
-    assert names.index('RepoContext') == 4
+    assert names.index('RepoContext') == 5
     assert [capability for capability in coder.capabilities if isinstance(capability, RepoContext)] == [mine]
 
 
@@ -128,7 +135,7 @@ async def test_coder_uses_a_given_sub_agents_in_place_of_the_bundled_one(tmp_pat
     )
     coder = Coder[object](sub_agents=mine)
     names = [type(capability).__name__ for capability in coder.capabilities]
-    assert names.index('SubAgents') == 5
+    assert names.index('SubAgents') == 6
     assert [capability for capability in coder.capabilities if isinstance(capability, SubAgents)] == [mine]
     with pytest.raises(ValueError, match='Pass `agent_folders` and `task_control` on the `SubAgents` instance'):
         Coder[object](sub_agents=mine, agent_folders='agents')
@@ -159,6 +166,8 @@ async def test_coder_custom_sub_agents_keeps_delegation_guidance(tmp_path: Path,
 def test_coder_members_and_parameters() -> None:
     coder = Coder(instructions='Custom instructions')
     assert [type(capability).__name__ for capability in coder.capabilities] == [
+        # `DetectLoops` orders itself outermost.
+        'DetectLoops',
         'RequireWorkspace',
         '_CoderGuidance',
         'FileSystem',
@@ -169,6 +178,7 @@ def test_coder_members_and_parameters() -> None:
         '_BoundToolOutputs',
         'RepairToolArguments',
         '_ReportExhaustedRetries',
+        'WrapUpAtLimits',
         '_DefaultCaching',
         '_SetToolStrict',
     ]
@@ -190,6 +200,8 @@ def test_coder_members_and_parameters() -> None:
     assert (delegation.include_self, delegation.agents, delegation.agent_folders) == (True, (), None)
     limits = next(item for item in coder.capabilities if isinstance(item, ToolOutputLimits))
     assert limits.id == 'coder_tool_output_limits'
+    loops = next(item for item in coder.capabilities if isinstance(item, DetectLoops))
+    assert (loops.action, loops.repeated_call_threshold) == ('nudge', None)
     assert isinstance(coder.for_agent(Agent(TestModel())), Coder)
 
 
@@ -321,3 +333,198 @@ async def test_coder_tools_reach_each_provider_non_strict(
 
 def test_coder_loads_from_agent_spec() -> None:
     Agent.from_spec({'model': 'test', 'capabilities': ['Coder']}, custom_capability_types=[Coder])
+
+
+def _coder_members(coder: Coder[object]) -> list[str]:
+    return [type(capability).__name__ for capability in coder.capabilities]
+
+
+@pytest.mark.parametrize(
+    ('coder', 'missing'),
+    [(Coder[object](detect_loops=False), 'DetectLoops'), (Coder[object](wrap_up_at_limits=False), 'WrapUpAtLimits')],
+)
+def test_coder_safety_capabilities_turn_off(coder: Coder[object], missing: str) -> None:
+    default = _coder_members(Coder[object]())
+    assert {'DetectLoops', 'WrapUpAtLimits'} <= set(default)
+
+    assert _coder_members(coder) == [name for name in default if name != missing]
+
+
+def test_coder_uses_given_safety_capabilities_in_place_of_the_bundled_ones() -> None:
+    loops = DetectLoops[object](action='error')
+    wrap_up = WrapUpAtLimits[object](prompt='Answer now.')
+    coder = Coder[object](detect_loops=loops, wrap_up_at_limits=wrap_up)
+
+    assert [item for item in coder.capabilities if isinstance(item, DetectLoops)] == [loops]
+    assert [item for item in coder.capabilities if isinstance(item, WrapUpAtLimits)] == [wrap_up]
+
+
+_SCRIPT: list[tuple[str, dict[str, str]]] = [
+    ('write_file', {'path': 'b.txt', 'content': 'one\n'}),
+    ('edit_file', {'path': 'b.txt', 'old_text': 'one', 'new_text': 'two'}),
+    ('read_file', {'path': 'a.txt'}),
+]
+"""Three different tool calls and then a final answer: no loop, and well inside every limit."""
+
+_VOLATILE_FIELDS = re.compile(r'"(timestamp|request_timestamp|duration|run_id|conversation_id)":"[^"]*"')
+"""What differs between two runs whatever their capabilities do."""
+
+
+async def _sent_requests(tmp_path: Path, coder: Coder[object], *, stream: bool) -> list[dict[str, object]]:
+    """Every request a non-triggering run sends: its messages, instructions, tools and settings."""
+    (tmp_path / 'a.txt').write_text('hello\n')
+    sent: list[dict[str, object]] = []
+
+    def record(messages: list[ModelMessage], info: AgentInfo) -> int:
+        sent.append(
+            {
+                'messages': _VOLATILE_FIELDS.sub('', ModelMessagesTypeAdapter.dump_json(messages).decode()),
+                'instructions': info.instructions,
+                'tools': [tool.name for tool in info.function_tools],
+                'model_settings': info.model_settings,
+            }
+        )
+        return sum(isinstance(message, ModelResponse) for message in messages)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        step = record(messages, info)
+        if step < len(_SCRIPT):
+            name, args = _SCRIPT[step]
+            return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f'call_{step}')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def respond_streamed(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        step = record(messages, info)
+        if step < len(_SCRIPT):
+            name, args = _SCRIPT[step]
+            yield {0: DeltaToolCall(name, json.dumps(args), tool_call_id=f'call_{step}')}
+        else:
+            yield 'done'
+
+    agent = Agent[object](
+        FunctionModel(respond, stream_function=respond_streamed), capabilities=[LocalWorkspace(tmp_path), coder]
+    )
+    if stream:
+        async with agent.run_stream('go', usage_limits=UsageLimits(request_limit=10)) as result:
+            assert await result.get_output() == 'done'
+    else:
+        result = await agent.run('go', usage_limits=UsageLimits(request_limit=10))
+        assert result.output == 'done'
+    return sent
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_coder_safety_capabilities_leave_a_run_that_does_not_trigger_them_unchanged(
+    tmp_path: Path, stream: bool
+) -> None:
+    # The same directory for both runs, since the instructions name it.
+    with_them = await _sent_requests(tmp_path, Coder[object](repo_context=False), stream=stream)
+    without = await _sent_requests(
+        tmp_path, Coder[object](repo_context=False, detect_loops=False, wrap_up_at_limits=False), stream=stream
+    )
+
+    assert len(with_them) == len(_SCRIPT) + 1
+    assert with_them == without
+
+
+def _repeat_read_file(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    # The model sees the nudge as the application's text; history keeps it as a `LoopNudgePart`.
+    if any(
+        isinstance(part, UserPromptPart) and 'Change your approach' in str(part.content)
+        for message in messages
+        for part in message.parts
+    ):
+        return ModelResponse(parts=[TextPart('changed approach')])
+    return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'a.txt'})])
+
+
+async def test_coder_nudges_a_looping_model_by_default(tmp_path: Path) -> None:
+    (tmp_path / 'a.txt').write_text('hello\n')
+    agent = Agent[object](
+        FunctionModel(_repeat_read_file), capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)]
+    )
+
+    result = await agent.run('go')
+
+    assert result.output == 'changed approach'
+    nudges = [part for message in result.all_messages() for part in message.parts if isinstance(part, LoopNudgePart)]
+    assert [nudge.pattern for nudge in nudges] == ['repeated_result']
+
+
+async def test_coder_without_detect_loops_runs_into_the_request_limit(tmp_path: Path) -> None:
+    (tmp_path / 'a.txt').write_text('hello\n')
+    coder = Coder[object](repo_context=False, detect_loops=False, wrap_up_at_limits=False)
+    agent = Agent[object](FunctionModel(_repeat_read_file), capabilities=[LocalWorkspace(tmp_path), coder])
+
+    with pytest.raises(UsageLimitExceeded):
+        await agent.run('go', usage_limits=UsageLimits(request_limit=6))
+
+
+async def test_coder_edit_and_rerun_cycles_do_not_trigger_detect_loops(tmp_path: Path) -> None:
+    # Five edit-then-check cycles put five identical `read_file` calls in the 10-call window, each
+    # returning new content: `repeated_call_threshold=None` keeps `Coder` from nudging on progress.
+    def respond(messages: list[ModelMessage], _: AgentInfo) -> ModelResponse:
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        if step >= 10:
+            return ModelResponse(parts=[TextPart('done')])
+        if step % 2 == 0:
+            return ModelResponse(parts=[ToolCallPart('write_file', {'path': 'b.txt', 'content': f'v{step // 2}\n'})])
+        return ModelResponse(parts=[ToolCallPart('read_file', {'path': 'b.txt'})])
+
+    agent = Agent[object](
+        FunctionModel(respond), capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)]
+    )
+    result = await agent.run('go', usage_limits=UsageLimits(request_limit=15))
+
+    assert result.output == 'done'
+    assert not [part for message in result.all_messages() for part in message.parts if isinstance(part, LoopNudgePart)]
+
+
+def _keep_working(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if (info.model_settings or {}).get('tool_choice') == 'none':
+        return ModelResponse(parts=[TextPart('out of budget, here is what I have')])
+    step = sum(isinstance(message, ModelResponse) for message in messages)
+    return ModelResponse(parts=[ToolCallPart('write_file', {'path': f'{step}.txt', 'content': 'x'})])
+
+
+async def test_coder_wraps_up_at_the_request_limit_by_default(tmp_path: Path) -> None:
+    agent = Agent[object](
+        FunctionModel(_keep_working), capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)]
+    )
+
+    result = await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+
+    assert result.output == 'out of budget, here is what I have'
+    assert wrapped_up_by(result.new_messages()) == 'request_limit'
+
+
+async def test_coder_without_wrap_up_at_limits_raises_at_the_request_limit(tmp_path: Path) -> None:
+    coder = Coder[object](repo_context=False, wrap_up_at_limits=False)
+    agent = Agent[object](FunctionModel(_keep_working), capabilities=[LocalWorkspace(tmp_path), coder])
+
+    with pytest.raises(UsageLimitExceeded):
+        await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+
+
+async def test_coder_raises_when_request_limit_is_spent_inside_a_delegate(tmp_path: Path) -> None:
+    child_wrapped_up = False
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal child_wrapped_up
+        first_prompt = messages[0].parts[0]
+        if isinstance(first_prompt, UserPromptPart) and first_prompt.content == 'go':
+            return ModelResponse(parts=[ToolCallPart('delegate_task', {'agent_name': 'self', 'task': 'Do work'})])
+        if (info.model_settings or {}).get('tool_choice') == 'none':
+            child_wrapped_up = True
+            return ModelResponse(parts=[TextPart('child wrapped up')])
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        return ModelResponse(parts=[ToolCallPart('write_file', {'path': f'{step}.txt', 'content': 'x'})])
+
+    agent = Agent[object](
+        FunctionModel(respond),
+        capabilities=[LocalWorkspace(tmp_path), Coder[object](repo_context=False)],
+    )
+
+    with pytest.raises(UsageLimitExceeded):
+        await agent.run('go', usage_limits=UsageLimits(request_limit=3))
+    assert child_wrapped_up
