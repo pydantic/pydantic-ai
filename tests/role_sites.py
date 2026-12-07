@@ -100,8 +100,12 @@ class _Visitor(ast.NodeVisitor):
         # One call is one site of each kind, however many of its arguments name the voice.
         kinds: set[str] = set()
         func = _name(node.func)
-        if func == 'SystemPromptPart':
+        # `_FrameworkNote` is a `SystemPromptPart` that `Model.prepare_messages` puts in provider-bound history, and
+        # OpenAI's `system_prompt_message` takes its role from the profile, so a call to either speaks in that voice.
+        if func in {'SystemPromptPart', '_FrameworkNote'}:
             kinds.add(SYSTEM_PART)
+        if func == 'system_prompt_message':
+            kinds.add(ROLE_LITERAL)
         if func is not None and _SDK_MESSAGE.search(func):
             kinds.add(ROLE_LITERAL)
         if isinstance(node.func, ast.Name) and func in _VOICES:

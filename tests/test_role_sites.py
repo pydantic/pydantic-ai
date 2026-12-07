@@ -227,6 +227,23 @@ ROLE_SITES: dict[Site, str] = {
         'the same helper, building the system message for the default role: its callers pass a prepared '
         '`SystemPromptPart` or an instruction'
     ),
+    (CORE + 'models/openai/_chat_model.py', 'OpenAIChatModel._map_messages', ROLE_LITERAL): (
+        "the agent's instruction parts in the profile's system prompt role: operator-resolved text, the same that would "
+        'go in a top-level system prompt'
+    ),
+    (CORE + 'models/openai/_chat_model.py', 'OpenAIChatModel._map_user_message', ROLE_LITERAL): (
+        "a `SystemPromptPart` in the profile's system prompt role, as `prepare_messages` left it"
+    ),
+    (CORE + 'models/__init__.py', 'Model._announce_in_standing_prompt', SYSTEM_PART): (
+        "the framework's own announcement (`lookalike_note_announcement`), a fixed line that quotes no one"
+    ),
+    (CORE + 'models/__init__.py', 'Model._lookalike_note', SYSTEM_PART): (
+        "the framework's note about a lookalike (`lookalike_frame_note`): it names the source, tool or capability, and "
+        "doesn't carry the lookalike's text"
+    ),
+    (CORE + 'models/__init__.py', 'Model._note_lookalike_frames', SYSTEM_PART): (
+        "the framework's own announcement (`lookalike_note_announcement`), a fixed line that quotes no one"
+    ),
     (CORE + 'models/openai/_responses_model.py', 'OpenAIResponsesModel._responses_text_config', ROLE_LITERAL): (
         "`role` is the profile's `openai_system_prompt_role`; the content is the agent's instructions, moved into an "
         'input message so a `json_object` request can name JSON: operator-resolved, the same text as the top-level '
@@ -361,6 +378,8 @@ def test_every_role_site_has_a_reason():
         ('def f(system):\n    return client.create(system=system)', {('m.py', 'f', SYSTEM_CHANNEL)}),
         ("def f():\n    return {'system_instruction': x}", {('m.py', 'f', SYSTEM_CHANNEL)}),
         ('def f():\n    config.system_instruction = x', {('m.py', 'f', SYSTEM_CHANNEL)}),
+        ('def f():\n    return _FrameworkNote(content=x)', {('m.py', 'f', SYSTEM_PART)}),
+        ('def f(role):\n    return system_prompt_message(role, x)', {('m.py', 'f', ROLE_LITERAL)}),
         ('def f():\n    return system_frame(x, sealed=False)', {('m.py', 'f', SYSTEM_FRAME)}),
         ('def f():\n    return frame(SYSTEM_TAG, x)', {('m.py', 'f', SYSTEM_FRAME)}),
         ("def f():\n    return f'{SEALED_SYSTEM_OPEN}{x}'", {('m.py', 'f', SYSTEM_FRAME)}),
