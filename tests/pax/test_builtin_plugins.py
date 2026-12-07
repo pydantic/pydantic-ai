@@ -11,6 +11,7 @@ from termflow.tui import MenuItem
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     AgentCapability,
     CombinedCapability,
     Instrumentation,
@@ -407,6 +408,14 @@ async def test_agent_included_detects_history_compaction(
     compaction = next(entry for entry in shell.loader.entries() if entry.name == 'compaction')
     assert compaction.included_in == (AGENT_OWNER if expected else None)
     await shell.close('exit')
+
+
+def test_agent_included_visits_nested_wrappers_once() -> None:
+    """Wrappers around combined capabilities, nested deep, are scanned in linear time."""
+    capability: AbstractCapability[None] = Coder()
+    for _ in range(40):
+        capability = WrapperCapability(wrapped=CombinedCapability([capability]))
+    assert agent_included([capability]) == frozenset()
 
 
 async def test_agent_compaction_skip_notice_prints_once_across_restart_and_siblings(tmp_path: Path) -> None:

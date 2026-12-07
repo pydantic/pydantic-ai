@@ -70,15 +70,20 @@ def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | N
 
 
 def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
-    """Whether any part of `capability` is a `kind`."""
-    if isinstance(capability, kind):
-        return True
-    # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
-    if isinstance(capability, WrapperCapability) and binds(capability.wrapped, kind):
-        return True
-    parts: list[AbstractCapability[DepsT]] = []
-    capability.apply(parts.append)
-    return any(part is not capability and binds(part, kind) for part in parts)
+    """Whether any part of `capability` is a `kind`, visiting each part once."""
+    pending, seen = [capability], set[int]()
+    while pending:
+        part = pending.pop()
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        if isinstance(part, kind):
+            return True
+        # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
+        if isinstance(part, WrapperCapability):
+            pending.append(part.wrapped)
+        part.apply(pending.append)
+    return False
 
 
 def agent_included(capabilities: Sequence[AgentCapability[DepsT]]) -> frozenset[str]:
