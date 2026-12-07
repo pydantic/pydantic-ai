@@ -19,6 +19,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
+    Authority,
     InstructionBaselinePart,
     InstructionDeltaPart,
     ModelMessage,
@@ -38,7 +39,13 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.profiles.openai import openai_model_profile
 from pydantic_ai.settings import CacheSetting, ModelSettings
 from pydantic_ai.tools import RunContext, ToolDefinition
-from pydantic_ai.workspaces import LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace, WorkspaceBackend
+from pydantic_ai.workspaces import (
+    AuthorityWorkspace,
+    LocalWorkspaceBackend,
+    ReadOnlyWorkspace,
+    Workspace,
+    WorkspaceBackend,
+)
 from pydantic_ai_harness.coder import Autonomy, BenchmarkInstructions, Coder
 from pydantic_ai_harness.coder._capability import MAX_FILE_TOOL_RETRIES
 from pydantic_ai_harness.coder._instructions import coder_instructions
@@ -827,6 +834,19 @@ Available sub-agents:
         text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
         assert ("if any, are already in your context; don't search for them" in text) is loaded
         assert ("A subdirectory's instruction files are added to your context" in text) is nested
+
+    @pytest.mark.parametrize(('authority', 'said'), [('operator', True), ('user', False), ('none', False)])
+    async def test_instructions_leave_out_the_instruction_file_sentences_below_operator_authority(
+        self, tmp_path: Path, authority: Authority, said: bool
+    ) -> None:
+        """Below `'operator'`, `RepoContext` withholds the files or sends them as data, so `Coder` doesn't say they're loaded."""
+        model = TestModel(call_tools=[])
+        workspace = AuthorityWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)), authority=authority)
+        await Agent(model, capabilities=[Coder()]).run('go', workspace=workspace)
+        assert model.last_model_request_parameters is not None
+        text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+        assert ("if any, are already in your context; don't search for them" in text) is said
+        assert ("A subdirectory's instruction files are added to your context" in text) is said
 
     async def test_instructions_name_the_configured_instruction_files(self, tmp_path: Path) -> None:
         model = TestModel(call_tools=[])

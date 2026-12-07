@@ -152,29 +152,43 @@ class _CoderGuidance(AbstractCapability[AgentDepsT]):
 
     guidance: str
     delegated_guidance: str
+    bare_guidance: tuple[str, str] | None = None
+    """The same two texts without the instruction-file sentences, for a run below `'operator'` workspace authority.
+
+    There `RepoContext` withholds the files or sends them as data, so the sentences saying they're already in context
+    would be untrue. `None` when the texts carry no such sentence.
+    """
     model_specific: tuple[Callable[[RunContext[AgentDepsT]], InstructionPart], ...] = ()
     """The blocks from `model_specific_instructions`, resolved against the model handling each request.
 
     When there are any, they can differ between models, so running on a `FallbackModel` gets a warning.
     """
     delegate: bool = False
+    lowered: bool = False
 
     def __post_init__(self) -> None:
         self.id = 'coder_instructions'
 
     def get_instructions(self) -> AgentInstructions[AgentDepsT] | None:
-        return [
-            self.delegated_guidance if self.delegate else self.guidance,
-            *self.model_specific,
-        ]
+        guidance, delegated_guidance = (
+            self.bare_guidance
+            if self.lowered and self.bare_guidance
+            else (
+                self.guidance,
+                self.delegated_guidance,
+            )
+        )
+        return [delegated_guidance if self.delegate else guidance, *self.model_specific]
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         if self.model_specific and isinstance(ctx.model, FallbackModel):
             # Python's default warning filter shows this once per process: it's raised from one line.
             warnings.warn(_FALLBACK_MODEL_WARNING, UserWarning, stacklevel=1)
-        if delegation_depth() <= 1:
+        lowered = self.bare_guidance is not None and ctx.workspace.authority != 'operator'
+        delegate = delegation_depth() > 1
+        if not lowered and not delegate:
             return self
-        return replace(self, delegate=True)
+        return replace(self, delegate=delegate, lowered=lowered)
 
 
 _FALLBACK_MODEL_WARNING = (
@@ -238,6 +252,17 @@ def _delegation(
     if not sub_agents:
         return None
     return SubAgents[AgentDepsT](include_self=True, agent_folders=agent_folders, task_control=task_control)
+
+
+def _guidance(
+    autonomy: Autonomy, extra: str | None, repo_context: RepoContext[AgentDepsT] | None
+) -> tuple[tuple[str, str], tuple[str, str] | None]:
+    """The guidance texts for `repo_context`, and the same without its instruction-file sentences (`None` if it has none)."""
+    repo_files = repo_context.filenames if repo_context is not None and repo_context.autoload_instructions else None
+    nested = repo_context is not None and repo_context.nested_traversal and repo_context.nested_inject == 'contents'
+    guidance = coder_instructions(autonomy=autonomy, extra=extra, repo_files=repo_files, nested_instructions=nested)
+    bare = coder_instructions(autonomy=autonomy, extra=extra) if repo_files is not None or nested else None
+    return guidance, bare
 
 
 @dataclass(init=False)
@@ -348,21 +373,13 @@ class Coder(CombinedCapability[AgentDepsT]):
             if repo_context
             else None
         )
-        guidance, delegated_guidance = coder_instructions(
-            autonomy=autonomy,
-            extra=instructions,
-            repo_files=bundled_repo_context.filenames
-            if bundled_repo_context is not None and bundled_repo_context.autoload_instructions
-            else None,
-            nested_instructions=bundled_repo_context is not None
-            and bundled_repo_context.nested_traversal
-            and bundled_repo_context.nested_inject == 'contents',
-        )
+        (guidance, delegated_guidance), bare_guidance = _guidance(autonomy, instructions, bundled_repo_context)
         capabilities: list[AbstractCapability[AgentDepsT]] = [
             RequireWorkspace[AgentDepsT]('Coder'),
             _CoderGuidance[AgentDepsT](
                 guidance,
                 delegated_guidance,
+                bare_guidance,
                 tuple(
                     model_specific_instructions(
                         autonomy=autonomy, delegate_tool=delegation.tool_name if delegation is not None else None
