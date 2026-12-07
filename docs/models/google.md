@@ -400,7 +400,7 @@ When a Google error carries no `retry-after-ms` or `Retry-After` header, [`Model
 
 `GoogleModel` supports multi-modal input, including documents, images, audio, and video.
 
-Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF, BMP and TIFF images. Gemini 2.5 reads TIFF only on Google Cloud: the Gemini API rejects it. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
+Gemini reads JPEG, PNG, GIF, WebP, HEIC, HEIF, AVIF, BMP and TIFF images on Google Cloud. On the Gemini API, only Gemini 3 models are treated as reading TIFF: Gemini 2.5 rejects it, and older models weren't checked. Gemini 2.5 models don't read Word or Excel documents; Gemini 3 models do. A file of another type that a tool returns is [sent as a note naming it](../tools-advanced.md#tool-return-file-provenance).
 
 YouTube video URLs can be passed directly to Google models:
 

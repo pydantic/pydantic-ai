@@ -81,12 +81,13 @@ class BaseGoogleProvider(Provider[Client], ABC):
         profile = google_model_profile(model_name)
         if (
             profile is None
-            or 'gemini-2.5' in model_name
+            or 'gemini-3' not in model_name
             or (images := profile.get('supported_image_media_types')) is None
         ):
             return profile
         # The Gemini API reads TIFF for Gemini 3 (`tests/models/test_file_format_support.py`), where Gemini 2.5 rejected
-        # it. Added here rather than in `google_model_profile`, which gateways reuse without that recording.
+        # it and older models weren't probed. Added here rather than in `google_model_profile`, which gateways reuse
+        # without that recording.
         return merge_profile(profile, ModelProfile(supported_image_media_types=images | {'image/tiff'}))
 
     @staticmethod
