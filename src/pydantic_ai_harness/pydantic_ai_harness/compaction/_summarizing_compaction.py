@@ -822,8 +822,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """Summarize the older messages, with the request's `focus` given particular weight.
 
-        The summary takes the place of what it summarized, after the standing system prompt; the first user message
-        (or, with `keep_user_messages`, the recent ones) and the kept tail follow it. A `'manual'` compaction raises a
+        The summary takes the place of what it summarized, right after the standing system prompt; with
+        `keep_user_messages`, the recent user turns follow it, then the kept tail. A `'manual'` compaction raises a
         failed summary and applies a summary that isn't smaller; any other reason records either on the
         `compact_messages` span and returns `None`, leaving the request to the next handler.
         """
