@@ -1115,10 +1115,12 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
     AG-UI interrupt's `id`, with its `expiresAt`. The ticket binds the call's tool name and arguments, the
     [`conversation_id`][pydantic_ai.ui.UIAdapter.conversation_id] the run is given (none, when it has none, and then the
     ticket binds the call and its arguments only) and the
-    [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope]. An approval or denial from the client
+    [`conversation_scope`][pydantic_ai.ui.UIAdapter.conversation_scope], and the agent's `name`, so a ticket from
+    another agent that shares the signer's key isn't valid. Give agents that share a key different names. An approval or denial from the client
     is then accepted only with its ticket. A request with one that is missing, wasn't issued by this signer
     for this scope, or was issued for another conversation or other arguments is rejected with a protocol
-    error event, and no tool runs. The user may still edit the arguments, with `ToolApproved.override_args`.
+    error event, and no tool runs. Editing the arguments, with `ToolApproved.override_args`, is not supported with a
+    `history_signer`: an approval that changes them is rejected the same way, so a call is approved or denied as proposed.
     An answer whose ticket expired, after [`ticket_ttl`][pydantic_ai.ui.UIAdapter.ticket_ttl], is turned into
     a denial, so the model can ask again. Who answered is recorded in
     [`DeferredToolResults.answered_by`][pydantic_ai.tools.DeferredToolResults.answered_by]: the scope, or
@@ -1381,7 +1383,7 @@ class UIAdapter(ABC, Generic[RunInputT, MessageT, EventT, AgentDepsT, OutputData
         """What mints and checks approval tickets: set with a `history_signer` when the client holds the history."""
         if self.history_signer is None or not self._client_holds_history:
             return None
-        return ApprovalTickets(self.history_signer, self.conversation_scope, self.ticket_ttl)
+        return ApprovalTickets(self.history_signer, self.conversation_scope, self.ticket_ttl, self.agent.name)
 
     def _approval_conversation_id(self) -> str | None:
         """The conversation approval tickets bind: the run's `conversation_id` as passed, or the adapter's before a run."""

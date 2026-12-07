@@ -697,15 +697,57 @@ async def test_ag_ui_interrupt_carries_a_ticket(clock: Clock):
 
 
 @requires_ag_ui_interrupts
-async def test_ag_ui_signed_approval_with_edited_args_runs_the_tool():
+async def test_ag_ui_edited_args_are_rejected_under_signing():
     agent = DeleteAgent()
     signer = HMACHistorySigner({'k1': KEY_A})
     interrupt = await _agui_interrupt(agent, signer)
 
     events = await _agui_events(agent, _agui_input(_approve(interrupt['id'], editedArgs={'path': 'b.txt'})), signer)
 
+    assert _run_errors(events) == [
+        IsStr(regex='.*not supported with approval tickets.*approve or deny the call as proposed.*')
+    ]
+    assert agent.executed == []
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_edited_args_run_the_tool_without_a_signer():
+    agent = DeleteAgent()
+    interrupt = await _agui_interrupt(agent, None)
+
+    events = await _agui_events(agent, _agui_input(_approve(interrupt['id'], editedArgs={'path': 'b.txt'})), None)
+
     assert _run_errors(events) == []
     assert agent.executed == [('b.txt', None)]
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_approving_with_the_proposed_args_is_unchanged_under_signing():
+    agent = DeleteAgent()
+    signer = HMACHistorySigner({'k1': KEY_A})
+    interrupt = await _agui_interrupt(agent, signer)
+
+    events = await _agui_events(agent, _agui_input(_approve(interrupt['id'], editedArgs={'path': 'a.txt'})), signer)
+
+    assert _run_errors(events) == []
+    assert agent.executed == [('a.txt', None)]
+
+
+@requires_ag_ui_interrupts
+async def test_ag_ui_a_ticket_is_only_valid_for_the_agent_that_issued_it():
+    issuer, other = DeleteAgent(), DeleteAgent()
+    issuer.agent.name = 'issuer'
+    other.agent.name = 'other'
+    signer = HMACHistorySigner({'k1': KEY_A})
+    interrupt = await _agui_interrupt(issuer, signer)
+
+    rejected = await _agui_events(other, _agui_input(_approve(interrupt['id'])), signer)
+    accepted = await _agui_events(issuer, _agui_input(_approve(interrupt['id'])), signer)
+
+    assert _run_errors(rejected) == [IsStr(regex='.*carries no valid approval ticket.*')]
+    assert other.executed == []
+    assert _run_errors(accepted) == []
+    assert issuer.executed == [('a.txt', None)]
 
 
 @requires_ag_ui_interrupts

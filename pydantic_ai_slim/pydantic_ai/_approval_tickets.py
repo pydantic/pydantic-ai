@@ -17,7 +17,7 @@ from typing import Any, Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from . import _utils
-from ._deferred import DeferredToolResults, ToolDenied
+from ._deferred import DeferredToolResults, ToolApproved, ToolDenied
 from .exceptions import UserError
 from .history_signing import HistorySigner
 from .messages import ToolCallPart
@@ -74,6 +74,14 @@ class ApprovalTicket(BaseModel):
     """When the ticket expires, in seconds since the epoch, or `None` if it doesn't."""
 
 
+def _bound(value: str | None) -> bytes:
+    """`value` as a length-prefixed field of a signature context, or a marker for none."""
+    if value is None:
+        return b'\x00'
+    encoded = value.encode()
+    return b'\x01' + len(encoded).to_bytes(4, 'big') + encoded
+
+
 class IssuedTicket(NamedTuple):
     """A minted approval ticket, ready to send to the client."""
 
@@ -89,16 +97,17 @@ class ApprovalTickets:
     scope: str | None
     """The authenticated user or tenant the tickets are for: `UIAdapter.conversation_scope`."""
     ttl: timedelta | None
+    audience: str | None = None
+    """The agent the tickets are for, by its `name`: a ticket from another agent sharing the signer's key isn't valid here."""
 
     @property
     def _context(self) -> bytes:
-        """What the signature covers besides the payload: the ticket domain and the scope, which the token doesn't carry.
+        """What the signature covers besides the payload: the ticket domain, the scope and the audience, which the token doesn't carry.
 
-        Binding the scope through the signature keys it to the signer's own key, as `HMAC(key, scope)` would,
-        so the client neither learns the scope nor can test a guess of it against the token.
+        Binding them through the signature keys them to the signer's own key, as `HMAC(key, scope)` would,
+        so the client neither learns them nor can test a guess against the token.
         """
-        scope = b'\x00' if self.scope is None else b'\x01' + self.scope.encode()
-        return b'pai-ticket\x00' + scope
+        return b'pai-ticket\x00' + _bound(self.scope) + _bound(self.audience)
 
     def mint(self, call: ToolCallPart, *, run_id: str, conversation_id: str | None) -> IssuedTicket:
         """Mint the ticket for a call in a run's `DeferredToolRequests.approvals`."""
@@ -136,7 +145,9 @@ class ApprovalTickets:
 
         Raises a `UserError`, which rejects the request, for an answer without a ticket, with one this
         signer didn't issue for this scope, or with one issued for another call, another conversation or
-        other arguments. `ToolApproved.override_args` are allowed: the ticket covers what the model asked for.
+        other arguments, or for another audience (agent). `ToolApproved.override_args` that differ from the arguments
+        the ticket covers are not supported and raise too: the ticket covers what the model asked for, so the call is
+        approved or denied as proposed.
 
         An answer whose ticket expired is replaced by a denial, so the model can ask again. The others record
         the scope in `DeferredToolResults.answered_by`.
@@ -150,8 +161,9 @@ class ApprovalTickets:
         approvals = dict(results.approvals)
         answered_by = dict(results.answered_by)
         now = _utils.now_utc().timestamp()
-        for tool_call_id in results.approvals:
+        for tool_call_id, approval in results.approvals.items():
             ticket = self._checked_ticket(tool_call_id, tokens.get(tool_call_id), calls, conversation_id)
+            _reject_edited_args(tool_call_id, approval, calls[tool_call_id])
             answerer = self.scope
             if ticket.exp is not None and now >= ticket.exp:
                 approvals[tool_call_id] = ToolDenied(EXPIRED_APPROVAL_MESSAGE)
@@ -190,3 +202,13 @@ class ApprovalTickets:
                 f'Tool call {tool_call_id!r} in the history is not the call its approval ticket was issued for.'
             )
         return ticket
+
+
+def _reject_edited_args(tool_call_id: str, approval: Any, call: ToolCallPart) -> None:
+    """Raise for an approval that replaces the arguments the ticket covers."""
+    if isinstance(approval, ToolApproved) and approval.override_args is not None:
+        if canonical_json(approval.override_args) != canonical_json(call.args_as_dict()):
+            raise UserError(
+                f'Editing the arguments of tool call {tool_call_id!r} is not supported with approval tickets: the '
+                f'ticket covers the arguments the model proposed, so approve or deny the call as proposed.'
+            )
