@@ -222,6 +222,11 @@ def _run_editor_command(command: Sequence[str]) -> int:  # pragma: no cover
     return subprocess.call(list(command))
 
 
+def _hides_content(file: ReviewedFile) -> bool:
+    """Whether `file` is shown without all of its changed content: cut short, binary, filtered, or too large."""
+    return file.truncated or (not file.lines and file.note not in ('Empty file.', 'Mode changed.'))
+
+
 def checkout_file(root: Path, path: str) -> Path | None:
     """`path` under `root`, or `None` when it is rooted, drive-qualified, or resolves outside `root`.
 
@@ -987,12 +992,10 @@ class DiffBrowser:
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 
     def _mark_reviewed(self, *, confirmed: bool) -> None:
-        if not confirmed and (self.snapshot.omitted or any(file.truncated for file in self.snapshot.files)):
-            # The checkpoint covers the whole tree, so marking a cut-short view would hide what it left out.
+        if not confirmed and (self.snapshot.omitted or any(map(_hides_content, self.snapshot.files))):
+            # The checkpoint covers the whole tree, so marking a view that left content out would hide it.
             self._confirming_mark = True
-            self.notice = (
-                'This view leaves out files or cuts diffs short. Press Ctrl+A again to mark everything reviewed.'
-            )
+            self.notice = 'This view leaves out files or content. Press Ctrl+A again to mark everything reviewed.'
             return
         try:
             dropped = self.reload(mark_reviewed=True)

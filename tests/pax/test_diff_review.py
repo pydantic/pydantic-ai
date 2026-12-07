@@ -208,12 +208,22 @@ def test_split_patches_decodes_git_quoted_paths() -> None:
         '@@ -0,0 +1 @@\n'
         '+d = 4\n'
     )
-    known = {'quote"name.py', 'space "q".py', 'item_é\t\\x.py'}
-    bodies = split_patches(patch, known)
+    bodies = split_patches(patch)
     assert '+a = 1' in bodies['quote"name.py']
     assert '+b = 2' in bodies['space "q".py']
     assert '-c = 3' in bodies['item_é\t\\x.py']
     assert '+d = 4' in bodies['unmatched.py']
+
+    # Git's tab after a plain name with a space is a separator; a name ending in a tab is quoted.
+    spaced = split_patches(
+        'diff --git a/access policy.py b/access policy.py\n--- /dev/null\n+++ b/access policy.py\t\n@@ -0,0 +1 @@\n+e = 5\n'
+        'diff --git "a/access policy.py\\t" "b/access policy.py\\t"\n--- /dev/null\n+++ "b/access policy.py\\t"\n'
+        '@@ -0,0 +1 @@\n+f = 6\n'
+    )
+    assert {path: body.splitlines()[-1] for path, body in spaced.items()} == {
+        'access policy.py': '+e = 5',
+        'access policy.py\t': '+f = 6',
+    }
 
 
 async def test_mnemonic_and_custom_diff_prefixes_keep_diffs_intact(repo: Path) -> None:

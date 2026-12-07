@@ -412,7 +412,7 @@ async def _fetch_patches(
         text = raw.decode(errors='surrogateescape')
         if hit_limit and '\n' in text:
             text = text.rsplit('\n', 1)[0]
-        batch_bodies = split_patches(text, set(batch))
+        batch_bodies = split_patches(text)
         bodies.update(batch_bodies)
         if hit_limit:
             _mark_truncated_tail(batch, batch_bodies, batches[batch_idx + 1 :], truncated_paths)
@@ -460,7 +460,7 @@ def parse_diff_listing(listing: str) -> list[GitDiffFile]:
     return files
 
 
-def split_patches(patch: str, known_paths: set[str]) -> dict[str, str]:
+def split_patches(patch: str) -> dict[str, str]:
     """Map each repo-relative path to its unified diff body from `--- ` onward."""
     found: dict[str, str] = {}
     for block in patch.split('\ndiff --git '):
@@ -470,7 +470,7 @@ def split_patches(patch: str, known_paths: set[str]) -> dict[str, str]:
         old, _, rest = body.partition('\n+++ ')
         new = rest.partition('\n')[0]
         prefix, raw_name = ('a/', old) if new == '/dev/null' else ('b/', new)
-        path = _normalize_patch_path(raw_name, prefix, known_paths)
+        path = _unquote_git_path(raw_name).removeprefix(prefix)
         if path in found:
             # A type change, such as a file becoming a symlink, is a deletion and an addition of one path: keep both.
             modes = ''.join(f'\\ {line}\n' for line in header.split('\n') if line.startswith('new file mode'))
@@ -489,21 +489,15 @@ def _decode_git_escape(match: re.Match[bytes]) -> bytes:
 
 
 def _unquote_git_path(raw: str) -> str:
-    """Decode Git's C-quoted patch header path (including optional trailing tab after closing quote)."""
-    candidate = raw[:-1] if raw.endswith('"\t') else raw
+    """Decode Git's patch header path: C-quoted, or plain with the tab Git appends to names containing spaces.
+
+    A name holding a tab is always quoted, so a plain header's trailing tab is only the separator.
+    """
+    candidate = raw.removesuffix('\t')
     if len(candidate) >= 2 and candidate.startswith('"') and candidate.endswith('"'):
         unescaped = _GIT_ESCAPE_RE.sub(_decode_git_escape, candidate[1:-1].encode(errors='surrogateescape'))
         return unescaped.decode(errors='surrogateescape')
-    return raw
-
-
-def _normalize_patch_path(raw_name: str, prefix: str, known_paths: set[str]) -> str:
-    unquoted = _unquote_git_path(raw_name)
-    candidate = unquoted.removeprefix(prefix)
-    if candidate in known_paths:
-        return candidate
-    stripped = candidate.removesuffix('\t')
-    return stripped if stripped in known_paths else candidate
+    return candidate
 
 
 def clip_diff_chars(diff: str, *, max_chars: int = MAX_DIFF_CHARS) -> tuple[str, bool]:

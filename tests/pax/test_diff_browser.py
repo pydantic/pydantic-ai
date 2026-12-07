@@ -342,6 +342,25 @@ def test_note_on_a_line_sharing_its_context_is_not_kept() -> None:
     assert match(anchor=at(line=12), context=diff_context_lines(lines, 3)) == (True, set())
 
 
+def test_mark_reviewed_asks_again_when_content_is_not_shown(tmp_path: Path) -> None:
+    """Binary-looking files may be source hidden by `-diff`, so Ctrl+A asks again; empty files do not."""
+
+    def bundle(*files: ReviewedFile) -> ReviewBundle:
+        return ReviewBundle(
+            repo_root=tmp_path,
+            all=DiffSnapshot(scope='all', files=files, base='main'),
+            uncommitted=DiffSnapshot(scope='uncommitted', files=files, base='HEAD'),
+            since_review=DiffSnapshot(scope='since_review', has_checkpoint=False),
+        )
+
+    hidden, events = make_browser(tmp_path, bundle=bundle(ReviewedFile(path='a.py', status='M', note='Binary file.')))
+    hidden.handle_key('ctrl-a')
+    assert events == [] and 'Press Ctrl+A again' in hidden.notice
+    empty, events = make_browser(tmp_path, bundle=bundle(ReviewedFile(path='e.py', status='A', note='Empty file.')))
+    empty.handle_key('ctrl-a')
+    assert events == ['mark_reviewed']
+
+
 def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
     """Reloading after edits shifts notes whose context moved and marks unmatched notes outdated instead of mis-anchoring."""
     target = tmp_path / 'src' / 'app.py'
