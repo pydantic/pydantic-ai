@@ -74,6 +74,7 @@ from pydantic_ai.capabilities import (
     CompactionThreshold,
     DynamicCapability,
     Hooks,
+    LocalWorkspace,
     ModelFallback,
     NativeCompaction,
     PrepareTools,
@@ -6739,14 +6740,7 @@ async def test_per_run_capability_contributing_executing_toolset_still_rejected_
     with workflow_raises(
         UserError,
         snapshot(
-            'Capabilities added per-run inside a DBOS workflow are not supported: Toolset. DBOS registers '
-            'durable steps when a capability is bound to the agent, before the workflow starts. A capability '
-            'added per-run therefore has no registered durable steps for the toolsets it contributes or its own '
-            '`@durable_operation` methods. A per-run capability that chooses or wraps the model (`resolve_model_id`, '
-            '`get_model` or `get_wrapper_model`) is refused too, because only the model ID reaches the model request '
-            'step, so it would be bypassed there. Only capabilities that add hooks, instructions or settings can be '
-            'added per-run; attach the rest at agent construction time so `DBOSDurability.for_agent()` can register '
-            'their durable steps.'
+            "Capabilities added per-run inside a DBOS workflow are not supported: Toolset. DBOS registers durable steps when a capability is bound to the agent, before the workflow starts. A capability added per-run therefore has no registered durable steps for the toolsets it contributes or its own `@durable_operation` methods. A per-run capability that wraps the run's toolsets (`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, and one that supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent construction time so `DBOSDurability.for_agent()` can register their durable steps."
         ),
     ):
         await run_with_toolset_capability()
@@ -6767,6 +6761,26 @@ async def test_per_run_capability_wrapping_toolsets_rejected_inside_workflow(dbo
 
     with pytest.raises(UserError, match='not supported: _PerRunWrapperAddsToolset'):
         await run_with_wrapper_capability()
+
+
+async def test_per_run_workspace_capability_rejected_inside_workflow(dbos: DBOS, tmp_path: Path) -> None:
+    """A per-run workspace policy would be lost in steps, which rebuild the workspace from the agent's capabilities."""
+    agent = Agent(
+        _durability_fn_model,
+        name='durability_per_run_workspace',
+        capabilities=[LocalWorkspace(str(tmp_path)), DBOSDurability()],
+    )
+
+    @DBOS.workflow()
+    async def run_with_read_only_workspace() -> None:
+        await agent.run(
+            'Hello',
+            workspace=LocalWorkspaceBackend(str(tmp_path)),
+            capabilities=[LocalWorkspace(str(tmp_path), read_only=True)],
+        )
+
+    with pytest.raises(UserError, match='not supported: LocalWorkspace'):
+        await run_with_read_only_workspace()
 
 
 class _CustomExecutingToolset(AbstractToolset[Any]):
@@ -7042,14 +7056,7 @@ async def test_dbos_durability_override_capabilities_follow_the_per_run_rules(db
         with workflow_raises(
             UserError,
             snapshot(
-                'Capabilities added per-run inside a DBOS workflow are not supported: _OverrideAddedOperation. DBOS '
-                'registers durable steps when a capability is bound to the agent, before the workflow starts. A '
-                'capability added per-run therefore has no registered durable steps for the toolsets it contributes '
-                'or its own `@durable_operation` methods. A per-run capability that chooses or wraps the model '
-                '(`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID '
-                'reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, '
-                'instructions or settings can be added per-run; attach the rest at agent construction time so '
-                '`DBOSDurability.for_agent()` can register their durable steps.'
+                "Capabilities added per-run inside a DBOS workflow are not supported: _OverrideAddedOperation. DBOS registers durable steps when a capability is bound to the agent, before the workflow starts. A capability added per-run therefore has no registered durable steps for the toolsets it contributes or its own `@durable_operation` methods. A per-run capability that wraps the run's toolsets (`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, and one that supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent construction time so `DBOSDurability.for_agent()` can register their durable steps."
             ),
         ):
             await run_agent()
@@ -7117,21 +7124,14 @@ async def test_dbos_durability_override_capabilities_entered_inside_a_workflow(d
     with workflow_raises(
         UserError,
         snapshot(
-            'Capabilities added per-run inside a DBOS workflow are not supported: _OverrideAddedOperation. DBOS '
-            'registers durable steps when a capability is bound to the agent, before the workflow starts. A '
-            'capability added per-run therefore has no registered durable steps for the toolsets it contributes '
-            'or its own `@durable_operation` methods. A per-run capability that chooses or wraps the model '
-            '(`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID '
-            'reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, '
-            'instructions or settings can be added per-run; attach the rest at agent construction time so '
-            '`DBOSDurability.for_agent()` can register their durable steps.'
+            "Capabilities added per-run inside a DBOS workflow are not supported: _OverrideAddedOperation. DBOS registers durable steps when a capability is bound to the agent, before the workflow starts. A capability added per-run therefore has no registered durable steps for the toolsets it contributes or its own `@durable_operation` methods. A per-run capability that wraps the run's toolsets (`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, and one that supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent construction time so `DBOSDurability.for_agent()` can register their durable steps."
         ),
     ):
         await run_with_operation()
     with workflow_raises(
         UserError,
         snapshot(
-            'Capabilities added per-run inside a DBOS workflow are not supported: Toolset. DBOS registers durable steps when a capability is bound to the agent, before the workflow starts. A capability added per-run therefore has no registered durable steps for the toolsets it contributes or its own `@durable_operation` methods. A per-run capability that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent construction time so `DBOSDurability.for_agent()` can register their durable steps.'
+            "Capabilities added per-run inside a DBOS workflow are not supported: Toolset. DBOS registers durable steps when a capability is bound to the agent, before the workflow starts. A capability added per-run therefore has no registered durable steps for the toolsets it contributes or its own `@durable_operation` methods. A per-run capability that wraps the run's toolsets (`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, and one that supplies a workspace (`get_workspace`) because units rebuild it from the agent's own capabilities. One that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the model ID reaches the model request step, so it would be bypassed there. Only capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent construction time so `DBOSDurability.for_agent()` can register their durable steps."
         ),
     ):
         await run_with_function_toolset()

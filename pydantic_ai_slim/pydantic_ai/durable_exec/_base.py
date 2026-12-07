@@ -1191,8 +1191,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         """Reject per-run capabilities that need registering when the agent is built.
 
         That's any capability contributing an executing toolset (directly or through `get_wrapper_toolset`) or
-        `@durable_operation` methods, or choosing or wrapping the model through `resolve_model_id`, `get_model` or
-        `get_wrapper_model`.
+        `@durable_operation` methods, supplying a workspace, or choosing or wrapping the model through
+        `resolve_model_id`, `get_model` or `get_wrapper_model`.
         """
         if not self.in_durable_context or not isinstance(
             self.get_durable_operation_backend(), RegisteredOperationBackend
@@ -1231,6 +1231,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                 contributes_executing_toolset(capability)
                 or any(type(leaf).get_wrapper_toolset not in _PASSTHROUGH_WRAPPER_TOOLSETS for leaf in leaves)
                 or any(collect_capability_operations(leaf) for leaf in leaves)
+                # Units rebuild the workspace from the construction-time capabilities, losing a per-run policy.
+                or capability._has_get_workspace
                 or capability.has_resolve_model_id
                 or capability._can_supply_model
                 or capability._can_wrap_model
@@ -1249,9 +1251,13 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             f'supported: {names}. {self.engine_name} registers durable {self.durable_unit_plural} when a '
             f'capability is bound to the agent, before the {self.durable_container_noun} starts. A capability '
             f'added per-run therefore has no registered durable {self.durable_unit_plural} for the toolsets it '
-            f'contributes or its own `@durable_operation` methods. A per-run capability that chooses or wraps the '
-            f'model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is refused too, because only the '
-            f'model ID reaches the model request {self.durable_unit_noun}, so it would be bypassed there. Only '
+            f"contributes or its own `@durable_operation` methods. A per-run capability that wraps the run's "
+            'toolsets (`get_wrapper_toolset`) is refused because its wrapper runs outside the durable wrapping, '
+            "and one that supplies a workspace (`get_workspace`) because units rebuild it from the agent's own "
+            'capabilities. '
+            'One that chooses or wraps the model (`resolve_model_id`, `get_model` or `get_wrapper_model`) is '
+            f'refused too, because only the model ID reaches the model request {self.durable_unit_noun}, so it '
+            f'would be bypassed there. Only '
             f'capabilities that add hooks, instructions or settings can be added per-run; attach the rest at agent '
             f'construction time so `{type(self).__name__}.for_agent()` can register their durable '
             f'{self.durable_unit_plural}.'
