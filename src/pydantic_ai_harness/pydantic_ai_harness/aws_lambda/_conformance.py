@@ -25,8 +25,8 @@ checkpoint."""
 SUPPORT: Mapping[str, Support] = {
     'BackgroundTools': Support(
         'broken',
-        'the engine runs tool calls sequentially, so `BackgroundTools` runs the call in the foreground, and warns: no '
-        "follow-up delivers its result, which the suite can't count yet",
+        'the engine runs tool calls sequentially, so `BackgroundTools` runs the call in the foreground (and warns), '
+        "and no follow-up request delivers its result, which the suite can't count yet",
         match=r'the run recorded 2 `model\.request` units',
         issue=15912,
     ),
@@ -38,7 +38,8 @@ SUPPORT: Mapping[str, Support] = {
     ),
     'ModelFallback': Support(
         'broken',
-        "the fallback model makes the call under its own `model.request` unit, which the suite can't count yet",
+        "the step model's request fails and the fallback model's replaces it, so the run records one completed "
+        "`model.request` unit fewer than the suite counts, which it can't account for yet",
         match=r'the run recorded 1 `model\.request` units',
         issue=15912,
     ),
