@@ -33,6 +33,7 @@ from pydantic_ai_harness.compaction._shared import (
     find_safe_cutoff,
     find_token_cutoff,
     is_harness_data,
+    leaves_out_workspace,
     safe_cutoff_from,
 )
 
@@ -122,7 +123,8 @@ class SlidingWindowCompaction(AbstractCapability[AgentDepsT]):
             # Every model is sent the history from the latest compaction on, so the note can't go ahead of one in the
             # tail, such as a provider's: that one is left out with the rest.
             cutoff = safe_cutoff_from(messages, latest[0] + 1)
-            if cutoff >= len(messages):
+            if cutoff >= len(messages) or leaves_out_workspace(messages, cutoff):
+                # The next run finds its workspace in the latest response, which can't be left out.
                 return None
         standing, _ = split_standing_prompt(messages)
         first = find_first_user_message(messages) if self.preserve_first_user_message else None

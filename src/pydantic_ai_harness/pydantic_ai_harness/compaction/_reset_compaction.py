@@ -47,6 +47,7 @@ from pydantic_ai_harness.compaction._shared import (
     is_harness_data,
     is_user_part,
     iter_tool_pairs,
+    leaves_out_workspace,
     record_span_attributes,
     safe_cutoff_from,
     user_turn_starts,
@@ -311,7 +312,8 @@ class ResetCompaction(AbstractCapability[AgentDepsT]):
             # Every model is sent the history from the latest compaction on, so the notice can't go ahead of one in
             # the tail, such as a provider's: that one is cleared with the rest.
             cutoff = safe_cutoff_from(messages, latest[0] + 1)
-            if cutoff >= len(messages):
+            if cutoff >= len(messages) or leaves_out_workspace(messages, cutoff):
+                # The next run finds its workspace in the latest response, which can't be cleared.
                 return None
         standing, _ = split_standing_prompt(messages)
         first = find_first_user_message(messages)

@@ -97,6 +97,7 @@ from pydantic_ai_harness.compaction._shared import (
     harness_data_origin,
     is_harness_data,
     is_realtime_model,
+    leaves_out_workspace,
     record_failed_compaction,
     record_span_attributes,
     safe_cutoff_from,
@@ -869,15 +870,8 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
     async def _summarized(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         """The history with its older messages summarized, or `None` when there's nothing to summarize."""
         messages = request.messages
-        if self.keep_tokens is not None:
-            cutoff = find_token_cutoff(messages, self.keep_tokens, self.tokenizer)
-        else:
-            cutoff = find_safe_cutoff(messages, self.keep_messages)
-        if (latest := latest_compaction(messages)) is not None:
-            # Every model is sent the history from the latest compaction on, so the new summary has to come after the
-            # earlier one: it summarizes it too, and the messages after it up to the cutoff.
-            cutoff = safe_cutoff_from(messages, max(cutoff, latest[0] + 1))
-        if cutoff <= 0 or cutoff >= len(messages):
+        cutoff = self._cutoff(messages)
+        if cutoff is None:
             return None
 
         # The standing system prompt as core counts it, verbatim: a history from an earlier release can hold its
@@ -933,6 +927,21 @@ class SummarizingCompaction(AbstractCapability[AgentDepsT]):
         assert isinstance(part, CompactionPart)
         usage = None if isinstance(written, str) else written.usage
         return handler_result('summarizing', request, result, part, usage=usage)
+
+    def _cutoff(self, messages: list[ModelMessage]) -> int | None:
+        """Where the messages to summarize end, or `None` when there's nothing to summarize."""
+        if self.keep_tokens is not None:
+            cutoff = find_token_cutoff(messages, self.keep_tokens, self.tokenizer)
+        else:
+            cutoff = find_safe_cutoff(messages, self.keep_messages)
+        if (latest := latest_compaction(messages)) is not None:
+            # Every model is sent the history from the latest compaction on, so the new summary has to come after the
+            # earlier one: it summarizes it too, and the messages after it up to the cutoff.
+            cutoff = safe_cutoff_from(messages, max(cutoff, latest[0] + 1))
+            if leaves_out_workspace(messages, cutoff):
+                # The next run finds its workspace in the latest response, which can't be summarized away.
+                return None
+        return None if cutoff <= 0 or cutoff >= len(messages) else cutoff
 
     def _retain_user_turns(
         self, split: list[ModelMessage], to_summarize: list[ModelMessage], preserved: list[ModelMessage]

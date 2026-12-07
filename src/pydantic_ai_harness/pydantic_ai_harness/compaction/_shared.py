@@ -419,6 +419,14 @@ def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
     return cutoff
 
 
+def leaves_out_workspace(messages: list[ModelMessage], cutoff: int) -> bool:
+    """Whether a cut at *cutoff* leaves out the latest response when it names a workspace.
+
+    A cutoff moved past a provider's compaction in that response does, and the next run would lose its workspace.
+    """
+    return _keeping_workspace(messages, cutoff) < cutoff
+
+
 def _include_tool_dependencies(messages: list[ModelMessage], cutoff: int) -> int:
     """Expand a suffix to include all original tool calls required by its results."""
     dependencies = _tool_dependencies(messages)

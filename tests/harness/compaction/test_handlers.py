@@ -31,6 +31,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
@@ -266,8 +267,31 @@ class TestProviderCompactionInTheTail:
         assert not any(part is provider for message in compacted for part in message.parts)
         assert compacted[record.kept_from :] == history[-2:]
 
+    @pytest.mark.parametrize('handler', ['sliding_window', 'reset', 'summarizing'])
+    async def test_the_response_naming_the_workspace_is_not_left_out_with_a_provider_compaction(
+        self, handler: str
+    ) -> None:
+        """The next run finds its workspace in the latest response, so a compaction that would leave it out declines."""
+        ref = WorkspaceRef(provider='sandbox', id='sb-1')
+        history = [
+            *_tool_turns(3),
+            _user('more'),
+            ModelResponse(
+                parts=[CompactionPart(content=None, provider_name='openai'), TextPart('ok')], workspace_ref=ref
+            ),
+            _user('next'),
+        ]
+        work_log = WorkLog[None](InMemoryWorkLogStore())
+        capabilities: list[AbstractCapability[None]] = {
+            'sliding_window': [SlidingWindowCompaction(keep_messages=1)],
+            'reset': [work_log, ResetCompaction(work_log, keep_messages=1)],
+            'summarizing': [SummarizingCompaction(_summarizer(), keep_messages=1)],
+        }[handler]
+        result = await Agent(TestModel(), capabilities=capabilities).compact_history(history)
+        assert result.compactions == []
+        latest = next(m for m in reversed(result.all_messages()) if isinstance(m, ModelResponse))
+        assert latest.workspace_ref == ref
 
-class TestSummaryUsage:
     async def test_summary_requests_count_as_run_requests_and_their_tokens_as_compaction_usage(self) -> None:
         summaries: list[str] = []
         agent = Agent(
