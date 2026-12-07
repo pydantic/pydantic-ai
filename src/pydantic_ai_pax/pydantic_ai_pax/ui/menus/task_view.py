@@ -33,9 +33,10 @@ from termflow.live.console import default_console_io
 from termflow.tui.keys import Key
 from termflow.tui.terminal import terminal_size
 
-from pydantic_ai.messages import ModelMessage, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, NativeToolCallPart, TextPart, ToolCallPart, UserPromptPart
 from pydantic_ai_harness.sub_agents import DelegationTask
 from pydantic_ai_pax.plugins import TaskInfo
+from pydantic_ai_pax.runtime.native_tool_calls import native_call
 from pydantic_ai_pax.runtime.tasks import Tasks, task_tree
 from pydantic_ai_pax.ui.menus.menu_worker import run_worker, worker_stopping
 from pydantic_ai_pax.ui.rendering import theme
@@ -125,8 +126,9 @@ def transcript_blocks(task: DelegationTask, messages: Sequence[ModelMessage] | N
             blocks.append(_quote(prompt_text(part)))
         elif isinstance(part, TextPart):
             blocks.append(part.content)
-        elif isinstance(part, ToolCallPart):
-            call = _clip(f'{part.tool_name} {part.args_as_json_str()}', 96).replace('`', "'")
+        elif isinstance(part, ToolCallPart | NativeToolCallPart):
+            tool = part if isinstance(part, ToolCallPart) else native_call(part)
+            call = _clip(f'{tool.tool_name} {tool.args_as_json_str()}', 96).replace('`', "'")
             blocks.append(f'- `{call}`')
     if task.status == 'finished' and task.outcome != 'ok' and task.output:
         blocks.append(f'**{task.outcome}:** {task.output}')

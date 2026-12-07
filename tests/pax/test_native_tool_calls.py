@@ -1,0 +1,122 @@
+"""Tool calls a provider runs itself show like function tool calls, marked with the provider."""
+
+import io
+
+from rich.console import Console
+
+from pydantic_ai.messages import (
+    ModelRequest,
+    ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    PartEndEvent,
+    PartStartEvent,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai_pax import StreamRenderer
+from pydantic_ai_pax.builtin_plugins.web.protocol import EventTranslator, Item, ItemAdded, ToolDone, history_entries
+from pydantic_ai_pax.runtime.native_tool_calls import native_call, native_result
+from pydantic_ai_pax.ui.menus.task_view import transcript_blocks
+from pydantic_ai_pax.ui.rendering.history import render_history
+from tests.pax.test_task_view import task
+
+SEARCH = NativeToolCallPart('web_search', {'query': 'pydantic ai'}, 'ws1', provider_name='anthropic')
+SEARCH_RESULT = NativeToolReturnPart(
+    'web_search',
+    [
+        {'type': 'web_search_result', 'title': 'Docs', 'url': 'https://ai.pydantic.dev/'},
+        {'type': 'web_search_result', 'title': 'Repo', 'url': 'https://github.com/pydantic/pydantic-ai'},
+    ],
+    'ws1',
+    provider_name='anthropic',
+)
+MCP = NativeToolCallPart(
+    'mcp_server:linear',
+    {'action': 'call_tool', 'tool_name': 'list_issues', 'tool_args': {'team': 'AI'}},
+    'mcp1',
+    provider_name='claude-agent',
+)
+MCP_RESULT = NativeToolReturnPart(
+    'mcp_server:linear',
+    {'content': [{'type': 'text', 'text': 'no access\nretry later'}], 'is_error': True},
+    'mcp1',
+    provider_name='claude-agent',
+)
+
+
+def test_mcp_call_names_server_and_tool_with_its_arguments() -> None:
+    call = native_call(MCP)
+    assert (call.tool_name, call.args, call.tool_call_id) == (
+        'linear/list_issues (claude-agent)',
+        {'team': 'AI'},
+        'mcp1',
+    )
+
+
+def test_other_results_show_as_the_model_got_them() -> None:
+    code = NativeToolReturnPart('code_execution', {'stdout': '4', 'content': [{'type': 'image'}]}, 'c1')
+    assert native_result(code).content == '{"stdout":"4","content":[{"type":"image"}]}'
+    assert native_result(code).tool_name == 'code_execution (provider)'
+
+
+def test_task_view_lists_native_calls() -> None:
+    record = task()
+    record.messages = [ModelResponse(parts=[MCP])]
+    assert transcript_blocks(record)[-1] == '- `linear/list_issues (claude-agent) {"team":"AI"}`'
+
+
+async def test_stream_shows_native_calls_and_result_summaries() -> None:
+    output = io.StringIO()
+    renderer = StreamRenderer(Console(file=output, width=100), stop_loading=lambda: None)
+    for index, part in enumerate((SEARCH, SEARCH_RESULT, MCP, MCP_RESULT)):
+        await renderer.on_stream_event(PartStartEvent(index=index, part=part))
+        await renderer.on_stream_event(PartEndEvent(index=index, part=part))
+    await renderer.finish()
+    assert output.getvalue() == (
+        '● web_search (anthropic) query="pydantic ai"\n'
+        '  ⎿ 2 results: ai.pydantic.dev, github.com\n'
+        '\n'
+        '● linear/list_issues (claude-agent) team="AI"\n'
+        '  ⎿ no access\n'
+        '\n'
+    )
+
+
+async def test_resumed_history_shows_native_calls() -> None:
+    output = io.StringIO()
+    console = Console(file=output, width=100)
+    messages = [
+        ModelRequest(parts=[UserPromptPart('search')]),
+        ModelResponse(parts=[SEARCH, SEARCH_RESULT, TextPart('Found it.')]),
+    ]
+    await render_history(messages, console=console, renderer=StreamRenderer(console, stop_loading=lambda: None))
+    assert (
+        '● web_search (anthropic) query="pydantic ai"\n  ⎿ 2 results: ai.pydantic.dev, github.com\n'
+        in output.getvalue()
+    )
+
+
+def test_web_shows_native_calls_live_and_from_history() -> None:
+    translate = EventTranslator().translate
+    assert translate(PartStartEvent(index=0, part=SEARCH)) == []
+    [added] = translate(PartEndEvent(index=0, part=SEARCH))
+    assert isinstance(added, ItemAdded)
+    assert (added.item.name, added.item.args, added.item.state) == (
+        'web_search (anthropic)',
+        '{"query":"pydantic ai"}',
+        'running',
+    )
+    assert translate(PartStartEvent(index=1, part=MCP_RESULT)) == [
+        ToolDone(id='mcp1', text='{"error":"no access\\nretry later"}', state='done')
+    ]
+
+    entries = history_entries([ModelResponse(parts=[MCP, MCP_RESULT])])
+    assert entries[0] == Item(
+        id='mcp1',
+        kind='tool',
+        name='linear/list_issues (claude-agent)',
+        args='{"team":"AI"}',
+        text='{"error":"no access\\nretry later"}',
+        state='done',
+    )

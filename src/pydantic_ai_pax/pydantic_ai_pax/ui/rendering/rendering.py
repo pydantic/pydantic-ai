@@ -46,6 +46,7 @@ from pydantic_ai import (
     ThinkingPartDelta,
 )
 from pydantic_ai_pax.config import ToolCallDisplay
+from pydantic_ai_pax.runtime.native_tool_calls import native_stream_event
 from pydantic_ai_pax.runtime.sandbox_calls import DelegationToolCallEvent, SandboxCallOrder
 from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
@@ -485,6 +486,7 @@ class StreamRenderer:
             return
         if isinstance(event, CapabilityEvent) and await self._render_capability(event):
             return
+        event = native_stream_event(event) or event
         match event:
             case PartStartEvent() if isinstance(event.part, (TextPart, ThinkingPart)):
                 await self._stream_part(event.index, event.part)

@@ -22,6 +22,7 @@ from pydantic_ai_harness.file_system import FileChangeRequestedEvent, FileEdited
 from pydantic_ai_harness.shell import CommandFinishedEvent, CommandOutputEvent, CommandStartedEvent
 from pydantic_ai_harness.shell._persistent import command_output
 from pydantic_ai_pax.config import ToolCallDisplay
+from pydantic_ai_pax.runtime.native_tool_calls import NativeToolResultEvent
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
@@ -376,7 +377,7 @@ class ToolOutput:
         self._labels[tool_call_id] = label
 
     def render_result(self, event: FunctionToolResultEvent) -> None:
-        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows nothing more."""
+        """Mark a call that failed, was refused, was interrupted, or has to be retried; a success shows only a native call's summary."""
         if event.part.outcome != 'success':
             lines = event.part.model_response_str(wrap_if_error=False).strip().splitlines()
             reason = lines[0] if lines else event.part.outcome
@@ -395,6 +396,10 @@ class ToolOutput:
             block.extend(command_output(event.part.content, pid=pid))
         if reason:
             self._row(event.part.tool_call_id, reason, role=theme.ERROR, name=event.part.tool_name)
+            self.console.print()
+        elif isinstance(event, NativeToolResultEvent):
+            summary = event.part.model_response_str().strip().split('\n', 1)[0]
+            self._row(event.part.tool_call_id, summary, role=theme.MUTED, name=event.part.tool_name)
             self.console.print()
 
     def _shell_chunk(self, event: CommandOutputEvent) -> None:

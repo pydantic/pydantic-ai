@@ -28,6 +28,8 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     TextPart,
     TextPartDelta,
     ThinkingPart,
@@ -56,6 +58,7 @@ from pydantic_ai_pax.runtime.eager_timing import NESTED_CALL
 from pydantic_ai_pax.runtime.forks import failure_line
 from pydantic_ai_pax.runtime.imported_history import is_typed_prompt
 from pydantic_ai_pax.runtime.monty_cells import NOTE_PREFIX
+from pydantic_ai_pax.runtime.native_tool_calls import native_call, native_result, native_stream_event
 from pydantic_ai_pax.runtime.rewind import rewind_points
 from pydantic_ai_pax.runtime.sandbox_calls import SandboxCallFinishedEvent, SandboxCallStartedEvent
 from pydantic_ai_pax.runtime.session import STEERING
@@ -1275,7 +1278,7 @@ def _join_tool_result(history: _HistoryEntriesContext, part: ToolReturnPart) -> 
 
 
 def _add_response_entries(history: _HistoryEntriesContext, response: ModelResponse) -> None:
-    """Add `response`'s text, thinking, and tool calls."""
+    """Add `response`'s text, thinking, and tool calls, native ones with their results."""
     for part in response.parts:
         match part:
             case TextPart() if part.content:
@@ -1284,6 +1287,10 @@ def _add_response_entries(history: _HistoryEntriesContext, response: ModelRespon
                 history.entries.append(Item(id=f'h{len(history.entries)}', kind='thinking', text=part.content))
             case ToolCallPart():
                 _add_tool_call(history, part)
+            case NativeToolCallPart():
+                _add_tool_call(history, native_call(part))
+            case NativeToolReturnPart():
+                _join_tool_result(history, native_result(part))
             case _:
                 pass
 
@@ -1353,6 +1360,7 @@ class EventTranslator:
         ]
 
     def _translate(self, event: AgentStreamEvent) -> list[ItemMessage]:
+        event = native_stream_event(event) or event
         if isinstance(event, PartStartEvent):
             return self._start(event)
         if isinstance(event, PartDeltaEvent):
