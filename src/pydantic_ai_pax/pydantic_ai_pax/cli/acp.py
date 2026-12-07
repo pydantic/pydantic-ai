@@ -350,6 +350,33 @@ async def _advertised_models(model: Model | str | None, *, store: SettingsStore)
     return advertised or None
 
 
+def _validate_launch_plugins(launch_plugins: Sequence[str]) -> None:
+    for plugin_name in launch_plugins:
+        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
+            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
+
+
+def _lookup_session(
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]],
+    session_id: str,
+) -> tuple[AbstractAgent[None, str], LiveRuntime]:
+    entry = sessions.get(session_id)
+    if entry is None:
+        raise acp.RequestError.invalid_params({'session_id': f'Unknown session: {session_id}'})
+    return entry[0], entry[1].live_session
+
+
+async def _close_all_sessions(
+    sessions: dict[str, tuple[StockAgent[None, str], SessionPlugins[None], AsyncExitStack]],
+    reason: SessionEndReason,
+) -> None:
+    with CancelScope(shield=True):
+        async with AsyncExitStack() as cleanup:
+            for _agent, loader, stack in list(sessions.values()):
+                cleanup.push_async_callback(_close_session_parts, loader, stack, reason)
+            sessions.clear()
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *,
@@ -398,9 +425,7 @@ async def open_acp_agent(
             )
         return
 
-    for plugin_name in launch_plugins:
-        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
-            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
+    _validate_launch_plugins(launch_plugins)
     effective = (
         settings
         if settings is not None
@@ -445,17 +470,11 @@ async def open_acp_agent(
         sessions[session.session_id] = (session_agent, loader, stack)
         return config
 
-    def get_session_context(session_id: str) -> tuple[AbstractAgent[None, str], LiveRuntime]:
-        entry = sessions.get(session_id)
-        if entry is None:
-            raise acp.RequestError.invalid_params({'session_id': f'Unknown session: {session_id}'})
-        return entry[0], entry[1].live_session
-
     reason: SessionEndReason = 'error'
     try:
         yield _ManagedPaxACPAgent(
             on_close=close_session,
-            session_context=get_session_context,
+            session_context=partial(_lookup_session, sessions),
             name=name,
             version=version,
             session_config=build_session,
@@ -465,11 +484,7 @@ async def open_acp_agent(
         )
         reason = 'exit'
     finally:
-        with CancelScope(shield=True):
-            async with AsyncExitStack() as cleanup:
-                for _agent, loader, stack in list(sessions.values()):
-                    cleanup.push_async_callback(_close_session_parts, loader, stack, reason)
-                sessions.clear()
+        await _close_all_sessions(sessions, reason)
 
 
 async def serve_acp(
