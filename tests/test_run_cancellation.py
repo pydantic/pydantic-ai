@@ -3231,3 +3231,33 @@ async def test_cancel_from_before_model_request_skips_prepare_model_request():
         await agent.run('go')
 
     assert prepared == []
+
+
+async def test_cancel_from_a_task_a_tool_left_running_after_the_run_finished_is_a_noop():
+    """A task a tool started that calls `RunContext.cancel()` once the run has finished changes nothing: the run keeps
+    its result, and the call doesn't cancel the finished run's task (#16334)."""
+    release = anyio.Event()
+    spawned: list[asyncio.Task[None]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('spawn', {})])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def spawn(ctx: RunContext) -> str:
+        async def cancel_later() -> None:
+            await release.wait()
+            ctx.cancel()
+
+        # Inherits the run-work context, so its `RunContext.cancel()` is the run's own cancel request.
+        spawned.append(asyncio.create_task(cancel_later()))
+        return 'spawned'
+
+    result = await agent.run('go')
+    release.set()
+    await spawned[0]
+
+    assert result.output == 'done'
