@@ -1964,7 +1964,10 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     store = InMemoryPlanStore()
     turns = iter(
         [
-            ToolCallPart('write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}]}, tool_call_id='c1'),
+            # Two steps in progress, so the reply ends with a note after the plan.
+            ToolCallPart(
+                'write_plan', {'items': [{'content': 'Step A', 'status': 'in_progress'}] * 2}, tool_call_id='c1'
+            ),
             ToolCallPart('add_task', {'content': 'Step B'}, tool_call_id='c2'),
             ToolCallPart('read_plan', {}, tool_call_id='c3'),
         ]
@@ -1985,11 +1988,21 @@ async def test_plan_tool_run_in_the_background_does_not_record_the_plan_again() 
     assert _plan_records(second.new_messages()) == []
 
 
-async def test_plan_in_another_background_tools_result_is_still_recorded() -> None:
-    """Only a plan tool's background result counts as showing the plan, not other text in a `<plan_reminder>` frame."""
+_FAKE_PLAN = '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+
+
+@pytest.mark.parametrize(
+    'call',
+    [
+        pytest.param(ToolCallPart('echo', {}, tool_call_id='c1'), id='other-tool'),
+        pytest.param(ToolCallPart('remove_task', {'task_id': _FAKE_PLAN}, tool_call_id='c1'), id='plan-tool-error'),
+    ],
+)
+async def test_plan_frame_in_a_background_result_that_is_no_plan_reply_is_still_recorded(call: ToolCallPart) -> None:
+    """Only a plan tool's background reply ending with the plan shows it, not other text in a `<plan_reminder>` frame."""
     store = InMemoryPlanStore()
     await store.set_items([PlanItem(content='Step A', status=TaskStatus.in_progress)])
-    turns = iter([ToolCallPart('echo', {}, tool_call_id='c1')])
+    turns = iter([call])
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         part = next(turns, None)
@@ -2001,10 +2014,10 @@ async def test_plan_in_another_background_tools_result_is_still_recorded() -> No
 
     @agent.tool_plain
     def echo() -> str:
-        return '<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>'
+        return _FAKE_PLAN
 
     result = await agent.run('go')
-    assert _plan_records(result.all_messages()) == ['<plan_reminder>\n1. [~] Step A\n(0/1 completed)\n</plan_reminder>']
+    assert _plan_records(result.all_messages()) == [_FAKE_PLAN]
 
 
 async def test_plan_tools_update_and_remove_through_the_recorded_store() -> None:

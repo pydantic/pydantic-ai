@@ -170,10 +170,13 @@ def frame_plan_text(plan: str) -> str:
 
 
 def plan_in_reply(reply: str) -> str | None:
-    """The framed plan a plan tool's reply ends with: its last `<plan_reminder>` frame, as the frame's body is escaped."""
+    """The framed plan a plan tool's reply ends with, before its note: the last frame, as the frame's body is escaped.
+
+    A reply that doesn't end with the frame, such as an error echoing the model's arguments, shows no plan.
+    """
+    reply = reply.removesuffix(_MULTI_IN_PROGRESS_NOTE)
     start = reply.rfind(open_tag(_PLAN_REMINDER_TAG))
-    end = reply.find(close := close_tag(_PLAN_REMINDER_TAG), start)
-    return reply[start : end + len(close)] if 0 <= start < end else None
+    return reply[start:] if start >= 0 and reply.endswith(close_tag(_PLAN_REMINDER_TAG)) else None
 
 
 class _PlanReply(str):
@@ -552,8 +555,12 @@ class PlanningToolset(FunctionToolset[AgentDepsT]):
         """
         store = await resolve_run_store(ctx, self._capability, self)
         # Tracked from the start, as a background call can change the store before its reply arrives.
-        run_capability = find_run_capability(ctx, self._capability, self) or self._capability
-        calls = run_capability._plan_calls  # pyright: ignore[reportPrivateUsage]
+        # Only a run's own copy tracks them: it prunes them, unlike a capability a durable worker shares across runs.
+        run_capability = find_run_capability(ctx, self._capability, self)
+        if run_capability is None or run_capability is self._capability:
+            calls: set[str] = set()
+        else:
+            calls = run_capability._plan_calls  # pyright: ignore[reportPrivateUsage]
         calls.add(call_id := ctx.tool_call_id or '')
         result: Any = None
         try:
