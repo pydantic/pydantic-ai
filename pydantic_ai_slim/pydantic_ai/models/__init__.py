@@ -545,8 +545,9 @@ class ModelRequestParameters:
     ephemeral_turn: EphemeralTurn | None = None
     """The [`run_ephemeral`][pydantic_ai.agent.AbstractAgent.run_ephemeral] side turn this request belongs to, if any.
 
-    Set only on the side turn's own requests, not on those of runs nested inside it. Models refuse provider-side
-    conversation state for it and, when it restricts tools, drop provider-native passthrough tools from their settings.
+    Also set, with `nested=True`, on the requests of runs nested inside it. Models refuse provider-side conversation
+    state for any of them, since a side turn writes nothing durable, and drop provider-native passthrough tools from
+    their settings when it [`restricts_tools`][pydantic_ai.tools.EphemeralTurn.restricts_tools].
     """
 
     def instruction_visibility_of(self, part: InstructionPart) -> InstructionVisibility:

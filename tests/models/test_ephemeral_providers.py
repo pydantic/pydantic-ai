@@ -139,8 +139,8 @@ async def test_openai_conversation_id_rejected_during_run_ephemeral(allow_model_
     with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
         await auto_agent.run_ephemeral('Side question')
 
-    # A sub-agent a selected tool runs inside the side turn keeps its own provider-side conversation.
-    sub_client = MockOpenAIResponses.create_mock([resp.Response.model_validate(_MINIMAL_CODEX_RESPONSE)])
+    # A sub-agent a selected tool runs inside the side turn can't write to a provider-side conversation either.
+    sub_client = MockOpenAIResponses.create_mock([])
     sub_agent = Agent(
         OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=sub_client)),
         model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_sub'),
@@ -151,8 +151,8 @@ async def test_openai_conversation_id_rejected_during_run_ephemeral(allow_model_
     async def ask_sub() -> str:
         return (await sub_agent.run('Nested question')).output
 
-    await host.run_ephemeral('Side question', tools=['ask_sub'])
-    assert 'conv_sub' in str(get_mock_responses_kwargs(sub_client)[0]['conversation'])
+    with pytest.raises(UserError, match=r'`openai_conversation_id` cannot be used during `run_ephemeral\(\)`'):
+        await host.run_ephemeral('Side question', tools=['ask_sub'])
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')

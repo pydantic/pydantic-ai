@@ -2441,7 +2441,7 @@ async def _prepare_request_parameters(
             deferred_capability_ids=deferred_capability_ids,
             loaded_capability_ids=run_context.loaded_capability_ids,
         ),
-        ephemeral_turn=None if (turn := ctx.deps.ephemeral_turn) is None or turn.nested else turn,
+        ephemeral_turn=ctx.deps.ephemeral_turn,
         output_mode=output_schema.mode,
         output_tools=output_tools,
         output_object=output_schema.object_def,
