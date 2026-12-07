@@ -401,6 +401,13 @@ async def test_rewriting_around_a_held_edit_keeps_the_ahead_order(tmp_path: Path
         shell.edit_queued(fifth.id, '/compact again')
         live.stop_editing()
         assert live.queued_messages[2:] == ('/model', '/compact again', 'fourth', '/help')
+        for text in ('p1', '/new', 'p2'):
+            shell.send_input(text)
+        live.edit_queue_entry(next(entry for entry in live.queued_prompts() if entry.text == '/new'))
+        shell.send_input('/compact x')
+        shell.edit_queued(next(entry for entry in live.queued_prompts() if entry.text == 'p2').id, '/compact y')
+        live.stop_editing()
+        assert live.queued_messages[-4:] == ('p1', '/new', '/compact x', '/compact y'), 'a held command still blocks'
         shell.bind(None)
 
 

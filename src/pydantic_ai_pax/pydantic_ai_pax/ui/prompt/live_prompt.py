@@ -314,10 +314,11 @@ class LivePrompt:
         was, entry.text = entry.text, text
         if entry is not self._editing and self.commands.runs_ahead(was) != self.commands.runs_ahead(text):
             index = self._submissions.index(entry)
+            behind_held = index >= self._held_barrier()  # and then stays behind the command held for editing
             self._discard(entry)  # which moves a held edit's anchor off it
-            self._submissions.insert(
-                requeue_index(self._submissions, index, entry, runs_ahead=self.commands.runs_ahead), entry
-            )
+            barrier = self._held_barrier() if behind_held else 0
+            index = requeue_index(self._submissions, index, entry, runs_ahead=self.commands.runs_ahead)
+            self._submissions.insert(max(index, barrier), entry)
             self._submitted.set()
         self.queue_changed()
         self.paint()
@@ -338,12 +339,16 @@ class LivePrompt:
         if not isinstance(value, QueuedPrompt):
             self._submissions.append(value)
         else:
-            self._submissions.insert(
-                queue_index(self._submissions, text=value.text, runs_ahead=self.commands.runs_ahead), value
-            )
+            index = queue_index(self._submissions, text=value.text, runs_ahead=self.commands.runs_ahead)
+            self._submissions.insert(max(index, self._held_barrier()), value)
             self.queue_changed()
         self._submitted.set()
         self.paint()
+
+    def _held_barrier(self) -> int:
+        """The return slot of a command held for editing, which a `/compact` queued meanwhile stays behind; else 0."""
+        held = self._editing
+        return self._return_index() if held is not None and input_kind(held.text) != 'prompt' else 0
 
     def wake(self) -> None:
         """Wake an idle reader once, without changing its draft, history, or queue."""
