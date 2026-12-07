@@ -1181,6 +1181,62 @@ async def test_all_failed_streaming() -> None:
     assert exceptions[0].body == {'error': 'test error'}
 
 
+async def test_fallback_stream_response_exception_group_survives_debounce() -> None:
+    """Streaming with debouncing re-raises the typed `FallbackExceptionGroup` with its attempt records.
+
+    The debounced cleanup in `_cleanup_temporal_group` used `contextlib.suppress`, whose `raise rest` re-split
+    the group into a plain `ExceptionGroup`, dropping the subtype and its `attempts`.
+    """
+
+    def failing(name: str) -> FunctionModel:
+        async def stream(_messages: list[ModelMessage], _agent_info: AgentInfo) -> AsyncIterator[str]:
+            raise ModelAPIError(name, 'Connection was closed')
+            yield ''  # pragma: no cover
+
+        return FunctionModel(stream_function=stream, model_name=name)
+
+    agent = Agent(FallbackModel(failing('first'), failing('second')))
+
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        async with agent.run_stream('hello') as result:
+            [_ async for _ in result.stream_response(debounce_by=0.1)]  # pragma: lax no cover
+    group = exc_info.value
+    assert [attempt.model_name for attempt in group.attempts] == ['first', 'second']
+    assert all(attempt.outcome == 'error' for attempt in group.attempts)
+    assert [type(error) for error in group.exceptions] == [ModelAPIError, ModelAPIError]
+
+    # Without debouncing, the typed group was already propagated unchanged; keep that as the contrast.
+    with pytest.raises(FallbackExceptionGroup) as no_debounce_exc_info:
+        async with agent.run_stream('hello') as result:
+            [_ async for _ in result.stream_response(debounce_by=None)]  # pragma: lax no cover
+    assert [attempt.model_name for attempt in no_debounce_exc_info.value.attempts] == ['first', 'second']
+
+
+async def test_fallback_stream_output_exception_group_survives_debounce() -> None:
+    """`stream_output()` with debouncing re-raises the typed `FallbackExceptionGroup` with its attempt records.
+
+    It delegates to `stream_response()` and so runs through the same debounced cleanup that used to re-split
+    the group.
+    """
+
+    def failing(name: str) -> FunctionModel:
+        async def stream(_messages: list[ModelMessage], _agent_info: AgentInfo) -> AsyncIterator[str]:
+            raise ModelAPIError(name, 'Connection was closed')
+            yield ''  # pragma: no cover
+
+        return FunctionModel(stream_function=stream, model_name=name)
+
+    agent = Agent(FallbackModel(failing('first'), failing('second')))
+
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        async with agent.run_stream('hello') as result:
+            [_ async for _ in result.stream_output(debounce_by=0.1)]  # pragma: lax no cover
+    group = exc_info.value
+    assert [attempt.model_name for attempt in group.attempts] == ['first', 'second']
+    assert all(attempt.outcome == 'error' for attempt in group.attempts)
+    assert [type(error) for error in group.exceptions] == [ModelAPIError, ModelAPIError]
+
+
 async def failure_before_first_event_stream(
     _model_messages: list[ModelMessage], _agent_info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
