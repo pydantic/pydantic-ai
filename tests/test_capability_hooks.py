@@ -950,6 +950,40 @@ class TestModelRequestHooks:
         assert result.output == 'from swap model'
         assert after_models[0] is swap_target
 
+    async def test_hooks_registers_process_history_functions_in_order(self):
+        """Constructor kwarg, bare decorator and parameterized decorator, sync and async, run in registration order."""
+        log: list[str] = []
+
+        def first(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('kwarg')
+            return messages
+
+        hooks = Hooks(process_history=first)
+
+        @hooks.on.process_history
+        async def second(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator')
+            return messages
+
+        @hooks.on.process_history(timeout=5)
+        async def third(ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+            log.append('decorator with timeout')
+            return messages[-1:]
+
+        history: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart('first')]),
+            ModelResponse(parts=[TextPart('a')]),
+        ]
+        result = await Agent(FunctionModel(simple_model_function), capabilities=[hooks]).run(
+            'hi', message_history=history
+        )
+
+        assert log == ['kwarg', 'decorator', 'decorator with timeout']
+        first_message = result.all_messages()[0]
+        assert isinstance(first_message, ModelRequest)
+        assert [part.content for part in first_message.parts if isinstance(part, UserPromptPart)] == ['hi']
+        assert repr(hooks) == "Hooks({'process_history': 3})"
+
 
 class TestToolValidateHooks:
     async def test_tool_validate_hooks_fire(self):
@@ -2808,6 +2842,63 @@ class TestModelRequestErrorHooks:
         agent = Agent(FunctionModel(failing_model), capabilities=[RecoverModelCap()])
         result = await agent.run('hello')
         assert result.output == 'recovered response'
+
+    @pytest.mark.parametrize(
+        ('returned', 'expected'),
+        [
+            pytest.param(
+                None,
+                'An `on_model_request_error` hook returned None instead of a `ModelResponse`. '
+                'Return a `ModelResponse` to recover from the error, or raise to let it propagate.',
+                id='none',
+            ),
+            pytest.param(
+                'not a response',
+                "An `on_model_request_error` hook returned 'not a response' instead of a `ModelResponse`. "
+                'Return a `ModelResponse` to recover from the error, or raise to let it propagate.',
+                id='str',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_on_model_request_error_returning_a_non_response_raises_user_error(
+        self, returned: str | None, expected: str, streaming: bool
+    ):
+        """A hook that returns anything but a `ModelResponse` fails the run with an error naming the hook and the value.
+
+        Not a VCR test: the defect is in the hook's return value, which any failed model call reaches, so a
+        `FunctionModel` failure stands in for a provider's.
+        """
+
+        @dataclass
+        class ReturnsNonResponseCap(AbstractCapability[None]):
+            async def on_model_request_error(
+                self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+            ) -> ModelResponse:
+                return returned  # pyright: ignore[reportReturnType]
+
+        def failing_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError('model exploded')
+
+        async def failing_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            raise RuntimeError('model exploded')
+            yield  # pragma: no cover
+
+        agent = Agent(
+            FunctionModel(failing_model, stream_function=failing_stream),
+            deps_type=NoneType,
+            capabilities=[ReturnsNonResponseCap()],
+        )
+        with pytest.raises(UserError) as exc_info:
+            if streaming:
+                async with agent.run_stream('hello') as stream:
+                    await stream.get_output()  # pragma: lax no cover
+            else:
+                await agent.run('hello')
+
+        assert str(exc_info.value) == expected
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+        assert str(exc_info.value.__cause__) == 'model exploded'
 
     async def test_recovered_response_rejected_with_model_retry_counts_its_usage(self):
         """A recovered response `after_model_request` rejects stays in history for context, and its usage counts."""
