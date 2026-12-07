@@ -14,6 +14,7 @@ from rich.console import Console
 
 from pydantic_ai import Agent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     AgentCapability,
     Capability,
     CombinedCapability,
@@ -599,14 +600,20 @@ class TestSkillCatalog:
         other, broken = tmp_path / 'other', tmp_path / 'broken'
         write_skill(other / '.agents' / 'skills', 'deploy', description='Other deploy.')
         write_skill(broken / '.agents' / 'skills', 'release')
-        load = Skills[None].load
+        load, for_run = Skills[None].load, Skills[None].for_run
 
-        async def fail(self: Skills[None], workspace: LocalWorkspaceBackend) -> SkillCatalog:
-            if Path(await workspace.working_dir()) in (project.resolve(), broken.resolve()):
+        async def fail_at_load(self: Skills[None], workspace: LocalWorkspaceBackend) -> SkillCatalog:
+            if Path(await workspace.working_dir()) == project.resolve():
                 raise PermissionError(13, 'Permission denied')
             return await load(self, workspace)
 
-        monkeypatch.setattr(Skills, 'load', fail)
+        async def fail_in_broken(self: Skills[None], ctx: RunContext[None]) -> AbstractCapability[None]:
+            if Path(await ctx.workspace.working_dir()) == broken.resolve():
+                raise PermissionError(13, 'Permission denied')
+            return await for_run(self, ctx)
+
+        monkeypatch.setattr(Skills, 'load', fail_at_load)
+        monkeypatch.setattr(Skills, 'for_run', fail_in_broken)
         loaded, output = await load_coder()
 
         assert output.getvalue().startswith('Skills are off: [Errno 13] Permission denied')
@@ -616,7 +623,7 @@ class TestSkillCatalog:
         assert {'read_file', 'shell'} <= set(seen.tools)
         # A run in another directory, such as an ACP session's, still reads its own skills.
         assert '- deploy: Other deploy.' in (await run_once(loaded, other)).instructions
-        with pytest.warns(UserWarning, match=r'Skills are off: \[Errno 13\] Permission denied \(in .*broken\)'):
+        with pytest.warns(UserWarning, match=r'Skills are off: \[Errno 13\] Permission denied'):
             assert 'release' not in (await run_once(loaded, broken)).instructions
 
     async def test_skills_are_off_where_clai_has_no_local_workspace(

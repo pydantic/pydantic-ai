@@ -47,7 +47,7 @@ from pydantic_ai_harness.compaction import (
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repo_context import RepoContext
 from pydantic_ai_harness.require_verification import RequireVerification
-from pydantic_ai_harness.skills import SkillCatalog, SkillDefinition, Skills
+from pydantic_ai_harness.skills import SkillDefinition, Skills
 from pydantic_ai_harness.sub_agents import ModelOption, SubAgent, SubAgents, TaskControl
 from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, WarnOnCacheBusts
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
@@ -432,7 +432,7 @@ class _ProjectSkills(WrapperCapability[DepsT]):
     """`coder`'s `Skills` for the project directory, as the group holds it until another `Skills` combines with it."""
 
     skills_in: Callable[[Path], Awaitable[Skills[DepsT] | None]] = field(kw_only=True)
-    """The model's `Skills` for a directory, or `None` where its folders fail to load."""
+    """The model's `Skills` for a directory, or `None` where the project directory's failed to load."""
 
     async def for_run(self, ctx: RunContext[DepsT]) -> AbstractCapability[DepsT]:
         if not ctx.workspace.attached:
@@ -444,8 +444,14 @@ class _ProjectSkills(WrapperCapability[DepsT]):
         skills = await self.skills_in(Path(await ctx.workspace.working_dir()))
         if skills is None:
             return CombinedCapability([])
-        run = self if skills is self.skills else replace(self, wrapped=CombinedCapability([skills]))
-        return await super(_ProjectSkills, run).for_run(ctx)
+        if skills is self.skills:
+            return await super().for_run(ctx)
+        try:
+            return await super(_ProjectSkills, replace(self, wrapped=CombinedCapability([skills]))).for_run(ctx)
+        except (UserError, ValueError, OSError) as exc:
+            # As at load: a folder that fails there leaves skills out of this run, not the file and shell tools.
+            warnings.warn(terminal_text(f'Skills are off: {exc}', keep=''), UserWarning, stacklevel=2)
+            return CombinedCapability([])
 
 
 @dataclass
@@ -486,7 +492,8 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
     def __init__(self, host: PluginHost[DepsT], settings: CoderSettings) -> None:
         super().__init__(host, settings)
         self._skills: Skills[DepsT] | None = None
-        self._skills_by_repository: dict[tuple[Path, ...], Skills[DepsT] | None] = {}
+        self._skills_repository: tuple[Path, ...] = ()
+        self._skills_off = False
         self._skill_workspace: LocalWorkspaceBackend | None = None
         self._skill_definitions: tuple[SkillDefinition, ...] = ()
         self._skill_notices: tuple[str, ...] = ()
@@ -508,50 +515,49 @@ class CoderPlugin(Plugin[CoderSettings, DepsT]):
         if not self.settings.skill_folders or not supports_local_workspace():
             return
         directory = self.host.workspace
-        self._skills, catalog = await self._read_skills(await _repository(directory))
+        self._skills_repository = await _repository(directory)
+        libraries = await self._skill_libraries(self._skills_repository)
+        self._skills = self._model_skills(libraries)
         self._skill_workspace = LocalWorkspaceBackend(directory)
-        if isinstance(catalog, str):
-            self._skill_notices = (catalog,)
+        listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
+        try:
+            catalog = await listed.load(self._skill_workspace)
+        except (UserError, ValueError, OSError) as exc:
+            # A misconfigured or unreadable folder would otherwise fail every turn, so runs here leave skills
+            # out and the file and shell tools still load.
+            self._skill_notices = (f'Skills are off: {exc}',)
+            self._skills_off = True
             return
         self._skill_definitions = catalog.skills
         # Only skipped skills are reported. Fields such as `allowed-tools` belong to other clients that share
         # the skill folders, so naming them at every launch would be a warning nobody can act on.
         self._skill_notices = tuple(skipped.message for skipped in catalog.skipped)
 
-    async def _read_skills(self, directories: tuple[Path, ...]) -> tuple[Skills[DepsT], SkillCatalog | str]:
-        """The model's `Skills` for a directory and its parents up to the git root, and every skill they hold.
+    async def _skill_libraries(self, directories: Sequence[Path]) -> list[str]:
+        """`skill_folders` for a directory and its parents up to the git root; the directory itself stays relative."""
+        _, *parents = directories
+        return self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
 
-        A misconfigured or unreadable folder would otherwise fail every turn there, so the catalog is then why
-        skills are off, and runs in `directory` leave them out while the file and shell tools still load.
+    def _model_skills(self, libraries: Sequence[str]) -> Skills[DepsT]:
+        """The model's skills, without the ones turned off.
+
+        The setting is the same in every project, so a name this project lacks is skipped. The commands and the
+        settings menu read every skill.
         """
-        # The directory itself stays relative, resolved by the run's workspace.
-        here, *parents = directories
-        libraries = self.settings.skill_libraries(home=Path(await anyio.Path.home()), parents=parents)
-        # The model's skills leave out the ones turned off. The setting is the same in every project, so a
-        # name this project lacks is skipped. The commands and the settings menu read every skill.
-        skills = Skills[DepsT](
+        return Skills[DepsT](
             libraries,
             exclude=self.settings.disabled_skills,
             missing_directories='skip',
             duplicate_names='keep_first',
             unknown_names='skip',
         )
-        listed = Skills[DepsT](libraries, missing_directories='skip', duplicate_names='keep_first')
-        try:
-            catalog: SkillCatalog | str = await listed.load(LocalWorkspaceBackend(here))
-        except (UserError, ValueError, OSError) as exc:
-            catalog = f'Skills are off: {exc}'
-        self._skills_by_repository[directories] = None if isinstance(catalog, str) else skills
-        return skills, catalog
 
     async def _skills_in(self, directory: Path) -> Skills[DepsT] | None:
-        """The model's `Skills` for a run in `directory`, read once per git root; `None` where they fail to load."""
+        """The model's `Skills` for a run in `directory`: the project's, or another repository's, such as an ACP session's."""
         directories = await _repository(directory)
-        if directories not in self._skills_by_repository:
-            _, catalog = await self._read_skills(directories)
-            if isinstance(catalog, str):
-                warnings.warn(f'{catalog} (in {directories[0]})', UserWarning, stacklevel=2)
-        return self._skills_by_repository[directories]
+        if directories == self._skills_repository:
+            return None if self._skills_off else self._skills
+        return self._model_skills(await self._skill_libraries(directories))
 
     async def _offered_models(self) -> tuple[str, ...]:
         """What `/model` lists, for delegation to offer, when it holds a model besides the active one.
