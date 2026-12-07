@@ -2300,6 +2300,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         """
         authored_history = messages
         inline_system = self.profile.get('supports_inline_system_prompts', False)
+        messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
         if _has_instruction_state(messages):
             # The same path choice as the prefix statement in `prepare_request`; on the fallback path
             # `_wrap_non_leading_system_prompts` below `<system>`-wraps the update. Projection must run
@@ -2312,7 +2313,6 @@ class Model(AbstractModel, Generic[InterfaceClient]):
                 prefix=model_request_parameters.instruction_parts if model_request_parameters is not None else None,
             )
         messages = _drop_capability_load_deltas(messages)
-        messages = self._restate_instructions_after_compaction(messages, model_request_parameters)
 
         messages = _render_system_prompt_contexts(
             messages,
@@ -5084,9 +5084,10 @@ def _restate_instructions_after_compaction(
     A provider's compaction item carries the instructions in force when it was made, at the authority the
     provider gives it, after the instruction prefix. An instruction changed since then (the prefix is sent fresh
     on every request) lost to the stale one in the item, on both OpenAI and Anthropic. Restating the current
-    instructions after the item makes them the latest the model reads. Closing the request, never opening it,
-    keeps the restatement out of the standing prompt an adapter hoists. It's the same text on every request
-    after that compaction, so the prompt cache keeps it: its tokens are paid once per compaction.
+    instructions after the item makes them the latest the model reads. It follows the request's own content, so an
+    adapter never hoists it as the standing prompt, and precedes the request's instruction changes, which are newer
+    than the prefix it restates. It's the same text on every request after that compaction, so the prompt cache
+    keeps it: its tokens are paid once per compaction.
     """
     compaction_index = _latest_sent_compaction_index(
         messages, accepts, requires_encrypted_content=requires_encrypted_content
@@ -5101,9 +5102,13 @@ def _restate_instructions_after_compaction(
         return messages
     request_index, request = found
     restatement = SystemPromptPart(content=instructions, timestamp=request.timestamp or _utils.now_utc())
+    at = next(
+        (index for index, part in enumerate(request.parts) if isinstance(part, InstructionDeltaPart)),
+        len(request.parts),
+    )
     return [
         *messages[:request_index],
-        replace(request, parts=[*request.parts, restatement]),
+        replace(request, parts=[*request.parts[:at], restatement, *request.parts[at:]]),
         *messages[request_index + 1 :],
     ]
 

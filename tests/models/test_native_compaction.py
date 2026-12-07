@@ -367,6 +367,37 @@ async def test_the_current_instructions_follow_a_leading_anthropic_compaction(al
 
 
 @openai_only
+async def test_an_instruction_change_after_the_compaction_follows_the_restatement(allow_model_requests: None):
+    """The restatement is the prefix, older than a change the same request carries, so it goes before the change."""
+    client = MockOpenAIResponses.create_mock([_openai_reply(), _openai_reply()])
+    agent = Agent(
+        OpenAIResponsesModel('gpt-5.2', provider=OpenAIProvider(openai_client=client)), instructions='Be brief.'
+    )
+    sign_off: str | None = 'Sign off as Team Alpha.'
+
+    @agent.instructions(name='sign_off', on_change='append')
+    def _sign_off() -> str | None:
+        return sign_off
+
+    first = await agent.run('hi')
+    sign_off = None
+    compaction = ModelResponse(parts=[_openai_compaction()], provider_name='openai')
+    await agent.run(message_history=[compaction, first.all_messages()[0]])
+
+    sent = get_mock_responses_kwargs(client)[-1]
+    assert sent['input'][-1] == snapshot(
+        {
+            'role': 'system',
+            'content': """\
+<pyai:context id="agent:sign_off">
+This context has been withdrawn.
+</pyai:context>\
+""",
+        }
+    )
+
+
+@openai_only
 async def test_a_compaction_this_model_cant_read_isnt_followed_by_a_restatement(allow_model_requests: None):
     """Another provider's compaction isn't sent, so nothing restates the instructions after it."""
     client = MockOpenAIResponses.create_mock(_openai_reply())
