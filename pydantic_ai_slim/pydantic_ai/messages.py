@@ -6421,10 +6421,9 @@ def post_compaction_window(messages: Sequence[ModelMessage]) -> list[ModelMessag
     After compaction, the summary replaces everything before it, so this window is what the model
     effectively works from — at part-level precision for a provider's compaction: within the response
     that carries the compaction part, parts before it are excluded and parts after it are kept. A
-    summary the application wrote into a request opens the window at the start of that request's turn
-    (the consecutive requests around it), since normalizing the history merges them and moves tool
-    results ahead of the summary. With no compaction part in the history, the whole history is
-    returned (as a new list).
+    summary in a request opens the window at the summary too, where every model's request starts: a
+    tool result after it whose call it stands for isn't sent, so it isn't in the window either. With no
+    compaction part in the history, the whole history is returned (as a new list).
 
     This is the boundary rule Pydantic AI itself uses when deriving model-visible state from
     history (discovered tools, loaded capabilities). Capability and toolset authors should apply
@@ -6453,10 +6452,12 @@ def post_compaction_window(messages: Sequence[ModelMessage]) -> list[ModelMessag
     # Indexed iteration rather than `messages[message_index + 1:]`: the runtime `Sequence` contract
     # only requires integer `__getitem__`, so a minimal conforming implementation may reject slices.
     # (`message.parts` is a list.)
-    return [
+    window: list[ModelMessage] = [
         replace(message, parts=list(message.parts[part_index:])),
         *(messages[i] for i in range(message_index + 1, len(messages))),
     ]
+    # The results of calls from before a summary are dropped from the request, as orphans.
+    return _drop_orphaned_tool_results(window) if isinstance(message, ModelRequest) else window
 
 
 def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int, int]:
@@ -6468,27 +6469,12 @@ def _post_compaction_window_start(messages: Sequence[ModelMessage]) -> tuple[int
     """
     for message_index in range(len(messages) - 1, -1, -1):
         message = messages[message_index]
-        if isinstance(message, ModelResponse):
-            # A provider's compaction part sits in a response, which the provider replays from that part on.
-            for part_index in range(len(message.parts) - 1, -1, -1):
-                if isinstance(message.parts[part_index], CompactionPart):
-                    return message_index, part_index
-        elif any(isinstance(part, CompactionPart) for part in message.parts):
-            return _request_turn_start(messages, message_index), 0
+        # A provider's compaction part sits in a response, which the provider replays from that part on; a summary in a
+        # request is where every model's request starts.
+        for part_index in range(len(message.parts) - 1, -1, -1):
+            if isinstance(message.parts[part_index], CompactionPart):
+                return message_index, part_index
     return 0, 0
-
-
-def _request_turn_start(messages: Sequence[ModelMessage], message_index: int) -> int:
-    """Where the turn of the request at `message_index` starts.
-
-    A summary the application wrote sits in a request, and the window opens with that request's turn: the run of
-    consecutive requests that history normalization merges into one, hoisting its tool results ahead of the summary
-    as providers require. Cutting at the part instead would let that reordering decide what was discovered or loaded.
-    """
-    start = message_index
-    while start > 0 and isinstance(messages[start - 1], ModelRequest):
-        start -= 1
-    return start
 
 
 _StatelessArtifactPredicate: TypeAlias = Callable[[ModelResponse, ModelResponsePart | None], bool]
@@ -6573,7 +6559,9 @@ def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunctio
                     *(messages[i] for i in range(message_index + 1, len(messages))),
                 ]
     if summary_index >= 0:
-        return [*post_compaction_window(messages[: summary_index + 1]), *messages[summary_index + 1 :]]
+        return _drop_orphaned_tool_results(
+            [*post_compaction_window(messages[: summary_index + 1]), *messages[summary_index + 1 :]]
+        )
     return list(messages)
 
 

@@ -3048,6 +3048,39 @@ async def test_load_capability_reload_after_compaction_in_same_response_loads_ag
     assert statements == [(2, 'Deferred instructions.'), (4, 'Deferred instructions.')]
 
 
+@pytest.mark.parametrize('summary_first', [True, False])
+async def test_a_summary_beside_a_load_return_stands_for_the_load(summary_first: bool) -> None:
+    """A summary is where every request starts, so a load return next to it, whose call it stands for, isn't sent:
+    the capability isn't loaded, so neither its tools nor its instructions are."""
+
+    def issue_refund() -> str:
+        return 'refunded'  # pragma: no cover
+
+    refunds = Capability[object](
+        id='refunds', description='Refunds.', instructions='Refund runbook.', tools=[issue_refund], defer_loading=True
+    )
+    summary = CompactionPart(content='Summary: the refunds capability was loaded.')
+    load_return = LoadCapabilityReturnPart(content={}, tool_call_id='l1')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('load refunds')]),
+        ModelResponse(parts=[LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='l1')]),
+        ModelRequest(parts=[summary, load_return] if summary_first else [load_return, summary]),
+    ]
+    assert parse_loaded_capabilities(history) == set()
+
+    seen: list[tuple[list[str], str | None]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(([tool.name for tool in info.function_tools], info.instructions))
+        return make_text_response('done')
+
+    await Agent(FunctionModel(model_fn), capabilities=[refunds]).run('refund now', message_history=history)
+
+    [(tools, instructions)] = seen
+    assert 'issue_refund' not in tools
+    assert 'Refund runbook.' not in (instructions or '')
+
+
 @pytest.mark.parametrize('mode', ['parallel', 'sequential'])
 async def test_load_capability_called_twice_in_one_response_loads_once(mode: ParallelExecutionMode) -> None:
     """Only the first `load_capability` call for an id in a response delivers its instructions (#7298).
