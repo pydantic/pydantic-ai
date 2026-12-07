@@ -774,7 +774,8 @@ class Workspace(WorkspaceBackend):
         # Resolve the parents, not the entries, as `remove` does: a symlink at `src` is checked where it is.
         real_source = paths.join(await self.realpath(paths.dirname(source)), paths.basename(source))
         real_destination = paths.join(await self.realpath(paths.dirname(destination)), paths.basename(destination))
-        if is_within(await self.working_dir(), real_source, sep=paths.sep):
+        # `normcase` folds case on Windows, whose filesystems ignore it, so no other spelling of the root gets past.
+        if is_within(paths.normcase(await self.working_dir()), paths.normcase(real_source), sep=paths.sep):
             raise ValueError(f'cannot {verb} the workspace root or its ancestor')
         if is_within(real_destination, real_source, sep=paths.sep):
             raise ValueError(f'cannot {verb} {source!r} onto or into itself')
@@ -796,19 +797,39 @@ class Workspace(WorkspaceBackend):
         if not is_dir:
             return await self._copy_file_through_file_methods(source, destination, mover=mover)
         plan = await self._plan_tree_copy(source, destination)
-        # `_check_transfer` found nothing at `destination`, so the tree there is this call's to remove on failure.
-        await self.make_dir(destination)
+        # What this call created, in order, so a failed copy removes only that: a directory someone else makes in
+        # the tree meanwhile, and what they put there, stays.
+        created: list[str] = []
+        created_dirs: set[str] = set()
         try:
+            for directory in (destination, *(path for _, path, is_dir in plan if is_dir)):
+                if not await self.exists(directory):
+                    created.append(directory)
+                    created_dirs.add(directory)
+                await self.make_dir(directory)
             for entry_source, entry_destination, entry_is_dir in plan:
                 if entry_is_dir:
-                    await self.make_dir(entry_destination)
-                else:
-                    await self._copy_file_through_file_methods(entry_source, entry_destination, mover=mover)
+                    continue
+                # A file in a directory this call made is its own even before the write ends, so a partial one goes.
+                ours = self.paths.dirname(entry_destination) in created_dirs
+                if ours:
+                    created.append(entry_destination)
+                await self._copy_file_through_file_methods(entry_source, entry_destination, mover=mover)
+                if not ours:
+                    created.append(entry_destination)
         except BaseException:
             # Shield only this bounded removal of the partial copy, as the shell filesystem does.
-            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
-                await self.remove(destination)
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
+                await self._remove_created(created)
             raise
+
+    async def _remove_created(self, created: list[str]) -> None:
+        """Remove what a failed tree copy created, last first, keeping a directory someone else has put things in."""
+        for path in reversed(created):
+            with suppress(Exception):
+                if (await self.stat(path)).is_dir and await self.list_dir(path):
+                    continue
+                await self.remove(path)
 
     async def _plan_tree_copy(self, source: str, destination: str) -> list[tuple[str, str, bool]]:
         """Every entry under `source`, parents first, with its new path and whether it is a directory.
@@ -855,8 +876,7 @@ class Workspace(WorkspaceBackend):
             # still there.
             try:
                 await self.write_bytes(temporary, data)
-                await self.remove(destination)
-                await self.write_bytes(destination, data)
+                await self._replace_link_with_file(destination, temporary, data)
             finally:
                 # Shield only this bounded removal of the staged copy, as the shell filesystem does.
                 with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
@@ -870,6 +890,28 @@ class Workspace(WorkspaceBackend):
             with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
                 await self.remove(temporary)
             raise
+
+    async def _replace_link_with_file(self, destination: str, temporary: str, data: bytes) -> None:
+        """Replace the symlink at `destination` with a file holding `data`, using `temporary`, which this call wrote.
+
+        When the backend can move, the link is first moved onto `temporary`, so if this workspace refuses the
+        write at `destination`, the link is moved back.
+        """
+        backend = self._backend
+        while isinstance(backend, Workspace):
+            backend = backend._backend
+        if not isinstance(backend, SupportsMove):
+            await self.remove(destination)
+            return await self.write_bytes(destination, data)
+        await backend.move(destination, temporary)
+        try:
+            await self.write_bytes(destination, data)
+        except BaseException:
+            # Shield only this bounded restore of the link, as the shell filesystem does.
+            with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True):
+                await backend.move(temporary, destination)
+            raise
+        await backend.remove(temporary)
 
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""

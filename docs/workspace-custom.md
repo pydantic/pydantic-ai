@@ -71,7 +71,7 @@ class ProjectNotes(AbstractCapability):
 ## Wrapping a workspace {#wrapping-a-workspace}
 
 Subclass [`WrapperWorkspace`][pydantic_ai.workspaces.WrapperWorkspace], override the operations you want to
-change, and call `self.wrapped` for the rest. This one refuses writes outside the working directory,
+change, and call `self.wrapped` for the rest. This one refuses changes outside the working directory,
 following symlinks, and refuses commands:
 
 ```python
@@ -81,12 +81,23 @@ from pydantic_ai.workspaces import WorkspaceReadOnlyError, WrapperWorkspace
 
 
 class RootedWrites(WrapperWorkspace):
-    async def write_bytes(self, path: str, data: bytes) -> None:
+    async def _check(self, path: str) -> None:
         root = await self.wrapped.realpath(await self.working_dir())
         target = await self.wrapped.realpath(await self.resolve(path))
         if posixpath.commonpath((root, target)) != root:
             raise WorkspaceReadOnlyError('outside the allowed root')
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        await self._check(path)
         await self.wrapped.write_bytes(path, data)
+
+    async def make_dir(self, path: str) -> None:
+        await self._check(path)
+        await self.wrapped.make_dir(path)
+
+    async def remove(self, path: str) -> None:
+        await self._check(path)
+        await self.wrapped.remove(path)
 
     async def run(self, command, **kwargs):
         raise WorkspaceReadOnlyError('commands bypass file policy')
@@ -96,8 +107,8 @@ class RootedWrites(WrapperWorkspace):
   refuses or rewrites commands too. A `run()` override takes and forwards `cwd`.
 - A wrapper that overrides `read_bytes`, `write_bytes`, `make_dir` or `remove` gets
   [`move`][pydantic_ai.workspaces.Workspace.move] and [`copy`][pydantic_ai.workspaces.Workspace.copy] built
-  from its own file methods, so `RootedWrites` also checks where a move or copy writes. Override `move` and
-  `copy` too to keep the backend's own, which can be atomic.
+  from its own file methods, so `RootedWrites` also checks every path a move or copy writes, creates or
+  removes. Override `move` and `copy` too to keep the backend's own, which can be atomic.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.

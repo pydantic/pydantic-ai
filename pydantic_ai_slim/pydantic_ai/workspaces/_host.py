@@ -363,7 +363,7 @@ class HostWorkspaceBackend(
     async def copy(self, src: str, dst: str) -> None:
         """Copy beside `dst` with `shutil.copy2` or `shutil.copytree`, then `os.replace` the copy into place.
 
-        `dst` changes at once, and symlinks are copied as symlinks.
+        `dst` changes at once, symlinks are copied as symlinks, and, as with `cp`, setuid and setgid bits are not.
         """
 
         def copy() -> None:
@@ -594,12 +594,31 @@ def _refuse_non_regular_files(source: Path) -> None:
             raise OSError(f'not a regular file: {str(entry)!r}')
 
 
+def _clear_special_bits(copy: Path) -> None:
+    """Clear setuid and setgid, and a file's sticky bit, at or inside `copy`, as `cp` without `-p` does.
+
+    `copy2` keeps them, but the copy belongs to this process, so a setuid program copied would run as it.
+    """
+    entries = [copy]
+    if copy.is_dir() and not copy.is_symlink():
+        entries += [Path(root, name) for root, dirs, files in os.walk(copy) for name in (*dirs, *files)]
+    for entry in entries:
+        mode = entry.lstat().st_mode
+        if stat_module.S_ISLNK(mode):
+            continue
+        special = stat_module.S_ISUID | stat_module.S_ISGID
+        if not stat_module.S_ISDIR(mode):
+            special |= stat_module.S_ISVTX
+        if mode & special:
+            os.chmod(entry, stat_module.S_IMODE(mode) & ~special)
+
+
 def _replace_with_copy(source: Path, destination: Path) -> None:
     """Copy `source` beside `destination`, then `os.replace` it into place, so `destination` changes at once.
 
     The copy is made in a fresh `0700` directory, so no one else can open it before its mode is copied from
-    `source`. A symlink is copied as a symlink, at the top and inside a tree, and a symlink at `destination` is
-    replaced rather than written through.
+    `source`, less setuid and setgid. A symlink is copied as a symlink, at the top and inside a tree, and a
+    symlink at `destination` is replaced rather than written through.
     """
     _refuse_non_regular_files(source)
     staging = Path(tempfile.mkdtemp(prefix='.pydantic-ai-', suffix='.tmp', dir=destination.parent))
@@ -612,6 +631,7 @@ def _replace_with_copy(source: Path, destination: Path) -> None:
             shutil.copytree(source, temporary, symlinks=True)
         else:
             shutil.copy2(source, temporary)
+        _clear_special_bits(temporary)
         os.replace(temporary, destination)
     finally:
         shutil.rmtree(staging, ignore_errors=True)

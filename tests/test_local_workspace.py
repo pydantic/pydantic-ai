@@ -821,6 +821,22 @@ async def test_move_across_filesystems_copies_then_removes(
     assert (tmp_path / 'moved').exists()
 
 
+async def test_move_across_filesystems_moves_a_directory_symlink_as_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The link is copied as a link and then unlinked, never followed into `shutil.rmtree`."""
+    (tmp_path / 'dir').mkdir()
+    (tmp_path / 'dir' / 'x.txt').write_text('x')
+    (tmp_path / 'link').symlink_to('dir', target_is_directory=True)
+    _cross_device_for(monkeypatch, tmp_path / 'link')
+
+    await Workspace(LocalWorkspaceBackend(tmp_path)).move('link', 'moved')
+
+    assert os.readlink(tmp_path / 'moved') == 'dir'
+    assert not (tmp_path / 'link').is_symlink()
+    assert _tree(tmp_path / 'dir') == {'x.txt': 'x'}
+
+
 async def test_move_across_filesystems_replaces_a_symlink_at_the_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -901,6 +917,33 @@ async def test_a_private_file_is_never_copied_where_others_can_read_it(
     assert staging_modes == [0o700]
     assert stat.S_IMODE((tmp_path / 'out' / 'copied.txt').stat().st_mode) == 0o600
     assert sorted(path.name for path in (tmp_path / 'out').iterdir()) == ['copied.txt']
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='needs POSIX modes')
+@pytest.mark.parametrize('operation', ['copy', 'move across filesystems'])
+async def test_a_copy_drops_setuid_and_setgid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    """As with `cp`, a setuid program copied must not run as this process, which owns the copy."""
+    (tmp_path / 'tool').write_text('t')
+    (tmp_path / 'tool').chmod(0o6755)
+    (tmp_path / 'dir' / 'sub').mkdir(parents=True)
+    (tmp_path / 'dir' / 'sub').chmod(0o2755)
+    (tmp_path / 'dir' / 'sub' / 'tool').write_text('t')
+    (tmp_path / 'dir' / 'sub' / 'tool').chmod(0o7755)
+    if stat.S_IMODE((tmp_path / 'tool').stat().st_mode) != 0o6755:
+        pytest.skip('the filesystem drops setuid and setgid')
+    if operation != 'copy':
+        _cross_device_for(monkeypatch, tmp_path / 'tool', tmp_path / 'dir')
+    workspace = Workspace(LocalWorkspaceBackend(tmp_path))
+    transfer = workspace.copy if operation == 'copy' else workspace.move
+
+    await transfer('tool', 'tool-copy')
+    await transfer('dir', 'dir-copy')
+
+    modes = {
+        name: stat.S_IMODE((tmp_path / name).stat().st_mode)
+        for name in ('tool-copy', 'dir-copy/sub', 'dir-copy/sub/tool')
+    }
+    assert modes == {'tool-copy': 0o755, 'dir-copy/sub': 0o755, 'dir-copy/sub/tool': 0o755}
 
 
 async def test_a_copied_directory_symlink_stays_a_directory_symlink(

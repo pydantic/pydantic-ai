@@ -2836,7 +2836,7 @@ def test_cache_policy_keys_for_workspace_calls_without_a_destination_are_pinned(
     cache_policy = PrefectAgentInputs()
     mock_task_ctx = MagicMock()
 
-    def key_for(value: Any) -> str | None:
+    def key_for(value: WorkspaceCall) -> str | None:
         return cache_policy.compute_key(task_ctx=mock_task_ctx, inputs={'value': value}, flow_parameters={})
 
     assert key_for(WorkspaceCall(method='read_bytes', path='a.txt')) == snapshot('77de69984577c5c5c67721a018bb986f')
