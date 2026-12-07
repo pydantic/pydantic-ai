@@ -214,7 +214,8 @@ def _describe_error(error: BaseException) -> str:
     """
     # An exception group can't be empty, so each level has a first exception to descend to.
     while isinstance(error, BaseExceptionGroup):
-        error = error.exceptions[0]
+        group: BaseExceptionGroup[BaseException] = error
+        error = group.exceptions[0]
     return type(error).__name__
 
 
