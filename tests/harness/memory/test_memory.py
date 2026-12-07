@@ -2460,6 +2460,7 @@ class TestInjection:
         # Restored on the request after compaction, then found there instead of restored again.
         assert len(_memory_contexts(post_compaction_window(result.all_messages()))) == 1
 
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_compaction_mid_run_keeps_the_run_snapshot_current(self) -> None:
         store = InMemoryMemoryStore()
         await _seed(store, 'main/MEMORY.md', '- version A')
@@ -2648,7 +2649,7 @@ class TestInjection:
         assert '[memory is empty]' in sent
         assert sent.index('- likes tea') < sent.index('[memory is empty]')
 
-    async def test_emptied_memory_is_recorded_after_a_summary_replaced_its_snapshot(self) -> None:
+    async def test_emptied_memory_is_recorded_after_a_summary_kept_its_snapshot(self) -> None:
         store = InMemoryMemoryStore()
         mutation = await _seed(store, 'main/MEMORY.md', '- likes tea')
         summarizer = SummarizingCompaction(model=TestModel(custom_output_text='The user likes tea.'), keep_messages=1)
@@ -2661,10 +2662,10 @@ class TestInjection:
 
         second = await agent.run('second', message_history=first.all_messages())
 
-        # The summary still says the user likes tea and no snapshot is left to replace, so the empty one is needed.
-        history = second.all_messages()
-        assert not any('- likes tea' in context for context in _memory_contexts(history))
-        assert _memory_contexts(history)[-1] == '<memory>[memory is empty]</memory>'
+        # The summary keeps the snapshot that says the user likes tea, as a pin, so the empty one follows it.
+        contexts = _memory_contexts(second.all_messages())
+        assert any('- likes tea' in context for context in contexts)
+        assert contexts[-1] == '<memory>[memory is empty]</memory>'
 
     async def test_deferred_approval_resume_restores_a_snapshot_compaction_drops(self) -> None:
         store = InMemoryMemoryStore()

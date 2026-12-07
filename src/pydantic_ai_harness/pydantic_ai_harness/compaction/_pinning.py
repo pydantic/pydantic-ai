@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness._provenance import harness_origin
+from pydantic_ai_harness.memory._capability import MemorySnapshotPart
 
 _PIN_METADATA = 'pydantic-ai-harness.compaction.pin.v1'
 """Model-invisible metadata identifying a pinned item: the whole metadata of a user pin, the `origin` of any other."""
@@ -50,7 +51,13 @@ def pin(content: str, *, source: PinSource = 'user') -> UserPromptPart:
 
 
 def is_pinned(part: object) -> bool:
-    """Return True if *part* carries the pin metadata marker."""
+    """Return True if *part* carries the pin metadata marker, or is a `Memory` snapshot.
+
+    A snapshot is what the run's `Memory` reads its memory from, so the harness strategies keep it as they keep a pin.
+    Interim: a provider's native compaction still drops it, until core lets a capability's parts survive compaction.
+    """
+    if isinstance(part, MemorySnapshotPart):
+        return True
     return (
         isinstance(part, UserPromptPart)
         and not isinstance(part.content, str)
