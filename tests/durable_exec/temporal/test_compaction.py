@@ -300,8 +300,10 @@ _MAIN_HISTORY = Path(__file__).parent / 'histories' / 'trimmed_compaction_record
 async def test_trimmed_compaction_history_recorded_before_trimming_replays():
     """A run recorded before the model-request activity input was trimmed at a compaction part replays without a patch.
 
-    The trim only changes what an activity is given, which a replay doesn't compare with the recorded input, not
-    which activities the workflow schedules, so a run in flight across the upgrade continues.
+    That code replaced the history with the compaction part, where this code keeps the history and cuts each
+    activity's input there instead, so the recorded inputs come from a different code path. The cut only changes
+    what an activity is given, which a replay doesn't compare with the recorded input, not which activities the
+    workflow schedules, so a run in flight across the upgrade continues.
     """
     history = WorkflowHistory.from_json(TrimmedCompactionWorkflow.__name__, _MAIN_HISTORY.read_text())
     scheduled = [
@@ -314,10 +316,13 @@ async def test_trimmed_compaction_history_recorded_before_trimming_replays():
         'agent__temporal_native_compaction_trimming__model_request',
         'agent__temporal_native_compaction_trimming__model_request',
     ]
-    # It was recorded untrimmed: the request after the compaction was given the conversation before it.
+    # The old code replaced the history: the request after the compaction was given only what followed it.
     first_input = ModelMessagesTypeAdapter.validate_python(json.loads(scheduled[1].input.payloads[0].data)['messages'])
-    assert isinstance(first_input[0], ModelRequest)
-    assert [part.content for part in first_input[0].parts if isinstance(part, UserPromptPart)] == ['Hello']
+    holder, request = first_input
+    assert isinstance(holder, ModelResponse)
+    assert holder.parts == [CompactionPart(id='cmp_1', provider_name='function', provider_details=_ENCRYPTED)]
+    assert isinstance(request, ModelRequest)
+    assert [part.content for part in request.parts if isinstance(part, UserPromptPart)] == ['And now?']
 
     await Replayer(workflows=[TrimmedCompactionWorkflow], plugins=[PydanticAIPlugin()]).replay_workflow(history)
 
