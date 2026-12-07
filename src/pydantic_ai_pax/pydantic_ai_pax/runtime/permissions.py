@@ -156,7 +156,8 @@ def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool
         isinstance(part, ToolCallPart)
         and part.tool_call_id in denied
         and part.tool_name == call.tool_name
-        and part.args_as_dict() == call.args_as_dict()
+        # The call under review has its defaults filled in; the earlier one as the model sent it.
+        and part.args_as_dict().items() <= call.args_as_dict().items()
         for message in messages
         if isinstance(message, ModelResponse)
         for part in message.parts

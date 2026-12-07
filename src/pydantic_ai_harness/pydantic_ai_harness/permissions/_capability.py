@@ -261,9 +261,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
             and decision.review
             and self.review is not None
             and _as_sent(call, tool_def, args)
-            and await self.review(ctx, call)
-            # The mode may have changed while the review ran.
-            and self.mode_for(ctx) == mode
+            and await self.review(ctx, replace(call, args=args))
+            # The mode or a rule may have changed while the review ran.
+            and (await self._decide(ctx, self.mode_for(ctx), tool_def=tool_def, args=args)).review
         ):
             decision = decision._replace(verdict='allow', source='reviewed', reason=None)
         _trace(ctx, mode, decision)
@@ -375,7 +375,7 @@ _NO_DEFAULT = object()
 
 
 def _as_sent(call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]) -> bool:
-    """Whether `args` are the model's own arguments plus parameter defaults, so a review of `call` judges what runs.
+    """Whether `args` are the model's own arguments plus parameter defaults, so a review sees nothing the model didn't.
 
     A call whose arguments validation coerced or a hook changed is not, and goes to the person unreviewed.
     """

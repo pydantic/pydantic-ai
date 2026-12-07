@@ -1089,6 +1089,24 @@ class TestPermissionsReview:
 
         assert isinstance((await agent.run('go')).output, DeferredToolRequests)
 
+    async def test_a_rule_that_starts_matching_during_the_review_overrides_its_clearance(self) -> None:
+        locked: list[bool] = [False]
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            locked[0] = True
+            return True
+
+        rule = PermissionRule[None]('ask', tools=lambda ctx, tool_def: locked[0])
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('run_command', {'command': 'ls'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[_SHELL_TOOL],
+            capabilities=[Permissions('auto', rules=[rule], review=review)],
+        )
+
+        assert isinstance((await agent.run('go')).output, DeferredToolRequests)
+
     async def test_a_call_its_tool_holds_for_approval_goes_to_the_person_unreviewed(self) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
             raise NotImplementedError
@@ -1122,7 +1140,7 @@ class TestPermissionsReview:
         )
 
         assert 'hi' in str((await agent.run('go')).output)
-        assert reviewed == [{'command': 'echo hi'}]
+        assert reviewed == [{'command': 'echo hi', 'timeout_seconds': None}]
 
     async def test_a_command_the_review_does_not_clear_goes_to_the_person(self, tmp_path: Path) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
