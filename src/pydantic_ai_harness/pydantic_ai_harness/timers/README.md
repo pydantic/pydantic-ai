@@ -52,7 +52,7 @@ async def run_session() -> None:
         await agent.run('Check CI in 5 minutes.')
 ```
 
-When an external `TimerRegistry` is passed, its timers are listed as the run's detached in-flight work and `keep_run_alive` defaults to `False`: the turn finishes cleanly, and when a timer fires between turns `TimerRegistry` queues its `TimerFiredPart` and calls `on_wakeup(conversation_id)`. When the host starts the automated wake-up turn (`agent.run(None, ...)`), `Timers` automatically enqueues the queued `TimerFiredPart` with `'asap'` priority so it enters the first model request with no synthetic user prompt. If a timer fires while a run is already active, `Timers` delivers it into that run via `ctx.enqueue(..., priority='when_idle')`. Cancelling a timer drops any queued or unacknowledged wake-up for it as well.
+When an external `TimerRegistry` is passed, its timers are listed as the run's in-flight work: detached by default, so the turn finishes cleanly, or drained with `keep_run_alive=True` so the run waits for them. When a timer fires between turns, `TimerRegistry` queues its `TimerFiredPart` and calls `on_wakeup(conversation_id)`. When the host starts the automated wake-up turn (`agent.run(None, ...)`), `Timers` automatically enqueues the queued `TimerFiredPart` with `'asap'` priority so it enters the first model request with no synthetic user prompt. If a timer fires while a run is already active, `Timers` delivers it into that run via `ctx.enqueue(..., priority='when_idle')`. Cancelling a timer drops any queued or unacknowledged wake-up for it as well.
 
 ## Wake-up framing
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import gc
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
@@ -28,7 +27,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai.capabilities import AgentNode, Hooks, NodeResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import AgentStreamEvent, ModelSource
@@ -37,6 +36,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness import Timers
 from pydantic_ai_harness.timers import TimerFiredPart, TimerRegistry
+from pydantic_graph import End
 from tests.harness._recording_durability import RecordingDurability
 from tests.harness.conftest import IsStr
 
@@ -84,6 +84,7 @@ class FakeClock:
     def __init__(self, start: float = 1000.0) -> None:
         self.now = start
         self.waiters: list[tuple[float, anyio.Event]] = []
+        self._slept = anyio.Event()
 
     def __call__(self) -> float:
         return self.now
@@ -96,10 +97,17 @@ class FakeClock:
         event = anyio.Event()
         entry = (wake_at, event)
         self.waiters.append(entry)
+        self._slept.set()
         try:
             await event.wait()
         finally:
             self.waiters.remove(entry)
+
+    async def until_sleeping(self) -> None:
+        """Wait until something sleeps on this clock."""
+        while not self.waiters:
+            self._slept = anyio.Event()
+            await self._slept.wait()
 
     async def advance(self, seconds: float) -> None:
         self.now += seconds
@@ -865,9 +873,9 @@ async def test_overlapping_run_settles_earlier_runs_timer_work() -> None:
     async with registry.opened():
         async with anyio.create_task_group() as tg:
             tg.start_soon(run_first)
+            # The first run's timer work is registered by now; it must settle even though the second run took over
+            # the conversation's wake-ups, whether or not the first run has started waiting yet.
             await first_waiting.wait()
-            for _ in range(30):
-                await anyio.lowlevel.checkpoint()
             results.append((await second_agent.run('Second')).output)
 
     assert sorted(results) == ['Second woken.', 'Waiting.']
@@ -942,10 +950,7 @@ async def test_run_waits_for_timer_host_schedules_mid_run() -> None:
     agent = Agent(_streaming_model(respond), capabilities=[Timers(registry=registry, keep_run_alive=True)])
 
     async def drive_clock() -> None:
-        while step < 1:
-            await anyio.lowlevel.checkpoint()
-        for _ in range(30):
-            await anyio.lowlevel.checkpoint()
+        await clock.until_sleeping()
         await clock.advance(30)
 
     outputs: list[str] = []
@@ -960,6 +965,12 @@ async def test_pause_leaves_other_timer_kind_work_alone() -> None:
     clock = FakeClock()
     step = 0
     other: list[InFlightWork[None]] = []
+
+    async def settle_other(ctx: RunContext[Any], *, node: AgentNode[Any], result: NodeResult[Any]) -> NodeResult[Any]:
+        # Listed before `Timers`, so it runs after `Timers.after_node_run` handled the pause, before the run waits.
+        if isinstance(result, End) and other:
+            ctx.in_flight.settle(other[0])
+        return result
 
     async def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal step
@@ -976,14 +987,12 @@ async def test_pause_leaves_other_timer_kind_work_alone() -> None:
     agent = Agent(
         _streaming_model(respond),
         output_type=[str, DeferredToolRequests],
-        capabilities=[Timers(clock=clock, sleep=clock.sleep)],
+        capabilities=[Hooks(after_node_run=settle_other), Timers(clock=clock, sleep=clock.sleep)],
     )
 
     @agent.tool
     async def start_other(ctx: RunContext[object]) -> str:
-        work = ctx.in_flight.register(kind='timer', name='other', id='other', on_end='drain')
-        other.append(work)
-        asyncio.get_running_loop().call_later(0.01, ctx.in_flight.settle, work)
+        other.append(ctx.in_flight.register(kind='timer', name='other', id='other', on_end='drain'))
         return 'started'
 
     @agent.tool_plain(requires_approval=True)

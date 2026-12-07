@@ -595,8 +595,8 @@ agent = Agent('test', capabilities=[Timers()])
 - Standalone (`registry=None`): timers run as the run's `ctx.in_flight` work, which the run waits for,
   delivering `TimerFiredPart` (`<scheduled_wakeup>`) via `ctx.enqueue()`; a pause cancels them.
 - Multi-turn hosts: pass an opened `TimerRegistry(on_wakeup=...)` with `conversation_id=...`;
-  its timers are the run's detached `ctx.in_flight` work and `keep_run_alive` defaults to `False`, so
-  turns end normally and the host wakes idle sessions with `agent.run(None, ...)`.
+  its timers are the run's `ctx.in_flight` work, detached by default so turns end normally and the host
+  wakes idle sessions with `agent.run(None, ...)`, or drained with `keep_run_alive=True`.
 - Does not support durable execution (`UserError` at `Agent(...)` construction).
 
 ## See also
