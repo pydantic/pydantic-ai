@@ -51,6 +51,7 @@ def test_accounts_and_chains_are_validated() -> None:
         ({'account': '../keys'}, 'name one account'),
         ({'account': 'openai', 'label': 'bad\x1b[2J'}, 'printable'),
         ({'account': 'openai', 'settings': {'api_key': 'KEY'}}, 'Set api_key in /model settings'),
+        ({'account': 'openai', 'settings': {'custom_params': [], 'base_url': 'x'}}, 'Set base_url, custom_params in'),
         ({'account': 'openai', 'settings': {'max_tokens': 'many'}}, 'max_tokens'),
     ]:
         with pytest.raises(ValidationError, match=message):

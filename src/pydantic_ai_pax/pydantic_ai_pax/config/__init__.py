@@ -1,6 +1,7 @@
 """Validated settings, independent of persistence and terminal code."""
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -119,8 +120,8 @@ class AccountSettings(BaseModel):
     @field_validator('settings')
     @classmethod
     def _model_settings(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        if built := {'base_url', 'api_key'} & value.keys():
-            raise ValueError(f'Set {" and ".join(sorted(built))} in /model settings, where the model is built with it.')
+        if local := sorted({'base_url', 'api_key', 'custom_params'} & value.keys()):
+            raise ValueError(f'Set {", ".join(local)} in /model settings, which stay on this machine.')
         if value:
             from pydantic_ai_pax.models.model_settings import ModelSettingsForm
 
@@ -360,8 +361,8 @@ class Settings(BaseModel):
     @classmethod
     def validate_accounts(cls, value: list[AccountSettings]) -> list[AccountSettings]:
         """Each account once, so its place and settings are unambiguous."""
-        names = [item.account for item in value]
-        if duplicates := sorted({name for name in names if names.count(name) > 1}):
+        counts = Counter(item.account for item in value)
+        if duplicates := sorted(name for name, count in counts.items() if count > 1):
             raise ValueError(f'Accounts listed more than once: {", ".join(duplicates)}')
         return value
 

@@ -1350,8 +1350,8 @@ machine, set `accounts.list` and `models.chains`, with `/set` or in [project set
 - Once a provider has listed accounts, `@*` and `accounts.pool` try those alone, in this order, even when
   only one is signed in. Its other accounts still run when a model names them.
 - `settings` takes the `/model settings` fields, for every model run on that account, including each one
-  a chain or pool runs there. A model's own `/model settings` win over them. `base_url` and `api_key` stay
-  in `/model settings` and `/login`, which keep where credentials go in your hands.
+  a chain or pool runs there. A model's own `/model settings` win over them. `base_url`, `api_key`, and
+  `custom_params` stay in `/model settings` and `/login`, which keep where requests go in your hands.
 - A chain here runs as `chain:NAME`, is listed in `/model`, and replaces a saved chain of the same name.
   Change or delete it in the setting, not the picker. Its models name accounts as any model does, so
   `openai-codex@work:gpt-6-astra` and `openai-codex@*:gpt-6-astra` pick one account or the pool.
