@@ -647,7 +647,7 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
     )
     cli.run()
     assert len(execed) == 1
-    assert ('--relaunch-only' in execed[0]) is (not relaunch_launch)
+    assert '--relaunch-only' in execed[0]
     monkeypatch.setattr(sys, 'argv', execed[0])
     cli.run()
     assert 'CLAI_RELAUNCH_ONLY' not in os.environ
@@ -658,10 +658,21 @@ def test_update_relaunch_keeps_agent_plugins_restriction(
 
 
 @pytest.mark.parametrize('variable', ['PAX_RELAUNCH_ONLY', 'CLAI_RELAUNCH_ONLY'])
-def test_ambient_relaunch_only_never_enables_plugins_for_bare_agent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+@pytest.mark.parametrize(
+    ('plugin_args', 'expected'),
+    [
+        pytest.param(list[str](), (False, None, list[str]()), id='bare-agent'),
+        pytest.param(['-x', 'probe'], (True, frozenset[str](), ['probe']), id='agent-with-plugin'),
+    ],
+)
+def test_ambient_relaunch_only_never_widens_agent_plugins(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    plugin_args: list[str],
+    expected: tuple[bool, frozenset[str] | None, list[str]],
 ) -> None:
-    """`PAX_RELAUNCH_ONLY` (which a repository `.env` could set) never turns plugins on for bare `--agent`."""
+    """`PAX_RELAUNCH_ONLY` (which a repository `.env` could set) never adds plugins to a fresh `--agent` launch."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv(variable, 'coder')
     seen: list[tuple[bool, Collection[str] | None, Sequence[str]]] = []
@@ -677,10 +688,12 @@ def test_ambient_relaunch_only_never_enables_plugins_for_bare_agent(
 
     monkeypatch.setattr(app, 'chat', fake_chat)
     db = str(tmp_path / 'config.db')
-    monkeypatch.setattr(sys, 'argv', ['pax', '--database', db, '-a', 'tests.pax.test_plugin_flag:CLI_AGENT'])
+    monkeypatch.setattr(
+        sys, 'argv', ['pax', '--database', db, '-a', 'tests.pax.test_plugin_flag:CLI_AGENT', *plugin_args]
+    )
     cli.run()
     assert variable not in os.environ
-    assert seen == [(False, None, [])]
+    assert seen == [expected]
 
 
 async def test_a_project_plugin_needs_approval_under_agent(tmp_path: Path) -> None:

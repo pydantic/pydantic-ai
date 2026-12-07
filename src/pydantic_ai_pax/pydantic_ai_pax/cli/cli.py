@@ -229,6 +229,8 @@ def _only_plugins(args: argparse.Namespace, *, handed_over: str | None) -> froze
         only: frozenset[str] = MINIMAL_PLUGINS | {'web'} if args.web else MINIMAL_PLUGINS
     elif args.agent is not None and (args.plugin or args.relaunch_only):
         only = frozenset({'web'}) if args.web else frozenset()
+        if not args.relaunch_only:  # Only an `/update` relaunch hands plugins over, never an ambient `.env`.
+            return only
     else:
         return None
     return only | {name for name in (handed_over or '').splitlines() if name}
@@ -464,7 +466,7 @@ def _relaunch(args: argparse.Namespace, relaunch: 'Relaunch', *, launched: 'Work
         session_id=relaunch.session_id,
         new_session_id=relaunch.new_session_id,
         launch_plugins=relaunch.launch_plugins,
-        relaunch_only=args.agent is not None and relaunch.only_plugins is not None and not relaunch.launch_plugins,
+        relaunch_only=args.agent is not None and relaunch.only_plugins is not None,
     )
     _remember_worktree(_hand_over_workspace(relaunch.workspace, launched))
     if relaunch.web is not None:
@@ -748,8 +750,8 @@ def relaunch_argv(
     An unsaved conversation started with `--session-id` restarts under `new_session_id`. The token
     `--token-file` names stays in its file. `launch_plugins` are the `-x` plugins the launch still loads,
     read from the process rather than `args.plugin`, so one disabled or removed meanwhile stays off.
-    `relaunch_only` adds `--relaunch-only` when an `--agent -x` launch has no `-x` left but still keeps
-    its `only_plugins` restriction, so an ambient `PAX_RELAUNCH_ONLY` cannot turn plugins on for bare `--agent`.
+    `relaunch_only` adds `--relaunch-only` to an `--agent -x` launch, the one way it takes the handed-over
+    `PAX_RELAUNCH_ONLY`, so an ambient one from `.env` never widens a fresh `--agent` launch.
     """
     argv = [executable]
     if args.web:
