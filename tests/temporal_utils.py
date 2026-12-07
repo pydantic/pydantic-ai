@@ -30,12 +30,15 @@ def release_workflow_references() -> Iterator[None]:
 
     The workflow sandbox re-imports a test module for each workflow run, and `typing`'s caches and the child-workflow
     classes that `TemporalDurability` writes to its module globals keep those copies alive past the test. Anything
-    still alive then is frozen by `tests/gc_isolation.py` and never collected, which runs a full session out of memory.
+    still alive then is frozen by `tests/gc_isolation.py`, and a frozen reference cycle is never collected during the
+    session, which runs a full session out of memory.
     """
-    # Not imported here: a test that never imported Temporal durability has nothing to release.
+    # Not imported here. Temporal test modules import durability at collection, so it is loaded before any setup.
     backend = sys.modules.get('pydantic_ai.durable_exec.temporal._operation_backend')
     registered = dict(vars(backend)) if backend else {}
     yield
+    # CPython's private list of `typing` cache-clearing hooks: no public API clears them. Reading it directly makes a
+    # Python release that drops it fail here instead of retaining memory again.
     for clear in typing._cleanups:  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType,reportUnknownVariableType]
         clear()
     if backend:
