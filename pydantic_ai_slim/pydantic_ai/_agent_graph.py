@@ -4616,10 +4616,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
             # `message_history` *is* the request being sent, so it's prior context, not new. Track it
             # two ways so `_first_new_message_index` can exclude it however capabilities/processors
             # mutate the list: by object (identity/value, survives reordering and removal) and by
-            # position (survives an in-place rebuild that changes its fields). It's the last message the
-            # before-chain left, ahead of any `'asap'` content delivered after it.
+            # position (survives an in-place rebuild that changes its fields).
             ctx.deps.resumed_request = self.request
-            ctx.deps.resumed_request_index = persistent_messages_after_processing - 1
+            ctx.deps.resumed_request_index = _resumed_request_index(
+                ctx.state.message_history[:persistent_messages_after_processing], self.request
+            )
         elif ctx.deps.resumed_request_index is not None:
             # Later steps (e.g. a tool-call loop) may prepend/truncate/rebuild messages ahead of the
             # resumed request, shifting it. Translate the pinned index by the net count change; drop
@@ -4698,8 +4699,8 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         A rebuild on this step, like system-prompt reinjection's, replaces the request with a new object, which
         later steps could otherwise only find by its position, and a position only follows changes ahead of it.
         """
-        # On this step the pinned position is the last message the before-chain left, and only `'asap'` content is
-        # added after it, so a non-zero index is always one past the request located by identity, value or position.
+        # On this step the pinned position is in the history the before-chain left, and only `'asap'` content is
+        # added after that, so a non-zero index is always one past the request located by identity, value or position.
         index = ctx.deps.new_message_index
         if (
             self.is_resuming_without_prompt
@@ -7567,6 +7568,22 @@ def _stamp_and_type_call_parts(
     return replace(response, parts=new_parts)
 
 
+def _resumed_request_index(messages: Sequence[_messages.ModelMessage], request: _messages.ModelRequest) -> int:
+    """The position of `request` in `messages`, the history the before-chain left on the step that resumes it.
+
+    That's the last message, unless a hook added messages after it while also rebuilding the request, like
+    system prompt reinjection, which defeats identity and value matching. A rebuild keeps the request's parts,
+    so the last request holding one of them is the rebuilt request.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, _messages.ModelRequest) and any(
+            part is resumed_part for part in message.parts for resumed_part in request.parts
+        ):
+            return index
+    return len(messages) - 1
+
+
 def _first_run_id_index(messages: Sequence[_messages.ModelMessage], run_id: str) -> int:
     """Return the index of the first message for the current run, or len(messages) if none are found."""
     for index, message in enumerate(messages):
@@ -7657,11 +7674,11 @@ def _first_new_message_index(
 
     Falling back to the first message carrying the current `run_id` is the last resort. The resuming
     step then tracks the request it located, so a rebuild on that step leaves identity matching
-    working on later steps. Note the layers cover different *single* mutations: a rebuild on the
-    same step as messages are added or removed after the request defeats all three, and the boundary
-    lands off the request. `ReinjectSystemPrompt(replace_existing=True)` rebuilds the history's first
-    request on every step, so when that is the resumed request, a history processor that adds or
-    removes a message after it triggers this: https://github.com/pydantic/pydantic-ai/issues/15205.
+    working on later steps, and pins the position at the rebuilt request even when a hook added messages
+    after it. Note the layers cover different *single* mutations: a rebuild on a later step that also
+    adds or removes messages after the request defeats all three, and the boundary lands off the request.
+    `ReinjectSystemPrompt(replace_existing=True)` only rebuilds the history's first request on a later
+    step when the prompt it renders has changed, like a dynamic system prompt that renders differently.
     """
     if resumed_request is not None:
         for index, message in enumerate(messages):
