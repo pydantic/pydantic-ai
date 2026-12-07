@@ -2590,9 +2590,8 @@ The mode is the `run.permissions` setting: `/permissions MODE` saves it as the d
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` and
 `browser_drive` call for approval outside `full` mode and while plan mode is on (`browser_drive` is refused in plan and
-read-only modes); other tools, such as MCP servers', run
-as before. File tools
-only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's
+read-only modes); other tools, such as MCP servers', run as before. File tools only reach files inside the session's
+folder, so `auto` lets them write. In `full` and `auto`, where code mode's
 sandbox mounts the folder read-write, `pathlib` there can also delete and rename files in it without asking; in
 `read-only`, the sandbox gets the folder read-only for the run. The command patterns are a convenience, not a sandbox. A session no one
 can be asked in, such as `pax -p` or a web session with questions turned off, uses harness
