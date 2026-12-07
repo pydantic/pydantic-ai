@@ -2235,3 +2235,14 @@ def _only_span(exporter: InMemorySpanExporter) -> ReadableSpan:
     spans = exporter.get_finished_spans()
     assert len(spans) == 1, f'expected exactly one span, got {[s.name for s in spans]}'
     return spans[0]
+
+
+async def test_side_turn_summary_records_the_redacted_prompt():
+    agent = Agent(
+        TestModel(custom_output_text='ok'),
+        capabilities=[InputGuardrail(guard=lambda _: GuardrailResult.replace('[redacted]'))],
+    )
+    side = await agent.run_ephemeral('my password is hunter2', record_summary=True)
+    note = str(side.all_messages())
+    assert 'hunter2' not in note
+    assert 'Question: [redacted]' in note

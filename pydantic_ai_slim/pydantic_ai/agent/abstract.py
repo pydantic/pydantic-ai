@@ -1282,7 +1282,7 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
         )
         note = build_ephemeral_note(
             record_summary=record_summary,
-            user_prompt=user_prompt,
+            side_messages=run_result.new_messages(),
             output=run_result.output,
             run_id=run_result.run_id,
             conversation_id=durable_conversation_id,

@@ -207,8 +207,19 @@ def resolve_durable_conversation_id(grounding_conversation_id: str | None, *, ru
     return str(uuid.uuid5(_EPHEMERAL_DURABLE_NAMESPACE, run_id))
 
 
-def _prompt_text(user_prompt: str | Sequence[_messages.UserContent]) -> str | None:
-    if isinstance(user_prompt, str):
+def _prompt_text(messages: Sequence[_messages.ModelMessage]) -> str | None:
+    """The side turn's prompt as the run recorded it, after any input processing such as a guardrail's redaction."""
+    user_prompt = next(
+        (
+            part.content
+            for message in messages
+            if isinstance(message, _messages.ModelRequest)
+            for part in message.parts
+            if isinstance(part, _messages.UserPromptPart)
+        ),
+        None,
+    )
+    if user_prompt is None or isinstance(user_prompt, str):
         return user_prompt
     text_parts = [
         item if isinstance(item, str) else item.content
@@ -221,7 +232,7 @@ def _prompt_text(user_prompt: str | Sequence[_messages.UserContent]) -> str | No
 def build_ephemeral_note(
     record_summary: bool | Callable[[Any], str],
     *,
-    user_prompt: str | Sequence[_messages.UserContent],
+    side_messages: Sequence[_messages.ModelMessage],
     output: Any,
     run_id: str,
     conversation_id: str | None,
@@ -240,7 +251,7 @@ def build_ephemeral_note(
             raise UserError('`record_summary` must not be empty.')
     else:
         answer = output if isinstance(output, str) else to_json(output, fallback=str).decode()
-        prompt_text = _prompt_text(user_prompt)
+        prompt_text = _prompt_text(side_messages)
         content = f'Question: {prompt_text}\nAnswer: {answer}' if prompt_text else answer
     return _messages.ModelRequest(
         parts=[
