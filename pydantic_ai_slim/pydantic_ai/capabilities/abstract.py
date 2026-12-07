@@ -661,7 +661,7 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         mid-conversation and its instructions, its own and its toolsets', which then never enter the instruction
         prefix: they're stated in history as framed data at that authority, never in the application's voice. It
         doesn't cover its tool definitions, except for an [`MCP`][pydantic_ai.capabilities.MCP] capability at
-        `'none'`, whose server's tools are called through one bridge tool, with their catalog sent as data
+        `'none'`, whose server's tools are called through one gate tool, with their catalog sent as data
         (see [lowering an untrusted server](../capabilities/mcp.md#lowering-an-untrusted-server)).
         """
         return _utils.replace_no_init(self, _authority_ceiling=_lower_authority(self._effective_authority, authority))

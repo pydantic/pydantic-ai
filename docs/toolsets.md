@@ -604,6 +604,14 @@ print(result.output)
 
 _(This example is complete, it can be run "as is")_
 
+### Definitions Written Below the Operator {#definition-authority}
+
+A tool definition's text (its description, and every description, title and example in its parameter and return JSON schemas) reaches the model as the application's own. When a toolset builds its definitions from data its operator doesn't control, such as an [MCP server](capabilities/mcp.md), that text carries someone else's authority, so [`ToolDefinition.description_authority`][pydantic_ai.tools.ToolDefinition.description_authority] records who wrote it: `'operator'` by default, and `'user'` or `'none'` for a source below it. A toolset built from data sets it from its source; a tool defined in code stays `'operator'`.
+
+It only goes down. Wrappers such as `prefixed()` and `filtered()` keep it, and a [`prepare`](#preparing-tool-definitions) function can lower it but not raise it: a higher value it returns is reset to the level the definition came in with.
+
+Where a toolset's definitions are below `'operator'`, Pydantic AI doesn't put them in the model's tool list. It offers that toolset's tools through one tool, `call_<namespace>_tool` (the toolset's outermost [prefix](#prefixing-tool-names), else its `id`), whose own description is the framework's, and states the tools' names, descriptions and schemas as data at their authority, in the conversation, restating it when it changes. The model calls a tool through it by name, with its arguments as a JSON string. Each call still runs as a call to the real tool does: its name, arguments, [hooks](hooks.md), `prepare_tools` filters and approval are the tool's own. A toolset whose definitions are all the operator's is untouched, and so are the operator's tools in a toolset that has both. A toolset with below-operator definitions needs a prefix or an `id` to name the tool.
+
 ### Deferred Loading
 
 [`DeferredLoadingToolset`][pydantic_ai.toolsets.DeferredLoadingToolset] wraps a toolset and marks its tools for deferred loading, hiding them from the model until discovered via [tool search](tools-advanced.md#tool-search). This is useful for large toolsets (e.g. MCP servers with many endpoints) where loading all tool definitions into the model's context would be wasteful.

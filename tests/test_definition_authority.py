@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import Capability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     Authority,
@@ -293,3 +294,19 @@ async def test_the_catalog_is_stated_again_after_a_compaction() -> None:
     assert len(statements(first.all_messages())) == 1
     restated = statements(second.new_messages())
     assert [(part.authority, part.content is not None) for part in restated] == [('none', True)]
+
+
+async def test_an_operator_capability_whose_toolset_is_below_operator_states_only_the_catalog_as_data() -> None:
+    """The capability isn't lowered, so its own instructions stay in the prefix; the gate's catalog is a block at its authority."""
+    seen = Seen()
+    capability = Capability[None](
+        id='docs', instructions='Search the docs first.', toolsets=[docs_toolset('user').prefixed('docs')]
+    )
+    agent = Agent(model(seen, gate_call('lookup', '{"query": "x"}')), capabilities=[capability])
+
+    result = await agent.run('Hi')
+
+    assert seen.instructions[0] == 'Search the docs first.'
+    [statement] = statements(result.all_messages())
+    assert statement.authority == 'user' and 'lookup' in (statement.content or '')
+    assert 'Search the docs first.' not in (statement.content or '')

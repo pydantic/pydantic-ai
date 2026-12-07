@@ -194,6 +194,7 @@ from .toolsets._deferred_capability_loader import (
     resolve_capability_block_instructions,
     resolve_loaded_capability_instructions,
 )
+from .toolsets._definition_gate import gate_catalogs
 from .toolsets._instruction_collection import collect_toolset_instructions
 from .toolsets.abstract import ToolsetTool
 from .toolsets.combined import CombinedToolset
@@ -2285,7 +2286,36 @@ async def _get_lowered_instructions(
         )
         authority = capability._effective_authority  # pyright: ignore[reportPrivateUsage]
         authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
+    await _add_gate_catalogs(ctx, run_context, parts, authorities)
     return parts, authorities
+
+
+async def _add_gate_catalogs(
+    ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]],
+    run_context: RunContext[DepsT],
+    parts: dict[str, list[_messages.InstructionPart]],
+    authorities: dict[str, _messages.Authority],
+) -> None:
+    """State the catalog of each tool gate, below `'operator'`, as a block at its definitions' authority.
+
+    A gate whose capability states its instructions as a block already has its catalog in it (see
+    `resolve_capability_block_instructions`), so only the block's authority is lowered to the definitions'. Any other
+    gate's catalog is a block of its own: its capability's, when the capability isn't lowered, or one named for the
+    toolset. A deferred capability's is delivered when it loads.
+    """
+    for gate, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
+        owner = gate.owner
+        if owner is not None and owner.defer_loading is True:
+            continue
+        block_id = lowered_block_id(owner) if owner is not None else f':toolset.{gate.namespace}'
+        if block_id not in parts:
+            parts[block_id] = [
+                replace(
+                    catalog,
+                    id=_messages.InstructionId(_messages.CapabilityInstructionSource(block_id), name=catalog.name),
+                )
+            ]
+        authorities[block_id] = _messages._lower_authority(authorities.get(block_id, authority), authority)  # pyright: ignore[reportPrivateUsage]
 
 
 def _split_loaded_instruction_parts(
