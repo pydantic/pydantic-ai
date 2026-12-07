@@ -605,6 +605,61 @@ def _surface_kwargs(
     }
 
 
+def _reject_excluded(launch_plugins: Sequence[str]) -> None:
+    for plugin_name in launch_plugins:
+        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
+            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
+
+
+async def _launch_surfaces(loader: SessionPlugins[None]) -> tuple[ACPSurface, ...]:
+    """Load plugins only to read their `ACPSurface`s, then unload them."""
+    try:
+        await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
+        return tuple(loader.acp_surfaces().values())
+    finally:
+        with CancelScope(shield=True):
+            await loader.close('exit')
+
+
+@asynccontextmanager
+async def _serving(adapter: PaxACPAgent) -> AsyncGenerator[PaxACPAgent]:
+    """Yield `adapter`, draining its background tasks on exit."""
+    try:
+        yield adapter
+    finally:
+        await adapter.close()
+
+
+@asynccontextmanager
+async def _open_stock_acp_agent(
+    *,
+    workspace: Path,
+    model: Model | str | None,
+    store: SettingsStore,
+    usage_limits: UsageLimits,
+    effective: Settings,
+    composed: _ComposedSurface,
+) -> AsyncGenerator[PaxACPAgent]:
+    """`pax acp --stock`: `open_configured_stock_agent` alone, under the `acp.*` policy settings."""
+    permissions = Permissions[None](effective.acp_approval)
+    async with open_configured_stock_agent(
+        workspace=workspace,
+        model=model,
+        capabilities=[permissions, KeepDelegatesChecked[None](permissions=permissions)],
+        plugin_settings={'coder': {'sub_agents': effective.acp_sub_agents}},
+    ) as agent:
+        adapter: PaxACPAgent = PaxACPAgent(
+            agent,
+            name=agent_name(),
+            version=installed().version,
+            session_config=lambda session: _session_config(session, store=store, effective=effective),
+            usage_limits=usage_limits,
+            **_surface_kwargs(composed, store=store, model=model, adapter=lambda: adapter, session=lambda _: None),
+        )
+        async with _serving(adapter):
+            yield adapter
+
+
 @asynccontextmanager
 async def open_acp_agent(
     *,
@@ -641,35 +696,21 @@ async def open_acp_agent(
         default_model=model,
         explicit_overrides=set(overrides),
     )
-    adapter: PaxACPAgent
     if stock:
         if launch_plugins:
             raise ValueError('--stock cannot be combined with launch_plugins')
-        composed = compose(())
-        permissions = Permissions[None](effective.acp_approval)
-        async with open_configured_stock_agent(
+        async with _open_stock_acp_agent(
             workspace=workspace,
             model=model,
-            capabilities=[permissions, KeepDelegatesChecked[None](permissions=permissions)],
-            plugin_settings={'coder': {'sub_agents': effective.acp_sub_agents}},
-        ) as agent:
-            adapter = PaxACPAgent(
-                agent,
-                name=name,
-                version=version,
-                session_config=lambda session: _session_config(session, store=store, effective=effective),
-                usage_limits=usage_limits,
-                **_surface_kwargs(composed, store=store, model=model, adapter=lambda: adapter, session=lambda _: None),
-            )
-            try:
-                yield adapter
-            finally:
-                await adapter.close()
+            store=store,
+            usage_limits=usage_limits,
+            effective=effective,
+            composed=compose(()),
+        ) as adapter:
+            yield adapter
         return
 
-    for plugin_name in launch_plugins:
-        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
-            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
+    _reject_excluded(launch_plugins)
     console = Console(file=sys.stderr, force_terminal=False)
     process = ProcessPlugins[None](store=store, builtin=STOCK_PLUGINS, launch=launch_plugins)
     if launch_plugins:
@@ -727,27 +768,21 @@ async def open_acp_agent(
         process=ProcessPlugins[None](store=store, builtin=STOCK_PLUGINS, launch=launch_plugins),
         session_events=False,
     )
-    try:
-        await surface_loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
-        composed = compose(tuple(surface_loader.acp_surfaces().values()))
-    finally:
-        with CancelScope(shield=True):
-            await surface_loader.close('exit')
+    composed = compose(await _launch_surfaces(surface_loader))
     reason: SessionEndReason = 'error'
     try:
-        adapter = _ManagedPaxACPAgent(
-            on_close=close_session,
-            session_context=get_session_context,
-            name=name,
-            version=version,
-            session_config=build_session,
-            usage_limits=usage_limits,
-            **_surface_kwargs(composed, store=store, model=model, adapter=lambda: adapter, session=sessions.get),
-        )
-        try:
+        async with _serving(
+            _ManagedPaxACPAgent(
+                on_close=close_session,
+                session_context=get_session_context,
+                name=name,
+                version=version,
+                session_config=build_session,
+                usage_limits=usage_limits,
+                **_surface_kwargs(composed, store=store, model=model, adapter=lambda: adapter, session=sessions.get),
+            )
+        ) as adapter:
             yield adapter
-        finally:
-            await adapter.close()
         reason = 'exit'
     finally:
         with CancelScope(shield=True):
