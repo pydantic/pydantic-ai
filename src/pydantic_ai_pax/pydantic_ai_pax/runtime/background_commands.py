@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -31,17 +32,22 @@ def shell_finished_event(event: AgentStreamEvent | None) -> CommandFinishedEvent
     return event if isinstance(event, CommandFinishedEvent) else None
 
 
+_JOB_ID = re.compile(r'[0-9a-f]{32}')
+"""Harness shell job directory name: 32 lowercase hex characters (`uuid4().hex` or truncated SHA-256)."""
+
+
 def _is_workspace_shell_status(workspace: Workspace, ref: WorkspaceRef, status_path: str) -> bool:
     """Whether `status_path` normalizes to `<root>/.pydantic-ai-harness/shell/<job_id>/status.json`."""
     paths = workspace.paths
     norm = paths.normpath(status_path)
-    if not paths.isabs(norm) or norm.startswith(('\\\\', '//')):
+    if '\x00' in norm or not paths.isabs(norm) or norm.startswith(('\\\\', '//')):
         return False
     job_dir = paths.dirname(norm)
     shell_dir = paths.dirname(job_dir)
     meta_dir = paths.dirname(shell_dir)
     if (
         paths.normcase(paths.basename(norm)) != 'status.json'
+        or _JOB_ID.fullmatch(paths.basename(job_dir)) is None
         or paths.normcase(paths.basename(shell_dir)) != 'shell'
         or paths.normcase(paths.basename(meta_dir)) != '.pydantic-ai-harness'
     ):

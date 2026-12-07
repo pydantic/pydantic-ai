@@ -689,7 +689,10 @@ class CommandHandle:
         """
         result = CommandStatus(state='unknown')
         with anyio.move_on_after(timeout):
-            result = await self._probe()
+            try:
+                result = await self._probe()
+            except (WorkspaceError, OSError, ValueError):
+                return CommandStatus(state='unknown')
         return result
 
     async def _probe(self) -> CommandStatus:
@@ -707,22 +710,16 @@ class CommandHandle:
             # `Job.alive()` always returns `True` on Windows, so pending liveness cannot be established.
             return CommandStatus(state='unknown')
 
-        try:
-            if await self._job.alive():
-                return CommandStatus(state='running')
-            # The wrapper publishes its exit code before exiting, so re-read `status.json` to resolve completion races.
-            running, exit_code = await self._job.status()
-        except (WorkspaceError, OSError):
-            return CommandStatus(state='unknown')
+        if await self._job.alive():
+            return CommandStatus(state='running')
+        # The wrapper publishes its exit code before exiting, so re-read `status.json` to resolve completion races.
+        running, exit_code = await self._job.status()
         if not running:
             return CommandStatus(state='finished', exit_code=exit_code)
         return CommandStatus(state='lost')
 
     async def _attach_or_fallback(self, read_state: _StatusRead) -> CommandStatus | None:
-        try:
-            self._job = await Job.attach(self.workspace, self._directory, combined=True)
-        except WorkspaceError:
-            return CommandStatus(state='unknown')
+        self._job = await Job.attach(self.workspace, self._directory, combined=True)
         if self._job is not None:
             return None
         if read_state == 'missing':
@@ -733,10 +730,7 @@ class CommandHandle:
         return CommandStatus(state='unknown')
 
     async def _read_exit_code(self) -> tuple[int | None, _StatusRead]:
-        try:
-            data = await _read_status_bytes(self.workspace, self.status_path)
-        except (WorkspaceError, OSError):
-            return None, 'error'
+        data = await _read_status_bytes(self.workspace, self.status_path)
         if data is None:
             return None, 'missing'
         if (text := _decode_metadata(data)) is None:

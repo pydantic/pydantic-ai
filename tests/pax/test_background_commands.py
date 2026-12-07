@@ -441,8 +441,8 @@ async def test_replay_deduplication_stale_probe_guard_and_forwarded_events(tmp_p
                 workspace,
                 CommandFinishedEvent(
                     pid=1,
-                    output_path=str(tmp_path / '.pydantic-ai-harness/shell/untracked/output.log'),
-                    status_path=str(tmp_path / '.pydantic-ai-harness/shell/untracked/status.json'),
+                    output_path=str(tmp_path / f'.pydantic-ai-harness/shell/{"a" * 32}/output.log'),
+                    status_path=str(tmp_path / f'.pydantic-ai-harness/shell/{"a" * 32}/status.json'),
                     exit_code=0,
                     truncated=False,
                 ),
@@ -579,20 +579,24 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
     backend = _ControllableWorkspace(work)
     workspace = Workspace(backend)
 
+    job_id = 'a' * 32
+
     def _event(status_path: str) -> CommandFinishedEvent:
         return CommandFinishedEvent(
             pid=1, output_path='out.log', status_path=status_path, exit_code=None, truncated=False
         )
 
-    # Reject relative paths, traversal, non-shell paths, UNC-like paths, and paths belonging to another workspace.
+    # Reject relative paths, traversal, non-shell paths, invalid/NUL job IDs, UNC-like paths, and other workspaces.
     for bad_path in (
-        '.pydantic-ai-harness/shell/job1/status.json',
+        f'.pydantic-ai-harness/shell/{job_id}/status.json',
         str(work / 'status.json'),
-        str(work / '.pydantic-ai-harness/shell/job1/other.json'),
+        str(work / f'.pydantic-ai-harness/shell/{job_id}/other.json'),
         str(work / '.pydantic-ai-harness/shell/../../etc/status.json'),
-        str(work / '.pydantic-ai-harness/shell/job1/nested/status.json'),
-        str(other / '.pydantic-ai-harness/shell/job1/status.json'),
-        '//evil/share/.pydantic-ai-harness/shell/job1/status.json',
+        str(work / f'.pydantic-ai-harness/shell/{job_id}/nested/status.json'),
+        str(work / '.pydantic-ai-harness/shell/not-a-job-id/status.json'),
+        str(work / f'.pydantic-ai-harness/shell/{"a" * 16}\x00{"a" * 15}/status.json'),
+        str(other / f'.pydantic-ai-harness/shell/{job_id}/status.json'),
+        f'//evil/share/.pydantic-ai-harness/shell/{job_id}/status.json',
     ):
         assert store.record('conv-1', workspace, _event(bad_path)) is False
 
@@ -605,7 +609,7 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
             event=TaskProgressEvent(
                 task_id='t-bad',
                 agent_name='remote',
-                event=_event(str(other / '.pydantic-ai-harness/shell/job1/status.json')),
+                event=_event(str(other / f'.pydantic-ai-harness/shell/{job_id}/status.json')),
             ),
             workspace=workspace,
         )
@@ -623,12 +627,12 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
 
     win_ws = Workspace(_WindowsStub(work))
     for bad_win in (
-        '\\\\evil\\share\\.pydantic-ai-harness\\shell\\job1\\status.json',
-        '\\work\\.pydantic-ai-harness\\shell\\job1\\status.json',
-        'C:\\other\\.pydantic-ai-harness\\shell\\job1\\status.json',
+        f'\\\\evil\\share\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
+        f'\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
+        f'C:\\other\\.pydantic-ai-harness\\shell\\{job_id}\\status.json',
     ):
         assert store.record('conv-win', win_ws, _event(bad_win)) is False
-    assert store.record('conv-win', win_ws, _event('C:\\work\\.pydantic-ai-harness\\shell\\job1\\status.json')) is True
+    assert store.record('conv-win', win_ws, _event(f'C:\\work\\.pydantic-ai-harness\\shell\\{job_id}\\status.json'))
 
     # Non-host workspace ref (e.g. container) accepts canonical `.pydantic-ai-harness/shell/<id>/status.json`.
     class _RemoteStub(LocalWorkspaceBackend):
@@ -638,6 +642,11 @@ async def test_rejects_status_paths_outside_workspace_shell_directory(tmp_path: 
 
     remote_ws = Workspace(_RemoteStub(work))
     assert (
-        store.record('conv-remote', remote_ws, _event('/workspace/.pydantic-ai-harness/shell/job1/status.json')) is True
+        store.record('conv-remote', remote_ws, _event(f'/workspace/.pydantic-ai-harness/shell/{job_id}/status.json'))
+        is True
     )
     assert store.record('conv-remote', remote_ws, _event('/etc/status.json')) is False
+    assert (
+        store.record('conv-remote', remote_ws, _event(f'/work\x00/.pydantic-ai-harness/shell/{job_id}/status.json'))
+        is False
+    )

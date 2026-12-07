@@ -341,6 +341,10 @@ async def test_probe_failures_timeouts_and_missing_handles_do_not_falsely_report
     gone = CommandHandle(workspace=base_workspace, status_path=str(tmp_path / 'gone' / 'status.json'))
     assert await gone.status() == CommandStatus(state='lost')
 
+    # Embedded NUL in status_path causes the local backend to raise ValueError -> unknown, never escapes.
+    nul_handle = CommandHandle(workspace=base_workspace, status_path=str(tmp_path / 'bad\x00job' / 'status.json'))
+    assert await nul_handle.status() == CommandStatus(state='unknown')
+
     # Pending status.json with missing handle -> unknown; once status.json finishes -> finished.
     no_handle = tmp_path / 'no_handle'
     no_handle.mkdir()
