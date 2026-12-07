@@ -212,7 +212,7 @@ class WorkspaceTools:
 
         def settle() -> None:
             session = live_session(self.service, live_id)
-            if session is None or not session.busy:
+            if session is None or not session.busy:  # A sent input counts before its turn starts.
                 untrack()
                 registry.settle(work)
 
@@ -313,18 +313,21 @@ class WorkspaceTools:
         return '\n'.join(lines)
 
     async def session_wait(self, ctx: RunContext[None], workspace: str, timeout: float = 300) -> str:
-        """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer."""
+        """Wait up to `timeout` seconds until the turn ends or the session asks something; then its final answer.
+
+        The reply also names the other workspaces whose sessions this run started and are still running.
+        """
         view = await self.view(workspace)
         turns = ctx.in_flight.live(kind=TURN_KIND)
         turn = next((work for work in turns if work.name == workspace), None)
         outcome: WaitOutcome = 'timeout'
         with anyio.move_on_after(min(max(timeout, 0), MAX_WAIT)):
-            while (waited := await view.wait(timeout=math.inf)) == 'idle' and turn is not None:
-                # The session goes idle just after its page hears the turn end; until then, the view may change again.
+            waited = await view.wait(timeout=math.inf)
+            if waited == 'idle' and turn is not None:
+                # The session goes idle just after its page hears the turn end, or stays busy with a command.
                 with anyio.move_on_after(SETTLE_GRACE):
                     await turn.wait()
-                if turn.state != 'running':
-                    break
+                waited = await view.wait(timeout=math.inf)  # Another turn may have started meanwhile.
             outcome = waited
         running = [work.name for work in ctx.in_flight.live(kind=TURN_KIND) if work.name != workspace]
         return await self._waited(workspace, view, outcome) + (

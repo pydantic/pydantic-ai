@@ -66,6 +66,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import ConversationChanged, LiveSession
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 from .test_web import HOSTS, TOKEN, static_dir
 
@@ -386,7 +387,7 @@ async def test_a_sessions_turn_outlives_the_run_that_started_it(tmp_path: Path, 
         [turn] = registries[0].live()
         assert turn.state == 'running', 'detached: the run neither waited for it nor cancelled it'
         await made.tools.session_interrupt(workspace)
-        with anyio.fail_after(10):
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
             await turn.wait()
         assert turn.state == 'succeeded'
 
