@@ -619,15 +619,20 @@ def _projected(part: StatePart, last: dict[StateKey, StatePart], fold: StateFold
             return None
         fold.apply(part)
         return _RenderedStatePart.of(part, form='full')
+    prior = fold.parts.get(state_key(part))
     previous = fold.apply(part)
     if part.withdrawn:
         return _RenderedStatePart.of(part, form='full') if previous is not None and previous.text is not None else None
     form = change_format(part)
+    # The stored change is bound to both ends: the earlier statement it was computed against (`base_hash`) and the
+    # value it leads to. A hook that replaced `content`, such as a redaction, leaves a change that no longer describes it.
     if (
         form is not None
         and previous is not None
         and previous.hash == part.base_hash
         and previous.authority == effective_authority(part)
     ):
-        return _RenderedStatePart.of(part, form=form)
+        assert prior is not None  # the fold holds a statement's part with its text
+        if _change(prior, part.content) == part.change:
+            return _RenderedStatePart.of(part, form=form)
     return _RenderedStatePart.of(part, form='full')

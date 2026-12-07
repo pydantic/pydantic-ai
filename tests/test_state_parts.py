@@ -1264,6 +1264,44 @@ async def test_a_hook_that_redacts_state_has_the_last_word_on_what_the_model_is_
     assert sent == (['<state key="doc">[redacted]</state>'] * redacted if how == 'redact' else [])
 
 
+@dataclass
+class _RedactChangedStatement(AbstractCapability[Any]):
+    """Replaces the `content` of each statement stored as a change with a redacted value, leaving its stored change as is."""
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        request_context.messages = [
+            replace(
+                message,
+                parts=[
+                    replace(part, content=json.dumps(cart(qty=-1), separators=(',', ':')))
+                    if isinstance(part, StatePart) and part.change is not None
+                    else part
+                    for part in message.parts
+                ],
+            )
+            if isinstance(message, ModelRequest)
+            else message
+            for message in request_context.messages
+        ]
+        return request_context
+
+
+async def test_a_hook_that_redacts_only_the_content_of_a_changed_statement_gets_the_redacted_value_not_its_stale_change():
+    received = Received()
+    agent = state_agent(received, _RedactChangedStatement())
+    deps = Deps(cart())
+    first = await agent.run('One', deps=deps)
+    deps.state = cart(qty=30)
+    await agent.run('Two', deps=deps, message_history=first.all_messages())
+
+    # The stored change still describes the original value, which the hook replaced: it isn't sent.
+    sent = received.texts(1)
+    assert b'"value":30' not in ''.join(sent).encode()
+    assert sent[-1] == json.dumps(cart(qty=-1), separators=(',', ':')).join(['<state key="cart">', '</state>'])
+
+
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_a_redaction_holds_through_a_hook_compaction():
     from pydantic_ai.capabilities import CompactionRequest, CompactionResult
