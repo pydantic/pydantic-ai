@@ -20,6 +20,7 @@ from pydantic_ai.capabilities import Capability
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
+    CapabilitySource,
     CompactionPart,
     InstructionBaselinePart,
     InstructionDeltaPart,
@@ -246,7 +247,9 @@ def test_the_full_prompt_adds_the_instruction_changes_sent_since(tmp_path: Path)
                 rule_two,
                 # Below operator authority, a change reaches the model as data, not instructions.
                 InstructionDeltaPart(
-                    id=InstructionId(CapabilityInstructionSource('mcp')), content='Data.', authority='none'
+                    id=InstructionId(CapabilityInstructionSource('mcp')),
+                    content='Data.',
+                    source=CapabilitySource(capability_id='mcp', authority='none'),
                 ),
             ],
             instructions='Built-in.\n\nRule one.',

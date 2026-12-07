@@ -3743,6 +3743,14 @@ _instruction_delta_init = InstructionDeltaPart.__init__
 def _init_instruction_delta(self: InstructionDeltaPart, *, authority: Authority | None = None, **kwargs: Any) -> None:
     # A wrapped `__init__`, not an `InitVar`: `authority` is a read-only property, which `replace()` must not pass back.
     if authority is not None:
+        # TODO(v3): remove `authority=`
+        warnings.warn(
+            '`authority=` on `InstructionDeltaPart` is deprecated and will be removed in v3; pass `source=` instead: '
+            "`OperatorSource()` by default, and `CapabilitySource(capability_id, authority)` for a lowered capability's block. "
+            'The `authority` property stays, derived from `source`.',
+            PydanticAIDeprecationWarning,
+            stacklevel=2,
+        )
         if 'source' in kwargs:
             raise UserError(
                 'Pass `source` or `authority` to `InstructionDeltaPart`, not both: `authority` is derived from `source`.'
