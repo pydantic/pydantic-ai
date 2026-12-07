@@ -363,8 +363,9 @@ def _apply_context_changes(changes: Sequence[tuple[ContextVar[Any], Any]]) -> No
 _AFTER_MODEL_REQUEST_SKIPPED_KEY = 'after_model_request_skipped'
 """Marks a response recorded without `after_model_request` seeing it, in the reserved metadata namespace.
 
-`_interrupted_stream_response` sets it on a streamed response the consumer stopped, which the run keeps for its
-history and billing. A run resumed from that history doesn't act on it (see `UserPromptNode._continue_from_response`),
+`_interrupted_stream_response` sets it on a streamed response the consumer stopped, and
+`ModelRequestNode._keep_over_limit_response` on a continued response a usage limit stopped mid-request, which the run
+keeps for its history and billing. A run resumed from that history doesn't act on it (see `UserPromptNode._continue_from_response`),
 since the hooks never passed a verdict on it.
 """
 
@@ -4049,7 +4050,10 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         """
         response = state.over_limit_response
         if response is not None and response is state.response:
-            self._append_response(ctx, replace(response, state='interrupted'), record_usage=False)
+            interrupted = replace(response, state='interrupted')
+            # The limit stopped the request before `after_model_request` saw the response.
+            _mark_after_model_request_skipped(interrupted)
+            self._append_response(ctx, interrupted, record_usage=False)
 
     async def _request_attempts(
         self,

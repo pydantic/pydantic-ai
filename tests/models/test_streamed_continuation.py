@@ -47,6 +47,8 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
+    ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import (
@@ -1988,3 +1990,44 @@ async def test_usage_limit_on_a_continuation_an_error_hook_replaced_stays_out_of
         await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=150))
 
     assert [type(message) for message in messages] == [ModelRequest]
+
+
+async def test_usage_limit_on_a_continuation_is_not_acted_on_when_resumed() -> None:
+    """A run resumed from a continued response a limit stopped mid-request doesn't run its tool calls.
+
+    The limit stopped the request before `after_model_request` saw the response, so a run resumed with no new
+    prompt closes out its calls and sends a fresh request instead.
+    """
+    tools_run: list[str] = []
+    calls = 0
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls > 2:
+            return ModelResponse(parts=[TextPart('fresh')])
+        parts = [TextPart('paused')] if calls == 1 else [ToolCallPart('do_work', {}, tool_call_id='call-1')]
+        return ModelResponse(parts=parts, state='suspended', usage=RequestUsage(input_tokens=1, output_tokens=100))
+
+    agent = Agent(FunctionModel(fn))
+
+    @agent.tool_plain
+    def do_work() -> str:
+        tools_run.append('do_work')  # pragma: no cover
+        return 'worked'  # pragma: no cover
+
+    with capture_run_messages() as messages, pytest.raises(UsageLimitExceeded, match='output_tokens_limit'):
+        await agent.run('go', usage_limits=UsageLimits(output_tokens_limit=150))
+    kept = messages[-1]
+    assert isinstance(kept, ModelResponse)
+    assert kept.state == 'interrupted'
+    assert [call.tool_call_id for call in kept.tool_calls] == ['call-1']
+
+    result = await agent.run(message_history=messages)
+    assert tools_run == []
+    assert result.output == 'fresh'
+    closed_out = result.all_messages()[2]
+    assert isinstance(closed_out, ModelRequest)
+    assert [(part.tool_call_id, part.outcome) for part in closed_out.parts if isinstance(part, ToolReturnPart)] == [
+        ('call-1', 'interrupted')
+    ]
