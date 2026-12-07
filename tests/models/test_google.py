@@ -1150,10 +1150,13 @@ async def test_google_model_safety_settings(allow_model_requests: None, google_p
                 'model_name': 'gemini-1.5-flash',
                 'model_id': 'google:gemini-1.5-flash',
                 'timestamp': IsStr(),
+                'request_timestamp': IsStr(),
+                'duration': IsStr(),
                 'kind': 'response',
                 'provider_name': 'google',
                 'provider_url': 'https://generativelanguage.googleapis.com/',
                 'canonical_system': 'google',
+                'pricing_provider': None,
                 'provider_details': {
                     'finish_reason': 'SAFETY',
                     'safety_ratings': [

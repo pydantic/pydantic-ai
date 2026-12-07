@@ -10,6 +10,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai import ToolsetTool, messages as _messages
 from pydantic_ai.durable_exec._capability_operation import CapabilityOperationParams
+from pydantic_ai.durable_exec._non_retryable import is_non_retryable
 from pydantic_ai.durable_exec._operation import (
     CapabilityOperationId,
     DurableOperation,
@@ -96,7 +97,7 @@ def _returning_retry_after(
     doesn't remember. Returning the wait instead records the failed attempt, and lets workflow code wait it with a
     durable `DBOS.sleep_async` before attempting the step again; see `DBOSBoundOperation._step_waiting_retry_after`.
     The wait is capped at the step's own backoff for the attempt or a minute, whichever is longer. On the step's last
-    attempt, or for an error that asked for no wait, the step fails as before.
+    attempt, or for an error that asked for no wait or that a retry can't fix, the step fails as before.
     """
     interval = config.get('interval_seconds', _DBOS_DEFAULT_INTERVAL_SECONDS)
     backoff_rate = config.get('backoff_rate', _DBOS_DEFAULT_BACKOFF_RATE)
@@ -112,6 +113,7 @@ def _returning_retry_after(
             status = DBOS.step_status
             if (
                 attempts_before is None
+                or is_non_retryable(error)
                 or status is None
                 or status.current_attempt is None
                 or status.max_attempts is None
@@ -129,6 +131,11 @@ def _returning_retry_after(
             _retry_after_attempts_before.reset(token)
 
     return model_step
+
+
+def _should_retry(error: BaseException) -> bool:
+    """DBOS's `should_retry` for a step with `retries_allowed`: a retry can't fix a non-retryable error."""
+    return not is_non_retryable(error)
 
 
 def _retry_after_wait(payload: object) -> tuple[float, int] | None:
@@ -269,6 +276,8 @@ class DBOSOperationBackend(RegisteredOperationBackend[StepConfig]):
             retry_after_max_attempts = config.get('max_attempts', _DBOS_DEFAULT_MAX_ATTEMPTS)
 
         step_options: StepOptions = {'name': name, **config}
+        if config.get('retries_allowed'):
+            step_options['should_retry'] = _should_retry
         bound_operation = DBOSBoundOperation(
             operation,
             step=step,

@@ -9,13 +9,15 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 DISTRIBUTION = 'pydantic-ai-pax'
+COMMAND = 'pax'
+"""The command `DISTRIBUTION` provides: what `/update` installs, from any environment."""
 LEGACY_DISTRIBUTION = 'pydantic-clai2'
-"""Pax's former name: a `uv tool` environment installed under it keeps updating under it, keeping `clai2`.
+"""Pax's former name: `/update` in a `uv tool` environment installed under it installs `pydantic-ai-pax` as its own tool.
 
-That needs a `pydantic-clai2` release for every version, so the shim cannot stop being released until `/update`
-moves these environments to `pydantic-ai-pax`.
+That leaves the old environment and its `clai2` command in place until the person removes them, so no
+`pydantic-clai2` release is needed after the last one that moves its environments this way.
 """
-_COMMANDS = {DISTRIBUTION: 'pax', LEGACY_DISTRIBUTION: 'clai2'}
+_COMMANDS = {DISTRIBUTION: COMMAND, LEGACY_DISTRIBUTION: 'clai2'}
 RECEIPT = 'uv-receipt.toml'
 """The file `uv tool install` writes in the environment, recording the requirements it was asked for."""
 
@@ -36,9 +38,10 @@ class _Receipt(TypedDict, total=False):
 _RECEIPT = TypeAdapter(_Receipt)
 
 
-def tool_distribution() -> str:
-    """The package this `uv tool` environment was installed from, which uv names the environment after."""
-    return LEGACY_DISTRIBUTION if Path(sys.prefix).name == LEGACY_DISTRIBUTION else DISTRIBUTION
+def tool_distribution(prefix: Path | None = None) -> str:
+    """The package the `uv tool` environment at `prefix` (defaulting to the running one) was installed from."""
+    root = Path(sys.prefix) if prefix is None else prefix
+    return LEGACY_DISTRIBUTION if root.name == LEGACY_DISTRIBUTION else DISTRIBUTION
 
 
 def command_name() -> str:
@@ -54,16 +57,17 @@ def agent_name() -> str:
     return 'pax'
 
 
-def tool_extras() -> tuple[str, ...]:
-    """The extras this `uv tool` environment installed Pax with, such as `groq` from `pydantic-ai-pax[groq]`.
+def tool_extras(prefix: Path | None = None) -> tuple[str, ...]:
+    """The extras the `uv tool` environment at `prefix` (defaulting to the running one) installed Pax with.
 
     Read from uv's receipt; none outside a `uv tool` environment or when the receipt cannot be read.
     """
+    root = Path(sys.prefix) if prefix is None else prefix
     try:
-        receipt = _RECEIPT.validate_python(tomllib.loads(Path(sys.prefix, RECEIPT).read_text(encoding='utf-8')))
+        receipt = _RECEIPT.validate_python(tomllib.loads((root / RECEIPT).read_text(encoding='utf-8')))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValidationError):
         return ()
-    distribution = tool_distribution()
+    distribution = tool_distribution(root)
     requirements = receipt.get('tool', {}).get('requirements', [])
     found = {
         extra
