@@ -560,6 +560,9 @@ keeps them all.
 
 These paths stay outside the policy:
 
+- **Workers.** This removal does not always reach dedicated and nested workers. A
+  worker can open a WebTransport connection, and in a browser reached over
+  `cdp_url`, a `WebSocketStream`.
 - **Tabs a page opens.** Setup in such a tab can finish after its first scripts
   run.
 - **Sandboxed iframes Chromium isolates.** The full Chromium binary runs a

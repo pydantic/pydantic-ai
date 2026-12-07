@@ -364,13 +364,13 @@ keeps only the last one, so a second list would replace Playwright's.
 """
 
 _ENFORCED_POLICY_CHILD_SCRIPT = 'delete self.WebSocket; delete self.WebSocketStream; delete self.WebTransport;'
-"""Run in each dedicated script context, nested ones included, before its own script under an enforced policy.
+"""Run in each dedicated script context, nested ones included, under an enforced policy.
 
 A page's init script and socket guard do not reach these contexts, so the APIs are removed there.
 """
 
 _AUTO_ATTACH: dict[str, object] = {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': False}
-"""Pause each new child target until the session has set it up.
+"""Ask Chromium to pause each new child target until the session has set it up.
 
 Not flattened, because Playwright's `CDPSession` cannot address a flattened child session.
 """
