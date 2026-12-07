@@ -77,6 +77,7 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
     WebCitationSource,
+    _media_types,
 )
 from pydantic_ai._parts_manager import ModelResponsePartsManager
 from pydantic_ai.exceptions import PydanticAIDeprecationWarning
@@ -778,14 +779,13 @@ def test_media_type_inference_does_not_read_host_mime_files(tmp_path: Path, monk
     host_file = tmp_path / 'mime.types'
     host_file.write_text('application/x-host-only hostonly\nimage/png png\n')
     monkeypatch.setattr(mimetypes, 'knownfiles', [str(host_file)])
-    media_types_module = importlib.import_module('pydantic_ai._media_types')
     try:
-        importlib.reload(media_types_module)
-        assert media_types_module.guess_media_type('https://example.com/file.hostonly') is None
-        assert media_types_module.guess_media_type('file.png') == 'image/png'
+        importlib.reload(_media_types)
+        assert _media_types.guess_media_type('https://example.com/file.hostonly') is None
+        assert _media_types.guess_media_type('file.png') == 'image/png'
     finally:
         monkeypatch.undo()
-        importlib.reload(media_types_module)
+        importlib.reload(_media_types)
     # The stdlib's own table does learn the host entry here, so a call site still asking `mimetypes` would find it.
     mimetypes.init(files=[str(host_file)])
     try:
@@ -814,15 +814,14 @@ def test_document_format_uses_the_common_extension(media_type: str, extension: s
 
 def test_media_type_table_shape():
     """Unit test: `EXTENSION_MEDIA_TYPES` and `MEDIA_TYPE_EXTENSIONS` are static data no request reads, so a recording would add nothing."""
-    from pydantic_ai._media_types import EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS
-
-    for table in (EXTENSION_MEDIA_TYPES, MEDIA_TYPE_EXTENSIONS):
+    by_extension, by_media_type = _media_types.EXTENSION_MEDIA_TYPES, _media_types.MEDIA_TYPE_EXTENSIONS
+    for table in (by_extension, by_media_type):
         assert list(table) == sorted(table)
-    assert all(extension == extension.lower() and extension.startswith('.') for extension in EXTENSION_MEDIA_TYPES)
-    assert all(media_type == media_type.lower() and '/' in media_type for media_type in EXTENSION_MEDIA_TYPES.values())
-    assert all(extension.startswith('.') for extension in MEDIA_TYPE_EXTENSIONS.values())
-    assert set(EXTENSION_MEDIA_TYPES.values()) <= set(MEDIA_TYPE_EXTENSIONS)
-    assert all(media_type == media_type.lower() for media_type in MEDIA_TYPE_EXTENSIONS)
+    assert all(extension == extension.lower() and extension.startswith('.') for extension in by_extension)
+    assert all(media_type == media_type.lower() and '/' in media_type for media_type in by_extension.values())
+    assert all(extension.startswith('.') for extension in by_media_type.values())
+    assert set(by_extension.values()) <= set(by_media_type)
+    assert all(media_type == media_type.lower() for media_type in by_media_type)
 
 
 def test_thinking_part_delta_apply_to_thinking_part_delta():
