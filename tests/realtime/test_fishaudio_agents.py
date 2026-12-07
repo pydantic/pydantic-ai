@@ -1,4 +1,16 @@
-"""Offline unit and mock-room integration tests for `FishAudioAgentsRealtimeModel`."""
+"""Offline unit and mock-room integration tests for `FishAudioAgentsRealtimeModel`.
+
+LiveKit WebRTC sessions require a live media server and single-use room JWTs, and `FISH_API_KEY` is not
+provisioned for CI cassette playback. REST calls therefore run against an in-process `httpx2.MockTransport`
+(`FakeFishRest`) and LiveKit room traffic runs against an injectable `_LiveKitTransport` double
+(`FakeLiveKitTransport`) plus a patched SDK fake room (`_FakeRoom`) that exercises `_LiveKitRoomTransport`
+without sockets. Hand-built REST payloads and LiveKit `agent-event` / `client-event` / `lk.transcription` /
+`lk.agent.state` frames mirror the Fish Audio OpenAPI spec (`https://api.fish.audio/openapi.json`) and
+Agents wire protocol (`https://docs.fish.audio/agents/deploy/protocol.md`). Direct assertions on internal
+helpers (`_schemas_match`, `_recorded_model_settings`, `_map_rest_errors`) isolate edge cases (nested
+`const: null` / `anyOf` normalization, dataclass span scrubbing, header-error redaction) that are awkward to
+trigger unambiguously through the public session API alone.
+"""
 
 from __future__ import annotations as _annotations
 
@@ -48,7 +60,7 @@ from pydantic_ai.realtime.codec import (
 )
 from pydantic_ai.settings import ToolOrOutput
 
-from ..conftest import try_import
+from ..conftest import no_leaked_tasks, try_import
 
 with try_import() as imports_successful:
     from livekit import rtc
@@ -327,37 +339,71 @@ def _make_model(
 # --- Profile & constructor tests ------------------------------------------------------------------
 
 
-def test_profile_flags_are_honest() -> None:
+async def test_profile_flags_are_honest() -> None:
     model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=FishAudioProvider(api_key='k'))
     assert model.model_name == AGENT_ID
     assert model.system == 'fishaudio'
-    profile = model.profile
-    assert profile.get('synthesizes_turn_boundary') is True
-    assert profile.get('supports_interruption') is True
-    assert profile.get('supports_output_truncation') is False
-    assert profile.get('supports_text_output') is True
-    assert profile.get('supports_image_input') is False
-    assert profile.get('supports_manual_turn_control') is False
-    assert profile.get('supports_session_seeding') is False
-    assert profile.get('supports_system_messages') is False
-    assert profile.get('supports_webrtc') is False
-    assert profile.get('supports_thinking') is False
-    assert profile.get('supports_tool_updates') is False
-    assert profile.get('async_tool_call_mode') == 'never'
-    assert profile.get('emits_input_speech_events') is False
-    assert profile.get('output_speech_timestamp_granularity') is None
-    assert profile.get('response_usage_covers_context') is False
-    assert profile.get('context_window') is None
-    assert profile.get('audio_input_sample_rate') == 24000
-    assert profile.get('audio_output_sample_rate') == 24000
+    assert model.profile == snapshot(
+        {
+            'async_tool_call_mode': 'never',
+            'audio_input_sample_rate': 24000,
+            'audio_output_sample_rate': 24000,
+            'context_window': None,
+            'emits_input_speech_events': False,
+            'image_input_requires_response': False,
+            'output_speech_timestamp_granularity': None,
+            'response_usage_covers_context': False,
+            'responses_are_requests': True,
+            'supported_native_tools': frozenset(),
+            'supports_appending_voice_instructions': False,
+            'supports_async_tool_calls': False,
+            'supports_image_input': False,
+            'supports_interruption': True,
+            'supports_manual_turn_control': False,
+            'supports_output_truncation': False,
+            'supports_seeding_audio': False,
+            'supports_seeding_images': False,
+            'supports_session_seeding': False,
+            'supports_system_messages': False,
+            'supports_text_output': True,
+            'supports_thinking': False,
+            'supports_tool_return_schema': False,
+            'supports_tool_updates': False,
+            'supports_webrtc': False,
+            'synthesizes_turn_boundary': True,
+        }
+    )
 
+    rest = FakeFishRest()
+    transport = FakeLiveKitTransport()
+    seen_rates: list[tuple[int, int]] = []
     custom = FishAudioAgentsRealtimeModel(
         AGENT_ID,
-        provider=FishAudioProvider(api_key='k'),
+        provider=FishAudioProvider(api_key='fish-test-key', http_client=rest.make_client()),
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
         profile={'audio_input_sample_rate': 16000, 'audio_output_sample_rate': 48000},
     )
     assert custom.audio_input_sample_rate == 16000
     assert custom.audio_output_sample_rate == 48000
+
+    @asynccontextmanager
+    async def _recording_open(
+        url: str,
+        token: str,
+        *,
+        input_sample_rate: int,
+        output_sample_rate: int,
+        connect_timeout: float,
+        publish_audio: bool,
+    ) -> AsyncGenerator[_LiveKitTransport]:
+        seen_rates.append((input_sample_rate, output_sample_rate))
+        yield transport
+
+    custom._open_transport = _recording_open  # pyright: ignore[reportPrivateUsage]
+    async with Agent().realtime(custom).session() as session:
+        transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+        _ = [e async for e in session]
+    assert seen_rates == [(16000, 48000)]
 
 
 def test_model_rejects_foreign_provider() -> None:
@@ -560,7 +606,7 @@ async def test_unknown_transport_missing_credentials_and_rest_errors() -> None:
         rest,
         FakeLiveKitTransport(),
         connect_error=_LiveKitTransportError('handshake failed'),
-        settings={'fishaudio_agents_tool_sync': 'off'},
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
     )
     with pytest.raises(RealtimeError, match='handshake failed'):
         async with agent.realtime(model).session():
@@ -1696,6 +1742,7 @@ async def test_livekit_room_transport_wrapper_unit(monkeypatch: pytest.MonkeyPat
     await transport.close()  # idempotent
     assert fake_room.disconnected is True
     assert 'lk.transcription' not in fake_room.text_handlers
+    assert await transport.next_event() == _DisconnectEvent(reason='transport closed')
 
 
 async def test_livekit_room_transport_connect_and_publish_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1856,6 +1903,8 @@ class _ControllableAudioStream:
                 await self._release.wait()
                 return _FakeFrameEvent(PCM_CHUNK)
             raise StopAsyncIteration  # pragma: no cover
+        if self._mode == 'fail_stream':
+            raise RuntimeError('decoder failed')
         self._started.set()
         await asyncio.Event().wait()
         raise StopAsyncIteration  # pragma: no cover
@@ -1872,6 +1921,7 @@ async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: 
     room = _FakeRoom()
     streams = [
         _ControllableAudioStream('empty_then_closed', stream_started, stream_release),
+        _ControllableAudioStream('fail_stream', stream_started, stream_release),
         _ControllableAudioStream('wait_for_cancel', stream_started, stream_release),
     ]
 
@@ -1906,6 +1956,10 @@ async def test_livekit_room_transport_stream_errors_and_lazy_audio(monkeypatch: 
     assert isinstance(ev_part, _TranscriptionEvent) and ev_part.text == 'part'
     ev_close = await transport.next_event()
     assert isinstance(ev_close, _TranscriptionEvent) and ev_close.stream_closed and not ev_close.is_final
+
+    # Audio stream runtime error surfaces as a terminal `_DisconnectEvent`.
+    room.handlers['track_subscribed'](_FakeTrack(rtc.TrackKind.KIND_AUDIO, sid='TR_fail'), None, None)
+    assert await transport.next_event() == _DisconnectEvent(reason='audio stream error: decoder failed')
 
     # Lazy microphone publish failure, then success, then close cancels active stream & blocks further sends.
     room.local_participant.fail_publish = True
@@ -2000,7 +2054,14 @@ async def test_connection_remaining_state_and_error_branches() -> None:
     transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
     frames = [frame async for frame in conn.frames()]
-    assert frames
+    flat = [ev for frame in frames for ev in frame]
+    # Empty segments `a0` and `a_empty` emit no output transcripts; `a1` emits its single `'hi'` delta.
+    output_transcripts = [ev for ev in flat if isinstance(ev, rt_fish.OutputTranscript)]
+    assert [(ev.item_id, ev.text, ev.is_final) for ev in output_transcripts] == [('a1', 'hi', False)]
+    # Both `c1` and `c2` are emitted as tool calls, and `a1` closes cleanly on `stream_closed` after `idle`.
+    assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 1 and done_events[0].interrupted is False
     assert conn._handle_transport_event(_DisconnectEvent(reason='AFTER')) == ([], True)  # pyright: ignore[reportPrivateUsage]
 
     transport2 = FakeLiveKitTransport()
@@ -2063,6 +2124,7 @@ async def test_livekit_transport_dedup_tracks_lazy_identity_and_shielded_close(m
     monkeypatch.setattr(rtc, 'Room', lambda: empty_room)
     t_empty = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
     assert t_empty.local_identity == ''
+    await t_empty.close()
 
     _patch_livekit_sdk(monkeypatch, room, _from_track)
     transport = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=True)
@@ -2108,11 +2170,11 @@ async def test_livekit_transport_dedup_tracks_lazy_identity_and_shielded_close(m
     assert not transport._tasks  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify barge-in audio suppression, non-splitting `tool.*` client events, straggler safety, and `anyOf` normalization."""
-    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
+# --- Focused schema, settings, tool-sync, turn-boundary, and transport regression tests -----------
 
-    # 1. `_schemas_match` normalizes `title` and unsorted `required` inside `anyOf`/`oneOf`/`allOf`/`prefixItems`.
+
+def test_schema_comparison_normalizes_combinators_and_preserves_const_null() -> None:
+    """`_schemas_match` normalizes nested combinators and never drops `const: null` as absent."""
     local_schema: dict[str, Any] = {
         'type': 'object',
         'properties': {
@@ -2142,98 +2204,6 @@ async def test_barge_in_audio_suppression_client_tool_events_and_anyof_schema(mo
         },
     }
     assert rt_fish._schemas_match(local_schema, remote_schema)  # pyright: ignore[reportPrivateUsage]
-
-    # 2. Barge-in suppresses trailing audio + repeated user interims while `lk.agent.state` is still `'speaking'`,
-    #    and a straggler chunk from an interrupted segment arriving while `_calls_open` does not close `_calls_open`.
-    transport = FakeLiveKitTransport()
-    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge')
-    transport.push(_AgentStateEvent(state='speaking'))
-    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='agent_1',
-            segment_id='seg_cut',
-            text='Starting ',
-            is_final=False,
-            is_delta=True,
-            stream_started=True,
-        )
-    )
-    # First user interim triggers barge-in.
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='user_local',
-            segment_id='u1',
-            text='Wait',
-            is_final=False,
-            is_delta=False,
-            stream_closed=True,
-        )
-    )
-    # Trailing audio chunk + second user interim while state is still `'speaking'` must NOT open a phantom response
-    # or emit a second `RealtimeResponseInterruptedEvent`.
-    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='user_local',
-            segment_id='u1',
-            text='Wait a second',
-            is_final=True,
-            is_delta=False,
-            stream_closed=True,
-        )
-    )
-    # Parallel client tool calls with interleaved `tool.started (toolSource: 'client')`, a non-closing
-    # `seg_cut` straggler between `c1` and `c2`, and the closing `seg_cut` straggler after `c2`:
-    # none may close or drop `_calls_open` or reopen a phantom response.
-    transport.push_agent_event(
-        {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
-    )
-    transport.push_agent_event(
-        {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
-    )
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='agent_1',
-            segment_id='seg_cut',
-            text='straggler',
-            is_final=False,
-            is_delta=True,
-        )
-    )
-    transport.push_agent_event(
-        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
-    )
-    transport.push(
-        _TranscriptionEvent(
-            participant_identity='agent_1',
-            segment_id='seg_cut',
-            text='Starting',
-            is_final=True,
-            is_delta=False,
-            stream_closed=True,
-        )
-    )
-    transport.push(_AgentStateEvent(state='listening'))
-    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
-
-    frames = [frame async for frame in conn.frames()]
-    flat = [ev for frame in frames for ev in frame]
-    # Exactly ONE interruption and ONE ResponseDone total (no phantom response from trailing audio or straggler).
-    assert sum(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat) == 1
-    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
-    assert len(done_events) == 1 and done_events[0].interrupted is True
-    # Both `c1` and `c2` belong to the same single `ResponseStarted` (only one `SessionUsage` after both calls).
-    tool_usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
-    assert len(tool_usages) == 1
-    assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']
-
-
-async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Cover `const: null` comparison, `_deep_merge` immutability, concurrent draft edit guard, and tail deadline."""
-    # 1. `const: null` is preserved during schema comparison (never dropped as absent).
     assert not rt_fish._schemas_match(  # pyright: ignore[reportPrivateUsage]
         {'type': 'object', 'properties': {'x': {'const': None}}},
         {'type': 'object', 'properties': {'x': {}}},
@@ -2243,27 +2213,34 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
         {'type': 'object', 'properties': {'x': {'const': None}}},
     )
 
-    # 2. `_deep_merge` does not mutate shared `model.settings` dicts across sessions.
+
+async def test_override_deep_merge_isolates_shared_model_settings() -> None:
+    """Per-session raw overrides never mutate nested dicts on shared `model.settings`."""
     shared_fallback: dict[str, Any] = {'mode': 'manual', 'models': [{'provider': 'openai'}]}
     shared_settings = FishAudioAgentsRealtimeModelSettings(
         fishaudio_agents_tool_sync='off',
         fishaudio_agents_llm_fallback=shared_fallback,
     )
     rest = FakeFishRest()
-    agent = Agent()
     t1 = FakeLiveKitTransport()
     model1 = _make_model(rest, t1, settings=shared_settings)
-    async with agent.realtime(
-        model1,
-        model_settings=FishAudioAgentsRealtimeModelSettings(
-            fishaudio_agents_overrides={'llm': {'fallback': {'api_key': 'tenant_1_secret'}}}
-        ),
-    ).session() as session:
+    async with (
+        Agent()
+        .realtime(
+            model1,
+            model_settings=FishAudioAgentsRealtimeModelSettings(
+                fishaudio_agents_overrides={'llm': {'fallback': {'api_key': 'tenant_1_secret'}}}
+            ),
+        )
+        .session() as session
+    ):
         t1.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
         _ = [e async for e in session]
     assert 'api_key' not in shared_fallback
 
-    # 3. Concurrent draft edits made while patching an attached tool fail loudly before publishing.
+
+async def test_tool_sync_aborts_when_draft_changes_during_tool_patch() -> None:
+    """Concurrent draft edits made while patching an attached tool fail loudly before publishing."""
     agent_sync = Agent()
 
     @agent_sync.tool_plain
@@ -2324,7 +2301,92 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
             pass  # pragma: no cover
     assert not any(path.endswith('/publish') for _, path, _, _ in rest_race.requests)
 
-    # 4. Transcript tail deadline does not reset on unrelated transport events and fires before post-deadline events.
+
+async def test_barge_in_suppresses_trailing_audio_and_stragglers_during_client_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Barge-in suppresses trailing audio/interims and interrupted stragglers do not split open tool calls."""
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.01)
+    transport = FakeLiveKitTransport()
+    conn = FishAudioAgentsRealtimeConnection(transport, session_id='sess_barge')
+    transport.push(_AgentStateEvent(state='speaking'))
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_cut',
+            text='Starting ',
+            is_final=False,
+            is_delta=True,
+            stream_started=True,
+        )
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u1',
+            text='Wait',
+            is_final=False,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(_AudioChunkEvent(data=PCM_CHUNK))
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='user_local',
+            segment_id='u1',
+            text='Wait a second',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c1', 'toolName': 't1', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push_agent_event(
+        {'type': 'tool.started', 'callId': 'c1', 'toolName': 't1', 'toolSource': 'client', 'input': '{}'}
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_cut',
+            text='straggler',
+            is_final=False,
+            is_delta=True,
+        )
+    )
+    transport.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c2', 'toolName': 't2', 'params': {}, 'expectsResponse': True}
+    )
+    transport.push(
+        _TranscriptionEvent(
+            participant_identity='agent_1',
+            segment_id='seg_cut',
+            text='Starting',
+            is_final=True,
+            is_delta=False,
+            stream_closed=True,
+        )
+    )
+    transport.push(_AgentStateEvent(state='listening'))
+    transport.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+
+    frames = [frame async for frame in conn.frames()]
+    flat = [ev for frame in frames for ev in frame]
+    assert sum(isinstance(ev, RealtimeResponseInterruptedEvent) for ev in flat) == 1
+    done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
+    assert len(done_events) == 1 and done_events[0].interrupted is True
+    tool_usages = [ev for ev in flat if isinstance(ev, rt_fish.SessionUsage)]
+    assert len(tool_usages) == 1
+    assert [ev.tool_call_id for ev in flat if isinstance(ev, rt_fish.ToolCall)] == ['c1', 'c2']
+
+
+async def test_transcript_tail_deadline_does_not_reset_on_unrelated_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung transcript segment's deadline fires on schedule even when unrelated events keep arriving."""
     now = 100.0
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, 'time', lambda: now)
@@ -2342,7 +2404,6 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
         return ev
 
     t_deadline.next_event = _clocked_next
-
     t_deadline.push(_AgentStateEvent(state='speaking'))
     t_deadline.push(_AudioChunkEvent(data=PCM_CHUNK))
     t_deadline.push(
@@ -2356,14 +2417,12 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
         )
     )
     t_deadline.push(_AgentStateEvent(state='listening'))
-    # Two unrelated events advance clock by 1.2s (> 1.0s grace); deadline must fire BEFORE `after_ping` error!
     t_deadline.push_agent_event({'type': 'future.ping'})
     t_deadline.push_agent_event({'type': 'future.ping'})
     t_deadline.push_agent_event({'type': 'error', 'code': 'after_ping'})
     t_deadline.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
 
-    frames = [frame async for frame in conn_deadline.frames()]
-    flat = [ev for frame in frames for ev in frame]
+    flat = [ev for frame in [f async for f in conn_deadline.frames()] for ev in frame]
     done_events = [ev for ev in flat if isinstance(ev, rt_fish.ResponseDone)]
     assert len(done_events) == 1
     assert done_events[0].interrupted is False
@@ -2372,8 +2431,17 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     done_idx = next(i for i, ev in enumerate(flat) if isinstance(ev, rt_fish.ResponseDone))
     assert done_idx < err_idx
 
-    # 5. Re-entering `'speaking'` while an earlier hung segment's deadline is armed closes Turn 1 cleanly
-    #    and does not leave the old deadline armed to split Turn 2 when the clock advances past grace.
+
+async def test_transcript_tail_deadline_closes_turn_on_new_reply_and_text_mode_reentry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Starting a new reply while a previous hung segment is open finalizes Turn 1 without splitting Turn 2."""
+    now = 100.0
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, 'time', lambda: now)
+    monkeypatch.setattr(rt_fish, '_TRANSCRIPT_TAIL_GRACE', 1.0)
+
+    # Audio mode: listening (armed deadline) -> speaking clears deadline before Turn 2 runs past grace.
     t_reenter = FakeLiveKitTransport()
     conn_reenter = FishAudioAgentsRealtimeConnection(t_reenter, session_id='sess_reenter')
     reenter_orig_next = t_reenter.next_event
@@ -2402,7 +2470,6 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
         )
     )
     t_reenter.push(_AgentStateEvent(state='listening'))
-    # Turn 2 begins before `seg_t1_hung` closes -> Turn 1 finalizes immediately, deadline cleared.
     t_reenter.push(_AgentStateEvent(state='speaking'))
     t_reenter.push(_AudioChunkEvent(data=PCM_CHUNK))
     t_reenter.push(
@@ -2433,8 +2500,7 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     )
     assert reenter_done_indices[0] < t2_transcript_idx < reenter_done_indices[1]
 
-    # 6. In text_output=True mode, direct `speaking` (open hung segment) -> `thinking` finalizes Turn 1
-    #    immediately instead of arming a tail deadline into Turn 2.
+    # Text mode: direct speaking (open hung segment) -> thinking finalizes Turn 1 instead of arming into Turn 2.
     t_text_direct = FakeLiveKitTransport()
     conn_text_direct = FishAudioAgentsRealtimeConnection(
         t_text_direct,
@@ -2486,14 +2552,33 @@ async def test_const_null_deep_merge_isolation_concurrent_draft_and_tail_deadlin
     assert td_done_indices[0] < td_t2_idx < td_done_indices[1]
 
 
-async def test_agent_id_validation_redaction_and_tls_livekit_url() -> None:
-    """Verify agent_id path validation, token/key redaction on errors/spans, and wss:// enforcement."""
-    # 1. Invalid `agent_id` values with path/query/fragment characters are rejected before any REST call.
+async def test_client_tool_batch_window_timeout_closes_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When no sibling client tool call arrives before `_TOOL_CALL_BATCH_WINDOW`, `_on_timeout` ends the batch."""
+    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.0)
+    t_batch = FakeLiveKitTransport()
+    conn_batch = FishAudioAgentsRealtimeConnection(t_batch, session_id='sess_batch')
+    t_batch.push_agent_event(
+        {'type': 'client_tool.call', 'callId': 'c_batch', 'toolName': 'ping', 'params': {}, 'expectsResponse': True}
+    )
+    batch_events: list[Any] = []
+    async for frame in conn_batch.frames():
+        batch_events.extend(frame)
+        if any(isinstance(ev, rt_fish.SessionUsage) for ev in frame):
+            t_batch.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
+    assert any(isinstance(ev, rt_fish.ToolCall) and ev.tool_call_id == 'c_batch' for ev in batch_events)
+    assert any(isinstance(ev, rt_fish.SessionUsage) for ev in batch_events)
+
+
+def test_agent_id_rejects_path_traversal_and_special_chars() -> None:
+    """Invalid `agent_id` values with path/query/fragment characters are rejected before any REST call."""
     for bad_id in ('', '.', '..', '../other', 'a/b', 'a\\b', 'a?b=1', 'a#frag', 'a%2fb', 'has space'):
         with pytest.raises(UserError, match='Invalid Fish Audio `agent_id`'):
             FishAudioAgentsRealtimeModel(bad_id, provider=FishAudioProvider(api_key='fish-test-key'))
 
-    # 8. Malformed session responses carrying a LiveKit join token raise a sanitized `RealtimeError` without leaking it.
+
+async def test_malformed_session_response_sanitizes_join_token() -> None:
+    """Malformed session responses carrying a LiveKit join token raise a sanitized `RealtimeError`."""
+
     def _malformed_session(request: httpx2.Request) -> httpx2.Response | None:
         if request.method == 'POST' and request.url.path == '/v1/agent/sessions':
             return httpx2.Response(
@@ -2502,41 +2587,49 @@ async def test_agent_id_validation_redaction_and_tls_livekit_url() -> None:
             )
         return None
 
-    rest_malformed = FakeFishRest(custom_handler=_malformed_session)
-    model_malformed = _make_model(
-        rest_malformed,
+    model = _make_model(
+        FakeFishRest(custom_handler=_malformed_session),
         FakeLiveKitTransport(),
-        settings={'fishaudio_agents_tool_sync': 'off'},
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
     )
     with pytest.raises(RealtimeError, match='did not match the expected schema') as exc_info:
-        async with Agent().realtime(model_malformed).session():
+        async with Agent().realtime(model).session():
             pass  # pragma: no cover
     assert 'eyJ_secret_jwt_token' not in str(exc_info.value)
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__suppress_context__ is True
 
-    # 9. Dataclass/non-dict nested `fishaudio_agents_overrides['llm']` still scrubs `fallback` in recorded settings.
+
+def test_recorded_model_settings_scrubs_dataclass_llm_fallback() -> None:
+    """Dataclass nested under `fishaudio_agents_overrides['llm']` still scrubs `fallback` in spans."""
+
     @dataclass
     class _LlmOverride:
         temperature: float
         fallback: dict[str, Any]
 
-    scrubbed = model_malformed._recorded_model_settings(  # pyright: ignore[reportPrivateUsage]
+    model = FishAudioAgentsRealtimeModel(AGENT_ID, provider=FishAudioProvider(api_key='fish-test-key'))
+    scrubbed = model._recorded_model_settings(  # pyright: ignore[reportPrivateUsage]
         FishAudioAgentsRealtimeModelSettings(
             fishaudio_agents_overrides={'llm': _LlmOverride(temperature=0.3, fallback={'api_key': 'secret_dc_key'})}
         )
     )
     assert scrubbed == {'fishaudio_agents_overrides': {'llm': {'temperature': 0.3}}}
 
-    # 10. REST transport failures do not leak sensitive header details into `RealtimeError`.
-    with pytest.raises(RealtimeError, match='Could not reach the Fish Audio API \\(ConnectError\\)\\.') as rest_exc:
+
+def test_rest_transport_error_redacts_header_details() -> None:
+    """REST transport failures omit raw exception text so invalid header values cannot leak API keys."""
+    with pytest.raises(RealtimeError, match=r'Could not reach the Fish Audio API \(ConnectError\)\.') as rest_exc:
         with rt_fish._map_rest_errors(AGENT_ID):  # pyright: ignore[reportPrivateUsage]
             raise httpx2.ConnectError('Illegal header value b"Bearer fish-secret-token\\n"')
     assert 'fish-secret-token' not in str(rest_exc.value)
     assert rest_exc.value.__cause__ is None
     assert rest_exc.value.__suppress_context__ is True
 
-    # 11. Non-TLS `livekit_url` (`ws://`) is rejected before handing credentials to the LiveKit SDK.
+
+async def test_plaintext_livekit_url_rejected() -> None:
+    """Non-TLS `livekit_url` (`ws://`) is rejected before passing credentials to the LiveKit SDK."""
+
     def _plaintext_url(request: httpx2.Request) -> httpx2.Response | None:
         if request.method == 'POST' and request.url.path == '/v1/agent/sessions':
             return httpx2.Response(
@@ -2553,81 +2646,76 @@ async def test_agent_id_validation_redaction_and_tls_livekit_url() -> None:
     model_plain = _make_model(
         FakeFishRest(custom_handler=_plaintext_url),
         FakeLiveKitTransport(),
-        settings={'fishaudio_agents_tool_sync': 'off'},
+        settings=FishAudioAgentsRealtimeModelSettings(fishaudio_agents_tool_sync='off'),
     )
     with pytest.raises(RealtimeError, match='non-TLS `livekit_url`'):
         async with Agent().realtime(model_plain).session():
             pass  # pragma: no cover
 
 
-async def test_livekit_connect_cancellation_shields_join_and_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Cancelling `connect()` mid-join leaves the SDK join uncancelled and disconnects once it settles."""
-    # Case A: join succeeds after caller cancellation -> deferred disconnect fires after join completes.
-    join_started = asyncio.Event()
-    release_join = asyncio.Event()
-    deferred_disconnected = asyncio.Event()
-    join_completed = False
+async def test_livekit_connect_cancellation_settles_join_without_leaking_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling `connect()` mid-join settles the uncancelled SDK join inside a shielded scope and disconnects cleanly."""
 
     class _SlowJoinRoom(_FakeRoom):
-        def __init__(self, *, fail_after_release: bool = False) -> None:
+        def __init__(self, started: asyncio.Event, release: asyncio.Event, *, fail_after_release: bool = False) -> None:
             super().__init__()
+            self._started = started
+            self._release = release
             self._fail_after_release = fail_after_release
-            self.disconnect_count = 0
+            self.join_settled = False
+            self.disconnect_saw_settled = False
 
         async def connect(self, url: str, token: str, options: Any = None) -> None:
-            nonlocal join_completed
-            join_started.set()
-            await release_join.wait()
+            self._started.set()
+            await self._release.wait()
             if self._fail_after_release:
+                self.join_settled = True
                 raise rtc.ConnectError('late failure')
-            join_completed = True
+            self.join_settled = True
             self.connected_args = (url, token, options)
 
         async def disconnect(self) -> None:
+            await anyio.lowlevel.checkpoint()
             self.disconnected = True
-            self.disconnect_count += 1
-            if join_completed:
-                deferred_disconnected.set()
+            self.disconnect_saw_settled = self.join_settled
 
-    room_ok = _SlowJoinRoom()
-    _patch_livekit_sdk(monkeypatch, room_ok)
-    transport_ok = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
-    task = asyncio.create_task(transport_ok.connect('wss://lk.test', 'tok', connect_timeout=5.0))
-    await join_started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    # Join is still uncancelled; releasing it completes join and triggers deferred disconnect.
-    release_join.set()
-    await deferred_disconnected.wait()
-    assert room_ok.disconnect_count >= 2
+    # Case A: native task.cancel() while join succeeds after release -> disconnect runs AFTER join settles, 0 leaks.
+    with no_leaked_tasks():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        room_ok = _SlowJoinRoom(started, release)
+        _patch_livekit_sdk(monkeypatch, room_ok)
+        transport_ok = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+        task = asyncio.create_task(transport_ok.connect('wss://lk.test', 'tok', connect_timeout=5.0))
+        await started.wait()
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert room_ok.join_settled is True
+        assert room_ok.disconnected is True
+        assert room_ok.disconnect_saw_settled is True
 
-    # Case B: join fails after caller cancellation -> cleanup suppresses late error with no dangling exception.
-    join_started.clear()
-    release_join.clear()
-    room_err = _SlowJoinRoom(fail_after_release=True)
-    _patch_livekit_sdk(monkeypatch, room_err)
-    transport_err = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
-    task_err = asyncio.create_task(transport_err.connect('wss://lk.test', 'tok', connect_timeout=5.0))
-    await join_started.wait()
-    task_err.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task_err
-    release_join.set()
-    await asyncio.gather(*list(rt_fish._BACKGROUND_CLEANUP_TASKS))  # pyright: ignore[reportPrivateUsage]
-    assert room_err.disconnect_count == 1
+    # Case B: outer level-triggered `anyio.CancelScope` cancel while late join fails -> settled, retrieved, 0 leaks.
+    with no_leaked_tasks():
+        started_err = asyncio.Event()
+        release_err = asyncio.Event()
+        room_err = _SlowJoinRoom(started_err, release_err, fail_after_release=True)
+        _patch_livekit_sdk(monkeypatch, room_err)
+        transport_err = _LiveKitRoomTransport(input_sample_rate=24000, output_sample_rate=24000, publish_audio=False)
+        with anyio.CancelScope() as scope:
 
-    # Also cover `_on_timeout` closing an open client-tool batch deterministically.
-    monkeypatch.setattr(rt_fish, '_TOOL_CALL_BATCH_WINDOW', 0.0)
-    t_batch = FakeLiveKitTransport()
-    conn_batch = FishAudioAgentsRealtimeConnection(t_batch, session_id='sess_batch')
-    t_batch.push_agent_event(
-        {'type': 'client_tool.call', 'callId': 'c_batch', 'toolName': 'ping', 'params': {}, 'expectsResponse': True}
-    )
-    batch_events: list[Any] = []
-    async for frame in conn_batch.frames():
-        batch_events.extend(frame)
-        if any(isinstance(ev, rt_fish.SessionUsage) for ev in frame):
-            t_batch.push_agent_event({'type': 'session.ended', 'reason': 'user_hangup'})
-    assert any(isinstance(ev, rt_fish.ToolCall) and ev.tool_call_id == 'c_batch' for ev in batch_events)
-    assert any(isinstance(ev, rt_fish.SessionUsage) for ev in batch_events)
+            async def _cancel_and_release() -> None:
+                await started_err.wait()
+                scope.cancel()
+                release_err.set()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_cancel_and_release)
+                await transport_err.connect('wss://lk.test', 'tok', connect_timeout=5.0)
+        assert scope.cancelled_caught is True
+        assert room_err.join_settled is True
+        assert room_err.disconnected is True
+        assert room_err.disconnect_saw_settled is True

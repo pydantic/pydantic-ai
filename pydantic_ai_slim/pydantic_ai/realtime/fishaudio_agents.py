@@ -33,6 +33,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import contextlib
 import json
+import math
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
@@ -134,20 +135,9 @@ _SEGMENT_ID_ATTR = 'lk.segment_id'
 _TRANSCRIPTION_FINAL_ATTR = 'lk.transcription_final'
 
 _TOOL_NAME_PATTERN = re.compile(r'^[a-zA-Z][a-zA-Z0-9_-]{0,63}$')
-_AGENT_ID_FORBIDDEN_CHARS = frozenset('/\\?#%')
-
-
-def _validate_agent_id(agent_id: str) -> None:
-    """Ensure `agent_id` is a single safe URL path segment before interpolating it into REST URLs."""
-    if (
-        not agent_id
-        or agent_id in ('.', '..')
-        or any(ch in _AGENT_ID_FORBIDDEN_CHARS or ch.isspace() for ch in agent_id)
-    ):
-        raise UserError(f'Invalid Fish Audio `agent_id` {agent_id!r}: expected a non-empty single path segment.')
-
-
 """Fish Audio client tool naming rule (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`)."""
+
+_AGENT_ID_FORBIDDEN_CHARS = frozenset('/\\?#%')
 
 _TOOL_CALL_BATCH_WINDOW = 0.05
 """How long a reply's tool calls wait for a sibling before their response ends, in seconds."""
@@ -518,9 +508,6 @@ class _LiveKitTransport(Protocol):
     async def close(self) -> None: ...
 
 
-_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
-
-
 class _LiveKitRoomTransport:
     """Production `_LiveKitTransport` backed by `livekit.rtc.Room`."""
 
@@ -539,11 +526,15 @@ class _LiveKitRoomTransport:
         self._audio_streams: set[rtc.AudioStream] = set()
         self._active_track_keys: set[object] = set()
         self._tasks: set[asyncio.Task[None]] = set()
-        self._events: asyncio.Queue[_TransportEvent] = asyncio.Queue()  # noqa: TID251  (matches livekit asyncio loop)
+        self._events_send, self._events_receive = anyio.create_memory_object_stream[_TransportEvent](math.inf)
         self._connected = False
         self._reconnecting = False
         self._closed = False
         self._local_identity = ''
+
+    def _enqueue(self, event: _TransportEvent) -> None:
+        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            self._events_send.send_nowait(event)
 
     def _resolve_local_identity(self) -> str:
         if not self._local_identity:
@@ -568,8 +559,9 @@ class _LiveKitRoomTransport:
     async def connect(self, url: str, token: str, *, connect_timeout: float) -> None:
         self._wire_handlers()
         # `livekit.rtc.Room.connect` is not cancellation-safe (livekit/python-sdks#784): cancelling it mid-join
-        # strands the native FFI handshake and can SIGTERM the process. Shield the SDK join from caller
-        # cancellation and disconnect once the join settles if the caller cancelled early.
+        # strands the native FFI handshake and can SIGTERM the process. Wait via `asyncio.wait` (never
+        # `asyncio.shield`, see `agent_docs/concurrency.md`) and if cancelled, finish settling the join inside a
+        # shielded scope so `connect()` owns the task through teardown and `close()` disconnects cleanly.
         connect_task: asyncio.Task[None] = asyncio.create_task(
             self._room.connect(
                 url,
@@ -578,7 +570,8 @@ class _LiveKitRoomTransport:
             )
         )
         try:
-            await asyncio.shield(connect_task)
+            await asyncio.wait((connect_task,))
+            connect_task.result()
             self._connected = True
             self._local_identity = self._room.local_participant.identity
             self._seed_existing_participants()
@@ -589,22 +582,12 @@ class _LiveKitRoomTransport:
             raise _LiveKitTransportError(f'LiveKit connect failed: {e}') from e
         except BaseException:
             if not connect_task.done():
-                self._schedule_connect_cleanup(connect_task)
+                with anyio.CancelScope(shield=True):
+                    await asyncio.wait((connect_task,))
+            if not connect_task.cancelled():
+                connect_task.exception()
             await self.close()
             raise
-
-    def _schedule_connect_cleanup(self, connect_task: asyncio.Task[None]) -> None:
-        async def _cleanup() -> None:
-            try:
-                await connect_task
-            except Exception:
-                return
-            with contextlib.suppress(Exception):
-                await self._room.disconnect()
-
-        cleanup_task = asyncio.create_task(_cleanup())
-        _BACKGROUND_CLEANUP_TASKS.add(cleanup_task)
-        cleanup_task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
 
     def _wire_handlers(self) -> None:
         # Register all handlers BEFORE connecting: Fish Audio may already be speaking on join,
@@ -622,7 +605,7 @@ class _LiveKitRoomTransport:
     def _seed_existing_participants(self) -> None:
         for participant in self._room.remote_participants.values():
             if (state := participant.attributes.get(_AGENT_STATE_ATTR)) is not None:
-                self._events.put_nowait(_AgentStateEvent(state=state))
+                self._enqueue(_AgentStateEvent(state=state))
             for publication in participant.track_publications.values():
                 if (track := publication.track) is not None and track.kind == rtc.TrackKind.KIND_AUDIO:
                     self._start_audio_stream(track)
@@ -643,11 +626,11 @@ class _LiveKitRoomTransport:
         task.add_done_callback(self._tasks.discard)
 
     def _on_data_received(self, packet: rtc.DataPacket) -> None:
-        self._events.put_nowait(_DataEvent(topic=packet.topic, payload=packet.data))
+        self._enqueue(_DataEvent(topic=packet.topic, payload=packet.data))
 
     def _on_attributes_changed(self, changed: dict[str, str], participant: rtc.Participant) -> None:
         if participant.identity != self._resolve_local_identity() and _AGENT_STATE_ATTR in changed:
-            self._events.put_nowait(_AgentStateEvent(state=changed[_AGENT_STATE_ATTR]))
+            self._enqueue(_AgentStateEvent(state=changed[_AGENT_STATE_ATTR]))
 
     def _on_track_subscribed(
         self, track: rtc.Track, _publication: rtc.RemoteTrackPublication, _participant: rtc.RemoteParticipant
@@ -678,11 +661,11 @@ class _LiveKitRoomTransport:
                     break
                 pcm = frame_event.frame.data.tobytes()
                 if pcm:
-                    self._events.put_nowait(_AudioChunkEvent(data=pcm))
+                    self._enqueue(_AudioChunkEvent(data=pcm))
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass
+        except (rtc.StreamError, RuntimeError, OSError) as e:
+            self._enqueue(_DisconnectEvent(reason=f'audio stream error: {e}'))
         finally:
             self._active_track_keys.discard(track_key)
             self._audio_streams.discard(stream)
@@ -711,7 +694,7 @@ class _LiveKitRoomTransport:
         attrs = reader.info.attributes or {}
         final_segment_id = attrs.get(_SEGMENT_ID_ATTR, segment_id)
         is_final = attrs.get(_TRANSCRIPTION_FINAL_ATTR) == 'true'
-        self._events.put_nowait(
+        self._enqueue(
             _TranscriptionEvent(
                 participant_identity=participant_identity,
                 segment_id=final_segment_id,
@@ -732,7 +715,7 @@ class _LiveKitRoomTransport:
                 if not chunk:
                     continue
                 chunks.append(chunk)
-                self._events.put_nowait(
+                self._enqueue(
                     _TranscriptionEvent(
                         participant_identity=participant_identity,
                         segment_id=segment_id,
@@ -745,7 +728,7 @@ class _LiveKitRoomTransport:
                 started = True
         except (asyncio.CancelledError, rtc.StreamError):
             if started:
-                self._events.put_nowait(
+                self._enqueue(
                     _TranscriptionEvent(
                         participant_identity=participant_identity,
                         segment_id=segment_id,
@@ -759,7 +742,7 @@ class _LiveKitRoomTransport:
         attrs = reader.info.attributes or {}
         final_segment_id = attrs.get(_SEGMENT_ID_ATTR, segment_id)
         is_final = attrs.get(_TRANSCRIPTION_FINAL_ATTR) == 'true'
-        self._events.put_nowait(
+        self._enqueue(
             _TranscriptionEvent(
                 participant_identity=participant_identity,
                 segment_id=final_segment_id,
@@ -773,17 +756,17 @@ class _LiveKitRoomTransport:
 
     def _on_reconnecting(self) -> None:
         self._reconnecting = True
-        self._events.put_nowait(_ReconnectEvent(phase='reconnecting'))
+        self._enqueue(_ReconnectEvent(phase='reconnecting'))
 
     def _on_reconnected(self) -> None:
         self._reconnecting = False
-        self._events.put_nowait(_ReconnectEvent(phase='reconnected'))
+        self._enqueue(_ReconnectEvent(phase='reconnected'))
 
     def _on_disconnected(self, reason: Any = None) -> None:
         self._connected = False
         self._reconnecting = False
         reason_str = str(reason) if reason is not None else None
-        self._events.put_nowait(_DisconnectEvent(reason=reason_str))
+        self._enqueue(_DisconnectEvent(reason=reason_str))
 
     async def publish_data(self, payload: bytes, *, topic: str) -> None:
         if not self.is_connected or self._reconnecting:
@@ -821,7 +804,10 @@ class _LiveKitRoomTransport:
             raise _LiveKitTransportError(f'Failed to capture audio frame: {e}') from e
 
     async def next_event(self) -> _TransportEvent:
-        return await self._events.get()
+        try:
+            return await self._events_receive.receive()
+        except (anyio.EndOfStream, anyio.ClosedResourceError):
+            return _DisconnectEvent(reason='transport closed')
 
     async def close(self) -> None:
         if self._closed:
@@ -830,6 +816,7 @@ class _LiveKitRoomTransport:
         self._connected = False
         self._reconnecting = False
         self._active_track_keys.clear()
+        self._events_send.close()
         with contextlib.suppress(Exception):
             self._room.unregister_text_stream_handler(_TRANSCRIPTION_TOPIC)
         with anyio.CancelScope(shield=True):
@@ -846,6 +833,7 @@ class _LiveKitRoomTransport:
                 self._audio_source = None
             with contextlib.suppress(Exception):
                 await self._room.disconnect()
+            self._events_receive.close()
 
 
 @asynccontextmanager
@@ -1066,7 +1054,7 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         profile: RealtimeModelProfileSpec | None = None,
     ) -> None:
         super().__init__(settings=settings, profile=profile)
-        _validate_agent_id(agent_id)
+        self._validate_agent_id(agent_id)
         self.agent_id = agent_id
         from ..providers.fishaudio import FishAudioProvider
 
@@ -1078,6 +1066,16 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
                 f'got {provider.name!r}.'
             )
         self._provider = provider
+
+    @staticmethod
+    def _validate_agent_id(agent_id: str) -> None:
+        """Ensure `agent_id` is a single safe URL path segment before interpolating it into REST URLs."""
+        if (
+            not agent_id
+            or agent_id in ('.', '..')
+            or any(ch in _AGENT_ID_FORBIDDEN_CHARS or ch.isspace() for ch in agent_id)
+        ):
+            raise UserError(f'Invalid Fish Audio `agent_id` {agent_id!r}: expected a non-empty single path segment.')
 
     @property
     def model_name(self) -> str:
@@ -1199,11 +1197,10 @@ class FishAudioAgentsRealtimeModel(RealtimeModel):
         return _WorkspaceToolDetail.model_validate_json(response.content)
 
     async def _resolve_attached_tools(self, tool_ids: Sequence[str]) -> dict[str, _WorkspaceToolDetail]:
-        resolved: dict[str, _WorkspaceToolDetail] = {}
-        for tool_id in tool_ids:
-            if (detail := await self._fetch_tool_detail(tool_id)) is not None:
-                resolved[tool_id] = detail
-        return resolved
+        if not tool_ids:
+            return {}
+        details = await _utils.gather(*(self._fetch_tool_detail(tool_id) for tool_id in tool_ids))
+        return {tool_id: detail for tool_id, detail in zip(tool_ids, details, strict=True) if detail is not None}
 
     async def _workspace_tool_listing(self) -> dict[str, _WorkspaceToolSummary]:
         workspace_tools: dict[str, _WorkspaceToolSummary] = {}
