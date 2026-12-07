@@ -119,8 +119,11 @@ def _echo_toolset(*, background: bool = False) -> FunctionToolset[None]:
     return FunctionToolset([echo], id='echo', metadata={'background': True} if background else None)
 
 
-_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'hi'}),)
-"""A call to the `echo` tool `_with_echo` adds."""
+_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed back unchanged'}),)
+"""A call to the `echo` tool `_with_echo` adds.
+
+Its text is long enough to be found on the wire only where it was sent: a short one such as `'hi'` also matches inside
+words of the system prompt."""
 
 
 def _with_echo(build: Callable[[], AbstractCapability[None]]) -> CapabilityBuilder:
