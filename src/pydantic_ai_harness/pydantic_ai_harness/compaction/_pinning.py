@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic_ai.framing import register_tag, wrap
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -23,7 +24,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness._provenance import harness_origin
-from pydantic_ai_harness.compaction._summary import is_summary_part
 
 _PIN_METADATA = 'pydantic-ai-harness.compaction.pin.v1'
 """Model-invisible metadata identifying a pinned item: the whole metadata of a user pin, the `origin` of any other."""
@@ -72,13 +72,13 @@ def collect_pinned(messages: Sequence[ModelMessage]) -> list[ModelRequestPart]:
 
 
 def _leading_context_len(messages: Sequence[ModelMessage]) -> int:
-    """Count the leading run of requests made up only of system prompts and summaries."""
+    """Count the leading run of requests made up only of system prompts and compaction parts."""
     count = 0
     for message in messages:
         if (
             isinstance(message, ModelRequest)
             and message.parts
-            and all(isinstance(p, SystemPromptPart) or is_summary_part(p) for p in message.parts)
+            and all(isinstance(p, SystemPromptPart | CompactionPart) for p in message.parts)
         ):
             count += 1
         else:
@@ -96,8 +96,8 @@ def reinject_pinned(
     """Re-inject any pinned parts from *original* that *compacted* dropped.
 
     Pinned parts already present in *compacted* are left where they are; missing ones are
-    gathered into a single `ModelRequest` placed right after any leading system/summary
-    messages, so they sit near the top of the surviving history. A no-op when *original* has
+    gathered into a single `ModelRequest` placed right after any leading system prompt and
+    compaction-part messages, so they sit near the top of the surviving history. A no-op when *original* has
     no pins or all pins survived, so it is always safe to call. `protected_tail` bounds
     insertion to the prefix before that many unchanged trailing messages. `insert_at` places the
     recovered pins at that index instead, for a strategy whose leading messages must stay as they were.

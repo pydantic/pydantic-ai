@@ -1,24 +1,21 @@
 """Shared utilities for the compaction capabilities.
 
-Token estimation, the `CompactionStrategy` protocol, tool-pair-safe cutoff logic, first-user
-preservation, and in-place tool-result clearing -- anything used by more than one capability.
+Token estimation, tool-pair-safe cutoff logic, first-user lookup, and in-place tool-result
+clearing -- anything used by more than one capability.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Literal,
     NamedTuple,
-    Protocol,
-    Self,
     TypeAlias,
     TypeGuard,
-    runtime_checkable,
 )
 
 from pydantic_ai._token_estimate import (
@@ -28,11 +25,9 @@ from pydantic_ai._token_estimate import (
     estimate_message_tokens as estimate_message_tokens,
     estimate_text_tokens as estimate_text_tokens,
     estimate_token_count as estimate_token_count,
-    has_context_usage_anchor as has_context_usage_anchor,
     has_reported_usage,
 )
 from pydantic_ai._utils import is_str_dict
-from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     DataCapabilityPart,
     LoadCapabilityCallPart,
@@ -58,7 +53,6 @@ from pydantic_ai_harness.compaction._receipts import (
     drain_receipts,
     is_receipt_part,
     open_receipt_scope,
-    record_receipt,
     reset_receipt_scope,
 )
 from pydantic_ai_harness.file_system import READ_FILE_KIND
@@ -66,78 +60,15 @@ from pydantic_ai_harness.file_system import READ_FILE_KIND
 if TYPE_CHECKING:
     from opentelemetry.util.types import AttributeValue
 
-    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.models import ModelRequestContext
 
 # ---------------------------------------------------------------------------
 # Token estimation
 # ---------------------------------------------------------------------------
 
-_COMPACTION_RECLAIM: ContextVar[tuple[str | None, int, int] | None] = ContextVar(
-    'pydantic_ai_harness.compaction.reclaim', default=None
-)
-"""`(run_id, run_step, reclaimed)`: heuristic reclaim from compaction earlier in this request's hook chain.
-
-Keyed by the request (`run_step` advances once per model request) rather than by request-context
-identity: strategies return `replace()` copies of the context, so an identity key would have to be
-re-attached at every hop, and a strategy that forgot would silently drop the correction.
-"""
-
-
-def reset_compaction_reclaim() -> None:
-    """Start a run without corrections inherited from a previous invocation."""
-    _COMPACTION_RECLAIM.set(None)
-
-
-def record_compaction_reclaim(ctx: RunContext[AgentDepsT], before: int, after: int) -> None:
-    """Record a conservative correction for a later usage reporter in this hook chain."""
-    previous = _COMPACTION_RECLAIM.get()
-    reclaimed = max(before - after, 0)
-    if previous is not None and previous[:2] == (ctx.run_id, ctx.run_step):
-        reclaimed += previous[2]
-    _COMPACTION_RECLAIM.set((ctx.run_id, ctx.run_step, reclaimed))
-
-
-def get_compaction_reclaim(ctx: RunContext[AgentDepsT]) -> int:
-    """Return the reclaim recorded for this request, or 0 for one left over from another."""
-    previous = _COMPACTION_RECLAIM.get()
-    if previous is None or previous[:2] != (ctx.run_id, ctx.run_step):
-        return 0
-    return previous[2]
-
-
-def exceeds(
-    messages: Sequence[ModelMessage],
-    max_messages: int | None,
-    max_tokens: int | None,
-    tokenizer: Callable[[str], int] | None,
-    *,
-    model_request_parameters: ModelRequestParameters | None = None,
-) -> bool:
-    """Return True if *messages* exceeds either configured size threshold."""
-    if max_messages is not None and len(messages) > max_messages:
-        return True
-    if (
-        max_tokens is not None
-        and estimate_context_tokens(messages, tokenizer, model_request_parameters=model_request_parameters) > max_tokens
-    ):
-        return True
-    return False
-
-
 # ---------------------------------------------------------------------------
 # Token triggers
 # ---------------------------------------------------------------------------
-
-
-def require_trigger(
-    strategy: str, max_messages: int | None, max_tokens: int | None, max_fraction: float | None
-) -> None:
-    """Reject *strategy* registered on an agent without a trigger, where its request hook would never compact."""
-    if max_messages is None and max_tokens is None and max_fraction is None:
-        raise UserError(
-            f'`{strategy}` registered as a capability needs one of max_messages, max_tokens, or max_fraction. '
-            'Without a trigger it only runs when its `compact` is called, as a `TieredCompaction` tier does.'
-        )
 
 
 def validate_token_trigger(
@@ -266,6 +197,18 @@ def record_span_attributes(attributes: Mapping[str, AttributeValue]) -> None:
         pending.update(attributes)
 
 
+def pending_span_attributes() -> Token[dict[str, AttributeValue] | None]:
+    """Start collecting the attributes `record_span_attributes` records, for a span emitted afterwards."""
+    return _pending_span_attributes.set({})
+
+
+def reset_pending_span_attributes(token: Token[dict[str, AttributeValue] | None]) -> dict[str, AttributeValue]:
+    """Stop collecting span attributes, returning what was recorded since `pending_span_attributes`."""
+    recorded = _pending_span_attributes.get() or {}
+    _pending_span_attributes.reset(token)
+    return recorded
+
+
 def _history_changed(before: list[ModelMessage], after: list[ModelMessage]) -> bool:
     """Return True if *after* differs from *before*.
 
@@ -370,100 +313,6 @@ def record_failed_compaction(
         )
 
 
-async def compact_if_smaller(
-    ctx: RunContext[AgentDepsT],
-    *,
-    strategy: str,
-    messages: list[ModelMessage],
-    compact: Callable[[], Awaitable[list[ModelMessage]]],
-    tokenizer: Callable[[str], int] | None = None,
-    skip_on: tuple[type[Exception], ...] = (),
-) -> list[ModelMessage] | None:
-    """Run *compact*, and return `None` when its result is not estimated smaller than *messages*.
-
-    Automatic compaction runs to make the request smaller, so a result that isn't is rejected: the
-    receipts the attempt recorded are discarded with it, and a `compact_messages` span with
-    `compaction.skipped='not_smaller'` records the attempt's estimated size. A result that is smaller,
-    or the unchanged history, is returned, and its receipts reach the enclosing `compact_with_span`.
-
-    An exception in *skip_on* rejects the attempt the same way, recorded as
-    `compaction.skipped='summary_failed'` with its `error.type`.
-    """
-    token = open_receipt_scope()
-    try:
-        compacted = await compact()
-        receipts = drain_receipts()
-    except skip_on as error:
-        with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-            span.set_attributes(
-                {
-                    'compaction.strategy': strategy,
-                    'compaction.skipped': 'summary_failed',
-                    'error.type': f'{type(error).__module__}.{type(error).__qualname__}',
-                    'compaction.messages_before': len(messages),
-                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
-                }
-            )
-        return None
-    finally:
-        reset_receipt_scope(token)
-    if _history_changed(messages, compacted):
-        tokens_before = estimate_token_count(messages, tokenizer)
-        tokens_after = estimate_token_count(compacted, tokenizer)
-        if tokens_after >= tokens_before:
-            with ctx.tracer.start_as_current_span(_SPAN_NAME) as span:
-                span.set_attributes(
-                    {
-                        'compaction.strategy': strategy,
-                        'compaction.skipped': 'not_smaller',
-                        'compaction.messages_before': len(messages),
-                        'compaction.messages_after': len(compacted),
-                        'compaction.tokens_before': tokens_before,
-                        'compaction.tokens_after': tokens_after,
-                    }
-                )
-            return None
-    for receipt in receipts:
-        record_receipt(receipt)
-    return compacted
-
-
-# ---------------------------------------------------------------------------
-# Compaction strategy protocol
-# ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class SupportsFocus(Protocol):
-    """A strategy whose output can be steered toward a topic.
-
-    Only a strategy that *writes* something -- a summary -- can be focused. One that drops or
-    blanks content by rule has nothing to steer, so `compact_now` passes a focus it cannot
-    honour over rather than rejecting it. A composing strategy is focusable when any strategy
-    it wraps is, so the hint reaches the tier that writes the prose.
-    """
-
-    def with_focus(self, focus: str) -> Self:
-        """Return a copy of this strategy that prioritizes `focus`."""
-        ...  # pragma: no cover
-
-
-class CompactionStrategy(Protocol[AgentDepsT]):
-    """A history transform that can be used standalone or as a `TieredCompaction` tier.
-
-    `compact` applies the transform *unconditionally* (the trigger check lives in the
-    capability's `before_model_request`).  A strategy that composes others may define its own
-    stop condition instead -- `TieredCompaction` escalates only until the history fits its
-    target.  Implementations must preserve tool-call / tool-return pairing.
-    """
-
-    async def compact(
-        self,
-        messages: list[ModelMessage],
-        ctx: RunContext[AgentDepsT],
-    ) -> list[ModelMessage]: ...  # pragma: no cover
-
-
 # ---------------------------------------------------------------------------
 # Safe cutoff logic -- preserves tool-call / tool-return pairs
 # ---------------------------------------------------------------------------
@@ -540,6 +389,11 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
         if _is_safe_cutoff(messages, index):
             return index
     return 0  # pragma: no cover
+
+
+def safe_cutoff_from(messages: list[ModelMessage], start: int) -> int:
+    """The first cutoff at or after *start* that doesn't split a tool pair, or `len(messages)` when there's none."""
+    return next((index for index in range(start, len(messages)) if _is_safe_cutoff(messages, index)), len(messages))
 
 
 def _keeping_workspace(messages: list[ModelMessage], cutoff: int) -> int:
@@ -806,29 +660,6 @@ def find_first_user_message(messages: list[ModelMessage]) -> ModelRequest | None
     return None
 
 
-def prepend_first_user_message(
-    original: list[ModelMessage],
-    cutoff: int,
-    trimmed: list[ModelMessage],
-) -> list[ModelMessage]:
-    """Ensure the first user message from *original* appears in *trimmed*.
-
-    If the first `ModelRequest` containing a `UserPromptPart` in *original*
-    was discarded (its index is before *cutoff*) and is not already in *trimmed*,
-    prepend it. Harness data merged into that request, such as a `SubAgents` task
-    report delivered with the user's prompt, is left out: it isn't the user's turn,
-    and keeping it would hold it outside the window on every run.
-    """
-    first = find_first_user_message(original)
-    if first is None:
-        return trimmed
-    index = original.index(first)
-    if index < cutoff and first not in trimmed:
-        genuine = [part for part in first.parts if not is_harness_data(part)]
-        return [first if len(genuine) == len(first.parts) else replace(first, parts=genuine), *trimmed]
-    return trimmed
-
-
 # ---------------------------------------------------------------------------
 # Tool-pair inspection and in-place clearing
 # ---------------------------------------------------------------------------
@@ -1083,6 +914,17 @@ def _clear_returns(
         else:
             request_parts.append(part)
     return replace(message, parts=request_parts) if changed else message
+
+
+def cleared_count(messages: Sequence[ModelMessage], cleared: Sequence[ModelMessage]) -> int:
+    """How many tool results `rebuild_with_cleared` cleared in *messages* to make *cleared*, position by position."""
+    return sum(
+        before is not after
+        for message, rebuilt in zip(messages, cleared)
+        if isinstance(message, ModelRequest) and message is not rebuilt
+        for before, after in zip(message.parts, rebuilt.parts)
+        if isinstance(before, ToolReturnPart)
+    )
 
 
 def replace_returns(messages: Sequence[ModelMessage], contents: Mapping[str, str]) -> list[ModelMessage]:

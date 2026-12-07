@@ -8,7 +8,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, get_args
 
-from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability, CompactionThreshold, ValidatedToolArgs
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UnexpectedModelBehavior
 from pydantic_ai.messages import InstructionPart, ToolCallPart
 from pydantic_ai.models.fallback import FallbackModel
@@ -390,7 +390,8 @@ class Coder(CombinedCapability[AgentDepsT]):
             if delegation.dynamic_agents is not None:
                 tool_names.add(CREATE_AGENT_TOOL_NAME)
         capabilities += [
-            ClearToolResults[AgentDepsT](max_fraction=0.7),
+            CompactionThreshold(fraction=0.7),
+            ClearToolResults[AgentDepsT](),
             _BoundToolOutputs[AgentDepsT](
                 id='coder_tool_output_limits',
                 bands=[Band(over=MAX_OUTPUT_CHARS, action=Truncate(max_chars=MAX_OUTPUT_CHARS))],

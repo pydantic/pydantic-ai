@@ -15,9 +15,6 @@ from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDO
 from pydantic_ai_harness.compaction._events import ContextUsageMeasuredEvent
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
-    get_compaction_reclaim,
-    has_context_usage_anchor,
-    reset_compaction_reclaim,
 )
 
 if TYPE_CHECKING:
@@ -66,20 +63,21 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
 
     It only observes -- it never edits the history.
 
-    Order matters: register it *after* a compaction capability to see the compacted history,
-    or before it to see what triggered the compaction. After a preceding compactor rewrites
-    anchored history, the reading subtracts that compactor's heuristic reclaim while retaining
-    the anchor's fixed provider overhead.
+    It measures in `before_model_request`, which runs before the history is compacted for the
+    request, so a reading taken when compaction runs is the size that triggered it; the next
+    response's reported usage measures the compacted history.
 
     Example:
         ```python
         from pydantic_ai import Agent
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import ReportContextUsage, SummarizingCompaction
 
         agent = Agent(
             'anthropic:claude-sonnet-4-6',
             capabilities=[
-                SummarizingCompaction(max_fraction=0.9, keep_messages=20),
+                CompactionThreshold(fraction=0.9),
+                SummarizingCompaction(keep_messages=20),
                 ReportContextUsage(),
             ],
         )
@@ -116,10 +114,6 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
         if self.fallback_context_window < 1:
             raise ValueError('fallback_context_window must be positive.')
 
-    async def before_run(self, ctx: RunContext[AgentDepsT]) -> None:
-        """Reset the request correction even when the caller reuses a run ID."""
-        reset_compaction_reclaim()
-
     def _measure(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> ContextUsage:
         """Build a reading for the request as it stands."""
         messages: list[ModelMessage] = list(request_context.messages)
@@ -128,8 +122,6 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
             self.tokenizer,
             model_request_parameters=request_context.model_request_parameters,
         )
-        if has_context_usage_anchor(messages):
-            used = max(used - get_compaction_reclaim(ctx), 0)
         if self.context_window is not None:
             return ContextUsage(used_tokens=used, window_tokens=self.context_window, resolved=True)
         # Resolved from the request's model rather than the run's: a capability may replace

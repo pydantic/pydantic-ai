@@ -1,0 +1,343 @@
+"""What the compaction handlers share: the result they return, their span, the usage of their own model calls.
+
+Each strategy is a [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] handler: core
+decides when to compact (a `CompactionThreshold`, a `compact=` run argument, `ctx.request_compaction()`, or a context
+overflow), emits the compaction events and records the result. A handler only compacts.
+"""
+
+from __future__ import annotations
+
+import copy
+import functools
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
+from typing import Any, TypeVar
+
+from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelRequest, SystemPromptPart
+from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage, RunUsage
+from pydantic_ai_harness.compaction._receipts import (
+    RECEIPT_EVENT_NAME,
+    drain_receipts,
+    open_receipt_scope,
+    reset_receipt_scope,
+)
+from pydantic_ai_harness.compaction._shared import (
+    estimate_token_count,
+    pending_span_attributes,
+    reset_pending_span_attributes,
+)
+
+_ClassT = TypeVar('_ClassT', bound=type)
+
+TRIGGER_FIELDS = ('max_messages', 'max_tokens', 'max_fraction', 'context_window', 'fallback_context_window')
+"""The fields that made a strategy compact by itself, which `CompactionThreshold` replaced."""
+
+SPAN_NAME = 'compact_messages'
+"""Static, low-cardinality span name emitted whenever a strategy compacts. The strategy name
+goes in the `compaction.strategy` attribute rather than the span name to keep cardinality low."""
+
+
+def trigger_fields_removed(owner: str, fields: Sequence[str]) -> TypeError:
+    """The error for a strategy constructed with *fields*, triggers it no longer has."""
+    given = ', '.join(f'`{name}`' for name in fields)
+    return TypeError(
+        f'`{owner}` no longer takes {given}: compaction strategies no longer decide when to compact. Add '
+        '`CompactionThreshold(fraction=...)` or `CompactionThreshold(tokens=...)` from `pydantic_ai.capabilities` '
+        'to the agent next to the strategy, or request compaction with `compact=` or `ctx.request_compaction()`.'
+    )
+
+
+def reject_trigger_fields(*fields: str, removed: Mapping[str, str] | None = None) -> Callable[[_ClassT], _ClassT]:
+    """Make a strategy's constructor raise `trigger_fields_removed` for *fields*, its removed trigger fields.
+
+    *removed* maps other removed fields to the message of the `TypeError` they raise. Apply it above
+    `positional_args_deprecated`, so it sees the keyword arguments the caller passed.
+    """
+    others = dict(removed or {})
+
+    def decorate(cls: _ClassT) -> _ClassT:
+        init = cls.__init__
+
+        @functools.wraps(init)
+        def __init__(self: object, *args: Any, **kwargs: Any) -> None:
+            if given := [name for name in fields if name in kwargs]:
+                raise trigger_fields_removed(type(self).__name__, given)
+            for name, message in others.items():
+                if name in kwargs:
+                    raise TypeError(message)
+            init(self, *args, **kwargs)
+
+        setattr(cls, '__init__', __init__)
+        return cls
+
+    return decorate
+
+
+def is_manual(reason: CompactionReason) -> bool:
+    """Whether the user or the application asked for this compaction, so a failure is theirs to see.
+
+    A manual compaction raises a summary's or a judge's failure, and applies a result that isn't smaller. Any other
+    reason records the failure on a `compact_messages` span and leaves the request to the next handler.
+    """
+    return reason == 'manual'
+
+
+def context_for_compaction(ctx: RunContext[AgentDepsT], request: CompactionRequest) -> RunContext[AgentDepsT]:
+    """The run context as it applies to the request being compacted for.
+
+    Under `ModelFallback`, or another capability that replaced the request's model, the compacted history is for
+    another model than the run's: a summary written with the request's model uses that one, and its settings.
+    """
+    conversation = request.conversation_request
+    if conversation.model is ctx.model and conversation.settings is ctx.model_settings:
+        return ctx
+    return replace(ctx, model=conversation.model, model_settings=conversation.settings)
+
+
+def split_standing_prompt(messages: Sequence[ModelMessage]) -> tuple[list[SystemPromptPart], list[ModelMessage]]:
+    """The standing system prompt *messages* open with, and the messages after it.
+
+    The standing system prompt is the `SystemPromptPart`s the leading requests open with, which core keeps ahead of
+    a compaction's part. A request it ends inside is split: the rest of its parts start the messages after it.
+    """
+    standing: list[SystemPromptPart] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, ModelRequest):
+            return standing, list(messages[index:])
+        count = 0
+        for part in message.parts:
+            if not isinstance(part, SystemPromptPart):
+                break
+            standing.append(part)
+            count += 1
+        if count < len(message.parts):
+            rest = [replace(message, parts=message.parts[count:])] if count else [message]
+            return standing, [*rest, *messages[index + 1 :]]
+    return standing, []
+
+
+def with_part(standing: Sequence[SystemPromptPart], part: CompactionPart) -> ModelRequest:
+    """The request opening a compacted history: the standing system prompt, then the compaction's part.
+
+    A request-side `CompactionPart` is where every model's history starts, so what a handler keeps goes after it.
+    """
+    return ModelRequest(parts=[*standing, part])
+
+
+CLEARED_NOTE_METADATA = 'pydantic-ai-harness.compaction.cleared-results.v1'
+"""`CompactionPart.metadata` key holding how many tool results the in-place handlers cleared behind the part."""
+
+
+def latest_compaction(messages: Sequence[ModelMessage]) -> tuple[int, CompactionPart] | None:
+    """The index of the message holding the latest `CompactionPart` in *messages*, and the part, or `None`."""
+    for index in reversed(range(len(messages))):
+        for part in reversed(messages[index].parts):
+            if isinstance(part, CompactionPart):
+                return index, part
+    return None
+
+
+def cleared_note(count: int) -> str:
+    """The note in place of *count* cleared tool results."""
+    return f'The results of {count} earlier tool calls were cleared to save context. Call a tool again if you need one.'
+
+
+def with_cleared_note(messages: list[ModelMessage], cleared: int) -> tuple[list[ModelMessage], CompactionPart]:
+    """*messages*, whose tool results were cleared in place, with a note saying *cleared* of them were.
+
+    Every model is sent the history from the latest request-side `CompactionPart` on, so the note can't go after
+    one, or what it marks would be left out: it takes the latest one's place, carrying its text, such as an earlier
+    summary, ahead of the note and adding up the counts of earlier notes. Without one, it goes right after the
+    standing system prompt.
+    """
+    latest = latest_compaction(messages)
+    if latest is None:
+        part = CompactionPart(content=cleared_note(cleared), metadata={CLEARED_NOTE_METADATA: cleared})
+        standing, rest = split_standing_prompt(messages)
+        return [with_part(standing, part), *rest], part
+    index, previous = latest
+    metadata = dict(previous.metadata or {})
+    earlier = metadata.get(CLEARED_NOTE_METADATA)
+    text = previous.content or ''
+    if isinstance(earlier, int):
+        text = text.removesuffix(cleared_note(earlier)).removesuffix('\n\n')
+        cleared += earlier
+    metadata[CLEARED_NOTE_METADATA] = cleared
+    note = cleared_note(cleared)
+    part = CompactionPart(content=f'{text}\n\n{note}' if text else note, metadata=metadata)
+    holder = messages[index]
+    assert isinstance(holder, ModelRequest), 'the caller declines after a provider compaction'
+    rebuilt = replace(holder, parts=[part if p is previous else p for p in holder.parts])
+    return [*messages[:index], rebuilt, *messages[index + 1 :]], part
+
+
+def kept_tail_start(compacted: Sequence[ModelMessage], given: Sequence[ModelMessage], part: CompactionPart) -> int:
+    """Where the messages *compacted* kept as they were start: the longest tail after *part* that ends *given*."""
+    holder = next(index for index, message in enumerate(compacted) if any(p is part for p in message.parts))
+    kept_from = len(compacted)
+    while (
+        kept_from > holder + 1
+        and (kept := len(compacted) - kept_from) < len(given)
+        and _same(compacted[kept_from - 1], given[len(given) - kept - 1])
+    ):
+        kept_from -= 1
+    return kept_from
+
+
+def _same(a: ModelMessage, b: ModelMessage) -> bool:
+    return a is b or a == b
+
+
+def handler_result(
+    handler: str,
+    request: CompactionRequest,
+    compacted: list[ModelMessage],
+    part: CompactionPart,
+    *,
+    usage: RequestUsage | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> CompactionResult:
+    """The `CompactionResult` of a handler that replaced `request.messages` with *compacted*, whose part is *part*."""
+    return CompactionResult(
+        messages=compacted,
+        part=part,
+        handler=handler,
+        kept_from=kept_tail_start(compacted, request.messages, part),
+        usage=usage if usage is not None else RequestUsage(),
+        metadata=metadata,
+    )
+
+
+async def traced_compaction(
+    ctx: RunContext[Any],
+    *,
+    strategy: str,
+    request: CompactionRequest,
+    compact: Callable[[], Awaitable[CompactionResult | None]],
+    tokenizer: Callable[[str], int] | None = None,
+) -> CompactionResult | None:
+    """Run *compact* and emit a `compact_messages` span when it compacted.
+
+    *compact* runs before the span, so a handler that declines emits nothing. The span is started on `ctx.tracer`,
+    a no-op tracer unless instrumentation is active, and its before/after attributes are only computed when it records.
+    """
+    receipts_token = open_receipt_scope()
+    attributes_token = pending_span_attributes()
+    try:
+        result = await compact()
+        receipts = drain_receipts()
+    finally:
+        recorded = reset_pending_span_attributes(attributes_token)
+        reset_receipt_scope(receipts_token)
+    if result is None:
+        return None
+    messages = request.messages
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+        if span.is_recording():
+            span.set_attributes(
+                {
+                    # GenAI semconv flag; the convention says set `true` only, never `false`.
+                    'gen_ai.conversation.compacted': True,
+                    'compaction.strategy': strategy,
+                    'compaction.handler': result.handler,
+                    'compaction.reason': request.reason,
+                    'compaction.messages_before': len(messages),
+                    'compaction.messages_after': len(result.messages),
+                    'compaction.tokens_before': estimate_token_count(messages, tokenizer),
+                    'compaction.tokens_after': estimate_token_count(result.messages, tokenizer),
+                }
+            )
+            span.set_attributes(recorded)
+            for receipt in receipts:
+                attributes = {
+                    'compaction.receipt.strategy': receipt.strategy,
+                    'compaction.receipt.messages_dropped': receipt.dropped_messages,
+                    'compaction.receipt.tokens_dropped': receipt.dropped_tokens,
+                    'compaction.receipt.by': receipt.by,
+                }
+                if receipt.handle is not None:
+                    attributes['compaction.receipt.handle'] = receipt.handle
+                span.add_event(RECEIPT_EVENT_NAME, attributes)
+    return result
+
+
+def nested_usage(ctx: RunContext[Any]) -> RunUsage:
+    """A copy of the run's usage for a nested run, such as a summary, to count in.
+
+    The nested run checks the run's usage limits against it, so a summary is held to what the run has left. Settle it
+    with `settle_nested_usage` once the nested run is done.
+    """
+    return copy.deepcopy(ctx.usage)
+
+
+def settle_nested_usage(ctx: RunContext[Any], usage: RunUsage) -> RequestUsage:
+    """What a nested run counted in *usage*, a `nested_usage` copy, beyond the run's own usage.
+
+    Its requests are counted in the run's `usage.requests` now, so `request_limit` keeps bounding summaries and judges.
+    Its tokens and cost are returned, for the handler's `CompactionResult.usage`: core adds those to the run's usage.
+    """
+    spent = copy.deepcopy(usage) - ctx.usage
+    ctx.usage.requests += spent.requests
+    return RequestUsage(
+        input_tokens=spent.input_tokens,
+        cache_write_tokens=spent.cache_write_tokens,
+        cache_write_1h_tokens=spent.cache_write_1h_tokens,
+        cache_read_tokens=spent.cache_read_tokens,
+        output_tokens=spent.output_tokens,
+        unmeasured_requests=spent.unmeasured_requests,
+        output_reasoning_tokens=spent.output_reasoning_tokens,
+        input_audio_tokens=spent.input_audio_tokens,
+        cache_audio_read_tokens=spent.cache_audio_read_tokens,
+        output_audio_tokens=spent.output_audio_tokens,
+        audio_seconds=spent.audio_seconds,
+        details=dict(spent.details),
+        cost=spent.cost,
+    )
+
+
+def count_failed_nested_usage(ctx: RunContext[Any], usage: RunUsage) -> None:
+    """Count everything a nested run that failed counted in *usage*, a `nested_usage` copy, in the run's usage.
+
+    A failed nested run leaves no `CompactionResult` to carry its tokens, so they're counted here, requests included.
+    """
+    ctx.usage.incr(copy.deepcopy(usage) - ctx.usage)
+
+
+def is_smaller(
+    ctx: RunContext[Any],
+    strategy: str,
+    messages: list[ModelMessage],
+    result: CompactionResult,
+    tokenizer: Callable[[str], int] | None,
+) -> bool:
+    """Whether *result* is estimated smaller than *messages*; when not, that's recorded on a `compact_messages` span.
+
+    Compaction that wasn't asked for by hand runs to make the request smaller, so a handler leaves one that isn't to
+    the next handler.
+    """
+    tokens_before = estimate_token_count(messages, tokenizer)
+    tokens_after = estimate_token_count(result.messages, tokenizer)
+    if tokens_after < tokens_before:
+        return True
+    with ctx.tracer.start_as_current_span(SPAN_NAME) as span:
+        span.set_attributes(
+            {
+                'compaction.strategy': strategy,
+                'compaction.skipped': 'not_smaller',
+                'compaction.messages_before': len(messages),
+                'compaction.messages_after': len(result.messages),
+                'compaction.tokens_before': tokens_before,
+                'compaction.tokens_after': tokens_after,
+            }
+        )
+    return False
+
+
+def sum_usage(usages: Sequence[RequestUsage]) -> RequestUsage:
+    """The usage of several handlers' model calls, as one `CompactionResult.usage`."""
+    total = RequestUsage()
+    for usage in usages:
+        total.incr(usage)
+    return total

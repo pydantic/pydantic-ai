@@ -1,7 +1,7 @@
 """Compaction capabilities: keep an agent's conversation history within the context window.
 
-Each capability lives in its own module; shared utilities (token estimation, the
-`CompactionStrategy` protocol, tool-pair-safe cutoffs, in-place clearing) live in `_shared`.
+Each capability lives in its own module; shared utilities (token estimation, tool-pair-safe
+cutoffs, in-place clearing) live in `_shared`, and what the `compact_history` handlers share in `_handler`.
 """
 
 from pydantic_ai_harness._warn import warn_class_renamed
@@ -29,8 +29,6 @@ from pydantic_ai_harness.compaction._reset_compaction import (
     default_reset_notice,
 )
 from pydantic_ai_harness.compaction._shared import (
-    CompactionStrategy,
-    SupportsFocus,
     estimate_context_tokens,
     estimate_message_tokens,
     estimate_token_count,
@@ -46,7 +44,6 @@ __all__ = [
     'ClearToolResults',
     'CompactOnRequest',
     'CompactionReceiptPart',
-    'CompactionStrategy',
     'ContextUsage',
     'ContextUsageMeasuredEvent',
     'CurrentStatePart',
@@ -63,7 +60,6 @@ __all__ = [
     'PruneToolResults',
     'SlidingWindowCompaction',
     'SummarizingCompaction',
-    'SupportsFocus',
     'TieredCompaction',
     'TranscriptHandleProvider',
     'WarnNearLimits',

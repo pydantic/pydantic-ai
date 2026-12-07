@@ -8,10 +8,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic_ai._utils import cancel_and_drain
+from pydantic_ai.capabilities import AbstractCapability, CompactionModelRequest, CompactionRequest, CompactionResult
 from pydantic_ai.messages import ModelMessage
-from pydantic_ai.models import AbstractModel
+from pydantic_ai.models import AbstractModel, Model, ModelRequestParameters
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness.compaction._shared import CompactionStrategy
 
 _SPAN_NAME = 'background_compaction'
 
@@ -27,12 +27,12 @@ class BackgroundCompaction:
 
     snapshot: list[ModelMessage]
     model_id: str
-    task: asyncio.Task[list[ModelMessage]]
+    task: asyncio.Task[CompactionResult | None]
 
     @classmethod
     def start(
         cls,
-        strategy: CompactionStrategy[AgentDepsT],
+        strategy: AbstractCapability[AgentDepsT],
         messages: Sequence[ModelMessage],
         ctx: RunContext[AgentDepsT],
     ) -> BackgroundCompaction:
@@ -50,8 +50,8 @@ class BackgroundCompaction:
         """Whether *messages* opens like the snapshot: the same conversation, possibly rewritten since."""
         return bool(messages) and messages[0] == self.snapshot[0]
 
-    async def result(self) -> list[ModelMessage] | None:
-        """Wait for the compaction; the compacted snapshot, or `None` when it failed or was cancelled.
+    async def result(self) -> CompactionResult | None:
+        """Wait for the compaction; the strategy's result, or `None` when it declined, failed or was cancelled.
 
         Waits with `asyncio.wait` so a cancelled caller leaves the task running for its owner to collect.
         """
@@ -69,16 +69,25 @@ class BackgroundCompaction:
 
 
 async def _compact_traced(
-    strategy: CompactionStrategy[AgentDepsT], messages: list[ModelMessage], ctx: RunContext[AgentDepsT]
-) -> list[ModelMessage]:
+    strategy: AbstractCapability[AgentDepsT], messages: list[ModelMessage], ctx: RunContext[AgentDepsT]
+) -> CompactionResult | None:
     with ctx.tracer.start_as_current_span(
         _SPAN_NAME,
         attributes={'compaction.strategy': type(strategy).__name__, 'compaction.messages_before': len(messages)},
     ):
-        return await strategy.compact(messages, ctx)
+        # Ahead of the threshold, as if it had been crossed: the result is only used once it is.
+        assert isinstance(ctx.model, Model), 'a realtime session never compacts'
+        request = CompactionRequest(
+            reason='threshold',
+            messages=messages,
+            conversation_request=CompactionModelRequest(
+                model=ctx.model, settings=ctx.model_settings, parameters=ModelRequestParameters()
+            ),
+        )
+        return await strategy.compact_history(ctx, request)
 
 
-def _retrieve(task: asyncio.Task[list[ModelMessage]]) -> None:
+def _retrieve(task: asyncio.Task[CompactionResult | None]) -> None:
     """Mark a failure as retrieved: an unused result is dropped on purpose, not lost."""
     if not task.cancelled():
         task.exception()

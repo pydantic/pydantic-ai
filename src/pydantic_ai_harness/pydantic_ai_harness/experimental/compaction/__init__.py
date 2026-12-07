@@ -7,7 +7,6 @@ emits a `HarnessDeprecationWarning`. Import from `pydantic_ai_harness.compaction
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
-    CompactionStrategy,
     DeduplicateFileReads,
     SlidingWindowCompaction,
     SummarizingCompaction,
@@ -30,7 +29,6 @@ SlidingWindow = SlidingWindowCompaction
 __all__ = [
     'ClampOversizedMessages',
     'ClearToolResults',
-    'CompactionStrategy',
     'DeduplicateFileReads',
     'LimitWarner',
     'SlidingWindow',
