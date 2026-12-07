@@ -41,6 +41,7 @@ import anyio
 from pydantic import JsonValue
 from pydantic_core import PydanticSerializationError, to_jsonable_python
 
+from pydantic_ai._deferred import DeferredToolResults, wrap_plain_call_values
 from pydantic_ai._utils import await_maybe, is_async_callable, run_in_executor
 from pydantic_ai.durable_exec._capability_operation import dispatches_as_durable_operation
 from pydantic_ai.durable_exec._operation_backend import durable_unit_scope, in_durable_unit
@@ -397,6 +398,9 @@ def _settle(token: str, *, payload: JsonValue = None, error: ExternalEventError 
 
 def _to_json(payload: object) -> JsonValue:
     """The JSON form of a payload, as it would arrive through a durable engine."""
+    if isinstance(payload, DeferredToolResults):
+        # Read back, a plain `calls` value that spells a call result would become that result.
+        payload = wrap_plain_call_values(payload)
     try:
         return to_jsonable_python(payload)
     except PydanticSerializationError as error:
