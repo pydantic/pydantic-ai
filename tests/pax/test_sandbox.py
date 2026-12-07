@@ -2784,7 +2784,7 @@ class TestCompaction:
             async def before_run(self, ctx: RunContext[None]) -> None:
                 working_dirs.append(await ctx.workspace.working_dir())
 
-        answers = iter(['first answer ' * 200, 'hang', 'after compaction'])
+        answers = iter(['earlier answer ' * 200, 'first answer ' * 200, 'hang', 'after compaction'])
         waiting = anyio.Event()
 
         async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -2799,6 +2799,9 @@ class TestCompaction:
         session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
         loaded.host.conversation = session
         await plugin_of(loaded).command(['fake'])
+        # Truncation keeps the protected tail and the latest turn whole, and notes what it left out. With two turns and
+        # no protected tokens, it leaves out the earlier turn, not only the `/sandbox` notice the note would outweigh.
+        await session.prompt('an earlier question ' * 200)
         await session.prompt('a long question ' * 200)
         if trailing == '! command':
             # What `!cat log` saves: a request with no response after it.
@@ -2818,7 +2821,7 @@ class TestCompaction:
                 PluginHost[None](
                     name='compaction',
                     console=Console(file=io.StringIO()),
-                    settings={'strategy': strategy, 'summarization_model': 'test'},
+                    settings={'strategy': strategy, 'summarization_model': 'test', 'protected_tokens': 0},
                     conversation=session,
                 )
             )
