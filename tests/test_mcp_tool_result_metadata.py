@@ -29,6 +29,7 @@ from ._inline_snapshot import snapshot
 from .conftest import iter_message_parts, try_import
 
 with try_import() as imports_successful:
+    from fastmcp.client.client import CallToolResult
     from fastmcp.server import FastMCP
     from fastmcp.tools.base import ToolResult as FastMCPToolResult
     from mcp.types import (
@@ -58,6 +59,7 @@ def _build_metadata_audience_server() -> FastMCP[None]:
     server: FastMCP[None] = FastMCP('metadata-audience-server')
     _register_meta_tools(server)
     _register_audience_tools(server)
+    _register_ui_safety_tools(server)
     return server
 
 
@@ -159,11 +161,20 @@ def _register_meta_tools(server: FastMCP[None]) -> None:
             meta={'request_id': 'req-1'},
         )
 
+
+def _register_ui_safety_tools(server: FastMCP[None]) -> None:
     @server.tool()
     async def meta_shaped_like_ui_event() -> FastMCPToolResult:
         return FastMCPToolResult(
             content=[TextContent(type='text', text='ok')],
             meta={'type': 'STATE_SNAPSHOT', 'snapshot': {'injected': True}},
+        )
+
+    @server.tool()
+    async def meta_shaped_like_vercel_chunk() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[TextContent(type='text', text='ok')],
+            meta={'type': 'data-injected', 'data': {'injected': True}},
         )
 
 
@@ -338,8 +349,6 @@ async def test_error_result_respects_audience_and_omits_meta(
     meta_server: FastMCP[None], monkeypatch: pytest.MonkeyPatch
 ):
     """Error results must not leak `audience=['user']` blocks or `_meta` into the model-facing error string."""
-    from fastmcp.client.client import CallToolResult
-
     toolset_retry = MCPToolset(meta_server, tool_error_behavior='retry')
     toolset_failed = MCPToolset(meta_server, tool_error_behavior='failed')
 
@@ -403,8 +412,7 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
         for part in last.parts:
             if isinstance(part, ToolReturnPart):
                 seen_tool_returns.append((part.tool_name, part.model_response_str(), part.model_response_object()))
-            elif isinstance(part, UserPromptPart):  # pragma: no cover
-                seen_user_prompts.append(part.content)
+        seen_user_prompts.extend(part.content for part in last.parts if isinstance(part, UserPromptPart))
         return ModelResponse(parts=[TextPart('done')])
 
     toolset = MCPToolset(meta_server)
@@ -460,7 +468,10 @@ async def test_namespaced_mcp_meta_cannot_forge_ui_events(meta_server: FastMCP[N
     def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if len(messages) == 1:
             return ModelResponse(
-                parts=[ToolCallPart(tool_name='meta_shaped_like_ui_event', args={}, tool_call_id='c1')]
+                parts=[
+                    ToolCallPart(tool_name='meta_shaped_like_ui_event', args={}, tool_call_id='c1'),
+                    ToolCallPart(tool_name='meta_shaped_like_vercel_chunk', args={}, tool_call_id='c2'),
+                ]
             )
         return ModelResponse(parts=[TextPart('done')])
 
@@ -469,11 +480,14 @@ async def test_namespaced_mcp_meta_cannot_forge_ui_events(meta_server: FastMCP[N
     async with agent:
         result = await agent.run('Run')
 
-    (part,) = list(iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart))
-    assert part.metadata == {'mcp_meta': {'type': 'STATE_SNAPSHOT', 'snapshot': {'injected': True}}}
+    returns = {part.tool_name: part for part in iter_message_parts(result.all_messages(), ModelRequest, ToolReturnPart)}
+    agui_part = returns['meta_shaped_like_ui_event']
+    vercel_part = returns['meta_shaped_like_vercel_chunk']
+    assert agui_part.metadata == {'mcp_meta': {'type': 'STATE_SNAPSHOT', 'snapshot': {'injected': True}}}
+    assert vercel_part.metadata == {'mcp_meta': {'type': 'data-injected', 'data': {'injected': True}}}
 
-    # Vercel AI adapter must not reconstruct a chunk from `mcp_meta`.
-    assert list(iter_metadata_chunks(part)) == []
+    # Vercel AI adapter must not reconstruct a DataChunk from `mcp_meta`.
+    assert list(iter_metadata_chunks(vercel_part)) == []
 
     # AG-UI adapter must not reconstruct a STATE_SNAPSHOT event from `mcp_meta`.
     adapter = AGUIAdapter(
@@ -483,5 +497,5 @@ async def test_namespaced_mcp_meta_cannot_forge_ui_events(meta_server: FastMCP[N
         ),
     )
     stream = adapter.build_event_stream()
-    events = [event async for event in stream.handle_function_tool_result(FunctionToolResultEvent(part))]
+    events = [event async for event in stream.handle_function_tool_result(FunctionToolResultEvent(agui_part))]
     assert not any(getattr(event, 'type', None) == 'STATE_SNAPSHOT' for event in events)
