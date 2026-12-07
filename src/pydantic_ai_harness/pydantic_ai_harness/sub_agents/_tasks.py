@@ -281,6 +281,7 @@ class _Tracked:
 
     tracker: _Tracker
     work: InFlightWork[None]
+    worker: asyncio.Task[str]
 
 
 @dataclass(kw_only=True)
@@ -901,6 +902,7 @@ class DelegationTasks:
         # Even a worker cancelled before it ran ends a wait for its task.
         worker.add_done_callback(lambda _: self._wake())
         self._workers[record.id] = worker
+        # A worker cancelled before it ran settles nothing itself.
         worker.add_done_callback(lambda _: self._untrack(record.id, worker))
         try:
             self._track(tracker, record)
@@ -930,18 +932,22 @@ class DelegationTasks:
             on_end='detach' if tracker.detach else 'drain',
             cancel=cancel,
         )
-        self._tracked[record.id] = _Tracked(tracker=tracker, work=work)
+        self._tracked[record.id] = _Tracked(tracker=tracker, work=work, worker=self._workers[record.id])
 
-    def _untrack(self, task_id: str, worker: asyncio.Task[str] | None = None) -> _Tracked | None:
-        """Settle the task's in-flight work, as its finished `worker` ended, or as succeeded without one."""
-        tracked = self._tracked.pop(task_id, None)
-        if tracked is None:
+    def _untrack(self, task_id: str, worker: asyncio.Task[str], *, finished: bool = True) -> _Tracked | None:
+        """Settle `worker`'s in-flight work, as the task ended if `finished`, else as succeeded.
+
+        Work another worker of the task, as after a resume, has registered since is left alone.
+        """
+        tracked = self._tracked.get(task_id)
+        if tracked is None or tracked.worker is not worker:
             return None
+        del self._tracked[task_id]
         record = self.records[task_id]
-        if worker is not None and (worker.cancelled() or record.outcome == 'cancelled'):
+        if finished and (worker.cancelled() or record.outcome == 'cancelled'):
             tracked.work.cancel()
         else:
-            error = RuntimeError(record.output) if worker is not None and record.outcome == 'failed' else None
+            error = RuntimeError(record.output) if finished and record.outcome == 'failed' else None
             tracked.tracker.registry.settle(tracked.work, error=error)
         return tracked
 
@@ -1056,6 +1062,8 @@ class DelegationTasks:
                         logging.getLogger(__name__).exception('Task completion observer failed for %s', record.id)
                 self._release(record)
                 self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
+            # Before the worker is done, so a resume that sees it done can't race its settling.
+            self._untrack(record.id, self._workers[record.id])
         return f'Task {record.id} ({record.outcome}):\n{record.output}'
 
     @staticmethod
@@ -1358,7 +1366,7 @@ class DelegationTasks:
             question_id=question_id, text=question, answer=asyncio.get_running_loop().create_future()
         )
         self._wake()
-        tracked = self._untrack(task_id)
+        tracked = self._untrack(task_id, self._workers[task_id], finished=False)
         self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
         # Saved, so a process exit while it waits leaves the question in the interrupted task's output.
         record.pending_question = question

@@ -2224,7 +2224,7 @@ class TestInFlight:
         [work] = recorder.works
         assert (work.kind, work.name, work.state) == ('delegation', 'researcher', 'succeeded')
         assert sorted(recorder.phases()) == [
-            ('drained', 'drain', 'running'),
+            ('drained', 'drain', 'succeeded'),
             ('draining', 'drain', 'running'),
             ('settled', 'drain', 'succeeded'),
             ('started', 'drain', 'running'),
