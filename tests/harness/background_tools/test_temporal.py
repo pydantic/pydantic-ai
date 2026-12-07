@@ -46,7 +46,10 @@ TEMPORAL_PORT = 7253
 TASK_QUEUE = 'pydantic-ai-harness-background-tools'
 _tool_calls = 0
 _research_done = asyncio.Event()
-"""Set when `research` finishes: activities run on the worker's event loop, which waits on it."""
+"""Set when `research` finishes: activities run on the worker's event loop, which waits on it.
+
+A test that waits on it replaces it first, as an event binds to the loop of its first wait and each test has its own.
+"""
 
 
 def _model(messages: list[ModelRequest | ModelResponse], info: AgentInfo) -> ModelResponse:
@@ -307,9 +310,9 @@ async def test_result_arriving_during_a_foreground_sibling_gets_its_own_request_
     shape histories recorded before `BackgroundTools` moved onto `ctx.in_flight` have, so they replay the same model
     activities.
     """
-    global _tool_calls
+    global _tool_calls, _research_done
     _tool_calls = 0
-    _research_done.clear()
+    _research_done = asyncio.Event()
     workflow_id = 'test_background_tools_temporal_sibling'
     # `debug_mode=True` for the reason given in `test_background_result_survives_temporal_history_replay`.
     async with Worker(

@@ -5,6 +5,7 @@ Removed in the next commit, which adds the recorded histories and replays them o
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -95,7 +96,7 @@ async def test_record_main_histories(temporal_env: WorkflowEnvironment) -> None:
         (MainBackgroundToolsWorkflow, _main_agent, 'main_background_only'),
         (MainBackgroundToolsSiblingWorkflow, _main_sibling_agent, 'main_background_with_foreground_sibling'),
     ]:
-        t._research_done.clear()
+        t._research_done = asyncio.Event()
         async with Worker(
             client,
             task_queue='record-main',
