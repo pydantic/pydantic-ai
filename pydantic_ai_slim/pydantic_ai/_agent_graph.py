@@ -106,7 +106,7 @@ from . import (
     usage as _usage,
 )
 from ._appended_messages import AppendedMessages
-from ._cancel import RunCancellation
+from ._cancel import RunCancellation, claim_run_work
 from ._capability_loads import deferred_capability_ids, keep_loaded_state
 from ._capability_parts import has_capability_parts
 from ._compaction_requests import CompactionRequests, RequestedCompaction
@@ -1753,6 +1753,8 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | CallToolsNode[DepsT, NodeRunEndT]:
+        # The graph runs this node in a task of its own: a `RunContext.cancel()` from it is delivered to it.
+        claim_run_work()
         try:
             ctx_messages = get_captured_run_messages()
         except LookupError:
@@ -3429,6 +3431,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> CallToolsNode[DepsT, NodeRunEndT] | ModelRequestNode[DepsT, NodeRunEndT] | SetFinalResult[DepsT, NodeRunEndT]:
+        claim_run_work()
         if self._result is not None:
             return self._result
 
@@ -5930,6 +5933,7 @@ class CallToolsNode(AgentNode[DepsT, NodeRunEndT]):
     async def run(
         self, ctx: GraphRunContext[GraphAgentState, GraphAgentDeps[DepsT, NodeRunEndT]]
     ) -> ModelRequestNode[DepsT, NodeRunEndT] | End[result.FinalResult[NodeRunEndT]]:
+        claim_run_work()
         async with self.stream(ctx):
             pass
         if self._next_node is not None:

@@ -28,6 +28,7 @@ from pydantic_graph import GraphRunContext
 from pydantic_graph.basenode import NodeRunEndT
 
 from . import _output, exceptions, messages as _messages, result
+from ._cancel import claim_run_work
 from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import within_ceiling
@@ -990,6 +991,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
         *,
         tool_call_result: DeferredToolResult | None,
     ) -> tuple[_FunctionCallParts, str | Sequence[_messages.UserContent] | None]:
+        claim_run_work()
         if isinstance(tool_call, ValidatedToolCall):
             validated = tool_call
             call = tool_call.call

@@ -23,6 +23,7 @@ from __future__ import annotations as _annotations
 import asyncio
 import dataclasses
 import threading
+import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -39,6 +40,7 @@ __all__ = (
     'CancellationToken',
     'RunBinding',
     'RunCancellation',
+    'claim_run_work',
     'current_run_clock',
     'inherited_run_deadline',
     'outside_run_work',
@@ -198,13 +200,14 @@ class RunCancellation:
     def cancel_from_run_work(self) -> None:
         """Request cancellation for [`RunContext.cancel()`][pydantic_ai.tools.RunContext.cancel].
 
-        Like `cancel()`, and when this call is the one that requests the cancellation from the run's own work in a
-        task other than the driving one, like a graph node's or a tool's (see `running_work()`), it also cancels that
-        task, so the cancellation lands at the caller's next `await`.
+        Like `cancel()`, and when this call is the one that requests the cancellation from a task the run drives (see
+        `claim_run_work()`), other than the driving one, like a graph node's or a tool's, it also cancels that task, so
+        the cancellation lands at the caller's next `await`.
         """
         requested_before = self.cancel_requested
         self.cancel()
-        if requested_before or _run_work.get() is not self:
+        work = _run_work.get()
+        if requested_before or work is None or work.cancellation is not self:
             return
         try:
             task = asyncio.current_task()
@@ -212,7 +215,13 @@ class RunCancellation:
             # No running loop here: synchronous code in a worker thread, which a cancellation can't reach.
             return
         with self._lock:
-            if task is None or self._finished or task is self._owner or task.get_loop() is not self._loop:
+            if (
+                task is None
+                or task not in work.tasks
+                or self._finished
+                or task is self._owner
+                or task.get_loop() is not self._loop
+            ):
                 return
         # Deferred to the next loop iteration: a caller that suspends at an `await` is cancelled there, while one that
         # returns without awaiting finishes first and keeps its result; the driving task tears the run down.
@@ -228,8 +237,12 @@ class RunCancellation:
 
     @contextmanager
     def running_work(self) -> Generator[None]:
-        """Mark code in this context, and tasks started from it, as the run's own work for `cancel_from_run_work()`."""
-        token = _run_work.set(self)
+        """Open a step of the run's own work for `cancel_from_run_work()`.
+
+        Tasks that the step's code marks with `claim_run_work()` become run work. Tasks started from this context
+        without a claim, like a tool's own `asyncio.create_task()`, are left alone.
+        """
+        token = _run_work.set(_RunWork(self))
         try:
             yield
         finally:
@@ -352,7 +365,26 @@ class RunCancellation:
         self._issued.clear()
 
 
-_run_work: ContextVar[RunCancellation | None] = ContextVar('pydantic_ai.run_work', default=None)
+@dataclasses.dataclass(eq=False)
+class _RunWork:
+    """The run's own work in one step: the cancellation it belongs to and the tasks the run drives for it."""
+
+    cancellation: RunCancellation
+    tasks: weakref.WeakSet[asyncio.Task[Any]] = dataclasses.field(default_factory=weakref.WeakSet[asyncio.Task[Any]])
+
+
+_run_work: ContextVar[_RunWork | None] = ContextVar('pydantic_ai.run_work', default=None)
+
+
+def claim_run_work() -> None:
+    """Mark the current task as one the run drives, so a `RunContext.cancel()` from it is delivered to it.
+
+    Tasks that the run's code starts without claiming, like a tool's own `asyncio.create_task(...)`, are left alone.
+    """
+    if (work := _run_work.get()) is not None:
+        task = asyncio.current_task()
+        assert task is not None
+        work.tasks.add(task)
 
 
 @contextmanager

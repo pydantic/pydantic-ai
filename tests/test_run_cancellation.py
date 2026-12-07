@@ -3261,3 +3261,37 @@ async def test_cancel_from_a_task_a_tool_left_running_after_the_run_finished_is_
     await spawned[0]
 
     assert result.output == 'done'
+
+
+async def test_cancel_from_a_task_a_tool_started_leaves_that_task_running():
+    """A task a tool starts itself isn't cancelled by its own `RunContext.cancel()`, which still stops the run (#16334)."""
+    cancelled = anyio.Event()
+    log: list[str] = []
+    spawned: list[asyncio.Task[None]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('spawn', {})])
+        # The run is cancelled during the first tool call, so the model is never asked again.
+        return ModelResponse(parts=[TextPart('done')])  # pragma: no cover
+
+    agent = Agent(FunctionModel(model))
+
+    @agent.tool
+    async def spawn(ctx: RunContext) -> str:
+        async def audit() -> None:
+            ctx.cancel()
+            cancelled.set()
+            await asyncio.sleep(0)
+            log.append('audit written')
+
+        # Started by the tool itself, so it isn't one of the run's tasks and the cancel doesn't reach it.
+        spawned.append(asyncio.create_task(audit()))
+        await cancelled.wait()
+        return 'spawned'
+
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+    await spawned[0]
+
+    assert log == ['audit written']
