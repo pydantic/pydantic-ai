@@ -25,12 +25,11 @@ from .wrapper import WrapperTranscriptionModel
 
 __all__ = 'InstrumentedTranscriptionModel', 'instrument_transcription_model'
 
-_NON_CONTENT_SETTINGS = frozenset({'languages', 'openai_temperature', 'openai_response_format'})
-"""Setting keys known to carry no user/transcript content, recorded even when `include_content=False`.
+_SHARED_NON_CONTENT_SETTINGS = frozenset({'languages', 'timestamps', 'diarize', 'timeout'})
+"""Shared `TranscriptionSettings` keys known to carry no user/transcript content."""
 
-Fails closed by default: when adding a new transcription provider adapter, add its content-free
-provider-prefixed setting keys here so they are preserved on spans when `include_content=False`.
-"""
+_SHARED_SECRET_SETTINGS = frozenset({'extra_headers', 'extra_body', 'extra_query'})
+"""Shared `TranscriptionSettings` keys that may carry credentials or tokens and are always stripped."""
 
 
 def instrument_transcription_model(
@@ -87,8 +86,14 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
         }
 
         include_content = self.instrumentation_settings.include_content
+        profile = self.profile
         recorded_settings = (
-            _recorded_settings(settings, include_content=include_content)
+            _recorded_settings(
+                settings,
+                include_content=include_content,
+                non_content_keys=_SHARED_NON_CONTENT_SETTINGS | profile.get('non_content_settings', frozenset()),
+                secret_keys=_SHARED_SECRET_SETTINGS | profile.get('secret_settings', frozenset()),
+            )
             if self.instrumentation_settings.include_model_request_parameters
             else None
         )
@@ -127,6 +132,7 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
                             provider_api_url=result.provider_url,
                             provider_name=result.provider_name,
                             genai_request_timestamp=result.timestamp,
+                            price_context=result.provider_details,
                         )
                         cost = price_calculation.total_price if price_calculation is not None else None
                     nonlocal record_metrics
@@ -213,11 +219,16 @@ class InstrumentedTranscriptionModel(WrapperTranscriptionModel):
         }
 
 
-def _recorded_settings(settings: TranscriptionSettings, *, include_content: bool) -> dict[str, object]:
+def _recorded_settings(
+    settings: TranscriptionSettings,
+    *,
+    include_content: bool,
+    non_content_keys: frozenset[str],
+    secret_keys: frozenset[str],
+) -> dict[str, object]:
     """Filter transcription settings for span recording, excluding credentials and (when disabled) content."""
     if include_content:
-        # `extra_headers` and `extra_body` can carry credentials, so they are never recorded.
-        return {key: value for key, value in settings.items() if key not in {'extra_headers', 'extra_body'}}
-    # When `include_content=False`, allowlist only known content-free settings so prompts or custom
-    # provider vocabulary hints are never leaked.
-    return {key: value for key, value in settings.items() if key in _NON_CONTENT_SETTINGS}
+        return {key: value for key, value in settings.items() if key not in secret_keys}
+    # When `include_content=False`, allowlist only known content-free settings so prompts, keyterms,
+    # or custom provider vocabulary hints are never leaked.
+    return {key: value for key, value in settings.items() if key in non_content_keys and key not in secret_keys}

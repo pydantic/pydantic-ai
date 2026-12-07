@@ -38,17 +38,20 @@ class TranscriptionResult:
     _: KW_ONLY
 
     model_name: str
-    """The name of the model that produced the transcript."""
+    """The name of the model that produced the transcript (may differ from the requested model on fallback)."""
 
     provider_name: str
     """The name of the provider (e.g. `'openai'`)."""
 
+    language: str | None = None
+    """Primary detected or reported language as returned by the provider (e.g. `'en'`, `'en-US'`, `'eng'`, or `'english'`), if available."""
+
     timestamps: Sequence[SpeechTimestamp] = field(default_factory=list[SpeechTimestamp])
     """Timed spans of the transcript, if the provider returned them.
 
-    Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets
-    and a `'segment'` or `'word'` granularity. Empty when the provider or the requested response format
-    doesn't include timestamps; see the provider's settings for how to request them.
+    Each entry is a [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] carrying millisecond offsets,
+    a `'segment'` or `'word'` granularity, and an optional `speaker` when diarization is enabled. Empty when
+    the provider or requested settings don't produce timestamps.
     """
 
     timestamp: datetime = field(default_factory=_now_utc)
@@ -58,11 +61,11 @@ class TranscriptionResult:
     """Usage statistics for this request.
 
     Token-billed models report `input_tokens`, `output_tokens` and `input_audio_tokens`; models billed by
-    audio duration report `audio_seconds`.
+    audio duration report billed audio-seconds in `audio_seconds` (for multichannel billing, `duration * channels`).
     """
 
     provider_details: dict[str, Any] | None = None
-    """Provider-specific details from the response, such as the detected language."""
+    """Provider-specific details from the response, such as language probabilities or extra metadata."""
 
     provider_response_id: str | None = None
     """Unique identifier for this response from the provider, if available."""
@@ -80,15 +83,21 @@ class TranscriptionResult:
             A price calculation object with `total_price`, `input_price`, and other cost details.
 
         Raises:
-            ValueError: If `model_name` is empty.
+            ValueError: If `model_name` is empty or the response omitted usage (`usage.unmeasured_requests` is non-zero).
             LookupError: If pricing data is not available for this model/provider.
         """
         if not self.model_name:
             raise ValueError('Model name is required to calculate price')
+        if self.usage.unmeasured_requests:
+            raise ValueError(
+                'Cannot calculate the price of a response that omitted usage information '
+                '(`usage.unmeasured_requests` is non-zero)'
+            )
         return calculate_price_for_usage(
             self.usage,
             model_name=self.model_name,
             provider_api_url=self.provider_url,
             provider_name=self.provider_name,
             genai_request_timestamp=self.timestamp,
+            price_context=self.provider_details,
         )

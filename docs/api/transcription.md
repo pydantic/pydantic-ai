@@ -8,7 +8,21 @@
 
 ::: pydantic_ai.transcription.settings
 
+::: pydantic_ai.transcription.profiles
+
 ::: pydantic_ai.transcription.openai
+
+::: pydantic_ai.transcription.mistral
+
+::: pydantic_ai.transcription.groq
+
+::: pydantic_ai.transcription.elevenlabs
+
+::: pydantic_ai.transcription.deepgram
+
+::: pydantic_ai.transcription.assemblyai
+
+::: pydantic_ai.transcription.google
 
 ::: pydantic_ai.transcription.test
 

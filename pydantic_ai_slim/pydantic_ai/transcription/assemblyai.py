@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Literal, cast
+
+import anyio
+import httpx2
+
+from pydantic_ai import _model_errors
+from pydantic_ai.exceptions import ModelAPIError, ModelTimeoutError, UserError
+from pydantic_ai.messages import AudioUrl, SpeechTimestamp, UploadedFile, VideoUrl
+from pydantic_ai.models import check_allow_model_requests
+from pydantic_ai.providers import Provider, infer_provider
+from pydantic_ai.providers.assemblyai import AssemblyAIProvider
+from pydantic_ai.usage import RequestUsage
+
+from ._helpers import (
+    download_audio_bytes,
+    warn_dropped_languages,
+    warn_unsupported_common_settings,
+)
+from .base import TranscriptionInput, TranscriptionModel
+from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
+from .result import TranscriptionResult
+from .settings import TranscriptionSettings
+
+LatestAssemblyAITranscriptionModelNames = Literal[
+    'assemblyai-stt-3-7',
+    'universal-2',
+]
+"""Latest AssemblyAI batch transcription models."""
+
+AssemblyAITranscriptionModelName = str | LatestAssemblyAITranscriptionModelNames
+"""Possible AssemblyAI transcription model names."""
+
+_ASSEMBLYAI_NON_CONTENT_SETTINGS = frozenset(
+    {
+        'assemblyai_fallback_models',
+        'assemblyai_speakers_expected',
+        'assemblyai_multichannel',
+        'assemblyai_language_detection',
+        'assemblyai_redact_pii',
+        'assemblyai_redact_pii_policies',
+        'assemblyai_poll_interval',
+        'assemblyai_delete_after_transcribe',
+        'assemblyai_webhook_url',
+        'assemblyai_webhook_auth_header_name',
+    }
+)
+
+_ASSEMBLYAI_SECRET_SETTINGS = frozenset({'assemblyai_webhook_auth_header_value'})
+
+
+class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
+    """Settings used for an AssemblyAI batch transcription request."""
+
+    # ALL FIELDS MUST BE `assemblyai_` PREFIXED SO YOU CAN MERGE THEM WITH OTHER MODELS.
+
+    assemblyai_prompt: str
+    """Natural-language domain context prompt (supported on `assemblyai-stt-3-7`, mutually exclusive with `keyterms`)."""
+
+    assemblyai_fallback_models: list[str]
+    """Additional models appended after the primary model in `speech_models` (e.g. `['universal-2']`)."""
+
+    assemblyai_speakers_expected: int
+    """Expected number of speakers when `diarize=True`."""
+
+    assemblyai_multichannel: bool
+    """Transcribe each audio channel independently (billed per channel)."""
+
+    assemblyai_language_detection: bool
+    """Enable automatic language detection (AssemblyAI defaults to `en_us` when language params are omitted)."""
+
+    assemblyai_redact_pii: bool
+    """Enable PII redaction in the transcript."""
+
+    assemblyai_redact_pii_policies: list[str]
+    """PII policy names to redact when `assemblyai_redact_pii=True`."""
+
+    assemblyai_poll_interval: float
+    """Polling interval in seconds while awaiting completion. Defaults to `3.0`."""
+
+    assemblyai_delete_after_transcribe: bool
+    """Delete the transcript and any temporary upload on AssemblyAI immediately after fetching the completed result."""
+
+    assemblyai_webhook_url: str
+    """Webhook URL for completion notifications (primarily useful with `submit()`)."""
+
+    assemblyai_webhook_auth_header_name: str
+    """Header name sent with webhook requests."""
+
+    assemblyai_webhook_auth_header_value: str
+    """Secret header value sent with webhook requests (always stripped from OpenTelemetry spans)."""
+
+
+@dataclass(init=False, eq=False)
+class AssemblyAITranscriptionModel(TranscriptionModel):
+    """AssemblyAI batch transcription model implementation.
+
+    Uses [`AssemblyAIProvider`][pydantic_ai.providers.assemblyai.AssemblyAIProvider] directly over `httpx2`.
+    Handles direct remote `audio_url` passthrough (when `AudioUrl.force_download=False`), `/v2/upload` for
+    binary bytes, pre-uploaded `UploadedFile(provider_name='assemblyai')` references, and async job submission
+    + polling (`submit()`, `get_transcript()`, `delete_transcript()` are also exposed for webhook / durable workflows).
+    """
+
+    _model_name: AssemblyAITranscriptionModelName = field(repr=False)
+    _provider: AssemblyAIProvider = field(repr=False)
+
+    def __init__(
+        self,
+        model_name: AssemblyAITranscriptionModelName,
+        *,
+        provider: Literal['assemblyai'] | Provider[Any] = 'assemblyai',
+        settings: TranscriptionSettings | None = None,
+        profile: TranscriptionModelProfileSpec | None = None,
+    ):
+        """Initialize an AssemblyAI transcription model.
+
+        Args:
+            model_name: AssemblyAI model ID (e.g. `'assemblyai-stt-3-7'`, `'universal-2'`).
+            provider: `'assemblyai'` (default) or an [`AssemblyAIProvider`][pydantic_ai.providers.assemblyai.AssemblyAIProvider].
+            settings: Default [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings] for this model.
+            profile: Optional [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile] override.
+        """
+        self._model_name = model_name
+        resolved = infer_provider(provider) if isinstance(provider, str) else provider
+        if not isinstance(resolved, AssemblyAIProvider):
+            raise UserError(
+                '`AssemblyAITranscriptionModel` requires an `AssemblyAIProvider` or `provider="assemblyai"`.'
+            )
+        self._provider = resolved
+        super().__init__(settings=settings, profile=profile)
+
+    def _default_profile(self) -> TranscriptionModelProfile:
+        is_stt3 = self._model_name.startswith('assemblyai-stt-3')
+        return {
+            'supports_multiple_languages': is_stt3,
+            'supports_url_passthrough': True,
+            'supports_uploaded_files': True,
+            'supports_diarization': True,
+            'supports_timestamps': True,
+            'supported_timestamp_granularities': frozenset({'word', 'segment'}),
+            'supports_keyterms': True,
+            'supports_prompt': is_stt3,
+            'non_content_settings': _ASSEMBLYAI_NON_CONTENT_SETTINGS,
+            'secret_settings': _ASSEMBLYAI_SECRET_SETTINGS,
+        }
+
+    @property
+    def base_url(self) -> str:
+        return self._provider.base_url
+
+    @property
+    def model_name(self) -> AssemblyAITranscriptionModelName:
+        """The transcription model name."""
+        return self._model_name
+
+    @property
+    def system(self) -> str:
+        """The transcription model provider."""
+        return self._provider.name
+
+    async def submit(self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None) -> str:
+        """Upload (if needed) and submit a transcription job, returning its `transcript_id`."""
+        check_allow_model_requests()
+        typed_settings = cast(AssemblyAITranscriptionSettings, self.prepare_transcribe(audio, settings))
+        profile = self.profile
+        warn_unsupported_common_settings(self.model_name, typed_settings, profile)
+
+        headers = self._headers(typed_settings)
+        audio_url = await self._resolve_audio_url(audio, headers)
+        body = _build_submit_body(self.model_name, audio_url, typed_settings, profile)
+        payload = await self._request_json('POST', f'{self.base_url}/v2/transcript', headers=headers, json_body=body)
+        transcript_id = payload.get('id')
+        if not isinstance(transcript_id, str) or not transcript_id:
+            raise ModelAPIError(model_name=self.model_name, message=f'Missing transcript id in response: {payload!r}')
+        return transcript_id
+
+    async def get_transcript(
+        self, transcript_id: str, *, extra_headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Fetch the raw transcript job payload for `transcript_id`."""
+        headers = self._headers({'extra_headers': extra_headers} if extra_headers else {})
+        return await self._request_json('GET', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers)
+
+    async def delete_transcript(self, transcript_id: str, *, extra_headers: dict[str, str] | None = None) -> None:
+        """Delete a completed transcript and any temporary upload from AssemblyAI."""
+        headers = self._headers({'extra_headers': extra_headers} if extra_headers else {})
+        await self._request_json('DELETE', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers)
+
+    async def transcribe(
+        self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None
+    ) -> TranscriptionResult:
+        """Submit and poll an AssemblyAI transcription job until completion."""
+        typed_settings = cast(AssemblyAITranscriptionSettings, self.prepare_transcribe(audio, settings))
+        transcript_id = await self.submit(audio, settings=typed_settings)
+        poll_interval = typed_settings.get('assemblyai_poll_interval', 3.0)
+        timeout = typed_settings.get('timeout')
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        extra_headers = typed_settings.get('extra_headers')
+
+        while True:
+            payload = await self.get_transcript(transcript_id, extra_headers=extra_headers)
+            status = payload.get('status')
+            if status == 'completed':
+                if typed_settings.get('assemblyai_delete_after_transcribe'):
+                    await self.delete_transcript(transcript_id, extra_headers=extra_headers)
+                return self._map_response(payload, typed_settings)
+            if status == 'error':
+                error_msg = payload.get('error') or 'AssemblyAI transcription failed'
+                raise ModelAPIError(model_name=self.model_name, message=str(error_msg))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ModelTimeoutError(
+                    model_name=self.model_name,
+                    message=f'Timed out waiting for AssemblyAI transcript {transcript_id!r}',
+                )
+            sleep_for = poll_interval if deadline is None else min(poll_interval, max(0.0, deadline - time.monotonic()))
+            await anyio.sleep(sleep_for)
+
+    def _headers(self, settings: AssemblyAITranscriptionSettings) -> dict[str, str]:
+        headers: dict[str, str] = {'Authorization': self._provider.api_key}
+        if extra_headers := settings.get('extra_headers'):
+            headers.update(extra_headers)
+        return headers
+
+    async def _resolve_audio_url(self, audio: TranscriptionInput, headers: dict[str, str]) -> str:
+        if isinstance(audio, UploadedFile):
+            if audio.provider_name != 'assemblyai':
+                raise UserError(
+                    "AssemblyAI transcription requires `UploadedFile(provider_name='assemblyai')`, "
+                    f'got {audio.provider_name!r}'
+                )
+            return audio.file_id
+        if isinstance(audio, (AudioUrl, VideoUrl)) and not audio.force_download:
+            return audio.url
+        data, _ = await download_audio_bytes(audio)
+        upload_headers = {**headers, 'Content-Type': 'application/octet-stream'}
+        uploaded = await self._request_json('POST', f'{self.base_url}/v2/upload', headers=upload_headers, content=data)
+        upload_url = uploaded.get('upload_url')
+        if not isinstance(upload_url, str) or not upload_url:
+            raise ModelAPIError(model_name=self.model_name, message=f'Missing upload_url in response: {uploaded!r}')
+        return upload_url
+
+    async def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        content: bytes | None = None,
+    ) -> dict[str, Any]:
+        try:
+            response = await self._provider.client.request(
+                method, url, headers=headers, json=json_body, content=content
+            )
+        except httpx2.HTTPStatusError as e:
+            raise _model_errors.transport_status_error(self.model_name, e.response) from e
+        except httpx2.TransportError as e:
+            raise _model_errors.connection_error(
+                self.model_name, str(e), e, timeout=isinstance(e, httpx2.TimeoutException)
+            ) from e
+
+        if response.status_code >= 400:
+            raise _model_errors.transport_status_error(self.model_name, response)
+
+        try:
+            payload = response.json()
+        except ValueError as e:
+            raise ModelAPIError(model_name=self.model_name, message=f'Invalid JSON response: {e}') from e
+        if not isinstance(payload, dict):
+            raise ModelAPIError(
+                model_name=self.model_name, message=f'Expected a JSON object response, got: {payload!r}'
+            )
+        return cast(dict[str, Any], payload)
+
+    def _map_response(self, payload: dict[str, Any], settings: AssemblyAITranscriptionSettings) -> TranscriptionResult:
+        timestamps = _map_timestamps(payload, settings.get('timestamps'))
+        usage = _map_usage(payload)
+        provider_details = _collect_provider_details(payload)
+        model_used = payload.get('speech_model_used')
+        language = payload.get('language_code')
+        response_id = payload.get('id')
+
+        return TranscriptionResult(
+            str(payload.get('text') or ''),
+            language=language if isinstance(language, str) and language else None,
+            timestamps=timestamps,
+            usage=usage,
+            model_name=model_used if isinstance(model_used, str) and model_used else self.model_name,
+            provider_name=self.system,
+            provider_url=self.base_url,
+            provider_response_id=response_id if isinstance(response_id, str) else None,
+            provider_details=provider_details or None,
+        )
+
+
+def _build_submit_body(
+    model_name: str,
+    audio_url: str,
+    settings: AssemblyAITranscriptionSettings,
+    profile: TranscriptionModelProfile,
+) -> dict[str, Any]:
+    fallbacks = settings.get('assemblyai_fallback_models') or []
+    body: dict[str, Any] = {
+        'audio_url': audio_url,
+        'speech_models': [model_name, *fallbacks],
+    }
+    _apply_language_body(body, model_name, settings, profile)
+    _apply_feature_body(body, settings)
+    if isinstance(extra_body := settings.get('extra_body'), dict):
+        body.update(cast(dict[str, Any], extra_body))
+    return body
+
+
+def _apply_language_body(
+    body: dict[str, Any],
+    model_name: str,
+    settings: AssemblyAITranscriptionSettings,
+    profile: TranscriptionModelProfile,
+) -> None:
+    languages = settings.get('languages')
+    if languages:
+        if profile.get('supports_multiple_languages') and len(languages) > 1:
+            body['language_codes'] = list(languages)
+        else:
+            if len(languages) > 1:
+                warn_dropped_languages(model_name, stacklevel=4)
+            body['language_code'] = languages[0]
+    elif (detect := settings.get('assemblyai_language_detection')) is not None:
+        body['language_detection'] = detect
+
+
+def _apply_feature_body(body: dict[str, Any], settings: AssemblyAITranscriptionSettings) -> None:
+    if (diarize := settings.get('diarize')) is not None:
+        body['speaker_labels'] = diarize
+    if keyterms := settings.get('keyterms'):
+        body['keyterms_prompt'] = list(keyterms)
+    field_map = (
+        ('assemblyai_prompt', 'prompt'),
+        ('assemblyai_speakers_expected', 'speakers_expected'),
+        ('assemblyai_multichannel', 'multichannel'),
+        ('assemblyai_redact_pii', 'redact_pii'),
+        ('assemblyai_redact_pii_policies', 'redact_pii_policies'),
+        ('assemblyai_webhook_url', 'webhook_url'),
+        ('assemblyai_webhook_auth_header_name', 'webhook_auth_header_name'),
+        ('assemblyai_webhook_auth_header_value', 'webhook_auth_header_value'),
+    )
+    body.update({wire: val for key, wire in field_map if (val := settings.get(key)) is not None})
+
+
+def _map_timestamps(
+    payload: dict[str, Any], timestamps_setting: bool | Literal['word', 'segment'] | None
+) -> list[SpeechTimestamp]:
+    if timestamps_setting is False:
+        return []
+    utterances = payload.get('utterances')
+    if timestamps_setting == 'segment' and isinstance(utterances, list) and utterances:
+        return [
+            SpeechTimestamp(
+                text=str(utt.get('text', '')),
+                start_ms=int(utt.get('start', 0)),
+                duration_ms=max(0, int(utt.get('end', 0)) - int(utt.get('start', 0))),
+                granularity='segment',
+                speaker=str(utt['speaker']) if utt.get('speaker') is not None else None,
+            )
+            for utt in cast(list[dict[str, Any]], utterances)
+        ]
+    words = payload.get('words')
+    if isinstance(words, list):
+        return [
+            SpeechTimestamp(
+                text=str(word.get('text', '')),
+                start_ms=int(word.get('start', 0)),
+                duration_ms=max(0, int(word.get('end', 0)) - int(word.get('start', 0))),
+                granularity='word',
+                speaker=str(word['speaker']) if word.get('speaker') is not None else None,
+            )
+            for word in cast(list[dict[str, Any]], words)
+        ]
+    return []
+
+
+def _map_usage(payload: dict[str, Any]) -> RequestUsage:
+    duration = payload.get('audio_duration')
+    if not isinstance(duration, (int, float)):
+        return RequestUsage(unmeasured_requests=1)
+    channels = payload.get('audio_channels')
+    channel_count = channels if isinstance(channels, int) and channels > 0 else 1
+    billed_seconds = float(duration) * channel_count
+    return RequestUsage(audio_seconds=billed_seconds) if billed_seconds > 0 else RequestUsage()
+
+
+def _collect_provider_details(payload: dict[str, Any]) -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    for key in ('language_confidence', 'confidence', 'audio_channels', 'speech_model_used', 'utterances'):
+        if payload.get(key) is not None:
+            details[key] = payload[key]
+    return details

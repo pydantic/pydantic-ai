@@ -314,6 +314,10 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .deepseek import DeepSeekProvider
 
             return DeepSeekProvider
+        case 'deepgram':
+            from .deepgram import DeepgramProvider
+
+            return DeepgramProvider
         case 'openrouter':
             from .openrouter import OpenRouterProvider
 
@@ -350,6 +354,10 @@ def infer_provider_class(provider: str) -> type[Provider[Any]]:  # noqa: C901
             from .anthropic import AnthropicProvider
 
             return AnthropicProvider
+        case 'assemblyai':
+            from .assemblyai import AssemblyAIProvider
+
+            return AssemblyAIProvider
         case 'mistral':
             from .mistral import MistralProvider
 

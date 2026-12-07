@@ -5,20 +5,29 @@ from typing import Any
 from typing_extensions import TypeAliasType
 
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent, VideoUrl
+from pydantic_ai.messages import AudioUrl, BinaryContent, UploadedFile, VideoUrl
 from pydantic_ai.models import _within_request_download_budget  # pyright: ignore[reportPrivateUsage]
 
+from .profiles import (
+    DEFAULT_TRANSCRIPTION_PROFILE,
+    TranscriptionModelProfile,
+    TranscriptionModelProfileSpec,
+    merge_transcription_profile,
+)
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings, merge_transcription_settings
 
-TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | VideoUrl | BinaryContent)
+TranscriptionInput = TypeAliasType('TranscriptionInput', AudioUrl | VideoUrl | BinaryContent | UploadedFile)
 """The audio to transcribe: an [`AudioUrl`][pydantic_ai.messages.AudioUrl], a
-[`VideoUrl`][pydantic_ai.messages.VideoUrl], or [`BinaryContent`][pydantic_ai.messages.BinaryContent]
-(including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) holding the audio bytes.
+[`VideoUrl`][pydantic_ai.messages.VideoUrl], [`BinaryContent`][pydantic_ai.messages.BinaryContent]
+(including [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) holding the audio bytes, or an
+[`UploadedFile`][pydantic_ai.messages.UploadedFile] reference on providers that support file IDs/URIs.
 
 Video containers like MP4 and WebM are accepted too, as long as the provider supports them, since their
-audio track is what gets transcribed. `AudioUrl` and `VideoUrl` inputs are downloaded within Pydantic AI's
-per-request download budget.
+audio track is what gets transcribed. Providers whose profile sets `supports_url_passthrough=True` pass
+`AudioUrl` and `VideoUrl` directly to the provider when `force_download=False` and download locally within
+Pydantic AI's per-request download budget when `force_download` is `True` or `'allow-local'`; binary-only
+providers (like OpenAI) always download URL inputs locally within the download budget.
 """
 
 
@@ -31,6 +40,7 @@ class TranscriptionModel(ABC):
     """
 
     _settings: TranscriptionSettings | None = None
+    _profile: TranscriptionModelProfileSpec | None = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -44,13 +54,30 @@ class TranscriptionModel(ABC):
         self,
         *,
         settings: TranscriptionSettings | None = None,
+        profile: TranscriptionModelProfileSpec | None = None,
     ) -> None:
-        """Initialize the model with optional settings.
+        """Initialize the model with optional settings and profile overrides.
 
         Args:
             settings: Model-specific settings that will be used as defaults for this model.
+            profile: Optional [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile]
+                (or callable transforming the resolved profile) to override capability defaults.
         """
         self._settings = settings
+        self._profile = profile
+
+    def _default_profile(self) -> TranscriptionModelProfile:
+        """Return the model's built-in capability profile before any user `profile=` override."""
+        return {}
+
+    @property
+    def profile(self) -> TranscriptionModelProfile:
+        """The resolved capability profile for this transcription model."""
+        resolved = merge_transcription_profile(DEFAULT_TRANSCRIPTION_PROFILE, self._default_profile())
+        override = self._profile
+        if callable(override):
+            return override(resolved)
+        return merge_transcription_profile(resolved, override)
 
     @property
     def settings(self) -> TranscriptionSettings | None:
@@ -105,10 +132,13 @@ class TranscriptionModel(ABC):
             The merged settings.
 
         Raises:
-            UserError: If `audio` isn't an `AudioUrl`, `VideoUrl`, or `BinaryContent` with an audio or video media type.
+            UserError: If `audio` isn't an `AudioUrl`, `VideoUrl`, `BinaryContent` with an audio or video
+                media type, or `UploadedFile`.
         """
-        if not isinstance(audio, (AudioUrl, VideoUrl, BinaryContent)):
-            raise UserError('Transcription input must be an `AudioUrl`, `VideoUrl`, or `BinaryContent` instance')
+        if not isinstance(audio, (AudioUrl, VideoUrl, BinaryContent, UploadedFile)):
+            raise UserError(
+                'Transcription input must be an `AudioUrl`, `VideoUrl`, `BinaryContent`, or `UploadedFile` instance'
+            )
         if isinstance(audio, BinaryContent) and not (audio.is_audio or audio.is_video):
             raise UserError(f'Transcription input must have an audio or video media type, got {audio.media_type!r}')
 

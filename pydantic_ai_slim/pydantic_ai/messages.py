@@ -1084,6 +1084,8 @@ UploadedFileProviderName: TypeAlias = Literal[
     'google-vertex',
     'bedrock',
     'xai',
+    'mistral',
+    'assemblyai',
 ]
 """Provider names supported by [`UploadedFile`][pydantic_ai.messages.UploadedFile].
 
@@ -4452,6 +4454,9 @@ class SpeechTimestamp:
 
     granularity: SpeechTimestampGranularity = 'word'
     """How much text this timestamp covers: a single `'word'`, or a `'segment'` of one or more words."""
+
+    speaker: Annotated[str | None, pydantic.Field(exclude_if=lambda speaker: speaker is None)] = None
+    """Speaker identifier for this span when diarization is enabled (e.g. `'speaker_0'` or `'A'`), if reported."""
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 

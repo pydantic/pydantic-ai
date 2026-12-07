@@ -20,6 +20,7 @@ from pydantic_ai import (
     BinaryImage,
     SpeechTimestamp,
     Transcriber,
+    UploadedFile,
     VideoUrl,
 )
 from pydantic_ai.exceptions import (
@@ -39,16 +40,20 @@ from pydantic_ai.models import (
 )
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.transcription import (
+    DEFAULT_TRANSCRIPTION_PROFILE,
     InstrumentedTranscriptionModel,
     KnownTranscriptionModelName,
     TestTranscriptionModel,
     TranscriptionInput,
     TranscriptionModel,
+    TranscriptionModelProfile,
     TranscriptionResult,
     TranscriptionSettings,
     WrapperTranscriptionModel,
+    _helpers as transcription_helpers,
     infer_transcription_model,
     instrument_transcription_model,
+    merge_transcription_profile,
 )
 from pydantic_ai.usage import RequestUsage
 
@@ -65,7 +70,6 @@ with try_import() as logfire_imports_successful:
 with try_import() as openai_imports_successful:
     from openai import AsyncOpenAI
 
-    import pydantic_ai.transcription.openai as openai_transcription
     from pydantic_ai.providers.openai import OpenAIProvider
     from pydantic_ai.realtime.openai import LatestOpenAIRealtimeTranscriptionModelNames
     from pydantic_ai.transcription.openai import (
@@ -151,9 +155,52 @@ async def test_rejects_binary_content_without_audio_media_type():
 
 async def test_rejects_input_that_is_not_audio_content():
     with pytest.raises(
-        UserError, match='Transcription input must be an `AudioUrl`, `VideoUrl`, or `BinaryContent` instance'
+        UserError,
+        match='Transcription input must be an `AudioUrl`, `VideoUrl`, `BinaryContent`, or `UploadedFile` instance',
     ):
         await TestTranscriptionModel().transcribe(cast(TranscriptionInput, b'raw bytes'))
+
+
+def test_transcription_model_profile_defaults_and_overrides():
+    default_model = TestTranscriptionModel()
+    assert default_model.profile == DEFAULT_TRANSCRIPTION_PROFILE
+
+    dict_override = TestTranscriptionModel(profile={'supports_multiple_languages': True})
+    assert dict_override.profile.get('supports_multiple_languages') is True
+    assert dict_override.profile.get('supports_diarization') is False
+
+    fn_override = TestTranscriptionModel(profile=lambda p: {**p, 'supports_diarization': True})
+    assert fn_override.profile.get('supports_diarization') is True
+    assert WrapperTranscriptionModel(fn_override).profile == fn_override.profile
+
+    assert merge_transcription_profile(None, {'supports_keyterms': True}) == {'supports_keyterms': True}
+    assert merge_transcription_profile({'supports_keyterms': True}, None) == {'supports_keyterms': True}
+
+
+def test_transcription_result_cost_rejects_unmeasured_usage():
+    result = TranscriptionResult(
+        'Hi.',
+        model_name='whisper-1',
+        provider_name='openai',
+        usage=RequestUsage(unmeasured_requests=1),
+    )
+    with pytest.raises(ValueError, match=r'usage\.unmeasured_requests'):
+        result.cost()
+
+
+def test_speech_timestamp_speaker_omitted_when_none():
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(SpeechTimestamp)
+    without_speaker = SpeechTimestamp(text='hi', start_ms=0, duration_ms=100)
+    assert adapter.dump_python(without_speaker) == {
+        'text': 'hi',
+        'start_ms': 0,
+        'duration_ms': 100,
+        'granularity': 'word',
+    }
+    with_speaker = SpeechTimestamp(text='hi', start_ms=0, duration_ms=100, speaker='speaker_0')
+    assert adapter.dump_python(with_speaker)['speaker'] == 'speaker_0'
 
 
 async def test_transcription_model_opens_download_budget():
@@ -249,9 +296,7 @@ def test_infer_transcription_model_requires_provider_prefix():
         infer_transcription_model('whisper-1')
 
 
-@pytest.mark.parametrize(
-    'model', ['groq:whisper-large-v3', 'anthropic:claude-sonnet-4-5', 'gateway/groq:whisper', 'gateway/azure:whisper']
-)
+@pytest.mark.parametrize('model', ['anthropic:claude-sonnet-4-5', 'cohere:command', 'gateway/azure:whisper'])
 def test_infer_transcription_model_rejects_provider_without_transcription_support(model: str):
     """Unsupported providers are rejected before the provider resolves, so no credentials are needed."""
     provider_factory = MagicMock()
@@ -292,9 +337,8 @@ def test_infer_transcription_model_gateway(env: TestEnv):
 @requires_openai
 def test_known_transcription_model_names_match_curated_openai_models():
     curated_openai = set(get_args(LatestOpenAITranscriptionModelNames))
-    assert sorted(get_args(KnownTranscriptionModelName.__value__)) == sorted(
-        f'openai:{name}' for name in curated_openai
-    )
+    known_openai = [name for name in get_args(KnownTranscriptionModelName.__value__) if name.startswith('openai:')]
+    assert sorted(known_openai) == sorted(f'openai:{name}' for name in curated_openai)
     # Every curated OpenAI batch transcription model is also recognized by realtime input transcription.
     assert curated_openai <= set(get_args(LatestOpenAIRealtimeTranscriptionModelNames))
 
@@ -422,9 +466,13 @@ async def test_instrumentation_respects_content_and_request_parameter_flags(capf
 async def test_instrumentation_records_non_content_settings_only_when_content_disabled(
     capfire: CaptureLogfire, include_content: bool
 ):
-    """When `include_content=False`, only allowlisted content-free settings are recorded (dropping prompts and custom keys)."""
+    """When `include_content=False`, only allowlisted content-free settings are recorded (dropping prompts, keyterms, and secrets)."""
+    profile: TranscriptionModelProfile = {
+        'non_content_settings': frozenset({'openai_temperature', 'openai_response_format'}),
+        'secret_settings': frozenset({'custom_secret_token'}),
+    }
     transcriber = Transcriber(
-        TestTranscriptionModel(),
+        TestTranscriptionModel(profile=profile),
         instrument=InstrumentationSettings(include_content=include_content, include_model_request_parameters=True),
     )
 
@@ -433,11 +481,15 @@ async def test_instrumentation_records_non_content_settings_only_when_content_di
         {
             **OpenAITranscriptionSettings(
                 languages=['en'],
+                diarize=True,
+                keyterms=['Pydantic'],
                 openai_temperature=0.2,
                 openai_response_format='json',
                 openai_prompt='Pydantic',
+                extra_query={'token': 'secret'},
             ),
             'custom_provider_prompt': 'prior transcript',
+            'custom_secret_token': 'never-log-me',
         },
     )
     await transcriber.transcribe(AUDIO, settings=custom_settings)
@@ -447,13 +499,15 @@ async def test_instrumentation_records_non_content_settings_only_when_content_di
     expected = (
         {
             'languages': ['en'],
+            'diarize': True,
+            'keyterms': ['Pydantic'],
             'openai_temperature': 0.2,
             'openai_response_format': 'json',
             'openai_prompt': 'Pydantic',
             'custom_provider_prompt': 'prior transcript',
         }
         if include_content
-        else {'languages': ['en'], 'openai_temperature': 0.2, 'openai_response_format': 'json'}
+        else {'languages': ['en'], 'diarize': True, 'openai_temperature': 0.2, 'openai_response_format': 'json'}
     )
     assert span['attributes']['transcription_settings'] == expected
 
@@ -882,7 +936,7 @@ async def test_openai_downloads_media_urls(
 ):
     """Not a VCR test: `_download_item` is monkeypatched and `MockTransport` captures the upload to isolate URL-to-file mapping without network I/O."""
     download_item = AsyncMock(return_value={'data': b'fake mp3 audio', 'data_type': downloaded_type})
-    monkeypatch.setattr(openai_transcription, '_download_item', download_item)
+    monkeypatch.setattr(transcription_helpers, '_download_item', download_item)
     requests: list[httpx2.Request] = []
     model = _openai_model('whisper-1', _json_response({'text': 'Hi.'}), requests)
 
@@ -890,6 +944,64 @@ async def test_openai_downloads_media_urls(
 
     download_item.assert_awaited_once_with(url, data_format='bytes')
     assert _form(requests[0])['file'] == expected_file
+
+
+@requires_openai
+async def test_openai_rejects_uploaded_file():
+    model = _openai_model('gpt-transcribe', _json_response({'text': 'unreachable'}), [])
+    with pytest.raises(UserError, match='OpenAI transcription does not support `UploadedFile` inputs'):
+        await model.transcribe(UploadedFile(file_id='file-123', provider_name='openai'))
+
+
+@requires_openai
+async def test_openai_shared_timestamps_timeout_and_profile_override():
+    """Not a VCR test: asserts outbound `verbose_json`, `timestamp_granularities[]`, custom profile override, and unsupported-setting warnings on the wire."""
+    requests: list[httpx2.Request] = []
+    whisper = _openai_model(
+        'whisper-1',
+        _json_response(
+            {
+                'task': 'transcribe',
+                'language': 'english',
+                'duration': 2.0,
+                'text': 'Hello',
+                'words': [{'word': 'Hello', 'start': 0.0, 'end': 0.5}],
+            }
+        ),
+        requests,
+    )
+    with pytest.warns(UnsupportedSettingWarning, match='diarize'):
+        result = await whisper.transcribe(
+            AUDIO,
+            settings={'timestamps': 'word', 'diarize': True, 'timeout': 45.0},
+        )
+    assert result.language == 'english'
+    assert _form(requests[0])['response_format'] == 'verbose_json'
+    assert _form(requests[0])['timestamp_granularities[]'] == 'word'
+
+    # Custom Azure deployment name can opt into multi-language hints via `profile=`.
+    azure_requests: list[httpx2.Request] = []
+    custom_deploy = OpenAITranscriptionModel(
+        'my-azure-stt',
+        provider=OpenAIProvider(
+            openai_client=AsyncOpenAI(
+                api_key='test',
+                max_retries=0,
+                http_client=httpx2.AsyncClient(
+                    transport=httpx2.MockTransport(
+                        lambda req: (azure_requests.append(req), httpx2.Response(200, json={'text': 'ok'}))[1]
+                    )
+                ),
+            )
+        ),
+        profile={'supports_multiple_languages': True},
+    )
+    with pytest.warns(UnsupportedSettingWarning, match='keyterms'):
+        await custom_deploy.transcribe(AUDIO, settings={'languages': ['en', 'de'], 'keyterms': ['Pydantic']})
+    assert _form(azure_requests[0])['languages[]'] == ['en', 'de']
+
+    with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
+        await custom_deploy.transcribe(AUDIO, settings={'timestamps': True})
 
 
 @requires_openai

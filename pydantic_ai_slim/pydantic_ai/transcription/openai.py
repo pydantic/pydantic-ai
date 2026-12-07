@@ -1,28 +1,34 @@
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
-from typing import Any, Literal, assert_never, cast
+from typing import Any, Literal, cast
 
 import httpx2
 from typing_extensions import TypedDict
 
 from pydantic_ai import _model_errors
 from pydantic_ai._gateway_cost import gateway_reported_cost
-from pydantic_ai.exceptions import UnsupportedSettingWarning, UserError
-from pydantic_ai.messages import AudioUrl, BinaryContent, SpeechTimestamp, VideoUrl
-from pydantic_ai.models import _download_item, check_allow_model_requests  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import SpeechTimestamp, UploadedFile
+from pydantic_ai.models import check_allow_model_requests
 from pydantic_ai.models._decode_errors import check_json_response, map_decode_errors
 from pydantic_ai.providers import Provider, infer_provider
 from pydantic_ai.usage import RequestUsage
 
 from . import OpenAITranscriptionCompatibleProvider
+from ._helpers import (
+    download_audio_bytes,
+    normalize_media_type,
+    warn_dropped_languages,
+    warn_unsupported_common_settings,
+)
 from .base import TranscriptionInput, TranscriptionModel
+from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings
 
 try:
-    from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, Omit
+    from openai import NOT_GIVEN, APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, NotGiven, Omit
     from openai.types.audio import Transcription, TranscriptionVerbose
     from openai.types.audio.transcription import UsageDuration, UsageTokens
     from openai.types.audio.transcription_verbose import Usage as VerboseUsageDuration
@@ -53,12 +59,9 @@ for available models.
 """
 
 _MULTI_LANGUAGE_MODEL_PREFIXES = ('gpt-transcribe',)
-"""OpenAI transcription model name prefixes that accept the multi-language `languages` request parameter.
+"""OpenAI transcription model name prefixes that accept the multi-language `languages` request parameter."""
 
-Matches `gpt-transcribe` and dated snapshots such as `gpt-transcribe-YYYY-MM-DD`. Other OpenAI models
-(`whisper-1`, `gpt-4o-*`) and OpenAI-compatible backends accept only the single `language` parameter and
-receive `languages[0]` instead.
-"""
+_OPENAI_NON_CONTENT_SETTINGS = frozenset({'openai_temperature', 'openai_response_format'})
 
 _FILE_EXTENSIONS: dict[str, str] = {
     'audio/flac': 'flac',
@@ -155,6 +158,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
         *,
         provider: OpenAITranscriptionCompatibleProvider | Literal['openai'] | Provider[AsyncOpenAI] = 'openai',
         settings: TranscriptionSettings | None = None,
+        profile: TranscriptionModelProfileSpec | None = None,
     ):
         """Initialize an OpenAI transcription model.
 
@@ -172,6 +176,9 @@ class OpenAITranscriptionModel(TranscriptionModel):
                 for a list of supported providers.
             settings: Model-specific [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings]
                 to use as defaults for this model.
+            profile: Optional [`TranscriptionModelProfile`][pydantic_ai.transcription.TranscriptionModelProfile]
+                override (for example, `{'supports_multiple_languages': True}` for a custom-named Azure
+                deployment of `gpt-transcribe`).
         """
         self._model_name = model_name
 
@@ -179,7 +186,17 @@ class OpenAITranscriptionModel(TranscriptionModel):
             provider = infer_provider(provider)
         self._provider = provider
 
-        super().__init__(settings=settings)
+        super().__init__(settings=settings, profile=profile)
+
+    def _default_profile(self) -> TranscriptionModelProfile:
+        is_whisper = 'whisper' in self._model_name.lower()
+        return {
+            'supports_multiple_languages': self._model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES),
+            'supports_timestamps': is_whisper,
+            'supported_timestamp_granularities': frozenset({'word', 'segment'}) if is_whisper else frozenset(),
+            'supports_prompt': True,
+            'non_content_settings': _OPENAI_NON_CONTENT_SETTINGS,
+        }
 
     @property
     def _client(self) -> AsyncOpenAI:
@@ -204,17 +221,13 @@ class OpenAITranscriptionModel(TranscriptionModel):
     ) -> TranscriptionResult:
         check_allow_model_requests()
         settings = cast(OpenAITranscriptionSettings, self.prepare_transcribe(audio, settings))
-        if isinstance(audio, (AudioUrl, VideoUrl)):
-            downloaded = await _download_item(audio, data_format='bytes')
-            data, media_type = downloaded['data'], downloaded['data_type']
-        elif isinstance(audio, BinaryContent):
-            data, media_type = audio.data, audio.media_type
-        else:
-            assert_never(audio)
+        if isinstance(audio, UploadedFile):
+            raise UserError('OpenAI transcription does not support `UploadedFile` inputs')
+        data, media_type = await download_audio_bytes(audio)
 
         # Strip MIME parameters like `; codecs=opus` (common on browser MediaRecorder / voice-note uploads)
         # and normalize case before resolving the extension.
-        base_media_type = media_type.split(';', 1)[0].strip().lower()
+        base_media_type = normalize_media_type(media_type)
         extension = _FILE_EXTENSIONS.get(base_media_type)
         if extension is None:
             raise UserError(
@@ -223,9 +236,17 @@ class OpenAITranscriptionModel(TranscriptionModel):
             )
         file = f'audio.{extension}', data, base_media_type
 
-        language_param, languages_param = _language_params(self.model_name, settings.get('languages'))
+        profile = self.profile
+        warn_unsupported_common_settings(self.model_name, settings, profile)
+        language_param, languages_param = _language_params(
+            self.model_name,
+            settings.get('languages'),
+            supports_multiple=bool(profile.get('supports_multiple_languages')),
+        )
+        response_format, granularities = _resolve_format_and_granularities(settings, profile)
 
         prompt = settings.get('openai_prompt')
+        timeout = settings.get('timeout')
         params = _CreateParams(
             file=file,
             model=self.model_name,
@@ -234,6 +255,8 @@ class OpenAITranscriptionModel(TranscriptionModel):
             prompt=prompt if prompt is not None else OMIT,
             # `temperature` is forwarded on presence: `0` is a meaningful value, not an unset one.
             temperature=settings.get('openai_temperature', OMIT),
+            timestamp_granularities=granularities,
+            timeout=timeout if timeout is not None else NOT_GIVEN,
             extra_headers=settings.get('extra_headers'),
             extra_body=settings.get('extra_body'),
         )
@@ -242,7 +265,7 @@ class OpenAITranscriptionModel(TranscriptionModel):
         try:
             with map_decode_errors(self.model_name):
                 # The SDK's overloads type the response by `response_format`, so each format is its own call.
-                if settings.get('openai_response_format') == 'verbose_json':
+                if response_format == 'verbose_json':
                     response = await create(**params, response_format='verbose_json')
                 else:
                     response = await create(**params, response_format='json')
@@ -259,8 +282,8 @@ class OpenAITranscriptionModel(TranscriptionModel):
                 ) from e
             raise  # pragma: lax no cover
         except APIConnectionError as e:
-            timeout = isinstance(e, APITimeoutError)
-            raise _model_errors.connection_error(self.model_name, e.message, e, timeout=timeout) from e
+            timeout_err = isinstance(e, APITimeoutError)
+            raise _model_errors.connection_error(self.model_name, e.message, e, timeout=timeout_err) from e
         except httpx2.HTTPStatusError as e:
             # A retrying transport raises this for a status it gave up on, and `openai` lets it through unwrapped.
             body, error, text = _model_errors.transport_error_body(e.response)
@@ -281,35 +304,21 @@ class OpenAITranscriptionModel(TranscriptionModel):
         timestamps: list[SpeechTimestamp] = []
         provider_details: dict[str, Any] = {}
         duration: float | None = None
+        language: str | None = None
         if isinstance(response, TranscriptionVerbose):
-            if response.segments:
-                timestamps = [
-                    SpeechTimestamp(
-                        text=segment.text,
-                        start_ms=round(segment.start * 1000),
-                        duration_ms=max(0, round((segment.end - segment.start) * 1000)),
-                        granularity='segment',
-                    )
-                    for segment in response.segments
-                ]
-            elif response.words:
-                timestamps = [
-                    SpeechTimestamp(
-                        text=word.word,
-                        start_ms=round(word.start * 1000),
-                        duration_ms=max(0, round((word.end - word.start) * 1000)),
-                        granularity='word',
-                    )
-                    for word in response.words
-                ]
+            timestamps = _map_verbose_timestamps(response)
+            language = response.language or None
             provider_details['language'] = response.language
             provider_details['duration'] = response.duration
             duration = response.duration
         elif response.languages is not None:
-            provider_details['languages'] = [language.code for language in response.languages]
+            codes = [lang.code for lang in response.languages]
+            provider_details['languages'] = codes
+            language = codes[0] if codes else None
 
         return TranscriptionResult(
             response.text,
+            language=language,
             timestamps=timestamps,
             usage=_map_usage(response.usage, duration=duration),
             model_name=self.model_name,
@@ -319,20 +328,61 @@ class OpenAITranscriptionModel(TranscriptionModel):
         )
 
 
-def _language_params(model_name: str, languages: list[str] | None) -> tuple[str | Omit, list[str] | Omit]:
+def _map_verbose_timestamps(response: TranscriptionVerbose) -> list[SpeechTimestamp]:
+    if response.segments:
+        return [
+            SpeechTimestamp(
+                text=segment.text,
+                start_ms=round(segment.start * 1000),
+                duration_ms=max(0, round((segment.end - segment.start) * 1000)),
+                granularity='segment',
+            )
+            for segment in response.segments
+        ]
+    if response.words:
+        return [
+            SpeechTimestamp(
+                text=word.word,
+                start_ms=round(word.start * 1000),
+                duration_ms=max(0, round((word.end - word.start) * 1000)),
+                granularity='word',
+            )
+            for word in response.words
+        ]
+    return []
+
+
+def _language_params(
+    model_name: str,
+    languages: list[str] | None,
+    *,
+    supports_multiple: bool,
+) -> tuple[str | Omit, list[str] | Omit]:
     """Map `languages` to OpenAI's `language` or `languages[]` parameter, warning when entries are dropped."""
     if not languages:
         return OMIT, OMIT
-    if model_name.startswith(_MULTI_LANGUAGE_MODEL_PREFIXES):
+    if supports_multiple:
         return OMIT, list(languages)
     if len(languages) > 1:
-        # Fixed message per model so Python's default warning registry stays bounded and warns once per model.
-        warnings.warn(
-            f'Model {model_name!r} only accepts a single language hint; using the first entry and ignoring the rest.',
-            UnsupportedSettingWarning,
-            stacklevel=2,
-        )
+        warn_dropped_languages(model_name, stacklevel=3)
     return languages[0], OMIT
+
+
+def _resolve_format_and_granularities(
+    settings: OpenAITranscriptionSettings,
+    profile: TranscriptionModelProfile,
+) -> tuple[Literal['json', 'verbose_json'], list[Literal['word', 'segment']] | Omit]:
+    """Resolve `response_format` and `timestamp_granularities` from explicit OpenAI and shared `timestamps` settings."""
+    explicit_format = settings.get('openai_response_format')
+    timestamps = settings.get('timestamps')
+    if explicit_format is not None:
+        granularities: list[Literal['word', 'segment']] | Omit = (
+            [timestamps] if explicit_format == 'verbose_json' and isinstance(timestamps, str) else OMIT
+        )
+        return explicit_format, granularities
+    if timestamps and profile.get('supports_timestamps'):
+        return 'verbose_json', [timestamps] if isinstance(timestamps, str) else OMIT
+    return 'json', OMIT
 
 
 class _CreateParams(TypedDict):
@@ -344,6 +394,8 @@ class _CreateParams(TypedDict):
     languages: list[str] | Omit
     prompt: str | Omit
     temperature: float | Omit
+    timestamp_granularities: list[Literal['word', 'segment']] | Omit
+    timeout: float | NotGiven
     extra_headers: dict[str, str] | None
     extra_body: object | None
 

@@ -15,12 +15,19 @@ from pydantic_ai.providers import Provider, infer_provider
 
 from .base import TranscriptionInput, TranscriptionModel
 from .instrumented import InstrumentedTranscriptionModel, instrument_transcription_model
+from .profiles import (
+    DEFAULT_TRANSCRIPTION_PROFILE,
+    TranscriptionModelProfile,
+    TranscriptionModelProfileSpec,
+    merge_transcription_profile,
+)
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings, merge_transcription_settings
 from .test import TestTranscriptionModel
 from .wrapper import WrapperTranscriptionModel
 
 __all__ = [
+    'DEFAULT_TRANSCRIPTION_PROFILE',
     'InstrumentedTranscriptionModel',
     'KnownTranscriptionModelName',
     'SpeechTimestamp',
@@ -28,11 +35,14 @@ __all__ = [
     'Transcriber',
     'TranscriptionInput',
     'TranscriptionModel',
+    'TranscriptionModelProfile',
+    'TranscriptionModelProfileSpec',
     'TranscriptionResult',
     'TranscriptionSettings',
     'WrapperTranscriptionModel',
     'infer_transcription_model',
     'instrument_transcription_model',
+    'merge_transcription_profile',
     'merge_transcription_settings',
 ]
 
@@ -43,6 +53,24 @@ KnownTranscriptionModelName = TypeAliasType(
         'openai:gpt-4o-transcribe',
         'openai:gpt-4o-mini-transcribe',
         'openai:whisper-1',
+        'groq:whisper-large-v3-turbo',
+        'groq:whisper-large-v3',
+        'mistral:voxtral-mini-transcribe-3-0',
+        'mistral:voxtral-small-transcribe-3-0',
+        'mistral:voxtral-mini-2602',
+        'mistral:voxtral-mini-latest',
+        'elevenlabs:scribe_v3',
+        'elevenlabs:scribe_v2',
+        'elevenlabs:scribe_v2_medical',
+        'elevenlabs:scribe_v1',
+        'deepgram:nova-3',
+        'deepgram:nova-3-general',
+        'deepgram:nova-3-medical',
+        'deepgram:nova-2',
+        'assemblyai:assemblyai-stt-3-7',
+        'assemblyai:universal-2',
+        'google-cloud:chirp_3',
+        'google-cloud:chirp_2',
     ],
 )
 """Known model names that can be used with the `model` parameter of [`Transcriber`][pydantic_ai.transcription.Transcriber].
@@ -74,8 +102,33 @@ def infer_transcription_model(
         from ..providers.gateway import normalize_gateway_provider
 
         model_kind = normalize_gateway_provider(model_kind)
-        if model_kind != 'openai':
+        if model_kind not in {'openai', 'groq'}:
             raise UserError(f'Provider {provider_name!r} does not support transcription.')
+
+    if model_kind == 'groq':
+        from .groq import GroqTranscriptionModel
+
+        return GroqTranscriptionModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'mistral':
+        from .mistral import MistralTranscriptionModel
+
+        return MistralTranscriptionModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'elevenlabs':
+        from .elevenlabs import ElevenLabsTranscriptionModel
+
+        return ElevenLabsTranscriptionModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'deepgram':
+        from .deepgram import DeepgramTranscriptionModel
+
+        return DeepgramTranscriptionModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'assemblyai':
+        from .assemblyai import AssemblyAITranscriptionModel
+
+        return AssemblyAITranscriptionModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'google-cloud':
+        from .google import GoogleTranscriptionModel
+
+        return GoogleTranscriptionModel(model_name, provider=provider_factory(provider_name))
 
     # `openai-chat` / `openai-responses` aren't listed: there's no chat-vs-responses split for the
     # transcriptions API, and `normalize_gateway_provider` returns `gateway/openai` as `openai`.
@@ -144,7 +197,7 @@ class Transcriber:
             model: The transcription model to use. Can be specified as:
 
                 - A model name string in the format `'provider:model-name'`
-                  (e.g., `'openai:gpt-transcribe'`)
+                  (e.g., `'openai:gpt-transcribe'`, `'groq:whisper-large-v3-turbo'`, `'deepgram:nova-3'`)
                 - A [`TranscriptionModel`][pydantic_ai.transcription.TranscriptionModel] instance
             settings: Optional [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings]
                 to use as defaults for all transcribe calls.
@@ -228,9 +281,10 @@ class Transcriber:
 
         Args:
             audio: The audio to transcribe, as an [`AudioUrl`][pydantic_ai.messages.AudioUrl],
-                [`VideoUrl`][pydantic_ai.messages.VideoUrl], or
+                [`VideoUrl`][pydantic_ai.messages.VideoUrl],
                 [`BinaryContent`][pydantic_ai.messages.BinaryContent] (including
-                [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) with an audio or video media type.
+                [`BinaryAudio`][pydantic_ai.messages.BinaryAudio]) with an audio or video media type,
+                or an [`UploadedFile`][pydantic_ai.messages.UploadedFile].
             settings: Optional settings to override the transcriber's default settings for this call.
 
         Returns:

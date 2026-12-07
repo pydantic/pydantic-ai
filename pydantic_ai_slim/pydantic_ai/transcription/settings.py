@@ -1,4 +1,10 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+
 from typing_extensions import TypedDict
+
+from ..messages import SpeechTimestampGranularity
 
 
 class TranscriptionSettings(TypedDict, total=False):
@@ -10,22 +16,54 @@ class TranscriptionSettings(TypedDict, total=False):
     """
 
     languages: list[str]
-    """Expected spoken languages in the audio, as [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes)
-    codes like `['en']` or `['en', 'de']`.
+    """Expected spoken languages in the audio, as BCP-47 tags (e.g. `['en-US']`, `['pt-BR']`) or
+    [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) primary language subtags
+    (e.g. `['en']`, `['en', 'de']`; providers such as ElevenLabs also accept ISO-639-3 codes like `'yue'`).
 
-    Transcription models detect the language when this isn't given, but can guess wrong on short or
-    accented clips; supplying it improves accuracy and latency. Models recognized as supporting
-    multi-language hints (such as OpenAI's `gpt-transcribe` family) receive the full list; all other
-    models use the first entry and emit an
-    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when more than one
-    language is passed.
+    When omitted, the provider's default applies (typically automatic language detection, though some
+    providers such as Deepgram and AssemblyAI default to English unless detection is enabled). Models whose
+    profile sets `supports_multiple_languages=True` receive the full list; single-language models use the
+    first entry and emit an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning]
+    when more than one language is passed.
     """
+
+    timestamps: bool | SpeechTimestampGranularity
+    """Whether to request timed [`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in
+    [`TranscriptionResult.timestamps`][pydantic_ai.transcription.TranscriptionResult.timestamps], and at
+    which granularity (`'word'` or `'segment'`).
+
+    Pass `True` to request timestamps at the provider's default granularity, `'word'` or `'segment'` to
+    request a specific granularity, or `False` to omit timestamps where optional. Models that don't support
+    timestamps (or the requested granularity) emit an
+    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning].
+    """
+
+    diarize: bool
+    """Whether to request speaker diarization, populating
+    [`SpeechTimestamp.speaker`][pydantic_ai.messages.SpeechTimestamp.speaker] where supported.
+
+    Models whose profile sets `supports_diarization=False` emit an
+    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when `diarize=True`.
+    """
+
+    keyterms: Sequence[str]
+    """Domain-specific words, names, or phrases to bias recognition toward (e.g. `['Pydantic', 'Logfire']`).
+
+    Distinct from free-text style prompts (`openai_prompt`, `groq_prompt`). Models whose profile sets
+    `supports_keyterms=False` emit an
+    [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when `keyterms` is set.
+    Treated as content and omitted from telemetry when `include_content=False`.
+    """
+
+    timeout: float
+    """Override the default request (or async-job polling) timeout for this transcription call, in seconds."""
 
     extra_headers: dict[str, str]
     """Extra headers to send to the model.
 
     This follows the existing `ModelSettings` and `EmbeddingSettings` escape-hatch pattern.
     Prefer provider-prefixed typed settings when a setting is part of the supported public API.
+    Never recorded in OpenTelemetry spans.
     """
 
     extra_body: object
@@ -33,6 +71,13 @@ class TranscriptionSettings(TypedDict, total=False):
 
     This follows the existing `ModelSettings` and `EmbeddingSettings` escape-hatch pattern.
     Prefer provider-prefixed typed settings when a setting is part of the supported public API.
+    Never recorded in OpenTelemetry spans.
+    """
+
+    extra_query: dict[str, str | int | float | bool | Sequence[str]]
+    """Extra query parameters to send to query-configured endpoints (such as Deepgram).
+
+    Sequence values are serialized as repeated query parameters. Never recorded in OpenTelemetry spans.
     """
 
 
@@ -48,8 +93,8 @@ def merge_transcription_settings(
     Returns:
         Merged settings, or `None` if both inputs are `None`.
     """
-    # A shallow merge: an override replaces a whole value, `extra_headers` and `extra_body` included,
-    # rather than being merged key by key. Matches `merge_model_settings`.
+    # A shallow merge: an override replaces a whole value, `extra_headers`, `extra_body`, and
+    # `extra_query` included, rather than being merged key by key. Matches `merge_model_settings`.
     if base and overrides:
         return base | overrides
     else:

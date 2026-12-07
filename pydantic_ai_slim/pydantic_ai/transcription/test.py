@@ -5,6 +5,7 @@ from pydantic_ai._utils import estimate_string_tokens
 from pydantic_ai.usage import RequestUsage
 
 from .base import TranscriptionInput, TranscriptionModel
+from .profiles import TranscriptionModelProfileSpec
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings
 
@@ -64,6 +65,7 @@ class TestTranscriptionModel(TranscriptionModel):
         provider_name: str = 'test',
         text: str = 'success (no audio transcribed)',
         settings: TranscriptionSettings | None = None,
+        profile: TranscriptionModelProfileSpec | None = None,
     ):
         """Initialize the test transcription model.
 
@@ -72,13 +74,14 @@ class TestTranscriptionModel(TranscriptionModel):
             provider_name: The provider name to report in results.
             text: The transcript to return from every call.
             settings: Optional default settings for the model.
+            profile: Optional capability profile override.
         """
         self._model_name = model_name
         self._provider_name = provider_name
         self.text = text
         self.last_audio = None
         self.last_settings = None
-        super().__init__(settings=settings)
+        super().__init__(settings=settings, profile=profile)
 
     @property
     def model_name(self) -> str:

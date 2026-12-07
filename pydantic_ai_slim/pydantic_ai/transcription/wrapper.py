@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .base import TranscriptionInput, TranscriptionModel
+from .profiles import TranscriptionModelProfile
 from .result import TranscriptionResult
 from .settings import TranscriptionSettings
 
@@ -50,6 +51,11 @@ class WrapperTranscriptionModel(TranscriptionModel):
     def system(self) -> str:
         """The provider/system identifier of the wrapped transcription model."""
         return self.wrapped.system
+
+    @property
+    def profile(self) -> TranscriptionModelProfile:
+        """The capability profile of the wrapped transcription model."""
+        return self.wrapped.profile
 
     @property
     def settings(self) -> TranscriptionSettings | None:

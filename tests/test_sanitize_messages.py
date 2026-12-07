@@ -954,7 +954,13 @@ POLICY: dict[type, Fields | Dropped] = {
         }
     ),
     SpeechTimestamp: Fields(
-        {'text': _CONVERSATION, 'start_ms': _CONVERSATION, 'duration_ms': _CONVERSATION, 'granularity': _CONVERSATION}
+        {
+            'text': _CONVERSATION,
+            'start_ms': _CONVERSATION,
+            'duration_ms': _CONVERSATION,
+            'granularity': _CONVERSATION,
+            'speaker': _CONVERSATION,
+        }
     ),
     BaseToolReturnPart: Fields(
         {
@@ -1337,7 +1343,11 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
                 transcript='Hello.',
                 audio=_AUDIO,
                 interrupted_at_ms=5,
-                timestamps=[SpeechTimestamp(text='Hello.', start_ms=1, duration_ms=2, granularity='segment')],
+                timestamps=[
+                    SpeechTimestamp(
+                        text='Hello.', start_ms=1, duration_ms=2, granularity='segment', speaker='speaker_0'
+                    )
+                ],
                 id='speech-1',
                 provider_name='openai',
                 provider_details={'item': 1},

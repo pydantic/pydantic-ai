@@ -1,0 +1,1267 @@
+"""Tests for multi-provider transcription adapters (Mistral, Groq, ElevenLabs, Deepgram, AssemblyAI, Google Cloud)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from decimal import Decimal
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import httpx2
+import pytest
+
+from pydantic_ai import AudioUrl, BinaryContent, SpeechTimestamp, Transcriber, UploadedFile
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelRateLimitError,
+    ModelTimeoutError,
+    UnsupportedSettingWarning,
+    UserError,
+)
+from pydantic_ai.providers.assemblyai import AssemblyAIProvider
+from pydantic_ai.providers.deepgram import DeepgramProvider
+from pydantic_ai.providers.elevenlabs import ElevenLabsProvider
+from pydantic_ai.transcription import (
+    _helpers as transcription_helpers,
+    infer_transcription_model,
+)
+from pydantic_ai.transcription.assemblyai import AssemblyAITranscriptionModel, AssemblyAITranscriptionSettings
+from pydantic_ai.transcription.deepgram import DeepgramTranscriptionModel, DeepgramTranscriptionSettings
+from pydantic_ai.transcription.elevenlabs import ElevenLabsTranscriptionModel, ElevenLabsTranscriptionSettings
+from pydantic_ai.usage import RequestUsage
+
+from .conftest import TestEnv, try_import
+
+pytestmark = [
+    pytest.mark.usefixtures('allow_model_requests'),
+]
+
+AUDIO = BinaryContent(data=b'fake ogg audio', media_type='audio/ogg')
+
+with try_import() as mistral_imports_successful:
+    from mistralai.client import Mistral
+
+    from pydantic_ai.providers.mistral import MistralProvider
+    from pydantic_ai.transcription.mistral import MistralTranscriptionModel, MistralTranscriptionSettings
+
+with try_import() as groq_imports_successful:
+    from groq import AsyncGroq
+
+    from pydantic_ai.providers.groq import GroqProvider
+    from pydantic_ai.transcription.groq import GroqTranscriptionModel, GroqTranscriptionSettings
+
+with try_import() as google_imports_successful:
+    from google.auth.credentials import Credentials as GoogleCredentials
+    from google.genai import Client as GoogleGenAIClient
+
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
+    from pydantic_ai.transcription.google import GoogleTranscriptionModel, GoogleTranscriptionSettings
+
+requires_mistral = pytest.mark.skipif(not mistral_imports_successful(), reason='mistralai not installed')
+requires_groq = pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
+requires_google = pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+
+
+def _httpx2_client(
+    respond: Callable[[httpx2.Request], httpx2.Response],
+    requests: list[httpx2.Request],
+) -> httpx2.AsyncClient:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return respond(request)
+
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+
+
+# ---------------------------------------------------------------------------
+# infer_transcription_model across all providers
+# ---------------------------------------------------------------------------
+
+
+@requires_groq
+@requires_mistral
+@requires_google
+def test_infer_transcription_model_native_providers(env: TestEnv):
+    """Not a VCR test: pins `infer_transcription_model` routing across all native providers without network I/O."""
+    env.set('GROQ_API_KEY', 'k')
+    env.set('MISTRAL_API_KEY', 'k')
+    env.set('ELEVENLABS_API_KEY', 'k')
+    env.set('DEEPGRAM_API_KEY', 'k')
+    env.set('ASSEMBLYAI_API_KEY', 'k')
+    env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'k')
+    env.set('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.dev/proxy')
+
+    assert isinstance(infer_transcription_model('groq:whisper-large-v3-turbo'), GroqTranscriptionModel)
+    assert isinstance(infer_transcription_model('gateway/groq:whisper-large-v3-turbo'), GroqTranscriptionModel)
+    assert isinstance(infer_transcription_model('mistral:voxtral-mini-transcribe-3-0'), MistralTranscriptionModel)
+    assert isinstance(infer_transcription_model('elevenlabs:scribe_v3'), ElevenLabsTranscriptionModel)
+    assert isinstance(infer_transcription_model('deepgram:nova-3'), DeepgramTranscriptionModel)
+    assert isinstance(infer_transcription_model('assemblyai:assemblyai-stt-3-7'), AssemblyAITranscriptionModel)
+
+    google_provider = GoogleCloudProvider(client=GoogleGenAIClient(vertexai=True, api_key='k'))
+    google_model = infer_transcription_model(
+        'google-cloud:chirp_3', provider_factory=MagicMock(return_value=google_provider)
+    )
+    assert isinstance(google_model, GoogleTranscriptionModel)
+
+
+def test_merge_extra_query_variants():
+    """Not a VCR test: exercises query-parameter expansion for booleans, sequences, and scalars."""
+    merged = transcription_helpers.merge_extra_query(
+        [('model', 'nova-3')],
+        {'punctuate': True, 'smart_format': False, 'tag': ['a', 'b'], 'version': 2, 'tier': 'enhanced'},
+    )
+    assert merged == [
+        ('model', 'nova-3'),
+        ('punctuate', 'true'),
+        ('smart_format', 'false'),
+        ('tag', 'a'),
+        ('tag', 'b'),
+        ('version', '2'),
+        ('tier', 'enhanced'),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Mistral Voxtral
+# ---------------------------------------------------------------------------
+
+
+@requires_mistral
+async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv):
+    """Not a VCR test: live Mistral balance is depleted; pins Voxtral multipart, `file_url`, `file_id`, diarization, and billing."""
+    requests: list[httpx2.Request] = []
+    client = Mistral(
+        api_key='test-key',
+        async_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={
+                    'model': 'voxtral-mini-transcribe-3-0',
+                    'text': 'Hello Marcelo.',
+                    'language': 'en',
+                    'segments': [
+                        {
+                            'text': 'Hello Marcelo.',
+                            'start': 0.0,
+                            'end': 1.5,
+                            'type': 'transcription_segment',
+                            'speaker_id': 'speaker_1',
+                        }
+                    ],
+                    'usage': {
+                        'prompt_tokens': 50,
+                        'completion_tokens': 5,
+                        'total_tokens': 55,
+                        'prompt_audio_seconds': 5,
+                        'service_tier': 'standard',
+                    },
+                },
+            ),
+            requests,
+        ),
+    )
+    model = MistralTranscriptionModel('voxtral-mini-transcribe-3-0', provider=MistralProvider(mistral_client=client))
+    assert model.base_url == 'https://api.mistral.ai'
+    assert model.system == 'mistral'
+
+    # 1. Binary upload + diarize + keyterms + extra_body warning + multi-language warning + word-granularity warning
+    with pytest.warns(UnsupportedSettingWarning):
+        result = await Transcriber(model).transcribe(
+            AUDIO,
+            settings=MistralTranscriptionSettings(
+                languages=['en', 'fr'],
+                diarize=True,
+                timestamps='word',
+                keyterms=['Marcelo'],
+                mistral_temperature=0.0,
+                timeout=30.0,
+                extra_headers={'x-trace': '1'},
+                extra_body={'ignored': True},
+            ),
+        )
+    assert result.text == 'Hello Marcelo.'
+    assert result.language == 'en'
+    assert result.timestamps == [
+        SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=1500, granularity='segment', speaker='speaker_1')
+    ]
+    assert result.usage == RequestUsage(audio_seconds=5.0)
+    assert result.provider_details == {'service_tier': 'standard'}
+    assert requests[0].headers['x-trace'] == '1'
+
+    # 2. Remote URL passthrough (`force_download=False`) + single-language path + string provider init
+    await model.transcribe(AudioUrl('https://example.com/clip.mp3'), settings={'languages': ['en']})
+    assert b'https%3A%2F%2Fexample.com%2Fclip.mp3' in requests[1].content
+    env.set('MISTRAL_API_KEY', 'test-key')
+    assert MistralTranscriptionModel('voxtral-mini-transcribe-3-0', provider='mistral').system == 'mistral'
+
+    # 3. `UploadedFile` (`file_id`)
+    await model.transcribe(UploadedFile(file_id='file-abc', provider_name='mistral'))
+    assert b'file-abc' in requests[2].content
+
+    # Wrong provider_name on UploadedFile raises UserError
+    with pytest.raises(UserError, match="UploadedFile\\(provider_name='mistral'\\)"):
+        await model.transcribe(UploadedFile(file_id='file-abc', provider_name='openai'))
+
+
+@requires_mistral
+async def test_mistral_usage_variants_and_errors():
+    """Not a VCR test: pins Mistral token-only usage, omitted usage, HTTP 402, retrying HTTPStatusError, and transport errors."""
+    token_client = Mistral(
+        api_key='test-key',
+        async_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={
+                    'model': 'voxtral-mini-2602',
+                    'text': 'Hi.',
+                    'language': None,
+                    'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12},
+                },
+            ),
+            [],
+        ),
+    )
+    res_tok = await MistralTranscriptionModel(
+        'voxtral-mini-2602', provider=MistralProvider(mistral_client=token_client)
+    ).transcribe(AUDIO)
+    assert res_tok.usage == RequestUsage(input_tokens=10, output_tokens=2)
+
+    zero_client = Mistral(
+        api_key='test-key',
+        async_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={
+                    'model': 'voxtral-mini-2602',
+                    'text': 'Hi.',
+                    'language': None,
+                    'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+                },
+            ),
+            [],
+        ),
+    )
+    res_unmeasured = await MistralTranscriptionModel(
+        'voxtral-mini-2602', provider=MistralProvider(mistral_client=zero_client)
+    ).transcribe(AUDIO)
+    assert res_unmeasured.usage == RequestUsage(unmeasured_requests=1)
+
+    err_client = Mistral(
+        api_key='test-key',
+        async_client=_httpx2_client(lambda req: httpx2.Response(401, json={'message': 'Unauthorized'}), []),
+    )
+    with pytest.raises(ModelAuthenticationError):
+        await MistralTranscriptionModel(
+            'voxtral-mini-2602', provider=MistralProvider(mistral_client=err_client)
+        ).transcribe(AUDIO)
+
+    def raise_status(req: httpx2.Request) -> httpx2.Response:
+        resp = httpx2.Response(429, request=req, json={'message': 'rate limited'})
+        raise httpx2.HTTPStatusError('429', request=req, response=resp)
+
+    status_client = Mistral(api_key='test-key', async_client=_httpx2_client(raise_status, []))
+    with pytest.raises(ModelRateLimitError):
+        await MistralTranscriptionModel(
+            'voxtral-mini-2602', provider=MistralProvider(mistral_client=status_client)
+        ).transcribe(AUDIO)
+
+    def raise_timeout(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout('timed out', request=req)
+
+    timeout_client = Mistral(api_key='test-key', async_client=_httpx2_client(raise_timeout, []))
+    with pytest.raises(ModelTimeoutError):
+        await MistralTranscriptionModel(
+            'voxtral-mini-2602', provider=MistralProvider(mistral_client=timeout_client)
+        ).transcribe(AUDIO)
+
+
+# ---------------------------------------------------------------------------
+# Groq Whisper
+# ---------------------------------------------------------------------------
+
+
+def _groq_model(
+    model_name: str,
+    respond: Callable[[httpx.Request], httpx.Response],
+    requests: list[httpx.Request],
+) -> GroqTranscriptionModel:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return respond(request)
+
+    client = AsyncGroq(
+        api_key='test-key',
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    return GroqTranscriptionModel(model_name, provider=GroqProvider(groq_client=client))
+
+
+@requires_groq
+async def test_groq_transcription_url_passthrough_timestamps_and_translate(env: TestEnv):
+    """Not a VCR test: `GROQ_API_KEY` is not yet configured; pins `url=` passthrough, `verbose_json` billing, `x_groq.id`, and translations."""
+    env.set('GROQ_API_KEY', 'test-key')
+    assert GroqTranscriptionModel('whisper-large-v3-turbo', provider='groq').system == 'groq'
+    requests: list[httpx.Request] = []
+    model = _groq_model(
+        'whisper-large-v3',
+        lambda req: httpx.Response(
+            200,
+            json={
+                'text': 'Hello Marcelo.',
+                'language': 'english',
+                'duration': 5.0,
+                'segments': [{'text': 'Hello Marcelo.', 'start': 0.0, 'end': 2.0}],
+                'words': [{'word': 'Hello', 'start': 0.0, 'end': 0.5}],
+                'x_groq': {'id': 'req_groq_123'},
+            },
+        ),
+        requests,
+    )
+    assert model.base_url.startswith('https://api.groq.com')
+    assert model.system == 'groq'
+
+    # 1. URL passthrough (no local download) + word timestamps + multi-language warning
+    with pytest.warns(UnsupportedSettingWarning):
+        result = await Transcriber(model).transcribe(
+            AudioUrl('https://example.com/long.mp3'),
+            settings=GroqTranscriptionSettings(
+                languages=['en', 'es'],
+                timestamps='word',
+                groq_prompt='Marcelo',
+                groq_temperature=0.0,
+                timeout=60.0,
+            ),
+        )
+    assert result.text == 'Hello Marcelo.'
+    assert result.language == 'english'
+    assert result.provider_response_id == 'req_groq_123'
+    assert result.timestamps == [SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word')]
+    assert result.usage == RequestUsage(audio_seconds=5.0)
+    assert result.cost().total_price > Decimal('0')
+    assert b'https://example.com/long.mp3' in requests[0].content
+
+    # 2. Binary upload + default segment timestamps
+    seg_res = await model.transcribe(AUDIO)
+    assert seg_res.timestamps == [
+        SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=2000, granularity='segment')
+    ]
+
+    # 3. `groq_task='translate'` routes to `/openai/v1/audio/translations`
+    await model.transcribe(AUDIO, settings=GroqTranscriptionSettings(groq_task='translate', timestamps=False))
+    assert requests[2].url.path == '/openai/v1/audio/translations'
+
+    # 4. Explicit `groq_response_format='json'` + single language + omitted duration -> unmeasured_requests=1
+    json_model = _groq_model('whisper-large-v3-turbo', lambda req: httpx.Response(200, json={'text': 'Hi.'}), [])
+    json_res = await json_model.transcribe(
+        AUDIO, settings=GroqTranscriptionSettings(languages=['en'], groq_response_format='json')
+    )
+    assert json_res.usage == RequestUsage(unmeasured_requests=1)
+    assert json_res.timestamps == []
+
+    # 5. Zero duration -> empty RequestUsage()
+    zero_model = _groq_model(
+        'whisper-large-v3-turbo', lambda req: httpx.Response(200, json={'text': '', 'duration': 0.0}), []
+    )
+    assert (await zero_model.transcribe(AUDIO)).usage == RequestUsage()
+
+    # 6. Validation errors: turbo translate, UploadedFile, unsupported MIME
+    with pytest.raises(UserError, match='whisper-large-v3-turbo'):
+        await json_model.transcribe(AUDIO, settings=GroqTranscriptionSettings(groq_task='translate'))
+    with pytest.raises(UserError, match='UploadedFile'):
+        await json_model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
+    with pytest.raises(UserError, match='Groq transcription supports'):
+        await json_model.transcribe(BinaryContent(data=b'aac', media_type='audio/aac'))
+
+
+# ---------------------------------------------------------------------------
+# ElevenLabs Scribe
+# ---------------------------------------------------------------------------
+
+
+async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
+    """Not a VCR test: `ELEVENLABS_API_KEY` is not yet configured; pins `cloud_storage_url`, diarization, multichannel, and error mapping."""
+    requests: list[httpx2.Request] = []
+    provider = ElevenLabsProvider(
+        api_key='xi-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                headers={'request-id': 'hdr_req_1'},
+                json={
+                    'text': 'Hello (laughter) world',
+                    'language_code': 'eng',
+                    'language_probability': 0.99,
+                    'transcription_id': 'tr_123',
+                    'audio_duration': 4.5,
+                    'entities': [{'text': 'Marcelo', 'entity_type': 'person'}],
+                    'words': [
+                        {'text': 'Hello', 'start': 0.0, 'end': 0.4, 'type': 'word', 'speaker_id': 'speaker_0'},
+                        {'text': ' ', 'start': 0.4, 'end': 0.45, 'type': 'spacing'},
+                        {
+                            'text': '(laughter)',
+                            'start': 0.45,
+                            'end': 0.9,
+                            'type': 'audio_event',
+                            'speaker_id': 'speaker_0',
+                        },
+                        {'text': 'bad', 'start': None, 'end': None, 'type': 'word'},
+                    ],
+                },
+            ),
+            requests,
+        ),
+    )
+    model = ElevenLabsTranscriptionModel('scribe_v3', provider=provider)
+    assert model.base_url == 'https://api.elevenlabs.io'
+    assert model.system == 'elevenlabs'
+
+    # 1. URL passthrough + secondary languages (v3) + diarize + keyterms + optional settings
+    result = await Transcriber(model).transcribe(
+        AudioUrl('https://example.com/call.mp3'),
+        settings=ElevenLabsTranscriptionSettings(
+            languages=['en', 'es'],
+            diarize=True,
+            timestamps='word',
+            keyterms=['Pydantic'],
+            timeout=20.0,
+            extra_headers={'x-custom': 'yes'},
+            extra_body={'custom_flag': {'a': 1}},
+            elevenlabs_tag_audio_events=True,
+            elevenlabs_num_speakers=2,
+            elevenlabs_diarization_threshold=0.25,
+            elevenlabs_use_multi_channel=False,
+            elevenlabs_file_format='other',
+            elevenlabs_enable_logging=False,
+            elevenlabs_entity_detection=['pii', 'phi'],
+            elevenlabs_temperature=0.0,
+            elevenlabs_seed=42,
+        ),
+    )
+    assert requests[0].headers['xi-api-key'] == 'xi-test'
+    assert requests[0].headers['x-custom'] == 'yes'
+    assert result.text == 'Hello (laughter) world'
+    assert result.language == 'eng'
+    assert result.provider_response_id == 'tr_123'
+    assert result.usage == RequestUsage(audio_seconds=4.5)
+    assert result.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word', speaker='speaker_0'),
+        SpeechTimestamp(text='(laughter)', start_ms=450, duration_ms=450, granularity='word', speaker='speaker_0'),
+    ]
+    assert result.provider_details == {
+        'language_code': 'eng',
+        'language_probability': 0.99,
+        'entities': [{'text': 'Marcelo', 'entity_type': 'person'}],
+    }
+
+    # 2. Binary upload + scribe_v2 multi-language warning + timestamps=False + explicit granularity + string entity_detection
+    v2 = ElevenLabsTranscriptionModel('scribe_v2', provider=provider)
+    with pytest.warns(UnsupportedSettingWarning):
+        await v2.transcribe(
+            AUDIO,
+            settings=ElevenLabsTranscriptionSettings(
+                languages=['en', 'fr'],
+                timestamps=False,
+                elevenlabs_entity_detection='all',
+            ),
+        )
+    await v2.transcribe(
+        AUDIO,
+        settings=ElevenLabsTranscriptionSettings(languages=['en'], elevenlabs_timestamps_granularity='character'),
+    )
+
+    # 3. Multichannel response (`transcripts[]` without top-level `text`) + omitted duration -> unmeasured_requests=1
+    mc_provider = ElevenLabsProvider(
+        api_key='xi-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                headers={'request-id': 'hdr_mc'},
+                json={
+                    'transcripts': [
+                        {
+                            'text': 'Agent line',
+                            'language_code': 'eng',
+                            'language_probability': 0.95,
+                            'words': [{'text': 'Agent', 'start': 0.0, 'end': 0.5, 'type': 'word'}],
+                        },
+                        {'text': 'Caller line', 'words': []},
+                    ]
+                },
+            ),
+            [],
+        ),
+    )
+    mc_res = await ElevenLabsTranscriptionModel('scribe_v2', provider=mc_provider).transcribe(AUDIO)
+    assert mc_res.text == 'Agent line\nCaller line'
+    assert mc_res.provider_response_id == 'hdr_mc'
+    assert mc_res.usage == RequestUsage(unmeasured_requests=1)
+    assert mc_res.provider_details is not None and 'transcripts' in mc_res.provider_details
+
+    # 4. Zero duration -> empty RequestUsage()
+    zero_provider = ElevenLabsProvider(
+        api_key='xi-test',
+        http_client=_httpx2_client(lambda req: httpx2.Response(200, json={'text': '', 'audio_duration': 0}), []),
+    )
+    assert (
+        await ElevenLabsTranscriptionModel('scribe_v2', provider=zero_provider).transcribe(AUDIO)
+    ).usage == RequestUsage()
+
+    # 5. Errors & validation
+    with pytest.raises(UserError, match='ElevenLabsProvider'):
+        ElevenLabsTranscriptionModel('scribe_v2', provider=DeepgramProvider(api_key='k'))
+    with pytest.raises(UserError, match='UploadedFile'):
+        await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
+
+    err_provider = ElevenLabsProvider(
+        api_key='xi-test',
+        http_client=_httpx2_client(lambda req: httpx2.Response(401, json={'detail': 'invalid key'}), []),
+    )
+    with pytest.raises(ModelAuthenticationError):
+        await ElevenLabsTranscriptionModel('scribe_v2', provider=err_provider).transcribe(AUDIO)
+
+    bad_json_provider = ElevenLabsProvider(
+        api_key='xi-test', http_client=_httpx2_client(lambda req: httpx2.Response(200, text='not json'), [])
+    )
+    with pytest.raises(ModelAPIError, match='Invalid JSON'):
+        await ElevenLabsTranscriptionModel('scribe_v2', provider=bad_json_provider).transcribe(AUDIO)
+
+    non_dict_provider = ElevenLabsProvider(
+        api_key='xi-test', http_client=_httpx2_client(lambda req: httpx2.Response(200, json=[1, 2]), [])
+    )
+    with pytest.raises(ModelAPIError, match='Expected a JSON object'):
+        await ElevenLabsTranscriptionModel('scribe_v2', provider=non_dict_provider).transcribe(AUDIO)
+
+    def raise_status(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.HTTPStatusError('429', request=req, response=httpx2.Response(429, request=req))
+
+    with pytest.raises(ModelRateLimitError):
+        await ElevenLabsTranscriptionModel(
+            'scribe_v2', provider=ElevenLabsProvider(api_key='k', http_client=_httpx2_client(raise_status, []))
+        ).transcribe(AUDIO)
+
+    def raise_connect(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('refused', request=req)
+
+    with pytest.raises(ModelConnectionError):
+        await ElevenLabsTranscriptionModel(
+            'scribe_v2', provider=ElevenLabsProvider(api_key='k', http_client=_httpx2_client(raise_connect, []))
+        ).transcribe(AUDIO)
+
+
+# ---------------------------------------------------------------------------
+# Deepgram Nova-3 / Nova-2
+# ---------------------------------------------------------------------------
+
+
+async def test_deepgram_transcription_url_binary_query_params_and_errors():
+    """Not a VCR test: `DEEPGRAM_API_KEY` is not yet configured; pins `/v1/listen` URL/binary modes, query params, multichannel billing, and errors."""
+    requests: list[httpx2.Request] = []
+    dg_response: dict[str, Any] = {
+        'metadata': {'request_id': 'dg_req_1', 'duration': 10.0, 'channels': 2},
+        'results': {
+            'channels': [
+                {
+                    'detected_language': 'en',
+                    'language_confidence': 0.98,
+                    'alternatives': [
+                        {
+                            'transcript': 'Hello world.',
+                            'languages': ['en', 'es'],
+                            'words': [
+                                {
+                                    'word': 'hello',
+                                    'punctuated_word': 'Hello',
+                                    'start': 0.0,
+                                    'end': 0.5,
+                                    'speaker': 0,
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {'alternatives': [{'transcript': 'Second channel.', 'words': []}]},
+            ],
+            'utterances': [
+                {'transcript': 'Hello world.', 'start': 0.0, 'end': 1.2, 'speaker': 0},
+            ],
+        },
+    }
+    provider = DeepgramProvider(
+        api_key='dg-test',
+        http_client=_httpx2_client(lambda req: httpx2.Response(200, json=dg_response), requests),
+    )
+    model = DeepgramTranscriptionModel('nova-3', provider=provider)
+    assert model.base_url == 'https://api.deepgram.com'
+    assert model.system == 'deepgram'
+
+    # 1. URL passthrough + Nova-3 multi-language (`language=multi` + `language_hint`) + keyterms + extra_query + segment utterances
+    res = await Transcriber(model).transcribe(
+        AudioUrl('https://example.com/call.wav'),
+        settings=DeepgramTranscriptionSettings(
+            languages=['en', 'es'],
+            diarize=True,
+            timestamps='segment',
+            keyterms=['Pydantic'],
+            timeout=15.0,
+            extra_headers={'x-tag': '1'},
+            extra_body={'custom': 'val'},
+            extra_query={'tag': ['prod', 'voice']},
+            deepgram_smart_format=True,
+            deepgram_punctuate=True,
+            deepgram_paragraphs=True,
+            deepgram_multichannel=True,
+            deepgram_redact=['pii'],
+            deepgram_mip_opt_out=True,
+            deepgram_encoding='linear16',
+            deepgram_sample_rate=16000,
+            deepgram_keywords=['legacy:2'],
+        ),
+    )
+    assert requests[0].headers['authorization'] == 'Token dg-test'
+    assert json.loads(requests[0].content) == {'url': 'https://example.com/call.wav', 'custom': 'val'}
+    q = str(requests[0].url.query)
+    assert 'language=multi' in q and 'language_hint=en' in q and 'keyterm=Pydantic' in q and 'utterances=true' in q
+    assert res.text == 'Hello world.\nSecond channel.'
+    assert res.language == 'en'
+    assert res.provider_response_id == 'dg_req_1'
+    # Multichannel billing: 10s * 2 channels = 20 billed audio_seconds
+    assert res.usage == RequestUsage(audio_seconds=20.0)
+    assert res.timestamps == [
+        SpeechTimestamp(text='Hello world.', start_ms=0, duration_ms=1200, granularity='segment', speaker='0')
+    ]
+
+    # 2. Binary upload + word timestamps + single language + extra_body warning + deepgram_detect_language=True
+    with pytest.warns(UnsupportedSettingWarning, match='extra_body'):
+        word_res = await model.transcribe(
+            AUDIO,
+            settings=DeepgramTranscriptionSettings(
+                languages=['en'],
+                timestamps='word',
+                extra_body={'not_allowed_on_binary': True},
+            ),
+        )
+    assert requests[1].headers['content-type'] == 'audio/ogg'
+    assert word_res.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker='0')
+    ]
+    await model.transcribe(
+        AudioUrl('https://example.com/no-extra.wav'),
+        settings=DeepgramTranscriptionSettings(deepgram_detect_language=True),
+    )
+
+    # 3. Nova-2 single-language warning + detect_language list + timestamps=False
+    nova2 = DeepgramTranscriptionModel('nova-2', provider=provider)
+    with pytest.warns(UnsupportedSettingWarning):
+        no_ts_res = await nova2.transcribe(AUDIO, settings={'languages': ['en', 'de'], 'timestamps': False})
+    assert no_ts_res.timestamps == []
+    await nova2.transcribe(AUDIO, settings=DeepgramTranscriptionSettings(deepgram_detect_language=['en', 'fr']))
+
+    # 4. Fallback language extraction (no detected_language -> alternatives[0].languages[0]), empty channels, missing duration
+    alt_lang_provider = DeepgramProvider(
+        api_key='dg-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                headers={'dg-request-id': 'hdr_dg'},
+                json={
+                    'metadata': {},
+                    'results': {
+                        'channels': [
+                            {'alternatives': [{'transcript': 'Hi', 'languages': ['fr']}]},
+                            {'alternatives': []},
+                        ]
+                    },
+                },
+            ),
+            [],
+        ),
+    )
+    alt_res = await DeepgramTranscriptionModel('nova-3', provider=alt_lang_provider).transcribe(AUDIO)
+    assert alt_res.language == 'fr'
+    assert alt_res.provider_response_id == 'hdr_dg'
+    assert alt_res.usage == RequestUsage(unmeasured_requests=1)
+
+    empty_provider = DeepgramProvider(
+        api_key='dg-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'metadata': {'duration': 0}, 'results': {'channels': []}}), []
+        ),
+    )
+    empty_res = await DeepgramTranscriptionModel('nova-3', provider=empty_provider).transcribe(AUDIO)
+    assert empty_res.language is None
+
+    no_lang_provider = DeepgramProvider(
+        api_key='dg-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={'metadata': {'duration': 0}, 'results': {'channels': [{'alternatives': [{'transcript': 'Hi'}]}]}},
+            ),
+            [],
+        ),
+    )
+    assert (await DeepgramTranscriptionModel('nova-3', provider=no_lang_provider).transcribe(AUDIO)).language is None
+
+    no_alts_provider = DeepgramProvider(
+        api_key='dg-test',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200, json={'metadata': {'duration': 0}, 'results': {'channels': [{'alternatives': []}]}}
+            ),
+            [],
+        ),
+    )
+    assert (await DeepgramTranscriptionModel('nova-3', provider=no_alts_provider).transcribe(AUDIO)).language is None
+    assert empty_res.usage == RequestUsage()
+
+    # 5. Errors & validation
+    with pytest.raises(UserError, match='DeepgramProvider'):
+        DeepgramTranscriptionModel('nova-3', provider=ElevenLabsProvider(api_key='k'))
+    with pytest.raises(UserError, match='UploadedFile'):
+        await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
+
+    dg_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
+        (lambda req: httpx2.Response(401, json={'err_msg': 'bad key'}), ModelAuthenticationError),
+        (lambda req: httpx2.Response(200, text='bad json'), ModelAPIError),
+        (lambda req: httpx2.Response(200, json=['not', 'dict']), ModelAPIError),
+    ]
+    for resp_factory, exc in dg_error_cases:
+        p = DeepgramProvider(api_key='k', http_client=_httpx2_client(resp_factory, []))
+        with pytest.raises(exc):
+            await DeepgramTranscriptionModel('nova-3', provider=p).transcribe(AUDIO)
+
+    def raise_status(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.HTTPStatusError('500', request=req, response=httpx2.Response(500, request=req))
+
+    with pytest.raises(ModelHTTPError):
+        await DeepgramTranscriptionModel(
+            'nova-3', provider=DeepgramProvider(api_key='k', http_client=_httpx2_client(raise_status, []))
+        ).transcribe(AUDIO)
+
+    def raise_timeout(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout('slow', request=req)
+
+    with pytest.raises(ModelTimeoutError):
+        await DeepgramTranscriptionModel(
+            'nova-3', provider=DeepgramProvider(api_key='k', http_client=_httpx2_client(raise_timeout, []))
+        ).transcribe(AUDIO)
+
+
+# ---------------------------------------------------------------------------
+# AssemblyAI (async submit + poll)
+# ---------------------------------------------------------------------------
+
+
+async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: `ASSEMBLYAI_API_KEY` is not yet configured; pins `/v2/upload`, `/v2/transcript`, polling, delete, and error paths."""
+    monkeypatch.setattr('anyio.sleep', AsyncMock())
+    requests: list[httpx2.Request] = []
+    poll_count = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal poll_count
+        if req.method == 'POST' and req.url.path == '/v2/upload':
+            return httpx2.Response(200, json={'upload_url': 'https://cdn.assemblyai.com/upload/1'})
+        if req.method == 'POST' and req.url.path == '/v2/transcript':
+            return httpx2.Response(200, json={'id': 'tr_aai_1', 'status': 'queued'})
+        if req.method == 'GET' and req.url.path == '/v2/transcript/tr_aai_1':
+            poll_count += 1
+            if poll_count == 1:
+                return httpx2.Response(200, json={'id': 'tr_aai_1', 'status': 'processing'})
+            return httpx2.Response(
+                200,
+                json={
+                    'id': 'tr_aai_1',
+                    'status': 'completed',
+                    'text': 'Hello Marcelo.',
+                    'language_code': 'en_us',
+                    'language_confidence': 0.97,
+                    'speech_model_used': 'universal-2',
+                    'audio_duration': 12,
+                    'audio_channels': 2,
+                    'words': [{'text': 'Hello', 'start': 0, 'end': 400, 'speaker': 'A'}],
+                    'utterances': [{'text': 'Hello Marcelo.', 'start': 0, 'end': 1200, 'speaker': 'A'}],
+                },
+            )
+        if req.method == 'DELETE' and req.url.path == '/v2/transcript/tr_aai_1':
+            return httpx2.Response(200, json={'id': 'tr_aai_1'})
+        raise AssertionError(f'Unexpected request: {req.method} {req.url}')  # pragma: no cover
+
+    provider = AssemblyAIProvider(api_key='aai-test', http_client=_httpx2_client(handler, requests))
+    model = AssemblyAITranscriptionModel('assemblyai-stt-3-7', provider=provider)
+    assert model.base_url == 'https://api.assemblyai.com'
+    assert model.system == 'assemblyai'
+
+    # 1. Binary upload -> submit -> poll (queued -> completed) -> delete
+    res = await Transcriber(model).transcribe(
+        AUDIO,
+        settings=AssemblyAITranscriptionSettings(
+            languages=['en', 'es'],
+            diarize=True,
+            timestamps='segment',
+            keyterms=['Marcelo'],
+            timeout=60.0,
+            extra_headers={'x-req': '1'},
+            extra_body={'custom_opt': True},
+            assemblyai_fallback_models=['universal-2'],
+            assemblyai_speakers_expected=2,
+            assemblyai_multichannel=True,
+            assemblyai_redact_pii=True,
+            assemblyai_redact_pii_policies=['person_name'],
+            assemblyai_poll_interval=0.0,
+            assemblyai_delete_after_transcribe=True,
+            assemblyai_webhook_url='https://example.com/hook',
+            assemblyai_webhook_auth_header_name='x-hook',
+            assemblyai_webhook_auth_header_value='super-secret',
+        ),
+    )
+    assert requests[0].headers['authorization'] == 'aai-test'
+    assert [r.url.path for r in requests] == [
+        '/v2/upload',
+        '/v2/transcript',
+        '/v2/transcript/tr_aai_1',
+        '/v2/transcript/tr_aai_1',
+        '/v2/transcript/tr_aai_1',
+    ]
+    submit_body = json.loads(requests[1].content)
+    assert submit_body['speech_models'] == ['assemblyai-stt-3-7', 'universal-2']
+    assert submit_body['language_codes'] == ['en', 'es']
+    assert submit_body['keyterms_prompt'] == ['Marcelo']
+    assert submit_body['speaker_labels'] is True
+    assert res.model_name == 'universal-2'
+    assert res.language == 'en_us'
+    assert res.provider_response_id == 'tr_aai_1'
+    assert res.usage == RequestUsage(audio_seconds=24.0)  # 12s * 2 channels
+    assert res.timestamps == [
+        SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=1200, granularity='segment', speaker='A')
+    ]
+
+    # 2. Remote URL passthrough & UploadedFile + universal-2 single-language warning + word timestamps + timestamps=False
+    poll_count = 1
+    u2 = AssemblyAITranscriptionModel('universal-2', provider=provider)
+    with pytest.warns(UnsupportedSettingWarning):
+        word_res = await u2.transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings=AssemblyAITranscriptionSettings(languages=['en', 'de'], timestamps='word'),
+        )
+    assert word_res.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word', speaker='A')
+    ]
+
+    poll_count = 1
+    no_ts_res = await u2.transcribe(
+        UploadedFile(file_id='https://cdn.assemblyai.com/upload/pre', provider_name='assemblyai'),
+        settings=AssemblyAITranscriptionSettings(assemblyai_language_detection=True, timestamps=False),
+    )
+    assert no_ts_res.timestamps == []
+
+    poll_count = 1
+    single_lang_res = await u2.transcribe(
+        AudioUrl('https://example.com/a.mp3'),
+        settings=AssemblyAITranscriptionSettings(languages=['en']),
+    )
+    assert single_lang_res.text == 'Hello Marcelo.'
+
+
+async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: pins AssemblyAI error statuses, timeout naming `transcript_id`, missing IDs, and transport errors."""
+    monkeypatch.setattr('anyio.sleep', AsyncMock())
+
+    # 1. Server-side `status='error'`
+    err_provider = AssemblyAIProvider(
+        api_key='k',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={'id': 'tr_err', 'status': 'error', 'error': 'Audio corrupt'}
+                if req.method == 'GET'
+                else {'id': 'tr_err'},
+            ),
+            [],
+        ),
+    )
+    with pytest.raises(ModelAPIError, match='Audio corrupt'):
+        await AssemblyAITranscriptionModel('universal-2', provider=err_provider).transcribe(
+            AudioUrl('https://example.com/a.mp3')
+        )
+
+    # 2. Polling timeout names transcript_id
+    slow_provider = AssemblyAIProvider(
+        api_key='k',
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(200, json={'id': 'tr_slow', 'status': 'processing'}), []
+        ),
+    )
+    with pytest.raises(ModelTimeoutError, match='tr_slow'):
+        await AssemblyAITranscriptionModel('universal-2', provider=slow_provider).transcribe(
+            AudioUrl('https://example.com/a.mp3'), settings={'timeout': 0.0}
+        )
+
+    # 3. Missing duration -> unmeasured_requests=1; zero duration -> RequestUsage(); missing words -> []
+    for body, expected_usage in [
+        ({'id': 'tr_1', 'status': 'completed', 'text': 'ok'}, RequestUsage(unmeasured_requests=1)),
+        ({'id': 'tr_1', 'status': 'completed', 'text': 'ok', 'audio_duration': 0}, RequestUsage()),
+    ]:
+        p = AssemblyAIProvider(
+            api_key='k', http_client=_httpx2_client(lambda req, b=body: httpx2.Response(200, json=b), [])
+        )
+        res = await AssemblyAITranscriptionModel('universal-2', provider=p).transcribe(
+            AudioUrl('https://example.com/a.mp3')
+        )
+        assert res.usage == expected_usage
+        assert res.timestamps == []
+
+    # 4. Validation & malformed responses
+    with pytest.raises(UserError, match='AssemblyAIProvider'):
+        AssemblyAITranscriptionModel('universal-2', provider=DeepgramProvider(api_key='k'))
+    with pytest.raises(UserError, match="UploadedFile\\(provider_name='assemblyai'\\)"):
+        await AssemblyAITranscriptionModel('universal-2', provider=err_provider).transcribe(
+            UploadedFile(file_id='f', provider_name='openai')
+        )
+
+    aai_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
+        (lambda req: httpx2.Response(200, json={}), ModelAPIError),
+        (lambda req: httpx2.Response(401, json={'error': 'bad key'}), ModelAuthenticationError),
+        (lambda req: httpx2.Response(200, text='bad json'), ModelAPIError),
+        (lambda req: httpx2.Response(200, json=[1]), ModelAPIError),
+    ]
+    for resp_factory, exc in aai_error_cases:
+        p = AssemblyAIProvider(api_key='k', http_client=_httpx2_client(resp_factory, []))
+        with pytest.raises(exc):
+            await AssemblyAITranscriptionModel('universal-2', provider=p).transcribe(
+                AudioUrl('https://example.com/a.mp3')
+            )
+
+    # Missing upload_url on /v2/upload
+    bad_upload = AssemblyAIProvider(
+        api_key='k', http_client=_httpx2_client(lambda req: httpx2.Response(200, json={}), [])
+    )
+    with pytest.raises(ModelAPIError, match='upload_url'):
+        await AssemblyAITranscriptionModel('universal-2', provider=bad_upload).transcribe(AUDIO)
+
+    def raise_status(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.HTTPStatusError('429', request=req, response=httpx2.Response(429, request=req))
+
+    with pytest.raises(ModelRateLimitError):
+        await AssemblyAITranscriptionModel(
+            'universal-2', provider=AssemblyAIProvider(api_key='k', http_client=_httpx2_client(raise_status, []))
+        ).transcribe(AudioUrl('https://example.com/a.mp3'))
+
+    def raise_connect(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('down', request=req)
+
+    with pytest.raises(ModelConnectionError):
+        await AssemblyAITranscriptionModel(
+            'universal-2', provider=AssemblyAIProvider(api_key='k', http_client=_httpx2_client(raise_connect, []))
+        ).transcribe(AudioUrl('https://example.com/a.mp3'))
+
+
+# ---------------------------------------------------------------------------
+# Google Cloud Speech-to-Text v2 (Chirp 3 / Chirp 2 / long)
+# ---------------------------------------------------------------------------
+
+
+@requires_google
+async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: Google Cloud Speech v2 credentials are not configured; pins `:recognize`, `:batchRecognize` LRO, `gs://` `UploadedFile`, and diarization."""
+    monkeypatch.setattr('anyio.sleep', AsyncMock())
+    creds = MagicMock(spec=GoogleCredentials)
+    creds.valid = False
+    creds.token = None
+
+    def do_refresh(_request: Any) -> None:
+        creds.valid = True
+        creds.token = 'ya29.test-token'
+
+    creds.refresh.side_effect = do_refresh
+    genai_client = GoogleGenAIClient(vertexai=True, project='my-proj', location='us', credentials=creds)
+    provider = GoogleCloudProvider(client=genai_client)
+
+    requests: list[httpx2.Request] = []
+    poll_calls = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal poll_calls
+        if req.url.path.endswith(':recognize'):
+            return httpx2.Response(
+                200,
+                json={
+                    'results': [
+                        {
+                            'languageCode': 'en-US',
+                            'alternatives': [
+                                {
+                                    'transcript': 'Hello Marcelo.',
+                                    'words': [
+                                        {
+                                            'word': 'Hello',
+                                            'startOffset': '0s',
+                                            'endOffset': '0.500s',
+                                            'speakerLabel': '1',
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                        {'alternatives': []},
+                    ],
+                    'metadata': {'totalBilledDuration': '15s'},
+                },
+            )
+        if req.url.path.endswith(':batchRecognize'):
+            return httpx2.Response(200, json={'name': 'projects/my-proj/locations/us/operations/op-1'})
+        if req.method == 'GET' and 'operations/op-1' in req.url.path:
+            poll_calls += 1
+            if poll_calls == 1:
+                return httpx2.Response(
+                    200, json={'name': 'projects/my-proj/locations/us/operations/op-1', 'done': False}
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    'name': 'projects/my-proj/locations/us/operations/op-1',
+                    'done': True,
+                    'response': {
+                        'totalBilledDuration': '120.5s',
+                        'results': {
+                            'gs://bucket/call.flac': {
+                                'inlineResult': {
+                                    'transcript': {
+                                        'results': [
+                                            {'languageCode': 'en-US', 'alternatives': [{'transcript': 'Batch hello.'}]}
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                    },
+                },
+            )
+        raise AssertionError(f'Unexpected request: {req.method} {req.url}')  # pragma: no cover
+
+    model = GoogleTranscriptionModel('chirp_3', provider=provider, http_client=_httpx2_client(handler, requests))
+    assert model.base_url == 'https://us-speech.googleapis.com/v2'
+    assert model.system == 'google-cloud'
+
+    # 1. Sync `:recognize` with inline bytes, auto language, diarize, keyterms, prompt, word timestamps
+    res = await Transcriber(model).transcribe(
+        AUDIO,
+        settings=GoogleTranscriptionSettings(
+            diarize=True,
+            timestamps='word',
+            keyterms=['Marcelo'],
+            google_prompt='Spell Marcelo with one l',
+            google_enable_automatic_punctuation=True,
+            google_profanity_filter=False,
+            google_multi_channel=True,
+            extra_headers={'x-goog-user-project': 'my-proj'},
+            extra_body={'customField': 1},
+        ),
+    )
+    assert requests[0].headers['authorization'] == 'Bearer ya29.test-token'
+    req_body = json.loads(requests[0].content)
+    assert req_body['config']['languageCodes'] == ['auto']
+    assert req_body['config']['features']['diarizationConfig'] == {}
+    assert req_body['config']['features']['enableWordTimeOffsets'] is True
+    assert req_body['config']['features']['customPromptConfig'] == {'customPrompt': 'Spell Marcelo with one l'}
+    assert res.text == 'Hello Marcelo.'
+    assert res.language == 'en-US'
+    assert res.usage == RequestUsage(audio_seconds=15.0)
+    assert res.timestamps == [
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker='1')
+    ]
+
+    # 2. Async `:batchRecognize` with `UploadedFile` (`gs://`), `DYNAMIC_BATCHING`, custom `google_location`
+    batch_res = await model.transcribe(
+        UploadedFile(file_id='gs://bucket/call.flac', provider_name='google-cloud'),
+        settings=GoogleTranscriptionSettings(
+            languages=['en-US'],
+            google_location='eu',
+            google_processing_strategy='DYNAMIC_BATCHING',
+            google_poll_interval=0.0,
+            timeout=30.0,
+            extra_body={'extra': True},
+        ),
+    )
+    assert batch_res.text == 'Batch hello.'
+    assert batch_res.provider_response_id == 'projects/my-proj/locations/us/operations/op-1'
+    assert batch_res.usage == RequestUsage(audio_seconds=120.5)
+    assert batch_res.provider_details is not None
+    assert batch_res.provider_details['processing_strategy'] == 'DYNAMIC_BATCHING'
+
+    # 3. `gs://` AudioUrl routes to batchRecognize; `file.metadata` fallback
+    poll_calls = 1
+    await model.transcribe(AudioUrl('gs://bucket/call.flac'))
+
+
+@requires_google
+async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: pins Google Speech v2 error paths, missing project, non-Chirp required languages, LRO errors/timeouts, and duration parser."""
+    monkeypatch.setattr('anyio.sleep', AsyncMock())
+    creds = MagicMock(spec=GoogleCredentials)
+    creds.valid = True
+    creds.token = 'tok'
+
+    provider_no_proj = GoogleCloudProvider(client=GoogleGenAIClient(vertexai=True, api_key='k'))
+    with pytest.raises(UserError, match='project'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider_no_proj).transcribe(AUDIO)
+
+    provider = GoogleCloudProvider(
+        client=GoogleGenAIClient(vertexai=True, project='p', location='us', credentials=creds)
+    )
+
+    with pytest.raises(UserError, match='GoogleCloudProvider'):
+        GoogleTranscriptionModel('chirp_3', provider=DeepgramProvider(api_key='k'))
+
+    # Legacy `long` requires `languages`
+    long_model = GoogleTranscriptionModel(
+        'long', provider=provider, http_client=_httpx2_client(lambda req: httpx2.Response(200, json={}), [])
+    )
+    with pytest.raises(UserError, match='requires `languages`'):
+        await long_model.transcribe(AUDIO)
+
+    # Wrong UploadedFile provider_name
+    with pytest.raises(UserError, match="UploadedFile\\(provider_name='google-cloud'\\)"):
+        await long_model.transcribe(
+            UploadedFile(file_id='gs://b/a.wav', provider_name='openai'), settings={'languages': ['en-US']}
+        )
+
+    # Batch error, batch timeout, missing operation name
+    err_op = _httpx2_client(
+        lambda req: httpx2.Response(
+            200,
+            json={'name': 'op/1', 'done': True, 'error': {'code': 3, 'message': 'bad audio'}}
+            if req.method == 'GET'
+            else {'name': 'op/1'},
+        ),
+        [],
+    )
+    with pytest.raises(ModelAPIError, match='bad audio'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=err_op).transcribe(
+            UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
+        )
+
+    slow_op = _httpx2_client(lambda req: httpx2.Response(200, json={'name': 'op/slow', 'done': False}), [])
+    with pytest.raises(ModelTimeoutError, match='op/slow'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=slow_op).transcribe(
+            UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud'), settings={'timeout': 0.0}
+        )
+
+    no_name_op = _httpx2_client(lambda req: httpx2.Response(200, json={}), [])
+    with pytest.raises(ModelAPIError, match='Missing operation name'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=no_name_op).transcribe(
+            UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
+        )
+
+    # Unmeasured duration, numeric duration, bad duration string, empty transcript, timestamps=False, credentials=None
+    empty_res = await GoogleTranscriptionModel(
+        'chirp_3',
+        provider=provider,
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={
+                    'results': [
+                        {'alternatives': [{'transcript': '', 'words': []}]},
+                        {
+                            'alternatives': [
+                                {'transcript': 'ok', 'words': [{'word': 'ok', 'startOffset': 0, 'endOffset': 'abcs'}]}
+                            ]
+                        },
+                    ],
+                    'metadata': {},
+                },
+            ),
+            [],
+        ),
+    ).transcribe(AUDIO)
+    assert empty_res.usage == RequestUsage(unmeasured_requests=1)
+
+    no_cred_client = GoogleGenAIClient(vertexai=True, api_key='express-key')
+    no_cred_client._api_client.project = 'p'  # pyright: ignore[reportPrivateUsage]
+    no_cred_provider = GoogleCloudProvider(client=no_cred_client)
+    no_ts_google = await GoogleTranscriptionModel(
+        'chirp_3',
+        provider=no_cred_provider,
+        http_client=_httpx2_client(
+            lambda req: httpx2.Response(
+                200,
+                json={
+                    'results': [
+                        {
+                            'alternatives': [
+                                {
+                                    'transcript': 'ok',
+                                    'words': [{'word': 'ok', 'startOffset': '0s', 'endOffset': '0.5s'}],
+                                }
+                            ]
+                        }
+                    ],
+                    'metadata': {'totalBilledDuration': '0s'},
+                },
+            ),
+            [],
+        ),
+    ).transcribe(AUDIO, settings=GoogleTranscriptionSettings(google_location='us', timestamps=False))
+    assert no_ts_google.usage == RequestUsage()
+    assert no_ts_google.timestamps == []
+
+    # Batch with metadata inside file entry
+    file_meta_op = _httpx2_client(
+        lambda req: httpx2.Response(
+            200,
+            json={
+                'name': 'op/2',
+                'done': True,
+                'response': {
+                    'results': {
+                        'gs://b/a.wav': {
+                            'inlineResult': {'transcript': {'results': []}},
+                            'metadata': {'totalBilledDuration': '5s'},
+                        }
+                    }
+                },
+            }
+            if req.method == 'GET'
+            else {'name': 'op/2'},
+        ),
+        [],
+    )
+    fm_res = await GoogleTranscriptionModel('chirp_3', provider=provider, http_client=file_meta_op).transcribe(
+        UploadedFile(file_id='gs://b/a.wav', provider_name='google-cloud')
+    )
+    assert fm_res.usage == RequestUsage(audio_seconds=5.0)
+
+    google_error_cases: list[tuple[Callable[[httpx2.Request], httpx2.Response], type[Exception]]] = [
+        (lambda req: httpx2.Response(401, json={'error': {'message': 'denied'}}), ModelAuthenticationError),
+        (lambda req: httpx2.Response(200, text='nope'), ModelAPIError),
+        (lambda req: httpx2.Response(200, json=['bad']), ModelAPIError),
+    ]
+    for factory, exc in google_error_cases:
+        with pytest.raises(exc):
+            await GoogleTranscriptionModel(
+                'chirp_3', provider=provider, http_client=_httpx2_client(factory, [])
+            ).transcribe(AUDIO)
+
+    def raise_status(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.HTTPStatusError('429', request=req, response=httpx2.Response(429, request=req))
+
+    with pytest.raises(ModelRateLimitError):
+        await GoogleTranscriptionModel(
+            'chirp_3', provider=provider, http_client=_httpx2_client(raise_status, [])
+        ).transcribe(AUDIO)
+
+    def raise_connect(req: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError('refused', request=req)
+
+    with pytest.raises(ModelConnectionError):
+        await GoogleTranscriptionModel(
+            'chirp_3', provider=provider, http_client=_httpx2_client(raise_connect, [])
+        ).transcribe(AUDIO)
