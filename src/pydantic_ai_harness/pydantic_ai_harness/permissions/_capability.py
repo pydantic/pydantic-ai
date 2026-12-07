@@ -34,7 +34,8 @@ PermissionMode = Literal['full', 'auto', 'read-only']
 
 - `'full'`: every call runs without asking.
 - `'auto'`: file writes and commands run, except commands matching `Permissions.ask_commands`. With
-  `Permissions.review`, the calls left undecided run only once it clears them.
+  `Permissions.review`, the other commands run only once it clears them; tools other than file writes and commands
+  run unreviewed.
 - `'read-only'`: every file write and every command asks first.
 """
 
@@ -56,7 +57,7 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
-_REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and the review did not clear it.'
+_REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and no review cleared it.'
 
 
 class _Asked(BaseModel):

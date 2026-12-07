@@ -103,8 +103,9 @@ def session_permissions(
     """What a session binds: `Permissions` reading `mode` on each call, reviewing with `review_call`, and two backstops.
 
     Only the session's own runs, in conversation `conversation_id`, are reviewed: a delegate's prompt is the parent
-    model's task, not the user's, so its undecided commands go to the user. The runtime keeps them for the session, so approvals remembered for its conversations end with it. It binds the
-    `DenyUnanswered` backstop only to runs no one can be asked in: see `unattended_only`.
+    model's task, not the user's, so its undecided commands go to the user. The runtime keeps them for the session,
+    so approvals remembered for its conversations end with it. It binds the `DenyUnanswered` backstop only to runs no
+    one can be asked in: see `unattended_only`.
     """
 
     async def review(ctx: RunContext[AgentDepsT], call: ToolCallPart) -> bool:
@@ -144,7 +145,7 @@ def _made_by_model(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool
 
 
 def _denied_before(messages: Sequence[ModelMessage], call: ToolCallPart) -> bool:
-    """Whether the same call, same tool and arguments, was denied earlier in `messages`, so it goes to the user again."""
+    """Whether a call with the same tool and arguments was denied earlier in `messages`; it goes to the user again."""
     denied = {
         part.tool_call_id
         for message in messages

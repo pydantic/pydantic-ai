@@ -1146,6 +1146,6 @@ class TestPermissionsReview:
         [request] = person.asked
         assert (request.subject, request.reason) == (
             'echo hi',
-            'Auto mode asks about this command: no rule allows it, and the review did not clear it.',
+            'Auto mode asks about this command: no rule allows it, and no review cleared it.',
         )
         assert 'hi' in str(result.output)
