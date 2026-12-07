@@ -49,7 +49,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.config import PERMISSION_MODES, PERMISSIONS_SETTING as SETTING
 from pydantic_ai_pax.config.project_settings import PROJECT_FILES
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.paths import LEGACY_DIRECTORY_NAME, config_dir
+from pydantic_ai_pax.paths import DIRECTORY_NAME, LEGACY_DIRECTORY_NAME, config_dir
 from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 
 MODES: dict[PermissionMode, str] = {
@@ -119,8 +119,9 @@ def protected_paths(store: SettingsStore | None = None) -> tuple[str, ...]:
     project's `.pax/` and `.clai/` folders, and every repository's `.git/hooks/` and `.git/config`, each as written
     and resolved.
     """
+    # Both names whichever `config_dir` returns, as a folder under the other one would be used on the next start.
     folder = config_dir()
-    directories = [folder, folder.with_name(LEGACY_DIRECTORY_NAME)]
+    directories = [folder.with_name(DIRECTORY_NAME), folder.with_name(LEGACY_DIRECTORY_NAME)]
     if store is not None:
         directories.append(store.plugins_dir)
     patterns: list[str] = []

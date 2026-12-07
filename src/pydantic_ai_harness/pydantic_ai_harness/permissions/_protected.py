@@ -10,7 +10,7 @@ from fnmatch import fnmatchcase
 from typing import NamedTuple
 
 from pydantic_ai.workspaces import Workspace, WorkspaceError, WorkspacePaths
-from pydantic_ai_harness.permissions._rules import command_segments
+from pydantic_ai_harness.permissions._rules import COMMAND_LIMIT, command_segments
 
 _OPERATORS = ';&|()<>'
 """Characters the shell reads as operators outside quotes, which split words like whitespace does."""
@@ -86,6 +86,9 @@ _WILDCARD_LIMIT = 64
 _PATTERN_LIMIT = 64
 """How many words of a command may hold a wildcard to be globbed, each costing a walk per glob: more count as protected."""
 
+_EXPANSION_LIMIT = 4 * COMMAND_LIMIT
+"""How many characters a command's words may expand to, braces and short options multiplied: more count as protected."""
+
 _BRACE_LIMIT = 64
 """How many words a word's brace expansion is followed to; a word expanding to more counts as protected."""
 
@@ -147,7 +150,8 @@ def _windows_path(location: str) -> str:
 
 def _matches_glob(location: str, wildcards: list[_Char], glob: str) -> bool:
     """Whether `location`, or with `wildcards` a path that pattern could expand to, matches `glob`."""
-    return _overlaps(wildcards, _glob_pattern(glob)) if wildcards else fnmatchcase(location, glob)
+    # A quoted `[` is literal to the shell, so the word counts as written too.
+    return fnmatchcase(location, glob) or (bool(wildcards) and _overlaps(wildcards, _glob_pattern(glob)))
 
 
 def _glob_pattern(glob: str) -> list[_Char]:
@@ -336,7 +340,7 @@ async def command_locations(
     as `cat` or `grep`, run by name rather than path and without redirection, names none.
 
     `None` when the paths can't be known, which counts as protected: with a word whose braces expand to more than
-    `_BRACE_LIMIT` words, a pattern that could name `.` or `..`, as `.*` can, which moves where the rest of it
+    `_BRACE_LIMIT` words, words that expand to more than `_EXPANSION_LIMIT` characters in all, a pattern that could name `.` or `..`, as `.*` can, which moves where the rest of it
     leads, or a mention of an option that lets patterns match a leading `.`, such as `dotglob`. With
     `expand=False`, as inside a durable run, where this process's environment may differ on replay and is not the
     workspace's, nothing is expanded, and `None` too when a word would need it.
@@ -358,11 +362,13 @@ async def command_locations(
 
 
 def _locations(words: list[str], paths: WorkspacePaths, cwd: str | None, *, posix: bool) -> list[str] | None:
-    """Where `words` lead from `cwd`, their braces expanded on POSIX; `None` when that can't be known."""
+    """Where `words` lead from `cwd`, their braces expanded on POSIX; `None` when that can't be known or too long."""
     locations: list[str] = []
+    size = 0
     for word in words:
         found = _word_locations(word, paths, cwd, posix=posix)
-        if found is None:
+        size += sum(map(len, found or ()))
+        if found is None or size > _EXPANSION_LIMIT:
             return None
         locations += found
     return locations

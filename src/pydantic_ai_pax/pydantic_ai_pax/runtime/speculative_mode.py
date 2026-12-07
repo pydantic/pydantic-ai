@@ -431,18 +431,14 @@ def _permitted(
     if any(_rule_matches(permission, _READ_TOOLS) for permission in bound):
         return None
     if mode == 'read-write' and any(
-        _asks_before_writes(permission, ctx) or _rule_matches(permission, _WRITING_TOOLS) for permission in bound
+        (held := permission.mode_for(ctx)) == 'read-only'
+        or (held != 'full' and bool(permission.protected_paths))
+        or callable(permission.max_mode)
+        or _rule_matches(permission, _WRITING_TOOLS)
+        for permission in bound
     ):
         return 'read-only'
     return mode
-
-
-def _asks_before_writes(permissions: Permissions[AgentDepsT], ctx: RunContext[AgentDepsT]) -> bool:
-    """Whether `permissions` may ask before a write during the turn; a `max_mode` function could tighten mid-turn."""
-    mode = permissions.mode_for(ctx)
-    return (
-        mode == 'read-only' or (mode != 'full' and bool(permissions.protected_paths)) or callable(permissions.max_mode)
-    )
 
 
 @dataclass
