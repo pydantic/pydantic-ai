@@ -569,6 +569,32 @@ async def test_self_referential_output_is_recorded_without_its_binary(capfire: C
     )
 
 
+async def test_image_that_contains_itself_is_recorded_without_its_binary(capfire: CaptureLogfire) -> None:
+    """A cycle through an image's own `vendor_metadata` is marked the same way as one through a container."""
+
+    def cycle() -> dict[str, Any]:
+        image = BinaryImage(data=IMAGE.data, media_type='image/png', vendor_metadata={})
+        assert image.vendor_metadata is not None
+        image.vendor_metadata['self'] = image
+        return {'img': image}
+
+    await output_agent(cycle).run('make an image')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert [span['attributes']['final_result'] for span in spans if span['name'] == 'invoke_agent agent'] == snapshot(
+        [
+            {
+                'img': {
+                    'media_type': 'image/png',
+                    'vendor_metadata': {'self': '<circular reference>'},
+                    'kind': 'binary',
+                    'identifier': '734658',
+                }
+            }
+        ]
+    )
+
+
 async def test_output_the_walk_cannot_traverse_does_not_crash_the_run(capfire: CaptureLogfire) -> None:
     """Instrumentation must not fail a run over a container that objects to being walked.
 

@@ -6135,7 +6135,9 @@ def test_run_span_passes_an_override_the_whole_history(
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
-def test_tool_result_walk_does_not_visit_plain_scalars(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tool_result_walk_does_not_visit_plain_scalars(
+    capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Recording a tool result walks its containers, not each plain scalar in them.
 
     A large result has far more scalars than containers, and the walk runs on the event loop.
@@ -6152,14 +6154,26 @@ def test_tool_result_walk_does_not_visit_plain_scalars(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting_walk)
 
-    def count_calls(width: int) -> int:
+    def count_calls(rows: int, *, width: int = 1, nested: bool = False) -> int:
+        def a_tool() -> list[dict[str, Any]]:
+            scalars = [[i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)]
+            row = {'values': scalars} if nested else {f'k{i}': scalar for i, scalar in enumerate(scalars)}
+            return [dict(row) for _ in range(rows)]
+
+        agent = Agent(
+            FunctionModel(_answer),
+            tools=[a_tool],
+            capabilities=[Instrumentation(settings=InstrumentationSettings(include_binary_content=False))],
+        )
         nonlocal calls
         calls = 0
-        rows = [{f'k{i}': [i, f'v{i}', None] for i in range(width)} for _ in range(3)]
-        recorded = _instrumentation.tool_result_otel_value(rows, InstrumentationSettings(include_binary_content=False))
-        assert recorded == rows
+        agent.run_sync('call a tool')
         return calls
 
-    # One call per container: the outer list, the three rows, and the list under each key.
-    assert count_calls(1) == 1 + 3 + 3
-    assert count_calls(8) == 1 + 3 + 3 * 8
+    # Wider rows add scalars, not containers, so the walk is called as often for them.
+    assert count_calls(3, width=8) == count_calls(3, width=1)
+    # Each row adds a call for each container in it, on every walk of the result: one for a flat row,
+    # two for a row holding a list.
+    per_flat_row = count_calls(4) - count_calls(3)
+    assert per_flat_row > 0
+    assert count_calls(4, nested=True) - count_calls(3, nested=True) == 2 * per_flat_row
