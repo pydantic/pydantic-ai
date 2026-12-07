@@ -644,6 +644,21 @@ class TestRunSettings:
         assert seen == [{'openai_store': False}]
 
 
+class TestReviewOneCall:
+    async def test_review_answers_for_one_call_and_tools_empty_leaves_the_approval_flow_alone(self) -> None:
+        ran: list[str] = []
+        reviews: list[ApprovalReview] = []
+        reviewer = _reviewer(_reviewer_model('no'), tools=[], on_review=reviews.append)
+        agent = _agent(reviewer, outer=_outer_model(_danger()), ran=ran)
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests) and ran == [] and reviews == []
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage(), messages=[])
+        review = await reviewer.review(ctx, _danger())
+        assert (review.decision, reviews) == ('approve', [review])
+
+
 class TestConversationContext:
     async def test_the_conversation_is_withheld_by_default(self) -> None:
         prompts: list[str] = []

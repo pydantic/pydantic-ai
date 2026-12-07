@@ -473,7 +473,7 @@ Gotchas:
   matches, inline before they run: `True` runs the call, `False` holds it for the person. To ask a model, return
   `(await reviewer.review(ctx, call)).decision == 'approve'` with an `ApprovalReviewer`. A cleared call still needs
   any approval its own tool requires. In a durable run, the reviewer must be one of the agent's capabilities with an
-  `id`.
+  `id` and `tools=[]`, so its deferred handler doesn't approve the commands held for the person.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.

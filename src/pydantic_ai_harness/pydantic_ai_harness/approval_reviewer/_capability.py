@@ -226,7 +226,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
         """Review one call, whatever `tools` selects, and pass the review to `on_review`.
 
         For use outside the approval flow, such as a `Permissions(review=...)` function. In a durable run the review is
-        a durable operation only when this reviewer is one of the agent's capabilities, with an `id`.
+        a durable operation only when this reviewer is one of the agent's capabilities, with an `id`; pass `tools=[]`
+        then, so its approval handler reviews nothing on its own.
         """
         review = await self._review_call(ctx, call)
         if self.on_review is not None:
