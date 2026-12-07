@@ -141,19 +141,28 @@ class PrefectEngine:
     async def recover(self, run: EngineRun, *, after: int | None = None) -> EngineRun:
         assert after is None, 'Prefect retries a whole flow run'
         started = self.flows.pop(run.id)
-        started.recover.set()
-        output = await started.recovered
-        await started.task
+        output = await self._retry(started)
         units, failed = await self._units(UUID(run.id), started)
         return EngineRun(run.id, output, units, failed=failed)
 
     async def close(self) -> None:
         """Let every flow the suite didn't recover end, so none outlives the server."""
         for started in self.flows.values():
-            started.recover.set()
-            await started.recovered
-            await started.task
+            await self._retry(started)
         self.flows.clear()
+
+    @staticmethod
+    async def _retry(started: _Flow) -> str | BaseException:
+        """Let a flow's first attempt fail, and return what its retry's agent run returned or raised."""
+        started.recover.set()
+        # As in `run`, the flow can end without its retry handing the output over, so wait on either.
+        await asyncio.wait({started.recovered, started.task}, return_when=asyncio.FIRST_COMPLETED)
+        # Only a flow whose retry never reaches the agent run's end gets here.
+        if not started.recovered.done():  # pragma: no cover
+            started.task.result()
+            raise AssertionError('the flow ended before its retry finished the agent run')
+        await started.task
+        return started.recovered.result()
 
     async def _units(self, flow_run_id: UUID, started: _Flow) -> tuple[list[str], list[str]]:
         """The tasks the latest attempt recorded a result for, and the ones that failed, in the order they were called.
