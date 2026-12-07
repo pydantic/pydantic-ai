@@ -33,6 +33,7 @@ from pydantic_ai.capabilities import (
     Caching,
     Citations,
     CombinedCapability,
+    CompactionThreshold,
     DynamicCapability,
     FileUnderstanding,
     HandleDeferredToolCalls,
@@ -41,6 +42,7 @@ from pydantic_ai.capabilities import (
     Instrumentation,
     LocalWorkspace,
     ModelFallback,
+    ModelInstructions,
     NativeCompaction,
     NativeTool,
     PrefixTools,
@@ -436,6 +438,12 @@ def _check_native_compaction(merged: NativeCompaction) -> None:
     assert merged.focus_as_system_prompt is True, 'a scalar takes the later value'
 
 
+def _check_compaction_threshold(merged: CompactionThreshold) -> None:
+    assert (merged.fraction, merged.tokens, merged.context_window) == (None, 1000, None), (
+        'the later threshold replaces the earlier one whole'
+    )
+
+
 def _check_thread_executor(merged: UseThreadExecutor) -> None:
     assert merged.executor is _SECOND_EXECUTOR, 'the executor that would have shadowed the other'
 
@@ -566,6 +574,16 @@ CASES: dict[str, CapabilityCase] = {
             _check_native_compaction,
         )
     ),
+    'CompactionThreshold': CapabilityCase(
+        Combines(
+            'an agent compacts past one threshold, and a `fraction` and `tokens` from two would conflict',
+            # A window of its own, so it runs on a model whose window isn't known without warning.
+            lambda: (CompactionThreshold(fraction=0.5, context_window=1000), CompactionThreshold(tokens=1000)),
+            _check_compaction_threshold,
+        ),
+        # A window of its own: the suites that build every case run it on models whose window isn't known.
+        build=lambda _: CompactionThreshold(tokens=1000),
+    ),
     'UseThreadExecutor': CapabilityCase(
         Combines(
             'exactly one executor is in effect; nesting already made this last-wins implicitly',
@@ -573,6 +591,13 @@ CASES: dict[str, CapabilityCase] = {
             _check_thread_executor,
         ),
         build=lambda _: UseThreadExecutor(ThreadPoolExecutor(max_workers=1)),
+    ),
+    'ModelInstructions': CapabilityCase(
+        Narrows(
+            'one block per id; merging two mappings would let one shadow the other, so two that differ need their own ids',
+            lambda cls: (cls({'*': 'One.'}), cls({'*': 'Two.'})),
+        ),
+        build=lambda _: ModelInstructions({'*': 'Instructions for every model.'}),
     ),
     # -- Several of these is the normal case, so they stay anonymous. --
     'Capability': CapabilityCase(Anonymous('a generic bundle; several per agent is the usual shape')),
@@ -918,9 +943,6 @@ DURABLE_TEMPORAL = Contract(
     exempt={
         'BrowserUse': Exempt(
             'it needs `browser_use`, which only the browser-use CI job installs, and that job runs no durable suite'
-        ),
-        'PydanticAIDocs': Exempt(
-            f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'
         ),
         'CompactOnRequest': Exempt(
             f'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time: {_ISSUES}14403'

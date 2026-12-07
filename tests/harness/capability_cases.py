@@ -1364,9 +1364,11 @@ CASES: dict[str, CapabilityCase] = {
         calls=Calls(
             (('read_pyai_docs', {'topic': 'hooks'}),),
             _pydantic_ai_docs,
-            # Temporal refuses the toolset its `for_run` copy builds (`DURABLE_TEMPORAL` exempts it), so it records
-            # nothing there.
-            durable_steps=DurableSteps(dbos=_workspace_steps(2)),
+            # Temporal refused it before its run copies shared one toolset, so no earlier history records these names.
+            durable_steps=DurableSteps(
+                dbos=_workspace_steps(2),
+                temporal=('capability__workspace__call', 'toolset__pydantic_ai_docs__call_tool'),
+            ),
         ),
     ),
     'Notion': CapabilityCase(

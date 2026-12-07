@@ -1117,7 +1117,7 @@ async def test_prompt_content_and_file_references(
 ):
     """Pin native references and forced-download bytes while controlling the local download response."""
     downloader = AsyncMock(return_value={'data': b'png', 'data_type': 'image/png'})
-    monkeypatch.setattr('pydantic_ai.models.google_interactions.download_item', downloader)
+    monkeypatch.setattr('pydantic_ai.models.google_interactions._download_item', downloader)
     parts: list[ModelRequestPart] = [
         SystemPromptPart('system'),
         UserPromptPart(''),
