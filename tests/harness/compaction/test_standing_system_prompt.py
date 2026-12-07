@@ -16,6 +16,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.compaction import ResetCompaction, SlidingWindowCompaction
+from pydantic_ai_harness.compaction._shared import keep_standing_system_prompt
+from pydantic_ai_harness.compaction._summary import SUMMARY_PREFIX
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -145,3 +147,36 @@ async def test_a_window_that_drops_the_first_user_message_keeps_the_system_promp
         if isinstance(part, SystemPromptPart)
     ]
     assert system_prompts == [opening.parts[0]]
+
+
+def _restored(opening: list[SystemPromptPart], later: list[ModelMessage] | None = None) -> list[SystemPromptPart]:
+    """The system prompt parts a compaction keeping only the last request puts back ahead of it."""
+    last = ModelRequest(parts=[UserPromptPart('latest')])
+    original: list[ModelMessage] = [
+        ModelRequest(parts=[*opening, UserPromptPart('first')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        *(later or []),
+        last,
+    ]
+    compacted = keep_standing_system_prompt(original, [last], [last])
+    return [part for part in compacted[0].parts if isinstance(part, SystemPromptPart)]
+
+
+def test_a_prompt_for_one_request_isnt_restored():
+    standing = SystemPromptPart(SYSTEM_PROMPT)
+    assert _restored([standing, SystemPromptPart('Only for this request.', scope='request')]) == [standing]
+
+
+def test_a_summary_an_earlier_release_stored_as_a_system_prompt_isnt_restored():
+    standing = SystemPromptPart(SYSTEM_PROMPT)
+    assert _restored([standing, SystemPromptPart(f'{SUMMARY_PREFIX}The user asked about X.')]) == [standing]
+
+
+def test_an_appended_prompt_is_restored_as_its_latest_statement():
+    """A dynamic prompt appended to as it changes is put back as it now reads, and not at all once withdrawn."""
+    opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
+    changed = SystemPromptPart('Use the production database.', context_id='system_prompt:db')
+    withdrawn = SystemPromptPart('', context_id='system_prompt:db')
+
+    assert _restored([opening], [ModelRequest(parts=[changed, UserPromptPart('go')])]) == [changed]
+    assert _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == []
