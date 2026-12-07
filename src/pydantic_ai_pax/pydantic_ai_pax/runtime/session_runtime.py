@@ -105,11 +105,13 @@ from pydantic_ai_pax.runtime.git_actions import git_commands
 from pydantic_ai_pax.runtime.imported_sessions import IMPORT_SOURCES
 from pydantic_ai_pax.runtime.live_runtimes import Served
 from pydantic_ai_pax.runtime.permissions import (
+    UntrustedFloorMounts,
     effective_permissions,
     has_approval_handler,
     permissions_command,
     session_permissions,
     unattended_only,
+    untrusted_floor,
 )
 from pydantic_ai_pax.runtime.plan_mode import (
     SUBCOMMANDS as PLAN_SUBCOMMANDS,
@@ -958,6 +960,8 @@ class SessionRuntime(Generic[DepsT, OutputT]):
     """Per-session plan-mode toggle (`/plan` and `Shift+Tab`), off by default."""
     permissions: tuple[AgentCapability[DepsT], ...] = field(init=False)
     """`Permissions` for `run.permissions`, read on each tool call, and its denial of last resort; kept across runs."""
+    floor_mounts: UntrustedFloorMounts[DepsT] = field(init=False)
+    """Makes a supplied agent's writable `CodeMode` mounts read-only while the untrusted floor holds."""
     _plan_approvals: HandleDeferredToolCalls[DepsT] | None = field(default=None, init=False, repr=False)
     _mid_turn_commands: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
     _steering: MemoryObjectSendStream[str] | None = field(default=None, init=False, repr=False)
@@ -1177,6 +1181,11 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             managed_externally=self._has_external_plan_mode,
         )
         self.status.plan_mode = lambda: self.plan_mode.active
+        self.floor_mounts = UntrustedFloorMounts[DepsT](
+            lambda: (
+                not self.plan_mode.pending_on and untrusted_floor(self.context.chose_permissions, self.session.trust)
+            )
+        )
         self.permissions = session_permissions(
             lambda: (
                 'read-only' if self.plan_mode.pending_on else effective_permissions(self.context, self.session.trust)
@@ -1232,6 +1241,7 @@ class SessionRuntime(Generic[DepsT, OutputT]):
             *plan_caps,
             *plan_approvals,
             *permissions,
+            self.floor_mounts,
             self._question_status,
             self._footer_activity,
             NON_STRICT_SCHEMAS,

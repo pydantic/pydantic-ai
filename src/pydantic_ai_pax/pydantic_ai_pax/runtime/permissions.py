@@ -450,3 +450,18 @@ def printable(text: str) -> str:
     """`text` with only what a question accepts: printable characters, spaces, and line breaks; tabs become spaces."""
     text = text.replace('\t', '    ')
     return ''.join(char for char in text if char == '\n' or char.isprintable() or unicodedata.category(char) == 'Zs')
+
+
+@dataclass
+class UntrustedFloorMounts(AbstractCapability[AgentDepsT]):
+    """Downgrade a supplied agent's writable `CodeMode` mounts to read-only while `untrusted_floor` holds.
+
+    `run_code` writes through its mount without calling a file tool, so `Permissions` never sees them: harness
+    `CodeMode` asks every capability that is a `ReadOnlyMountsGuard` whether to mount read-only.
+    """
+
+    floor: Callable[[], bool]
+    """Whether the session is on the untrusted floor right now, read on each snippet."""
+
+    def requires_read_only_mounts(self, ctx: RunContext[AgentDepsT]) -> bool:
+        return self.floor()

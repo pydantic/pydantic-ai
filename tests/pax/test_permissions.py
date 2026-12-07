@@ -17,6 +17,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness._mount_guard import requires_read_only_mounts
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
 from pydantic_ai_harness.deny_unanswered import DEFAULT_MESSAGE, DenyUnanswered
 from pydantic_ai_harness.permissions import (
@@ -546,6 +547,25 @@ async def test_trusting_the_folder_lifts_the_floor_and_a_projects_mode_is_no_cho
     assert await shell.run() == 'exit'
     assert ran == [COMMAND]
     assert f'Tool said: {UNANSWERED}' in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ('trusted', 'mode', 'read_only'),
+    [(False, None, True), (False, 'full', False), (True, None, False)],
+    ids=['untrusted floor', 'chosen mode', 'trusted'],
+)
+async def test_the_untrusted_floor_downgrades_a_supplied_agents_writable_code_mode_mounts(
+    tmp_path: Path, trusted: bool, mode: PermissionMode | None, read_only: bool
+) -> None:
+    """`run_code` writes through its mount without a file tool, so `Permissions` can't hold those writes: `CodeMode` mounts read-only."""
+    shell, _ = runtime(tmp_path, Agent(TestModel(call_tools=[])), trusted=trusted)
+    try:
+        if mode is not None:
+            shell.context.set_setting([PERMISSIONS_SETTING, mode])
+        ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+        assert requires_read_only_mounts(shell.run_plugins(), ctx) is read_only
+    finally:
+        await shell.close('exit')
 
 
 @pytest.mark.parametrize(
