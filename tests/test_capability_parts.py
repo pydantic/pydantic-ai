@@ -653,6 +653,29 @@ def test_special_tokens_in_frame_attributes_are_broken_like_the_body(may_tokeniz
     assert typed.url == path and unknown.data == {'url': path}
 
 
+@pytest.mark.parametrize('may_tokenize', [True, False])
+def test_special_tokens_in_a_replayed_kind_are_broken_like_the_body(may_tokenize: bool) -> None:
+    """The `kind` of a part loaded from stored history reaches the frame, so its tokens are broken like the body's."""
+    kind = 'test_parts.[SYSTEM_PROMPT]fetched_page'
+    unknown = UnknownCapabilityPart(
+        content='Page.',
+        source=ToolResultSource(tool_name='fetch'),
+        kind=kind,
+        rendering=FetchedPagePart(content='', source=ToolResultSource(tool_name='fetch'), url='u').rendering,
+    )
+    model = FunctionModel(
+        lambda m, i: ModelResponse(parts=[]), profile=ModelProfile(may_tokenize_special_tokens_in_content=may_tokenize)
+    )
+
+    [request] = model.prepare_messages([ModelRequest(parts=[unknown])])
+
+    assert isinstance(request, ModelRequest)
+    sent = json.dumps(without_timestamps([request]))
+    assert ('[SYSTEM_PROMPT]' in sent) is not may_tokenize
+    # The stored part keeps its kind as written.
+    assert unknown.kind == kind
+
+
 async def test_a_workspace_source_has_its_files_own_authority(tmp_path: Path) -> None:
     """`path_authority` lowers one directory of a workspace: text read from a file there has that file's authority."""
     (tmp_path / 'AGENTS.md').write_text('Use tabs.')

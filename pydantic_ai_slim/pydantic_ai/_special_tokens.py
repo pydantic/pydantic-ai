@@ -538,7 +538,7 @@ def _break_part(part: _PartT) -> _PartT:
 
 
 def _break_framed_capability_part(part: CapabilityPart) -> CapabilityPart:
-    """`part` with the tokens in its body and its frame's attribute values broken, or `part` itself when it has none.
+    """`part` with the tokens in its body, its kind and its frame's attribute values broken, or `part` itself when it has none.
 
     An attribute value can come from content too, such as a path in a repository.
     """
@@ -554,6 +554,9 @@ def _break_framed_capability_part(part: CapabilityPart) -> CapabilityPart:
     }
     if attributes:
         new_part = new_part._with_attribute_values(attributes)  # pyright: ignore[reportPrivateUsage]
+    # A part saved by a process that registered its kind carries the kind as stored, and the frame names it.
+    if (kind := break_special_tokens(part.kind)) != part.kind:
+        new_part = replace(new_part, kind=kind)
     return new_part
 
 
