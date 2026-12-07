@@ -2416,6 +2416,32 @@ async def test_a_tree_copy_that_fails_partway_keeps_what_someone_else_wrote_ther
     assert '/workspace/dst/sub' not in inner.directories
 
 
+class _RacingDirBackend(_FailingWriteBackend):
+    """A backend where someone else makes a directory of the destination tree as soon as the copy makes `dst`."""
+
+    async def make_dir(self, path: str) -> None:
+        await super().make_dir(path)
+        if path == '/workspace/dst':
+            await super().make_dir('/workspace/dst/sub')
+
+
+@pytest.mark.parametrize('failing', ['', '/workspace/dst/sub/b.txt'])
+async def test_a_tree_copy_into_a_directory_someone_else_made_keeps_it(failing: str) -> None:
+    """A file the copy writes into a directory it didn't make is only its own once written; that directory stays."""
+    files = {'/workspace/src/a.txt': b'a', '/workspace/src/sub/b.txt': b'b'}
+    inner = FakeWorkspace('racing-dir', files.copy())
+    workspace = Workspace(_RacingDirBackend(inner, failing))
+
+    if not failing:
+        await workspace.copy('src', 'dst')
+        assert inner.files == {**files, '/workspace/dst/a.txt': b'a', '/workspace/dst/sub/b.txt': b'b'}
+        return
+    with pytest.raises(PermissionError):
+        await workspace.copy('src', 'dst')
+    assert inner.files == files
+    assert '/workspace/dst/sub' in inner.directories
+
+
 class _MovingBackend(FilesystemOnlyWorkspaceBackend):
     """A filesystem-only backend that can move files but not copy them."""
 
@@ -2568,15 +2594,11 @@ async def test_a_refused_write_leaves_a_symlink_at_the_destination(tmp_path: Pat
 
 
 class _RecordingBackend(LocalWorkspaceBackend):
-    """A local backend that records every move and removal it is asked for."""
+    """A local backend that records every removal it is asked for."""
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)
         self.calls: list[tuple[str, str]] = []
-
-    async def move(self, src: str, dst: str) -> None:
-        self.calls.append(('move', dst))
-        await super().move(src, dst)
 
     async def remove(self, path: str) -> None:
         self.calls.append(('remove', path))
