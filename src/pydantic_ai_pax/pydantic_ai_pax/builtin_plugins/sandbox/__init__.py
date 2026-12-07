@@ -189,7 +189,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         return self._instructions
 
     def local_wrapper(self) -> LocalWrapper[None] | None:
-        return wrap_in_bubblewrap if self.plugin.settings.bubblewrap else None
+        return wrap_in_bubblewrap if self.plugin.bubblewrap() else None
 
     def _instructions(self, ctx: RunContext[None]) -> str:
         if (ref := _owned(ctx.workspace.ref)) is None:
@@ -391,7 +391,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     def _segment(self) -> str:
         sandbox = self.current()
         if sandbox is None:
-            return 'computer-use' if self._armed() else 'bubblewrap' if self.settings.bubblewrap else ''
+            return 'computer-use' if self._armed() else 'bubblewrap' if self.bubblewrap() else ''
         computer_use = self._on() and not self._watch_segment()
         return f'{sandbox.provider.name} sandbox{" (computer-use)" if computer_use else ""}'
 
@@ -467,6 +467,10 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         """Whether computer use is on in the conversation on screen."""
         return computer_use_on(self.host.conversation.messages)
 
+    def bubblewrap(self) -> bool:
+        """Whether the saved `bubblewrap` is on, read live: `/sandbox bubblewrap` saves it without reloading the plugin."""
+        return self.current_settings().bubblewrap
+
     def _armed(self) -> bool:
         return self._armed_for == self.host.conversation.conversation_id
 
@@ -508,7 +512,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         if sandbox is None:
             offer = ' or '.join(f'/sandbox {name}' for name in PROVIDERS)
             where = f'This conversation runs on this machine. {offer} moves a new conversation into a sandbox.'
-            if self.settings.bubblewrap:
+            if self.bubblewrap():
                 return f'{where} Its commands run in a bubblewrap wrapper around this folder; {BUBBLEWRAP_OFF}'
             return where
         if sandbox.deleted:
@@ -520,15 +524,14 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         )
 
     async def _bubblewrap(self, *, on: bool) -> str:
-        """Save `bubblewrap`, which reloads the plugin; the next turn of every conversation here follows it."""
-        if on == self.settings.bubblewrap:
+        """Save `bubblewrap` without reloading, so open sandboxes and an armed `/computer-use` stay; the next turn follows it."""
+        if on == self.bubblewrap():
             return f'Bubblewrap is already {"on" if on else "off"}.'
         if on and (missing := await to_thread.run_sync(bubblewrap_missing)) is not None:
             raise ValueError(missing)
-        plugins = self.host.plugins
-        if plugins is None:
+        if self.host.plugins is None:
             raise ValueError('/sandbox bubblewrap needs a Pax session.')
-        await plugins.save_settings(self.host.name, self.settings.model_copy(update={'bubblewrap': on}))
+        self.host.save_settings(self.current_settings().model_copy(update={'bubblewrap': on}))
         if not on:
             return "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         return (

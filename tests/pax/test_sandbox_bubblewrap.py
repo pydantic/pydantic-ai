@@ -222,14 +222,18 @@ def loaded_plugin(plugins: PluginLoader[None]) -> SandboxPlugin:
 async def test_the_command_saves_the_setting_for_every_conversation(
     folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/sandbox bubblewrap` saves the tagged setting and reloads the plugin; `off` saves it back."""
+    """`/sandbox bubblewrap` saves the tagged setting without reloading the plugin; `off` saves it back."""
     monkeypatch.setattr(sandbox, 'bubblewrap_missing', lambda: None)
     store = SettingsStore(tmp_path / 'settings.db')
     commands = Commands()
     plugins = sandbox_loader(store, commands, folder)
     try:
         await plugins.load_all()
-        assert loaded_plugin(plugins).settings.bubblewrap is False
+        plugin = loaded_plugin(plugins)
+        assert plugin.bubblewrap() is False
+        monkeypatch.setattr(plugin, '_needs_full', lambda: '')  # This loader has no Pax settings to read.
+        await commands.execute_async('/computer-use on')
+        open_sandbox = plugin.sandbox(WorkspaceRef(provider='e2b', id='sbx-1'))
         message = await commands.execute_async('/sandbox bubblewrap')
         assert message == (
             "Bubblewrap is on: from the next turn, the agent's commands and file tools run in a bubblewrap wrapper "
@@ -237,11 +241,15 @@ async def test_the_command_saves_the_setting_for_every_conversation(
             "share this machine's network. It is best effort, not a security boundary: they still run as you, "
             'and can read your files. ! lines are yours and run without it. /sandbox bubblewrap off turns it off.'
         )
-        plugin = loaded_plugin(plugins)
-        assert plugin.settings.bubblewrap is True
+        # Not reloaded: an armed `/computer-use` and the sandboxes it holds stay.
+        assert loaded_plugin(plugins) is plugin
+        assert plugin.bubblewrap() is True
+        assert plugin.sandbox(open_sandbox.ref) is open_sandbox
         assert store.plugins()[0].settings == {'bubblewrap': True}
         # Tagged, so a build without the feature ignores it rather than failing to load `sandbox`.
         assert store.plugin_requirements('sandbox') == {'bubblewrap': ['sandbox-bubblewrap']}
+        assert [segment() for segment in loaded_entry(plugins).status_segments] == ['computer-use', '']
+        await commands.execute_async('/computer-use off')
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['bubblewrap', '']
         assert await commands.execute_async('/sandbox bubblewrap on') == 'Bubblewrap is already on.'
         assert await commands.execute_async('/sandbox') == (
@@ -253,7 +261,8 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert await commands.execute_async('/sandbox bubblewrap off') == (
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
-        assert loaded_plugin(plugins).settings.bubblewrap is False
+        assert plugin.bubblewrap() is False
+        assert store.plugins()[0].settings == {'bubblewrap': False}
         assert await commands.execute_async('/sandbox bubblewrap off') == 'Bubblewrap is already off.'
     finally:
         await plugins.close('exit')
@@ -272,7 +281,7 @@ async def test_a_build_without_the_feature_uses_the_default(folder: Path, tmp_pa
         plugins = sandbox_loader(store, Commands(), folder)
         try:
             await plugins.load_all()
-            assert loaded_plugin(plugins).settings.bubblewrap is False
+            assert loaded_plugin(plugins).bubblewrap() is False
         finally:
             await plugins.close('exit')
     assert store.plugins()[0].settings == {'bubblewrap': True}, 'kept for the builds that read it'
@@ -289,7 +298,7 @@ async def test_the_command_refuses_a_machine_that_cannot_run_it(
         await plugins.load_all()
         with pytest.raises(ValueError, match=r'^Bubblewrap needs the bwrap command\.$'):
             await loaded_plugin(plugins).command(['bubblewrap'])
-        assert loaded_plugin(plugins).settings.bubblewrap is False
+        assert loaded_plugin(plugins).bubblewrap() is False
         assert store.plugins() == []
     finally:
         await plugins.close('exit')
