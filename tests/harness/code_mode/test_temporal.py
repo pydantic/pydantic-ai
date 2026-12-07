@@ -712,7 +712,7 @@ async def file_shaped_record() -> dict[str, str]:
 
 async def picture() -> ImageUrl:
     """Return a picture."""
-    return ImageUrl('https://example.com/picture.png')
+    return ImageUrl('https://example.com/picture.png', media_type='image/png')
 
 
 def _refusing_factory() -> AsyncMontyRemote:

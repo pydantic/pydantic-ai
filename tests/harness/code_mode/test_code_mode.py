@@ -18,7 +18,7 @@ from dataclasses import replace as dc_replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Never, TypeVar
+from typing import Any, Literal, Never, TypeVar, cast
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -5995,19 +5995,29 @@ def _files_seen(messages: list[ModelMessage]) -> list[Any]:
     items: list[Any] = []
     for part in request.parts:
         content = part.content if isinstance(part, ToolReturnPart | UserPromptPart) else None
-        items.extend(content if isinstance(content, list | tuple) else [content])
+        items.extend(cast('list[Any] | tuple[Any, ...]', content) if isinstance(content, list | tuple) else [content])
     return [item for item in items if is_multi_modal_content(item)]
+
+
+def _as_is(value: Any) -> Any:
+    return value
+
+
+def _with_note(value: Any) -> list[Any]:
+    return [value, 'note']
+
+
+def _as_attachment(value: Any) -> dict[str, Any]:
+    return {'attachment': value}
 
 
 @pytest.mark.parametrize('shape', list(_FILE_SHAPED_DATA))
 @pytest.mark.parametrize(
     ('code', 'wrap', 'expected'),
     [
-        pytest.param('await record()', lambda value: value, lambda value: value, id='last_line'),
-        pytest.param('[await record(), "note"]', lambda value: value, lambda value: [value, 'note'], id='in_list'),
-        pytest.param(
-            '(await record())["attachment"]', lambda value: {'attachment': value}, lambda value: value, id='field'
-        ),
+        pytest.param('await record()', _as_is, _as_is, id='last_line'),
+        pytest.param('[await record(), "note"]', _as_is, _with_note, id='in_list'),
+        pytest.param('(await record())["attachment"]', _as_attachment, _as_is, id='field'),
     ],
 )
 async def test_run_code_result_keeps_mappings_from_tools_as_data(

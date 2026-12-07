@@ -442,7 +442,9 @@ class TestInProcess:
                 calls={'call-1': plain, 'call-2': ToolReturn('attached', content=['The report:', document])}
             )
 
-        agent = Agent(FunctionModel(model_fn), capabilities=[HandleDeferredToolCalls[None](answer)])
+        agent = Agent(
+            FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](answer)]
+        )
 
         @agent.tool_plain
         def look_up() -> str:
@@ -491,7 +493,7 @@ class TestInProcess:
         async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
             resolve_external_event(token, requests.build_results(calls={'call-1': plain}))
 
-        agent = Agent(FunctionModel(model_fn), capabilities=[HandleDeferredToolCalls[None](ask)])
+        agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](ask)])
 
         @agent.tool_plain
         def look_up() -> str:

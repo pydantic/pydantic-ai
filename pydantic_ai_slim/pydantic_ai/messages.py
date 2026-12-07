@@ -11,7 +11,7 @@ import re
 import sys
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1533,7 +1533,7 @@ _FILE_ITEM_KEYS: dict[Any, frozenset[str]] = {
 
 
 @contextmanager
-def _recording_files() -> Iterator[list[str]]:
+def _recording_files() -> Generator[list[str]]:
     """Collect the digest of each file item serialized inside, `BinaryContent` too, for `_rebuild_recorded_file`.
 
     For content handed across a boundary as plain data and read back in the same process, such as a sandbox's,
@@ -1549,21 +1549,22 @@ def _recording_files() -> Iterator[list[str]]:
         _dumped_file_digests.reset(digests_token)
 
 
-def _rebuild_recorded_file(value: Any, record: frozenset[str]) -> Any:
+def _rebuild_recorded_file(value: Any, record: frozenset[str]) -> Any:  # pyright: ignore[reportUnusedFunction]
     """`value` rebuilt as the file item it spells if `record` holds that item, as `_recording_files` collects it.
 
     Anything else is returned unchanged, including a mapping shaped like a file item that `record` doesn't hold.
     """
-    if not isinstance(value, Mapping) or cast(Mapping[str, Any], value).get('kind') not in _RECORDABLE_FILE_KINDS:
+    if not isinstance(value, Mapping):
         return value
-    if _file_digest(cast(Mapping[str, Any], value)) not in record:
-        return value
+    mapping = cast(Mapping[str, Any], value)
+    if mapping.get('kind') not in _RECORDABLE_FILE_KINDS or _file_digest(mapping) not in record:
+        return mapping
     token = _loaded_file_digests.set(record)
     try:
-        rebuilt = tool_return_content_ta.validate_python(value)
+        rebuilt = tool_return_content_ta.validate_python(mapping)
     finally:
         _loaded_file_digests.reset(token)
-    return rebuilt if is_multi_modal_content(rebuilt) else value
+    return rebuilt if is_multi_modal_content(rebuilt) else mapping
 
 
 _RECORDABLE_FILE_KINDS = frozenset({*_FILE_ITEM_KEYS, BinaryContent.kind})
