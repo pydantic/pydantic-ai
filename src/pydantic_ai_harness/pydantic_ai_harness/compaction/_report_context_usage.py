@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
 from dataclasses import KW_ONLY, dataclass
 from typing import TYPE_CHECKING
 
-from pydantic_ai.capabilities import AbstractCapability, on_event
-from pydantic_ai.messages import CompactionEndEvent, ModelMessage
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import ModelMessage
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, resolve_context_window
@@ -19,7 +18,7 @@ from pydantic_ai_harness.compaction._shared import (
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.models import AbstractModel, ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.models import ModelRequestContext
 
 
 @dataclass(frozen=True)
@@ -52,12 +51,6 @@ class ContextUsage:
         return self.used_tokens / self.window_tokens
 
 
-_parameters: ContextVar[ModelRequestParameters | None] = ContextVar(
-    'pydantic_ai_harness.compaction.report_context_usage.parameters', default=None
-)
-"""The parameters of the request last measured, for the reading after it's compacted: its tool definitions count."""
-
-
 @positional_args_deprecated('on_usage', 'context_window', 'fallback_context_window', 'tokenizer')
 @dataclass
 class ReportContextUsage(AbstractCapability[AgentDepsT]):
@@ -71,8 +64,8 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
     It only observes -- it never edits the history.
 
     It measures in `before_model_request`, which runs before the history is compacted for the
-    request, so a reading taken when compaction runs is the size that triggered it, and measures
-    again once the history is compacted.
+    request, so a reading taken when compaction runs is the size that triggered it; the next
+    response's reported usage measures the compacted history.
 
     Example:
         ```python
@@ -123,29 +116,30 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
 
     def _measure(self, ctx: RunContext[AgentDepsT], request_context: ModelRequestContext) -> ContextUsage:
         """Build a reading for the request as it stands."""
-        return self._reading(
-            list(request_context.messages), request_context.model, request_context.model_request_parameters
+        messages: list[ModelMessage] = list(request_context.messages)
+        used = estimate_context_tokens(
+            messages,
+            self.tokenizer,
+            model_request_parameters=request_context.model_request_parameters,
         )
-
-    def _reading(
-        self,
-        messages: list[ModelMessage],
-        model: AbstractModel,
-        parameters: ModelRequestParameters | None,
-    ) -> ContextUsage:
-        used = estimate_context_tokens(messages, self.tokenizer, model_request_parameters=parameters)
         if self.context_window is not None:
             return ContextUsage(used_tokens=used, window_tokens=self.context_window, resolved=True)
         # Resolved from the request's model rather than the run's: a capability may replace
         # `ModelRequestContext.model`, and the gauge should track where the request goes.
-        window = resolve_context_window(model)
+        window = resolve_context_window(request_context.model)
         return ContextUsage(
             used_tokens=used,
             window_tokens=window if window is not None else self.fallback_context_window,
             resolved=window is not None,
         )
 
-    async def _report(self, ctx: RunContext[AgentDepsT], reading: ContextUsage) -> None:
+    async def before_model_request(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        """Measure the pending history, emit it, and invoke the compatibility callback."""
+        reading = self._measure(ctx, request_context)
         await ctx.emit(
             ContextUsageMeasuredEvent(
                 used_tokens=reading.used_tokens,
@@ -158,18 +152,4 @@ class ReportContextUsage(AbstractCapability[AgentDepsT]):
             outcome = self.on_usage(reading)
             if isinstance(outcome, Awaitable):
                 await outcome
-
-    async def before_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        request_context: ModelRequestContext,
-    ) -> ModelRequestContext:
-        """Measure the pending history, emit it, and invoke the compatibility callback."""
-        _parameters.set(request_context.model_request_parameters)
-        await self._report(ctx, self._measure(ctx, request_context))
         return request_context
-
-    @on_event(CompactionEndEvent)
-    async def _after_compaction(self, ctx: RunContext[AgentDepsT], event: CompactionEndEvent) -> None:
-        """Measure the compacted history, which replaces the reading taken before it was compacted."""
-        await self._report(ctx, self._reading(list(ctx.messages), ctx.model, _parameters.get()))
