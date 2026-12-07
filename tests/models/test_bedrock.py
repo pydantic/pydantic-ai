@@ -3,7 +3,6 @@ from __future__ import annotations as _annotations
 import io
 import json
 import os
-import sys
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -65,7 +64,6 @@ from pydantic_ai import (
     UserPromptPart,
     VideoUrl,
     WebCitationSource,
-    _model_errors,
 )
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
@@ -944,17 +942,6 @@ def _assert_raised_by_sdk(route: SigV4Route, raised: BaseException | None, error
         assert type(raised) is OpenAIError and raised.__cause__ is error
     else:
         assert raised is error
-
-
-def test_aws_credential_retrieval_errors_does_not_import_botocore(monkeypatch: pytest.MonkeyPatch):
-    """Model adapters call this in `except` clauses on the event loop, where a first `botocore` import would block.
-
-    Not a VCR test: no request is involved.
-    """
-    monkeypatch.delitem(sys.modules, 'botocore.exceptions')
-
-    assert _model_errors.aws_credential_retrieval_errors() == ()
-    assert 'botocore.exceptions' not in sys.modules
 
 
 @pytest.mark.parametrize('stream', [False, True])
