@@ -71,7 +71,6 @@ from pydantic_ai.workspaces import (
     _host as host_module,
     lowest_authority_under,
 )
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai.workspaces.workspace import workspace_layers
 
 from .workspace_fakes import (
@@ -82,6 +81,7 @@ from .workspace_fakes import (
     InMemoryProvider,
     RunOnlyWorkspaceBackend,
     WorkspaceCapability,
+    operator_authority_workspace,
 )
 
 posix_only = pytest.mark.skipif(os.name != 'posix', reason='needs a POSIX host')
@@ -902,7 +902,7 @@ def authority_root(tmp_path: Path) -> Path:
 def _authority_workspace(
     root: Path, authority: Authority = 'operator', path_authority: dict[str, Authority] | None = None
 ) -> Workspace:
-    return layered_authority_workspace(Workspace(LocalWorkspaceBackend(root)), authority, path_authority)
+    return operator_authority_workspace(Workspace(LocalWorkspaceBackend(root)), authority, path_authority)
 
 
 @posix_only
@@ -1213,6 +1213,11 @@ async def test_lower_and_lower_all_only_lower_the_level(authority_root: Path) ->
         == 'user'
     )
 
+    # Wrapping again doesn't skip the check: an outer wrapper that sets no authority, or another that does, still raises.
+    for wrapped in (ReadOnlyWorkspace(named), Workspace(named), AuthorityWorkspace(named, lower_all='user')):
+        with pytest.raises(UserError, match=r'outside the workspace.*`LocalWorkspace\(path_authority=\.\.\.\)`'):
+            await wrapped.authority_of(outside)
+
     with pytest.raises(UserError, match=r"`~` is not expanded: got '~/.config/app'"):
         AuthorityWorkspace(plain, lower={'~/.config/app': 'none'})
 
@@ -1244,6 +1249,17 @@ def test_path_authority_is_part_of_the_durable_policy(authority_root: Path) -> N
     root = authority_root
     # Without paths it is the policy of `AuthorityWorkspace(lower_all='user')`, which a run's `workspace=` can match.
     assert _authority_workspace(root, 'user').durable_policy() == ('lower', 'user', {})
+    plain = Workspace(LocalWorkspaceBackend(root))
+    # The strict form's policy holds its paths, so a run's `workspace=` that lowers fewer of them doesn't match.
+    assert AuthorityWorkspace(plain, lower={'vendor': 'none'}).durable_policy() == (
+        'lower',
+        'operator',
+        {'vendor': 'none'},
+    )
+    assert (
+        AuthorityWorkspace(plain, lower={'vendor': 'none'}).durable_policy()
+        != AuthorityWorkspace(plain).durable_policy()
+    )
     assert _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy() == ('user', {'vendor': 'none'})
     assert (
         _authority_workspace(root, 'user', {'vendor': 'none'}).durable_policy()

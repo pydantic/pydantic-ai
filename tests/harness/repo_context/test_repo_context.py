@@ -38,7 +38,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, Workspace
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.file_system import FileSystem
@@ -61,7 +60,7 @@ from pydantic_ai_harness.repo_context._loader import (
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._rendering import sent_messages
 
-from ...workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend
+from ...workspace_fakes import FakeWorkspace, FilesystemOnlyWorkspaceBackend, operator_authority_workspace
 
 
 @pytest.fixture
@@ -2083,7 +2082,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_an_operator_workspace_can_lower_its_own_file(self, tmp_path: Path) -> None:
         # The docs case: an `'operator'` workspace whose `path_authority` lowers the working directory's own file.
         working_dir = self._repo(tmp_path)
-        workspace = layered_authority_workspace(
+        workspace = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
             'operator',
             {str(tmp_path / 'AGENTS.md'): 'operator', 'AGENTS.md': 'none'},
@@ -2097,7 +2096,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
     async def test_a_lowered_subdirectory_leaves_out_the_precedence_sentence(self, tmp_path: Path) -> None:
         # Every walk-up file is the operator's, but nested traversal can surface `vendor/AGENTS.md` below it.
         working_dir = self._repo(tmp_path)
-        workspace = layered_authority_workspace(
+        workspace = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)),
             'operator',
             {str(tmp_path / 'AGENTS.md'): 'operator', 'vendor': 'none'},
@@ -2113,7 +2112,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # In operator voice, "the more deeply nested one takes precedence" would rank the repository's files over
         # the operator's, so it's left out once the run reads any instruction file below `'operator'`.
         working_dir = self._repo(tmp_path)
-        workspace = layered_authority_workspace(
+        workspace = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)), authority, {str(tmp_path / 'AGENTS.md'): 'operator'}
         )
         instructions, _, _ = await self._run(tmp_path, workspace, nested_traversal=True)
@@ -2156,7 +2155,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_an_ancestor_covered_by_path_authority_keeps_its_level(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        workspace = layered_authority_workspace(
+        workspace = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)), 'none', {str(tmp_path / 'AGENTS.md'): 'operator'}
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
@@ -2167,8 +2166,9 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
     async def test_an_untrusted_ancestor_lowers_only_itself(self, tmp_path: Path) -> None:
         working_dir = self._repo(tmp_path)
-        workspace = AuthorityWorkspace(
-            Workspace(LocalWorkspaceBackend(working_dir)), lower={str(tmp_path / 'AGENTS.md'): 'none'}
+        # The ancestor is outside the working directory, so it's the operator's to name, not a wrapper's `lower`.
+        workspace = operator_authority_workspace(
+            Workspace(LocalWorkspaceBackend(working_dir)), 'operator', {str(tmp_path / 'AGENTS.md'): 'none'}
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
         assert 'package rules' in instructions
@@ -2231,7 +2231,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         # copying the operator's file into an ancestor mustn't take it out of the instructions.
         working_dir = self._repo(tmp_path)
         _write(tmp_path / 'AGENTS.md', 'package rules')
-        workspace = layered_authority_workspace(
+        workspace = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir)), 'none', {'AGENTS.md': 'operator'}
         )
         instructions, parts, _ = await self._run(tmp_path, workspace)
@@ -2696,7 +2696,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
         repo = parent / 'repo'
         _write(repo / 'AGENTS.md', 'UNTRUSTED REPO')
 
-        workspace = layered_authority_workspace(
+        workspace = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir=repo)), 'none', {str(global_file): 'operator'}
         )
         cap = RepoContext[object](
@@ -2791,7 +2791,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
 
         # In an untrusted workspace, the unloaded working-dir file is excluded from `loaded_files`,
         # while the operator global file and lowered ancestor file are included.
-        untrusted = layered_authority_workspace(
+        untrusted = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir=sub)), 'none', {str(global_file): 'operator'}
         )
         untrusted_result = await agent.run('go', workspace=untrusted)
@@ -2921,7 +2921,7 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             seen_instructions.append(info.instructions or '')
             yield 'ok'
 
-        untrusted = layered_authority_workspace(
+        untrusted = operator_authority_workspace(
             Workspace(LocalWorkspaceBackend(working_dir=src)), 'none', {global_link.as_posix(): 'operator'}
         )
         result = await Agent(

@@ -87,21 +87,20 @@ class AuthorityWorkspace(WrapperWorkspace):
                 'Pass an absolute path, or use `LocalWorkspace(path_authority=...)`, which expands `~` on this machine.'
             )
 
-    async def _resolved_authority_layers(self, root: str) -> list[AuthorityLayer]:
-        layers = await super()._resolved_authority_layers(root)
-        if self._strict:
-            # `lower` only lowers: a path it names outside what the wrapped workspace covers would join the workspace.
-            paths = self.paths
-            own = len(self._layers)
-            zones = [root, *(key for _, entries in layers[:-own] for key in entries)]
-            for path in (key for _, entries in layers[-own:] for key in entries):
-                if not any(is_within(path, zone, sep=paths.sep) for zone in zones):
-                    raise UserError(
-                        f'`lower` names {path!r}, which is outside the workspace: it can only lower the level of a '
-                        'path the wrapped workspace covers. An operator declares its own files outside the '
-                        'working directory with `LocalWorkspace(path_authority=...)`.'
-                    )
-        return layers
+    def _check_authority_layers(self, root: str, layers: list[AuthorityLayer]) -> None:
+        if not self._strict:
+            return
+        # `lower` only lowers: a path it names outside what the wrapped workspace covers would join the workspace.
+        paths = self.paths
+        own = len(self._layers)
+        zones = [root, *(key for _, entries in layers[:-own] for key in entries)]
+        for path in (key for _, entries in layers[-own:] for key in entries):
+            if not any(is_within(path, zone, sep=paths.sep) for zone in zones):
+                raise UserError(
+                    f'`lower` names {path!r}, which is outside the workspace: it can only lower the level of a '
+                    'path the wrapped workspace covers. An operator declares its own files outside the '
+                    'working directory with `LocalWorkspace(path_authority=...)`.'
+                )
 
     def _authority_layers(self) -> list[AuthorityLayer]:
         return [*super()._authority_layers(), *self._layers]

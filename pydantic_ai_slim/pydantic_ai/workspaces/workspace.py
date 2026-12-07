@@ -488,7 +488,15 @@ class Workspace(WorkspaceBackend):
         layers: list[AuthorityLayer] = []
         for level, path_authority in self._authority_layers():
             layers.append((level, await self._resolve_path_authority(path_authority, level, root)))
+        # Every wrapper vets its own layers, not only the outermost: wrapping again mustn't skip the check.
+        wrapper: WorkspaceBackend = self
+        while isinstance(wrapper, Workspace):
+            wrapper._check_authority_layers(root, layers[: len(wrapper._authority_layers())])  # pyright: ignore[reportPrivateUsage]
+            wrapper = wrapper._backend  # pyright: ignore[reportPrivateUsage]
         return layers
+
+    def _check_authority_layers(self, root: str, layers: list[AuthorityLayer]) -> None:
+        """Raise if the layers this wrapper set, the last of `layers`, name a path it mustn't; none do by default."""
 
     async def _authority_at(self, written: str, target: str, root: str, layers: list[AuthorityLayer]) -> Authority:
         """The level of a path resolved to `written`, which leads to `target`; see `authority_of`."""

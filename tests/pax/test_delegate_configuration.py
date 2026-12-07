@@ -20,7 +20,6 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import AuthorityWorkspace, LocalWorkspaceBackend, ReadOnlyWorkspace, Workspace
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness.bubblewrap_sandbox import BubblewrapWorkspace
 from pydantic_ai_harness.sub_agents import DelegationTasks, DelegationWorkspaceRequest
 from pydantic_ai_pax import open_stock_agent
@@ -31,6 +30,8 @@ from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginHost
 from pydantic_ai_pax.runtime.tasks import review_workspace
+
+from ..workspace_fakes import operator_authority_workspace
 
 
 async def test_review_uses_stock_model_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,7 +166,7 @@ async def test_review_resolves_models_settings_and_policy_directory(tmp_path: Pa
         with owner.bind():
             # `policy` is outside the session's directory, so the operator names it for its `AGENTS.md` to stay
             # instructions in Review.
-            workspace = layered_authority_workspace(
+            workspace = operator_authority_workspace(
                 Workspace(LocalWorkspaceBackend(candidate)), 'operator', {str(policy): 'operator'}
             )
             result = await agent.run('PRIVATE_PARENT_PROMPT', workspace=workspace)

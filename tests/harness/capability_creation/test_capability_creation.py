@@ -36,7 +36,6 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
-from pydantic_ai.workspaces._layered_authority import layered_authority_workspace
 from pydantic_ai_harness.capability_creation import (
     AuthoredCapability,
     CapabilityCreation,
@@ -48,6 +47,8 @@ from pydantic_ai_harness.capability_creation import (
 )
 from pydantic_ai_harness.code_mode import CodeMode, CodeModeToolset
 from pydantic_ai_harness.guardrails import GuardrailResult, ToolGuardrail
+
+from ...workspace_fakes import operator_authority_workspace
 
 VALID_CODE = """
 from dataclasses import dataclass
@@ -1406,7 +1407,7 @@ class TestLoadActive:
             await creation.load_active(backend)
         assert not (tmp_path / 'ran').exists()
 
-        named = layered_authority_workspace(Workspace(backend), 'operator', {str(store): 'operator'})
+        named = operator_authority_workspace(Workspace(backend), 'operator', {str(store): 'operator'})
         assert len(await creation.load_active(named)) == 1
         assert (tmp_path / 'ran').exists()
 
