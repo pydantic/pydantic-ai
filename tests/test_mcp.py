@@ -1383,6 +1383,13 @@ class TestMCPToolsetIntegration:
                     release_list.set()
             assert in_flight == [['initial_prompt']]
 
+            # `prompts/list` only returns metadata, so render both prompts to run their callbacks.
+            added = await toolset.get_prompt('added_prompt')
+            assert added.messages == [PromptMessage(role='user', content=TextContent(content='added'))]
+            assert (await toolset.get_prompt('initial_prompt')).messages == [
+                PromptMessage(role='user', content=TextContent(content='initial'))
+            ]
+
             assert [prompt.name for prompt in await toolset.list_prompts()] == ['initial_prompt', 'added_prompt']
 
     async def test_resources_list_changed_during_list_resources_is_not_lost(self):
@@ -1442,6 +1449,10 @@ class TestMCPToolsetIntegration:
                     # Unblock the held listing even when the test fails, so the task group can drain.
                     release_list.set()
             assert in_flight == [['initial_resource']]
+
+            # `resources/list` only returns metadata, so read both resources to run their callbacks.
+            assert await toolset.read_resource('memory://added_resource') == 'added content'
+            assert await toolset.read_resource('memory://initial_resource') == 'initial content'
 
             assert [resource.name for resource in await toolset.list_resources()] == [
                 'initial_resource',
