@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from typing import Any, Literal
 
@@ -494,6 +494,18 @@ class VercelAIEventStream(UIEventStream[RequestData, BaseChunk, AgentDepsT, Outp
 
     async def handle_function_tool_result(self, event: FunctionToolResultEvent) -> AsyncIterator[BaseChunk]:
         async for chunk in self._handle_tool_result(event.part):
+            yield chunk
+
+    async def _answer_response_tool_calls(
+        self, *, cancelled: bool, content: str | None = None
+    ) -> AsyncGenerator[BaseChunk, None]:
+        if self.sdk_version < 6:
+            # SDK v5 has no `tool-input-error`, so a result for a call that was never made available needs a
+            # backfilled `tool-input-available` first, and that has the client run the call through `onToolCall`.
+            # These are the calls the run won't execute, so they stay unannounced.
+            self._response_tool_calls = {}
+            return
+        async for chunk in super()._answer_response_tool_calls(cancelled=cancelled, content=content):
             yield chunk
 
     async def handle_model_response_rejected(self, event: ModelResponseRejectedEvent) -> AsyncIterator[BaseChunk]:

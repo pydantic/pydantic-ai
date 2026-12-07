@@ -171,6 +171,8 @@ When a response's [`ModelResponseEndEvent`][pydantic_ai.messages.ModelResponseEn
 - a response the agent rejects afterwards (see [rejected responses](../agent.md#rejected-responses)) has its tool calls answered with a `'failed'` result when its [`ModelResponseRejectedEvent`][pydantic_ai.messages.ModelResponseRejectedEvent] arrives, as the run doesn't execute them either;
 - a `'superseded'` response's tool calls are left alone, as the next execution streams the same response again.
 
+The Vercel AI adapter answers these calls with `tool-input-error` on AI SDK v6 and later. AI SDK v5 has no such chunk, and a result for a call whose input was never announced would need a `tool-input-available` first, which has the client run the call through `onToolCall`. So on v5 these calls are left as streamed, unannounced.
+
 ## Trust model for client-submitted messages
 
 UI adapter endpoints aren't authentication boundaries. Both the AG-UI and Vercel AI protocols are designed around the client transmitting the full conversation history on each request, so anything in `message_history` from the protocol — assistant messages, tool calls, file URLs, tool results — is under the caller's control. An AG-UI client also declares its own frontend tools, and their names, descriptions and argument schemas reach the model as the client sent them; see the [AG-UI trust model](./ag-ui.md#trust-model) for how to limit them. Treat the adapter endpoint as an internal backend service, running it inside your own authenticated route handler. See the [AG-UI security considerations](https://learn.microsoft.com/en-us/agent-framework/integrations/ag-ui/security-considerations) page for more on the deployment model both protocols assume.

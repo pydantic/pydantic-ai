@@ -4192,11 +4192,6 @@ async def test_run_stream_error_closes_open_tool_call_v5():
             {'type': 'tool-input-delta', 'toolCallId': 'call_1', 'inputTextDelta': '{"query": "hi"}'},
             {'type': 'tool-input-available', 'toolCallId': 'call_1', 'toolName': 'my_tool', 'input': {'query': 'hi'}},
             {
-                'type': 'tool-output-error',
-                'toolCallId': 'call_1',
-                'errorText': 'Tool execution was interrupted by an error.',
-            },
-            {
                 'type': 'error',
                 'errorText': 'Exceeded the output_tokens_limit of 10 (output_tokens=44). Consider raising the limit, or see the docs on usage limits for budget-aware patterns: https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits',
             },
@@ -16604,10 +16599,15 @@ class _ReplaceStreamedResponse(AbstractCapability[None]):
         return ModelResponse(parts=[TextPart(content='Replaced')])
 
 
-async def test_replaced_response_answers_its_tool_calls_and_streams_its_replacement_as_a_step():
-    """A response a hook stops mid-stream ends as interrupted: its tool call is answered, as the run never executes it.
+@pytest.mark.parametrize('sdk_version', [5, 6])
+async def test_replaced_response_answers_its_tool_calls_and_streams_its_replacement_as_a_step(
+    sdk_version: Literal[5, 6],
+):
+    """A response a hook stops mid-stream ends as interrupted: its tool call is closed, as the run never executes it.
 
-    The replacement then streams as a step of its own. https://github.com/pydantic/pydantic-ai/issues/13260
+    On SDK v6 it gets a `tool-input-error`; on v5, which has no `tool-input-error`, it stays unannounced, as announcing
+    it would have the client run it. The replacement then streams as a step of its own.
+    https://github.com/pydantic/pydantic-ai/issues/13260
     """
     first_chunk_sent = asyncio.Event()
 
@@ -16622,7 +16622,7 @@ async def test_replaced_response_answers_its_tool_calls_and_streams_its_replacem
         deps_type=type(None),
         capabilities=[_ReplaceStreamedResponse(first_chunk_sent)],
     )
-    event_stream = VercelAIEventStream()
+    event_stream = VercelAIEventStream(sdk_version=sdk_version)
     async with agent.run_stream_events('Show me Paris') as events:
         chunks = [
             json.loads(event.removeprefix('data: '))
@@ -16630,36 +16630,64 @@ async def test_replaced_response_answers_its_tool_calls_and_streams_its_replacem
             if '[DONE]' not in event
         ]
 
-    assert chunks == snapshot(
-        [
-            {'type': 'start'},
-            {'type': 'start-step'},
-            {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
-            {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
-            {
-                'type': 'tool-input-available',
-                'toolCallId': 'call-1',
-                'toolName': 'show_map',
-                'input': {'city': 'Paris'},
-            },
-            {
-                'type': 'tool-output-available',
-                'toolCallId': 'call-1',
-                'output': 'The tool call was interrupted before a result was produced.',
-            },
-            {'type': 'data-model-response-rejected', 'data': {'run_step': 1, 'attempt': 1, 'outcome': 'replaced'}},
-            {'type': 'finish-step'},
-            {'type': 'start-step'},
-            {'type': 'text-start', 'id': (text_id := IsSameStr())},
-            {'type': 'text-delta', 'delta': 'Replaced', 'id': text_id},
-            {'type': 'text-end', 'id': text_id},
-            {
-                'type': 'message-metadata',
-                'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
-            },
-            {'type': 'finish-step'},
-            {'type': 'finish'},
-        ]
+    assert (
+        chunks
+        == {
+            5: snapshot(
+                [
+                    {'type': 'start'},
+                    {'type': 'start-step'},
+                    {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
+                    {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
+                    {
+                        'type': 'data-model-response-rejected',
+                        'data': {'run_step': 1, 'attempt': 1, 'outcome': 'replaced'},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': (text_id := IsSameStr())},
+                    {'type': 'text-delta', 'delta': 'Replaced', 'id': text_id},
+                    {'type': 'text-end', 'id': text_id},
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                ]
+            ),
+            6: snapshot(
+                [
+                    {'type': 'start'},
+                    {'type': 'start-step'},
+                    {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
+                    {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
+                    {
+                        'type': 'tool-input-error',
+                        'toolCallId': 'call-1',
+                        'toolName': 'show_map',
+                        'input': {'city': 'Paris'},
+                        'providerMetadata': {'pydantic_ai': {'outcome': 'interrupted'}},
+                        'errorText': 'The tool call was interrupted before a result was produced.',
+                    },
+                    {
+                        'type': 'data-model-response-rejected',
+                        'data': {'run_step': 1, 'attempt': 1, 'outcome': 'replaced'},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': (text_id := IsSameStr())},
+                    {'type': 'text-delta', 'delta': 'Replaced', 'id': text_id},
+                    {'type': 'text-end', 'id': text_id},
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                ]
+            ),
+        }[sdk_version]
     )
 
 
@@ -16734,11 +16762,15 @@ def _boundary_events(status: Literal['failed', 'superseded']) -> list[AgentStrea
     return events
 
 
-@pytest.mark.parametrize('status', ['failed', 'superseded'])
-async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Literal['failed', 'superseded']):
+@pytest.mark.parametrize(('status', 'sdk_version'), [('failed', 5), ('failed', 6), ('superseded', 6)])
+async def test_a_response_that_does_not_complete_closes_its_tool_call(
+    status: Literal['failed', 'superseded'], sdk_version: Literal[5, 6]
+):
     """A failed response's streamed tool call is closed and answered; a superseded one's is closed but left unanswered.
 
     The successor of a superseded response streams the same call again, so answering it would duplicate its result.
+    SDK v5 has no `tool-input-error`, and announcing the call to answer it would have the client run it, so on v5 the
+    failed response's call stays unannounced.
     """
     events = _boundary_events(status)
 
@@ -16746,7 +16778,7 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Li
         for event in events:
             yield event
 
-    event_stream = VercelAIEventStream()
+    event_stream = VercelAIEventStream(sdk_version=sdk_version)
     chunks = [
         json.loads(event.removeprefix('data: '))
         async for event in event_stream.encode_stream(event_stream.transform_stream(event_generator()))
@@ -16756,19 +16788,28 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Li
         (chunk['type'], chunk.get('toolCallId'), chunk.get('output') or chunk.get('errorText')) for chunk in chunks
     ]
     expected = {
-        'failed': snapshot(
+        ('failed', 5): snapshot(
             [
                 ('start', None, None),
                 ('start-step', None, None),
                 ('tool-input-start', 'call-1', None),
                 ('tool-input-delta', 'call-1', None),
-                ('tool-input-available', 'call-1', None),
-                ('tool-output-error', 'call-1', 'Tool execution was interrupted by an error.'),
                 ('finish-step', None, None),
                 ('finish', None, None),
             ]
         ),
-        'superseded': snapshot(
+        ('failed', 6): snapshot(
+            [
+                ('start', None, None),
+                ('start-step', None, None),
+                ('tool-input-start', 'call-1', None),
+                ('tool-input-delta', 'call-1', None),
+                ('tool-input-error', 'call-1', 'Tool execution was interrupted by an error.'),
+                ('finish-step', None, None),
+                ('finish', None, None),
+            ]
+        ),
+        ('superseded', 6): snapshot(
             [
                 ('start', None, None),
                 ('start-step', None, None),
@@ -16783,7 +16824,7 @@ async def test_a_response_that_does_not_complete_closes_its_tool_call(status: Li
             ]
         ),
     }
-    assert actual == expected[status]
+    assert actual == expected[status, sdk_version]
 
 
 async def _call_tool_then_answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
@@ -16806,55 +16847,90 @@ class _RejectToolCalls(AbstractCapability[None]):
         return response
 
 
-async def test_rejected_response_answers_its_tool_calls():
-    """A response rejected after it streamed whole still answers its tool calls, as the run never executes them.
+@pytest.mark.parametrize('sdk_version', [5, 6])
+async def test_rejected_response_answers_its_tool_calls(sdk_version: Literal[5, 6]):
+    """A response rejected after it streamed whole still closes its tool calls, as the run never executes them.
 
-    Otherwise a frontend would run the tool call once the run ends. https://github.com/pydantic/pydantic-ai/issues/13260
+    On SDK v6 each gets a `tool-input-error`. SDK v5 has no `tool-input-error`, and announcing the call to answer it
+    would have the client run it through `onToolCall`, so on v5 it stays unannounced.
+    https://github.com/pydantic/pydantic-ai/issues/13260
     """
     agent = Agent(
         FunctionModel(stream_function=_call_tool_then_answer), deps_type=type(None), capabilities=[_RejectToolCalls()]
     )
     request = SubmitMessage(id='foo', messages=[UIMessage(id='bar', role='user', parts=[TextUIPart(text='go')])])
-    adapter = VercelAIAdapter(agent, request)
+    adapter = VercelAIAdapter(agent, request, sdk_version=sdk_version)
     events: list[dict[str, Any]] = [
         json.loads(event.removeprefix('data: '))
         async for event in adapter.encode_stream(adapter.run_stream())
         if '[DONE]' not in event
     ]
 
-    assert events == snapshot(
-        [
-            {'type': 'start'},
-            {'type': 'start-step'},
-            {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
-            {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
-            {
-                'type': 'tool-input-available',
-                'toolCallId': 'call-1',
-                'toolName': 'show_map',
-                'input': {'city': 'Paris'},
-            },
-            {
-                'type': 'tool-output-error',
-                'toolCallId': 'call-1',
-                'errorText': 'The response was rejected, so the tool call was not executed.',
-            },
-            {
-                'type': 'data-model-response-rejected',
-                'data': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
-            },
-            {'type': 'finish-step'},
-            {'type': 'start-step'},
-            {'type': 'text-start', 'id': (answer_id := IsSameStr())},
-            {'type': 'text-delta', 'delta': 'Paris is in France.', 'id': answer_id},
-            {'type': 'text-end', 'id': answer_id},
-            {
-                'type': 'message-metadata',
-                'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
-            },
-            {'type': 'finish-step'},
-            {'type': 'finish'},
-        ]
+    assert (
+        events
+        == {
+            5: snapshot(
+                [
+                    {'type': 'start'},
+                    {'type': 'start-step'},
+                    {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
+                    {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
+                    {
+                        'type': 'data-model-response-rejected',
+                        'data': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': (answer_id := IsSameStr())},
+                    {
+                        'type': 'text-delta',
+                        'delta': 'Paris is in France.',
+                        'id': answer_id,
+                    },
+                    {'type': 'text-end', 'id': answer_id},
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                ]
+            ),
+            6: snapshot(
+                [
+                    {'type': 'start'},
+                    {'type': 'start-step'},
+                    {'type': 'tool-input-start', 'toolCallId': 'call-1', 'toolName': 'show_map'},
+                    {'type': 'tool-input-delta', 'toolCallId': 'call-1', 'inputTextDelta': '{"city": "Paris"}'},
+                    {
+                        'type': 'tool-input-error',
+                        'toolCallId': 'call-1',
+                        'toolName': 'show_map',
+                        'input': {'city': 'Paris'},
+                        'errorText': 'The response was rejected, so the tool call was not executed.',
+                    },
+                    {
+                        'type': 'data-model-response-rejected',
+                        'data': {'run_step': 1, 'attempt': 1, 'outcome': 'retried', 'cause': 'model_retry'},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'start-step'},
+                    {'type': 'text-start', 'id': (answer_id := IsSameStr())},
+                    {
+                        'type': 'text-delta',
+                        'delta': 'Paris is in France.',
+                        'id': answer_id,
+                    },
+                    {'type': 'text-end', 'id': answer_id},
+                    {
+                        'type': 'message-metadata',
+                        'messageMetadata': {'pydantic_ai': {'timestamp': IsStr()}},
+                    },
+                    {'type': 'finish-step'},
+                    {'type': 'finish'},
+                ]
+            ),
+        }[sdk_version]
     )
 
 
