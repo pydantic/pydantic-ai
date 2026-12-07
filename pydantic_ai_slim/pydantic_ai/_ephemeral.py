@@ -55,9 +55,10 @@ EphemeralTools: TypeAlias = Literal['none'] | ToolSelector[AgentDepsT]
   and prompt-cache stability. Output tools for structured `output_type` still run.
 - `'all'`: keeps all function, deferred, and native tools configured on the agent (preserves the prompt-cache prefix).
 - Any other [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`, metadata `dict`, or predicate
-  callable): drops native tools and deferred capability loaders, and filters function tools before wrapper
-  capabilities (such as `CodeMode` and `ToolSearch`) so wrappers only see the selected tools; `CodeMode`
-  `'read-write'` mounts become `'read-only'`. Applies only to the side turn's own tools, not to nested agents
+  callable): drops native tools and deferred capability loaders, and filters tools both before and after wrapper
+  capabilities, so wrappers (such as `CodeMode` and `ToolSearch`) only see the selected tools and their own tools
+  (`run_code`, `search_tools`) are exposed only when selected too; `CodeMode` `'read-write'` mounts become
+  `'read-only'`. Applies only to the side turn's own tools, not to nested agents
   invoked by a selected delegation tool.
 """
 

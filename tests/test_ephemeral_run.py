@@ -528,7 +528,7 @@ async def test_ephemeral_tools_none_blocks_function_native_and_deferred_tools():
 
 @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
 async def test_ephemeral_tools_selector_restricts_wrapped_tools_and_drops_native():
-    """A `ToolSelector` filters before `get_wrapper_toolset` (restricting `ToolSearch`) and drops native tools."""
+    """A `ToolSelector` filters before and after `get_wrapper_toolset` (restricting `ToolSearch`) and drops native tools."""
     seen_tools: list[tuple[list[str], list[str]]] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -559,7 +559,7 @@ async def test_ephemeral_tools_selector_restricts_wrapped_tools_and_drops_native
         capabilities=[WebSearch(), ToolSearch()],
     )
 
-    result = await agent.run_ephemeral('Inspect state', tools=['read_item'])
+    result = await agent.run_ephemeral('Inspect state', tools=['read_item', 'search_tools'])
     assert result.output == 'done'
     assert seen_tools[0] == (['search_tools'], [])
     assert seen_tools[1] == (['read_item', 'search_tools'], [])

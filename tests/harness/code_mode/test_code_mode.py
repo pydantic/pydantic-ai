@@ -5917,7 +5917,7 @@ def test_from_spec_forwards_the_spec_fields() -> None:
 
 
 async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> None:
-    """`run_ephemeral()` filters tools before `CodeMode` wraps them, so `run_code` only exposes selected tools."""
+    """A selector must name `run_code` to expose it, and `run_code` then only reaches the selected tools."""
     write_calls: list[str] = []
     seen_instructions: list[str] = []
     seen_tool_names: list[list[str]] = []
@@ -5967,8 +5967,15 @@ async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> 
         write_calls.append(value)  # pragma: no cover
         return f'wrote:{value}'  # pragma: no cover
 
-    # 1. `tools=['read_item']`: `run_code` sees and can execute `read_item`, while `write_item` is absent.
-    side_read = await agent.run_ephemeral('read-only', tools=['read_item'])
+    # 1. `tools=['read_item']` alone hides `run_code`, so no code can run.
+    hidden = await agent.run_ephemeral('no-code', tools=['read_item'])
+    assert hidden.output == 'done'
+    assert seen_tool_names == [[]]
+    seen_tool_names.clear()
+    seen_instructions.clear()
+
+    # `tools=['read_item', 'run_code']`: `run_code` sees and can execute `read_item`, while `write_item` is absent.
+    side_read = await agent.run_ephemeral('read-only', tools=['read_item', 'run_code'])
     assert side_read.output == 'done'
     assert seen_tool_names[0] == ['run_code']
     assert 'read_item' in seen_instructions[0]
@@ -5982,10 +5989,10 @@ async def test_code_mode_ephemeral_tool_selector_restricts_sandboxed_tools() -> 
     ]
     assert any('read-ok' in str(content) for content in tool_returns)
 
-    # 2. `tools=['read_item']` cannot call `write_item` through `run_code`.
+    # 2. `run_code` cannot call `write_item` when only `read_item` is selected.
     seen_tool_names.clear()
     seen_instructions.clear()
-    side_blocked_write = await agent.run_ephemeral('try-write', tools=['read_item'])
+    side_blocked_write = await agent.run_ephemeral('try-write', tools=['read_item', 'run_code'])
     assert side_blocked_write.output == 'done'
     assert len(seen_tool_names) == 2
     assert write_calls == []
@@ -6061,7 +6068,7 @@ async def test_code_mode_ephemeral_restricted_tools_downgrade_mounts(tmp_path: P
             ]
         )
 
-    restricted = await agent.run_ephemeral('write', tools=['read_item'])
+    restricted = await agent.run_ephemeral('write', tools=['read_item', 'run_code'])
     assert 'blocked' in run_code_returns(restricted)
     assert target.read_text() == 'before'
 

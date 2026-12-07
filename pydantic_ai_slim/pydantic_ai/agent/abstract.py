@@ -1198,7 +1198,8 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
                 prompt-cache stability; structured `output_type` still works), `'all'` (keeps all tools and preserves
                 the prompt-cache prefix), or any [`ToolSelector`][pydantic_ai.tools.ToolSelector] (`Sequence[str]`,
                 metadata `dict`, or predicate callable, which drops native tools and deferred capability loaders and
-                filters function tools before wrapper capabilities such as `CodeMode` and `ToolSearch`; applies only to
+                filters tools before and after wrapper capabilities, so `run_code` or `search_tools` must be selected
+                too; applies only to
                 the side turn's own tools, not to nested agents invoked by a selected delegation tool).
             record_summary: Opt in to appending a single compact [`EphemeralTurnSummaryPart`][pydantic_ai.messages.EphemeralTurnSummaryPart]
                 (`DataCapabilityPart`, data voice / `'none'` authority, `ModelSource`) host note to

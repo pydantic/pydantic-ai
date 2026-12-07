@@ -4495,16 +4495,16 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             toolsets = [*toolsets, *additional_toolsets]
 
         toolset: AbstractToolset[AgentDepsT] = CombinedToolset(toolsets)
+        selector = None if ephemeral_tools in (None, 'all', 'none') else ephemeral_tools
 
         if ephemeral_tools == 'none':
             # Block execution inside wrapper capabilities too (without altering `tool_def.kind`, so
             # wrapper placement like `CodeMode` stays identical to the parent conversation).
             toolset = DisabledFunctionToolset(toolset, normalize_for_dispatch=False)
-        elif ephemeral_tools not in (None, 'all'):
+        elif selector is not None:
             # Applied before `PreparedToolset` and `get_wrapper_toolset` so wrapper capabilities
             # (such as `CodeMode` and `ToolSearch`) only ever see and expose the selected tools.
-            assert ephemeral_tools is not None
-            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, ephemeral_tools))
+            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, selector))
 
         if run_capability is not None:
             # Dispatch the `prepare_tools` capability hook through a `PreparedToolset` wrapped
@@ -4525,7 +4525,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             # applied here via get_wrapper_toolset, around the prepare_tools wrap above.
             toolset = run_capability.get_wrapper_toolset(toolset) or toolset
 
-        if ephemeral_tools == 'none':
+        if selector is not None:
+            # Wrapper tools (such as `run_code` or `search_tools`) are exposed only when the selector names them too.
+            toolset = FilteredToolset(toolset, functools.partial(matches_tool_selector, selector))
+        elif ephemeral_tools == 'none':
             # Keep declarations intact (for Bedrock Converse on tool-bearing histories and prompt-cache
             # stability) while blocking execution if a model without native `tool_choice='none'` calls one.
             toolset = DisabledFunctionToolset(toolset)
