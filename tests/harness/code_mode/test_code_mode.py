@@ -504,7 +504,7 @@ class TestCodeMode:
         assert result.return_value == ['one', ['1']]
 
     async def test_result_key_checks_do_not_grow_with_mapping_width(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Plain `str` keys skip the per-key serialization when a result crosses into and out of the sandbox.
+        """ASCII `str` keys skip the per-key serialization when a result crosses into and out of the sandbox.
 
         A per-key check made converting a large result several times slower than needed, and the
         conversion runs on the event loop, blocking every other task on it.
@@ -527,7 +527,8 @@ class TestCodeMode:
         async def count_calls(width: int) -> int:
             def get_rows() -> list[dict[str, int]]:
                 """Get rows."""
-                return [{f'k{i}': i for i in range(width)} for _ in range(3)]
+                # A non-ASCII key still gets its own check, once per row.
+                return [{'é': 0, **{f'k{i}': i for i in range(width)}} for _ in range(3)]
 
             wrapper = CodeMode[object]().get_wrapper_toolset(_build_function_toolset(get_rows))
             assert isinstance(wrapper, CodeModeToolset)

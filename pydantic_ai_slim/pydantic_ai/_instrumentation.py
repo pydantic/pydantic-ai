@@ -337,6 +337,7 @@ def track_top_level_conversation(conversation_id: str | None) -> Generator[None]
 CIRCULAR_REFERENCE_PLACEHOLDER = '<circular reference>'
 
 _PLAIN_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+_PLAIN_CONTAINER_TYPES = frozenset({list, tuple, dict})
 
 
 def redact_binary_content(value: Any, settings: InstrumentationSettings) -> object:
@@ -408,9 +409,9 @@ def _walk_binary_content(
 def _replace_binary_content(
     value: Any, active: set[int], media_part: Callable[[MultiModalContent], object] | None, redact: bool
 ) -> object:
-    # Containers make up most of a large result, so they skip the imports and type checks below.
-    if isinstance(value, list | tuple | Mapping):
-        return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
+    # Plain containers make up most of a large result, so they skip the imports and type checks below.
+    if type(value) in _PLAIN_CONTAINER_TYPES:
+        return _replace_in_container(value, active, media_part, redact)
 
     from pydantic_ai._deferred import DeferredToolRequests
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
@@ -420,6 +421,8 @@ def _replace_binary_content(
         return media_part(value)
     identity = id(value)
     if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)):
+        if isinstance(value, list | tuple | Mapping):
+            return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
         return value
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER

@@ -595,6 +595,30 @@ async def test_image_that_contains_itself_is_recorded_without_its_binary(capfire
     )
 
 
+class _MappingImage(BinaryImage, Mapping[str, Any]):
+    """An image that is also a mapping, exposing its data."""
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(['data'])
+
+    def __len__(self) -> int:
+        return 1
+
+
+async def test_image_that_is_a_mapping_is_redacted(capfire: CaptureLogfire) -> None:
+    """An image is redacted even when it is also a mapping, which the walk would otherwise recurse into."""
+    image = _MappingImage(data=IMAGE.data, media_type='image/png')
+    await output_agent(lambda: [image]).run('make an image')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    assert [span['attributes']['final_result'] for span in spans if span['name'] == 'invoke_agent agent'] == [
+        [REDACTED_IMAGE]
+    ]
+
+
 async def test_output_the_walk_cannot_traverse_does_not_crash_the_run(capfire: CaptureLogfire) -> None:
     """Instrumentation must not fail a run over a container that objects to being walked.
 

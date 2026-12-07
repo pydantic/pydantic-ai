@@ -241,10 +241,9 @@ def model_safe_result(value: object) -> object:
 
 def _model_safe_mapping(value: Mapping[object, object]) -> object:
     """`model_safe_result` for a mapping, rendering each key that has no JSON form as its `repr`."""
-    # One check covers every key of the common mapping, so most keys skip their own serialization.
-    keys_serialize = _serializes(dict.fromkeys(value))
+    # An ASCII `str` key always has a JSON form, so it skips its own serialization.
     rendered = {
-        key if keys_serialize or _serializes({key: None}) else repr(key): (
+        key if (type(key) is str and key.isascii()) or _serializes({key: None}) else repr(key): (
             item if type(item) in _PLAIN_SCALAR_TYPES else model_safe_result(item)
         )
         for key, item in value.items()
