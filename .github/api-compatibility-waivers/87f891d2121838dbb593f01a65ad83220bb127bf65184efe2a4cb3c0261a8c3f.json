@@ -1,0 +1,5 @@
+{
+  "against": "v2.78.0",
+  "reason": "Harness 0.x. `BackgroundTools`' default selector now also matches a tool annotated `long_running=True` (Douwe's ruling on the long-running cluster). The annotation is new in #6344, so no tool sets it before this release, and MCP tools never set it; tools with `metadata={'background': True}` are selected as before, and explicit `background` metadata still wins. Labeled `compatibility impact`, with the migration in the PR.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15408"
+}

@@ -15,6 +15,7 @@ from pydantic_ai._utils import is_str_dict as _is_str_dict
 
 from ... import _instructions
 from ...conversation_store import ConversationEntry, ConversationStore
+from ...exceptions import UserError
 from ...messages import (
     _FILE_URL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ERROR_OUTCOMES,
@@ -104,6 +105,7 @@ from ._utils import (
     MODEL_SETTINGS_DELTA_DATA_TYPE,
     PROVIDER_METADATA_KEY,
     TOOL_AVAILABILITY_DELTA_DATA_TYPE,
+    TOOL_OUTPUT_PART_TYPES,
     apply_message_metadata,
     dump_message_metadata,
     dump_provider_metadata,
@@ -115,6 +117,7 @@ from ._utils import (
     load_text_part,
     merged_text_citations,
     tool_return_output,
+    without_superseded_approvals,
 )
 from .request_types import (
     DataUIPart,
@@ -379,17 +382,33 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
 
     @cached_property
     def deferred_tool_results(self) -> DeferredToolResults | None:
-        """Extract deferred tool results from Vercel AI messages with approval responses."""
+        """Extract deferred tool results from Vercel AI messages with approval responses.
+
+        A `toolCallId` with more than one `approval-responded` part is accepted when every part maps to
+        the same approval. An `approval-responded` part whose message also holds an output part for the
+        same `toolCallId` is skipped, since that call is already answered.
+
+        Raises `UserError` for a `toolCallId` whose `approval-responded` parts map to different
+        approvals, since no single answer can be taken from them. It is resolved inside the run stream
+        (see [`run_stream_native`][pydantic_ai.ui.UIAdapter.run_stream_native]), so it reaches the
+        client as an `error` chunk rather than escaping the streaming response.
+        """
         if self.sdk_version < 6:
             return None
         approvals: dict[str, bool | DeferredToolApprovalResult] = {}
-        for tool_call_id, approval in iter_tool_approval_responses(self.run_input.messages):
-            if approval.approved:
-                approvals[tool_call_id] = True
-            elif approval.reason:
-                approvals[tool_call_id] = ToolDenied(message=approval.reason)
+        for tool_call_id, response in iter_tool_approval_responses(self.run_input.messages):
+            approval: bool | DeferredToolApprovalResult
+            if response.approved:
+                approval = True
+            elif response.reason:
+                approval = ToolDenied(message=response.reason)
             else:
-                approvals[tool_call_id] = False
+                approval = False
+            if approvals.setdefault(tool_call_id, approval) != approval:
+                raise UserError(
+                    f'Tool call {tool_call_id!r} has more than one `approval-responded` part with different '
+                    'answers; each tool call takes one answer.'
+                )
         return DeferredToolResults(approvals=approvals) if approvals else None
 
     @cached_property
@@ -460,7 +479,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
             enqueued=enqueued,
             has_steps=any(isinstance(part, StepStartUIPart) for part in msg.parts),
         )
-        for part in msg.parts:
+        for part in without_superseded_approvals(msg.parts):
             if context.pending_returns and (
                 isinstance(part, StepStartUIPart)
                 or (not context.has_steps and isinstance(part, TextUIPart | ReasoningUIPart | FileUIPart))
@@ -676,17 +695,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
         provider_details = load_provider_details(provider_meta.get('provider_details'))
         tool_kind = _claimed_tool_kind(provider_meta)
         call_meta = return_meta = {}
-        has_tool_output = isinstance(
-            part,
-            (
-                ToolOutputAvailablePart,
-                ToolOutputErrorPart,
-                ToolOutputDeniedPart,
-                DynamicToolOutputAvailablePart,
-                DynamicToolOutputErrorPart,
-                DynamicToolOutputDeniedPart,
-            ),
-        )
+        has_tool_output = isinstance(part, TOOL_OUTPUT_PART_TYPES)
 
         if has_tool_output:
             call_meta, return_meta = cls._load_builtin_tool_meta(provider_meta)
