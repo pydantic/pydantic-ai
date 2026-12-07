@@ -12,18 +12,10 @@ from .._support import Recovery, Support
 
 __all__ = ('RECOVERY', 'SUPPORT')
 
-_WAIT_REFUSED = 'does not support waiting for external events yet'
-
 RECOVERY = Recovery()
 """DBOS recovers a workflow by replaying its recorded steps."""
 
 SUPPORT: Mapping[str, Support] = {
-    'BackgroundTools.survives_approval_wait': Support(
-        'refused',
-        'the engine has no durable wait for an outside answer, so a mid-run approval wait raises `UserError`',
-        match=_WAIT_REFUSED,
-        issue=14443,
-    ),
     'IPythonCodeMode': Support(
         'refused',
         "it refuses durable execution, as an engine can't replay a kernel's state",
