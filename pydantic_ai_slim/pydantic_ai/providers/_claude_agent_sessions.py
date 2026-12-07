@@ -170,6 +170,11 @@ _ENV = {
     'MAX_MCP_OUTPUT_TOKENS': str(10_000_000),
 }
 
+# Claude Code prefers a login token from the environment over the login saved in its configuration directory.
+_ACCOUNT_ENV_BLANKED = dict.fromkeys(
+    ('CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'), ''
+)
+
 _ERROR_STATUS: Mapping[str, tuple[int, str]] = {
     'authentication_failed': (401, 'authentication_error'),
     'billing_error': (402, 'billing_error'),
@@ -391,6 +396,15 @@ class ClaudeCodeOptions:
 
     cli_path: str | Path | None = None
     cwd: str | Path | None = None
+    config_dir: str | Path | None = None
+
+    @property
+    def account_env(self) -> dict[str, str]:
+        """The environment that points Claude Code at `config_dir`, and its login, when one is set."""
+        if self.config_dir is None:
+            return {}
+        # A login token in the environment would win over the directory's own login.
+        return {'CLAUDE_CONFIG_DIR': str(Path(self.config_dir).expanduser()), **_ACCOUNT_ENV_BLANKED}
 
 
 _PROJECTED_FIELDS = frozenset(
@@ -699,8 +713,8 @@ class _Session:
             await anyio.Path(self.system_prompt_file).unlink(missing_ok=True)
 
 
-def _session_env(config: _SessionConfig) -> dict[str, str]:
-    env = {**_ENV, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
+def _session_env(config: _SessionConfig, options: ClaudeCodeOptions) -> dict[str, str]:
+    env = {**_ENV, **options.account_env, 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': str(config.max_tokens)}
     if config.keep_transcripts:
         del env['CLAUDE_CODE_SKIP_PROMPT_HISTORY']
     if config.betas:
@@ -853,7 +867,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_session_env(config),
+            env=_session_env(config, self.options),
             stderr=_log_stderr,
             resume=fork.session_id if fork is not None else None,
             fork_session=fork is not None,
@@ -876,7 +890,7 @@ class ClaudeCodeSessions:
             cli_path=self.options.cli_path,
             cwd=self.options.cwd,
             client_app=f'pydantic-ai/{__version__}',
-            env=_ENV,
+            env={**_ENV, **self.options.account_env},
             stderr=_log_stderr,
         )
         transport = self.transport_factory(options) if self.transport_factory is not None else None

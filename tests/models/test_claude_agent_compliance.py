@@ -11,6 +11,8 @@ signed-in Claude Code through the Claude Agent SDK, and these tests pin each par
 - Claude Code's own tools, settings and skills are off, and nothing can turn them on. The user's own MCP servers and
   claude.ai connectors are off unless the user's code opts in with `claude_agent_inherit_mcp_servers`.
 - The environment Claude Code gets can't switch it from the user's login to an API key, proxy or cloud provider.
+- `config_dir` only tells Claude Code which of its own configuration directories, and so which of the user's own
+  logins, to use: Pydantic AI still opens nothing in it, and a login token in the environment can't override it.
 
 Don't change, skip or delete these tests to make a change pass. A failure here means the change moves `ClaudeAgentModel`
 outside what was agreed as compliant: bring it to a maintainer, who decides, and who updates this file in a PR of its
@@ -150,6 +152,29 @@ async def test_claude_code_identifies_the_client_as_pydantic_ai():
     assert fake.sessions[0].options.client_app == f'pydantic-ai/{__version__}'
 
 
+async def test_config_dir_picks_the_users_own_login_and_nothing_else(monkeypatch: pytest.MonkeyPatch):
+    """`config_dir` sets Claude Code's configuration directory, and a login token in the environment can't override it."""
+    monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat-from-the-environment')
+    provider = ClaudeAgentProvider(config_dir='~/.claude-work')
+    fake = fake_claude_code(provider, FakeResponse([text('Hi.')]))
+    fake.mcp_servers = ['claude.ai Docs']
+    settings = ClaudeAgentModelSettings(claude_agent_inherit_mcp_servers=True)
+
+    await Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider), model_settings=settings).run('Hello')
+
+    assert (len(fake.sessions), len(fake.discoveries)) == (1, 1)
+    # The session, and the process that finds the user's own MCP servers.
+    for session in [*fake.sessions, *fake.discoveries]:
+        env = session.options.env
+        account = {name: env[name] for name in env if name == 'CLAUDE_CONFIG_DIR' or 'OAUTH' in name}
+        assert account == {
+            'CLAUDE_CONFIG_DIR': str(Path.home() / '.claude-work'),
+            'CLAUDE_CODE_OAUTH_TOKEN': '',
+            'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR': '',
+            'CLAUDE_CODE_OAUTH_REFRESH_TOKEN': '',
+        }
+
+
 async def test_only_the_opt_in_brings_the_users_own_mcp_servers():
     """`claude_agent_inherit_mcp_servers` loosens strict MCP config alone: tools, settings and skills stay off."""
     provider = ClaudeAgentProvider()
@@ -173,7 +198,9 @@ def test_claude_code_is_the_sdk_process_for_the_users_own_executable():
 
 def test_nothing_can_loosen_the_options_or_take_a_credential():
     """Neither the provider nor the model takes a credential, or an option that would turn Claude Code's own on."""
-    assert list(inspect.signature(ClaudeAgentProvider.__init__).parameters) == snapshot(['self', 'cli_path', 'cwd'])
+    assert list(inspect.signature(ClaudeAgentProvider.__init__).parameters) == snapshot(
+        ['self', 'cli_path', 'cwd', 'config_dir']
+    )
     assert list(inspect.signature(ClaudeAgentModel.__init__).parameters) == snapshot(
         ['self', 'model_name', 'provider', 'profile', 'settings']
     )
@@ -210,16 +237,18 @@ def opened_paths() -> Iterator[list[str]]:
     active = False
 
 
+@pytest.mark.parametrize('configured', [False, True], ids=['environment', 'config_dir'])
 async def test_no_claude_configuration_or_credential_file_is_opened(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opened_paths: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opened_paths: list[str], configured: bool
 ):
     config_dir = tmp_path / 'claude-config'
     config_dir.mkdir()
     (config_dir / '.credentials.json').write_text('{}')
-    monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(config_dir))
+    if not configured:
+        monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(config_dir))
     already_opened = len(opened_paths)  # The test's own setup above.
 
-    provider = ClaudeAgentProvider()
+    provider = ClaudeAgentProvider(config_dir=config_dir) if configured else ClaudeAgentProvider()
     fake_claude_code(provider, FakeResponse([text('Hi.')]))
     async with Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider)) as agent:
         await agent.run('Hello')
@@ -250,6 +279,7 @@ def test_the_source_never_reaches_for_a_credential():
     variables Claude Code gets as empty strings are allowed, since blanking them is the point.
     """
     blanked = {name for name, value in _claude_agent_sessions._ENV.items() if value == ''}  # pyright: ignore[reportPrivateUsage]
+    blanked |= set(_claude_agent_sessions._ACCOUNT_ENV_BLANKED)  # pyright: ignore[reportPrivateUsage]
     modules = [
         _claude_agent_sessions,
         _claude_agent_mcp,
