@@ -517,7 +517,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     async def prepare_output_tools(
         self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:
-        return await self.prepare_tools(ctx, tool_defs)
+        return await self.prepare_tools(ctx, await super().prepare_output_tools(ctx, tool_defs))
 
     async def _runs_in_child_workflow(
         self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition, set_metadata: list[SetToolMetadata[AgentDepsT]]

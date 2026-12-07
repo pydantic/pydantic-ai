@@ -952,15 +952,24 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         if (durability := BaseDurabilityCapability.from_agent(agent)) is None:
             return await self._run_sub_agent(agent_name, task, ctx)
 
-        async def run() -> tuple[Any, RunUsage | None]:
-            # Forwarded usage is recorded with the unit's result, so a replay of the unit charges it too.
-            usage = RunUsage() if self.forward_usage else None
-            return await self._run_sub_agent(agent_name, task, ctx, usage=usage), usage
+        async def run() -> tuple[Any, RunUsage | None, Exception | None]:
+            # The sub-agent checks limits against the parent's usage so far, and the usage it adds is recorded with the
+            # unit's result, failed or not, so a replay of the unit charges it too.
+            usage = copy.copy(ctx.usage) if self.forward_usage else None
+            start = copy.copy(usage)
+            output, error = None, None
+            try:
+                output = await self._run_sub_agent(agent_name, task, ctx, usage=usage)
+            except Exception as e:
+                error = e
+            return output, usage - start if usage is not None and start is not None else None, error
 
         # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
-        output, usage = await (await durability.dispatch_concurrent_unit(ctx, dispatch_key))(run)
-        if usage is not None:
-            ctx.usage.incr(usage)
+        output, added, error = await (await durability.dispatch_concurrent_unit(ctx, dispatch_key))(run)
+        if added is not None:
+            ctx.usage.incr(added)
+        if error is not None:
+            raise error
         return output
 
     async def _run_recorded(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> dict[str, Any]:

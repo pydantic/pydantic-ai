@@ -1660,6 +1660,14 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return tool_defs
         return [replace(tool_def, sequential=True) for tool_def in tool_defs]
 
+    async def prepare_output_tools(
+        self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
+        """Run output tools one at a time where tool calls are isolated: they aren't dispatched as units."""
+        if not self.in_durable_context or not self._isolates_tool_calls(ctx):
+            return tool_defs
+        return [replace(tool_def, sequential=True) for tool_def in tool_defs]
+
     def _isolates_tool_calls(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Whether the run dispatches tool calls that run alongside each other as units of their own."""
         return self.engine_spec._steps_identified_by_start_order  # pyright: ignore[reportPrivateUsage]
@@ -1687,7 +1695,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         handler: WrapToolExecuteHandler,
     ) -> Any:
         """Run a dispatched tool call with the runner it got."""
-        if not (dispatched := self._dispatched(ctx, call)):
+        dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get((ctx.run_step, call.tool_call_id))
+        if not dispatched:
             return await handler(args)
         return await dispatched.popleft()(lambda: handler(args))
 

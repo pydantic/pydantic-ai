@@ -50,6 +50,7 @@ from pydantic_ai_harness.dynamic_workflow import (
     WorkflowCall,
     WorkflowResourceLimits,
 )
+from tests.harness._recording_durability import RecordingDurability
 
 from .._deferred_tools import asking_agent, deferring_agent, pending_agent
 from ._concurrent_sub_agents import DeferredStarts
@@ -991,6 +992,31 @@ async def test_sub_agents_hit_parent_usage_limits() -> None:
     ctx.usage.requests = 1
     with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
         await _run_script(ts, "await researcher(task='x')", ctx)
+
+
+async def test_durable_sub_agents_charge_usage_against_parent_limits() -> None:
+    # A sub-agent with durability runs as a unit of its own: it's still checked against the parent's usage so far, and
+    # the usage it adds is charged to the parent, even when it fails.
+    failing: Agent[object, str] = Agent(TestModel(), name='failing', capabilities=[RecordingDurability()])
+
+    @failing.tool_plain
+    def step() -> str:
+        return 'next'
+
+    ts = DynamicWorkflowToolset[object](agents=[WorkflowAgent(agent=failing)])
+    ctx = _ctx()
+    ctx.usage_limits = UsageLimits(request_limit=2)
+    ctx.usage.requests = 1
+    with pytest.raises(ModelRetry, match='The next request would exceed the request_limit of 2'):
+        await _run_script(ts, "await failing(task='x')", ctx)
+    assert ctx.usage.requests == 2
+
+    ts = DynamicWorkflowToolset[object](
+        agents=[WorkflowAgent(agent=Agent(TestModel(), name='sub', capabilities=[RecordingDurability()]))]
+    )
+    ctx = _ctx()
+    await _run_script(ts, "await sub(task='x')", ctx)
+    assert ctx.usage.requests == 1
 
 
 async def test_sub_agent_usage_limits_replace_parent_usage_limits() -> None:
