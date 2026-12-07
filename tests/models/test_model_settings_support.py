@@ -998,6 +998,7 @@ CASES = [
         decision_probe(_openrouter_decisions),
         _needs(openai_available, 'openai'),
         DECISION_HOLDS_WITHOUT_SENDING,
+        takes_documents=False,
     ),
     Case(
         'GoogleDecisionsModel',
