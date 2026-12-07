@@ -1,5 +1,9 @@
 """Every Pydantic AI Harness capability that frames data parts in a tag declares them, so copies of the tag get a note.
 
+`BackgroundTools` is the one capability left out: its `BackgroundToolResultPart` is framed in the plain `<tool_result>`
+tag, which stays ordinary text until the part has a tag of its own, so declaring it would note every user, tool or file
+copy of `<tool_result>` while it's active.
+
 Not VCR tests: the note is decided in `Model.prepare_messages`, which a `FunctionModel` shows directly.
 """
 
