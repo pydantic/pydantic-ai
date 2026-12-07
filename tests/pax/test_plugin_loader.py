@@ -15,9 +15,11 @@ from pydantic import BaseModel, JsonValue
 from rich.console import Console
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai_harness.repo_context import AgentContextInventory
 from pydantic_ai_pax import DEFAULT_PLUGINS
 from pydantic_ai_pax.builtin_plugins.repo_context import RepoContextPlugin
 from pydantic_ai_pax.commands import Command, Commands
@@ -87,7 +89,7 @@ class Harness:
             process=process,
             console=Console(file=self.output, width=200),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
             project=project,
             session_id=lambda: f'conversation-{name}',
@@ -431,7 +433,7 @@ async def test_enable_disable_reload_persist_and_refresh_module(tmp_path: Path) 
         store=harness.store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=harness.store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await fresh.load_all()
     assert fresh.entries()[0].state == 'disabled'
@@ -869,11 +871,43 @@ def test_saved_pydantic_clai2_factories_follow_the_rename(tmp_path: Path) -> Non
         PluginSettings(id='client', factory='pydantic_clai2.builtin_plugins.web.client:WebClient')
     )
     harness.store.save_plugin(PluginSettings(id='drop_in', factory='pydantic_clai2_plugins.mine'))
+    harness.store.save_plugin(
+        PluginSettings(id='legacy_folder', factory='pydantic_clai2_plugins_0123456789abcdef.my_plugin:MyPlugin')
+    )
     assert {entry.name: entry.declaration.factory for entry in harness.loader.entries()} == {
         'web': 'pydantic_ai_pax.builtin_plugins.web',
         'client': 'pydantic_ai_pax.builtin_plugins.web.client:WebClient',
         'drop_in': 'pydantic_clai2_plugins.mine',
+        'legacy_folder': 'pax_plugins_0123456789abcdef.my_plugin:MyPlugin',
     }
+
+
+async def test_drop_in_plugin_uses_pax_plugins_namespace_and_loads_legacy_factory(tmp_path: Path) -> None:
+    """Drop-in files import under `pax_plugins_<hash>`, and saved `pydantic_clai2_plugins_*` factories still load."""
+    harness = Harness(tmp_path)
+    harness.store.plugins_dir.mkdir(parents=True, exist_ok=True)
+    plugin_file = harness.store.plugins_dir / 'hello.py'
+    plugin_file.write_text(
+        'from pydantic_ai_pax.plugins import NoSettings, Plugin\nclass HelloPlugin(Plugin[NoSettings]):\n    pass\n',
+        encoding='utf-8',
+    )
+    await harness.loader.load_all()
+    loaded = next(entry.loaded for entry in harness.loader.entries() if entry.name == 'hello')
+    assert loaded is not None
+    assert loaded.plugin.__class__.__module__.startswith('pax_plugins_')
+    assert loaded.plugin.__class__.__module__.endswith('.hello')
+
+    # A declaration saved by an older build under `pydantic_clai2_plugins_*` still loads.
+    legacy_namespace = loaded.plugin.__class__.__module__.replace('pax_plugins_', 'pydantic_clai2_plugins_', 1)
+    harness.store.save_plugin(
+        PluginSettings(id='hello_legacy', factory=f'{legacy_namespace}:HelloPlugin', path=str(plugin_file))
+    )
+    reloaded = Harness(tmp_path)
+    await reloaded.loader.load_all()
+    legacy_loaded = next(entry.loaded for entry in reloaded.loader.entries() if entry.name == 'hello_legacy')
+    assert legacy_loaded is not None
+    assert legacy_loaded.plugin.__class__.__name__ == 'HelloPlugin'
+    assert legacy_loaded.plugin.__class__.__module__.startswith('pax_plugins_')
 
 
 def test_saved_activate_factory_upgrades_to_the_plugin_module(tmp_path: Path) -> None:
@@ -1408,7 +1442,7 @@ async def test_a_process_plugin_follows_the_session_being_handled(
             process=process,
             console=Console(file=io.StringIO()),
             commands=commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             submit_prompt=lambda text: calls.append(f'{name} submit {text}'),
             send_input=lambda text, images: calls.append(f'{name} send {text}'),
             interrupt=lambda: calls.append(f'{name} interrupt') is None,
@@ -1810,3 +1844,155 @@ async def test_save_settings_preserves_saved_values_under_settings_overrides(tmp
     assert cmd_b is not None and cmd_b.handler(['updated']) == 'sub=False'
     assert second.store.plugins()[0].settings == {'sub_agents': True, 'label': 'updated'}
     await second.loader.close('exit')
+
+
+async def test_repo_context_loads_user_global_files_before_repo_and_supports_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / 'home'
+    (home / '.claude').mkdir(parents=True)
+    (home / '.agents').mkdir(parents=True)
+    (home / '.codex').mkdir(parents=True)
+    claude_file = home / '.claude' / 'CLAUDE.md'
+    agents_file = home / '.agents' / 'AGENTS.md'
+    codex_file = home / '.codex' / 'AGENTS.md'
+    claude_file.write_text('Global claude rule.\n')
+    agents_file.write_text('Global agents rule.\n')
+    codex_file.symlink_to(claude_file)  # deduped against ~/.claude/CLAUDE.md
+
+    workspace = tmp_path / 'repo'
+    workspace.mkdir()
+    (workspace / 'AGENTS.md').write_text('Repo rule.\n')
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.chdir(workspace)
+
+    store = SettingsStore(tmp_path / 'config.db')
+    host = PluginHost[None](
+        name='repo_context',
+        console=Console(file=io.StringIO()),
+        settings={'inventory_tool': True},
+        setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
+        workspace=lambda: workspace,
+    )
+    loaded = load_plugin(RepoContextPlugin, host)
+
+    model = TestModel(call_tools=['inventory_agent_context'])
+    result = await Agent(model, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model.last_model_request_parameters is not None
+    text = '\n'.join(part.content for part in model.last_model_request_parameters.instruction_parts or [])
+    assert text.count('Global claude rule.') == 1
+    assert text.index('Global claude rule.') < text.index('Global agents rule.')
+    assert text.index('Global agents rule.') < text.index('Repo rule.')
+
+    tool_return = next(
+        part
+        for msg in result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert isinstance(tool_return.content, AgentContextInventory)
+    assert tool_return.content.loaded_files == ['~/.claude/CLAUDE.md', '~/.agents/AGENTS.md', 'AGENTS.md']
+    assert str(home) not in text
+
+    # An outside-home absolute path uses `<parent>/<name>` without leaking its full host path.
+    outside = tmp_path / 'shared' / 'AGENTS.md'
+    outside.parent.mkdir(parents=True)
+    outside.write_text('Outside shared rule.\n')
+    store.set('repo_context.global_file_paths', [str(outside)])
+    model_outside = TestModel(call_tools=['inventory_agent_context'])
+    outside_result = await Agent(model_outside, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe outside', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_outside.last_model_request_parameters is not None
+    text_outside = '\n'.join(
+        part.content for part in model_outside.last_model_request_parameters.instruction_parts or []
+    )
+    assert 'Outside shared rule.' in text_outside
+    assert str(tmp_path) not in text_outside
+    outside_return = next(
+        part
+        for msg in outside_result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert isinstance(outside_return.content, AgentContextInventory)
+    assert outside_return.content.loaded_files == ['extra:shared/AGENTS.md', 'AGENTS.md']
+
+    # Setting `repo_context.global_file_paths = ['~']` loads `~/CLAUDE.md` with `~` label prefix.
+    (home / 'CLAUDE.md').write_text('Home root rule.\n')
+    store.set('repo_context.global_file_paths', ['~'])
+    model_home = TestModel(call_tools=['inventory_agent_context'])
+    home_result = await Agent(model_home, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe home', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_home.last_model_request_parameters is not None
+    text_home = '\n'.join(part.content for part in model_home.last_model_request_parameters.instruction_parts or [])
+    assert 'path="~/CLAUDE.md"' in text_home
+    assert 'Home root rule.' in text_home
+    home_return = next(
+        part
+        for msg in home_result.all_messages()
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    )
+    assert isinstance(home_return.content, AgentContextInventory)
+    assert home_return.content.loaded_files == ['~/CLAUDE.md', 'AGENTS.md']
+
+    # Clearing `repo_context.global_file_paths` turns them off on the next run.
+    store.set('repo_context.global_file_paths', [])
+    model_off = TestModel(call_tools=[])
+    await Agent(model_off, deps_type=type(None), capabilities=loaded.capabilities).run(
+        'probe off', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_off.last_model_request_parameters is not None
+    text_off = '\n'.join(part.content for part in model_off.last_model_request_parameters.instruction_parts or [])
+    assert 'Global claude rule.' not in text_off
+    assert 'Repo rule.' in text_off
+
+    # Turning `global_files` off in plugin settings also skips them even when `repo_context.global_file_paths` is set.
+    store.reset('repo_context.global_file_paths')
+    host_off = PluginHost[None](
+        name='repo_context',
+        console=Console(file=io.StringIO()),
+        settings={'global_files': False},
+        setting=lambda key: store.load().model_dump()[SETTING_FIELDS[key]],
+        workspace=lambda: workspace,
+    )
+    loaded_off = load_plugin(RepoContextPlugin, host_off)
+    model_plugin_off = TestModel(call_tools=[])
+    await Agent(model_plugin_off, deps_type=type(None), capabilities=loaded_off.capabilities).run(
+        'probe plugin off', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_plugin_off.last_model_request_parameters is not None
+    text_plugin_off = '\n'.join(
+        part.content for part in model_plugin_off.last_model_request_parameters.instruction_parts or []
+    )
+    assert 'Global claude rule.' not in text_plugin_off
+    assert 'Repo rule.' in text_plugin_off
+
+    # A host without `repo_context.global_file_paths` falls back to `DEFAULT_GLOBAL_INSTRUCTION_FILES`.
+    empty_settings: dict[str, str] = {}
+    host_default = PluginHost[None](
+        name='repo_context',
+        console=Console(file=io.StringIO()),
+        settings={},
+        setting=empty_settings.__getitem__,
+        workspace=lambda: workspace,
+    )
+    loaded_default = load_plugin(RepoContextPlugin, host_default)
+    model_default = TestModel(call_tools=[])
+    await Agent(model_default, deps_type=type(None), capabilities=loaded_default.capabilities).run(
+        'probe default', workspace=LocalWorkspaceBackend(working_dir=workspace)
+    )
+    assert model_default.last_model_request_parameters is not None
+    text_default = '\n'.join(
+        part.content for part in model_default.last_model_request_parameters.instruction_parts or []
+    )
+    assert text_default.count('Global claude rule.') == 1
+    assert text_default.index('Global claude rule.') < text_default.index('Global agents rule.')
+    assert text_default.index('Global agents rule.') < text_default.index('Repo rule.')

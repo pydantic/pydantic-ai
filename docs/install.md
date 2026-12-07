@@ -30,6 +30,12 @@ Minimal container images and corporate proxies that rely on a private CA therefo
 Alternatively, pass such a provider an `httpx2.AsyncClient` you configured yourself through its `http_client` argument — see the [provider docs](models/overview.md) for the client each one accepts.
 Providers whose SDKs still use legacy `httpx` (such as Groq and Cohere) keep its `certifi`-based verification and take a legacy `httpx.AsyncClient` instead.
 
+## Package metadata
+
+`pydantic_ai` and some of its dependencies, such as `httpx2` and `genai-prices`, read their installed package metadata when they're imported.
+Packaging that removes the `*.dist-info` directories to make a bundle smaller, such as the `slim: true` option of the Serverless Framework's `serverless-python-requirements` plugin for AWS Lambda, makes `import pydantic_ai` fail with `PackageNotFoundError: No package metadata was found for ...`.
+Keep the `*.dist-info` directories in the bundle, for example with `slim: false`.
+
 ## Running Examples
 
 We distribute the [`pydantic_ai_examples`](https://github.com/pydantic/pydantic-ai/tree/main/examples/pydantic_ai_examples) directory as a separate PyPI package ([`pydantic-ai-examples`](https://pypi.org/project/pydantic-ai-examples/)) to make examples extremely easy to customize and run.
@@ -87,6 +93,7 @@ pip/uv-add "pydantic-ai-slim[openai]"
 * `temporal` - installs [Temporal Durable Execution](durable_execution/temporal.md) dependency `temporalio` [PyPI ↗](https://pypi.org/project/temporalio){:target="_blank"}
 * `dbos` - installs [DBOS Durable Execution](durable_execution/dbos.md) dependency `dbos` [PyPI ↗](https://pypi.org/project/dbos){:target="_blank"}
 * `prefect` - installs [Prefect Durable Execution](durable_execution/prefect.md) dependency `prefect` [PyPI ↗](https://pypi.org/project/prefect){:target="_blank"}
+* `hatchet` - installs [Hatchet Durable Execution](durable_execution/hatchet.md) dependency `hatchet-sdk` [PyPI ↗](https://pypi.org/project/hatchet-sdk){:target="_blank"}
 * `spec` - installs [AgentSpec](agent-spec.md) dependencies `pyyaml` [PyPI ↗](https://pypi.org/project/PyYAML){:target="_blank"} and `pydantic-handlebars` [PyPI ↗](https://pypi.org/project/pydantic-handlebars){:target="_blank"}
 * `jsonschema` - installs the [`StructuredDict(validate=True)`](output.md#structured-dict) dependency `jsonschema` [PyPI ↗](https://pypi.org/project/jsonschema){:target="_blank"}
 

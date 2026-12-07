@@ -5,7 +5,7 @@ stdout carries the protocol alone, so anything else Pax says goes to stderr.
 
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -15,7 +15,6 @@ from typing import Any, Literal, TypeAlias
 import acp
 from acp import schema
 from anyio import CancelScope, to_thread
-from pydantic import ValidationError
 from rich.console import Console
 
 from pydantic_ai import RunContext
@@ -45,15 +44,17 @@ from pydantic_ai_harness.experimental.acp import (
     default_coding_presenter,
 )
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
-from pydantic_ai_pax.app import open_stock_agent
+from pydantic_ai_pax.builtin_plugins.repo_context import active_global_file_paths
 from pydantic_ai_pax.cli.install import agent_name, command_name
 from pydantic_ai_pax.cli.self_update import installed
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings, resolve_settings
 from pydantic_ai_pax.config.builtins import STOCK_PLUGINS
+from pydantic_ai_pax.config.hooks import PROJECT_HOOKS
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.models.chains import chain_name
 from pydantic_ai_pax.models.context_window import saved_context_window
+from pydantic_ai_pax.models.model_settings import family_model_defaults, live_model_overrides
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ACPSurface, SessionEndReason, SessionStart
 from pydantic_ai_pax.plugins.loader import SessionPlugins
@@ -65,9 +66,11 @@ from pydantic_ai_pax.runtime.session import (
     SelectionFallback,
     SessionModels,
     StockAgent,
+    global_files_authority,
     local_workspace,
     resolve_model_name,
 )
+from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from pydantic_ai_pax.runtime.strict_schemas import NON_STRICT_SCHEMAS
 from pydantic_ai_pax.runtime.workspace_trust import WorkspaceTrust, undecided_notice
 
@@ -80,6 +83,13 @@ TERMINAL_AUTH_ARGS = ['--login']
 ACP's auth-methods RFD and Zed append it, giving `pax acp --login`; the ACP Registry's docs say it replaces the
 arguments, giving `pax --login`. Both sign in and exit, as the RFD asks.
 """
+
+
+_EXCLUDED_PLUGINS: dict[str, str] = {
+    'ask_user': 'requires a terminal',
+    PROJECT_HOOKS: 'project `.pax/settings.json` does not apply',
+}
+"""Plugins `pax acp` excludes before loading and rejects via `-x`/`--plugin`, with their error reasons."""
 
 
 _AdvertisedModels: TypeAlias = tuple[str, ...] | Literal['all'] | None
@@ -401,6 +411,7 @@ async def _session_config(
     store: SettingsStore,
     effective: Settings,
     configured: Sequence[AgentCapability[None]] = (),
+    global_file_paths: Sequence[str] = (),
 ) -> ACPSessionConfig[None]:
     """Root a session's tools at the folder the client opened, with the trust you gave that folder before.
 
@@ -419,7 +430,10 @@ async def _session_config(
         else:
             names = ', '.join(server.name for server in session.mcp_servers)
             print(f'The MCP servers the client offered are not connected: {names}.', file=sys.stderr)
-    workspace: AgentCapability[None] | None = local_workspace(configured, folder, authority=trust.authority)
+    path_authority = global_files_authority(global_file_paths, working_dir=folder)
+    workspace: AgentCapability[None] | None = local_workspace(
+        configured, folder, authority=trust.authority, path_authority=path_authority
+    )
     capabilities: list[AbstractCapability[None]] = [_as_capability(workspace)] if workspace is not None else []
     return ACPSessionConfig(deps=None, capabilities=capabilities, toolsets=toolsets)
 
@@ -428,39 +442,32 @@ async def _session_config(
 class _SavedModelOverrides(AbstractCapability[None]):
     """Saved `/model settings` overrides for the requested model, innermost so they win over plugin capabilities."""
 
-    overrides: Callable[[str], ModelSettings | None]
+    overrides: Callable[[str], ModelSettings]
 
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='innermost', wrapped_by=[AbstractCapability])
 
     def get_model_settings(self) -> Callable[[RunContext[None]], ModelSettings]:
-        return lambda ctx: self.overrides(ctx.model_id or ctx.model.model_name) or ModelSettings()
+        return lambda ctx: self.overrides(ctx.model_id or ctx.model.model_name)
 
 
-def _family_defaults(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
-    """Family defaults for a model; for `selected_model`, only those its saved overrides leave unset."""
-    from pydantic_ai_pax.models.model_settings import default_model_settings
+def _acp_model_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings]:
+    """Live `/model settings` overrides for ACP, using `selected_model` when it is a chain.
 
-    def defaults(name: str) -> ModelSettings | None:
-        selected = store.model_settings(selected_model) if selected_model is not None else {}
-        return default_model_settings(model=name, saved=selected if name == selected_model else {}, selected=selected)
+    Validates `selected_model` immediately (matching the shell) so invalid saved settings fail before a run.
+    """
+    is_chain = selected_model is not None and chain_name(selected_model) is not None
+    resolvers: dict[str, Callable[[object], ModelSettings]] = {}
+    if selected_model is not None:
+        resolvers[selected_model] = live_model_overrides(store, selected_model)
 
-    return defaults
+    def resolve(name: str) -> ModelSettings:
+        key = selected_model if is_chain and selected_model is not None else name
+        if key not in resolvers:
+            resolvers[key] = live_model_overrides(store, key)
+        return resolvers[key](None)
 
-
-def _saved_overrides(store: SettingsStore, selected_model: str | None) -> Callable[[str], ModelSettings | None]:
-    """Saved `/model settings` overrides alone (without family defaults), keeping the last valid settings on error."""
-    from pydantic_ai_pax.models.model_settings import model_settings_from_json
-
-    last: dict[str, ModelSettings | None] = {}
-
-    def overrides(name: str) -> ModelSettings | None:
-        key = selected_model if selected_model is not None and chain_name(selected_model) is not None else name
-        with suppress(ValidationError):
-            last[key] = model_settings_from_json(store.model_settings(key)).to_model_settings()
-        return last.get(key)
-
-    return overrides
+    return resolve
 
 
 async def _close_session_parts(loader: SessionPlugins[None], stack: AsyncExitStack, reason: SessionEndReason) -> None:
@@ -484,12 +491,12 @@ def _plugin_loader(
 ) -> tuple[SessionPlugins[None], ModelResolver, ModelDefaults[None]]:
     """A `SessionPlugins` rooted at `folder`, with `coder`'s `sub_agents` following `acp.sub_agents`."""
     models = ModelResolver(console=console, store=store, pool_accounts=lambda: effective.pool_accounts)
-    model_defaults = ModelDefaults[None](_family_defaults(store, model_name))
+    model_defaults = ModelDefaults[None](family_model_defaults(store, model_name))
     loader = SessionPlugins[None](
         process=process,
         console=console,
         commands=Commands(workspace=lambda: folder),
-        session_start=lambda: SessionStart(agent=template, settings=session_settings),
+        session_start=lambda: SessionStart(agent=template),
         setting=lambda key: session_settings.model_dump(mode='json', include={SETTING_FIELDS[key]})[
             SETTING_FIELDS[key]
         ],
@@ -501,9 +508,6 @@ def _plugin_loader(
     )
     models.plugins = loader.model_providers
     return loader, models, model_defaults
-
-
-_EXCLUDED_PLUGINS = ('ask_user',)
 
 
 @dataclass(frozen=True)
@@ -529,7 +533,7 @@ async def _open_session_agent(
     permissions = Permissions[None](effective.acp_approval)
     stack = AsyncExitStack()
     try:
-        await loader.load_all(exclude=_EXCLUDED_PLUGINS)
+        await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
         # Drop plugin ApprovalHandler and AskUser capabilities (such as `web`'s) so held writes/commands
         # reach the ACP client and `ask_user_question` cannot hang without a terminal or browser.
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
@@ -545,12 +549,18 @@ async def _open_session_agent(
             *([] if not effective.instructions else [Capability[None](instructions=effective.instructions)]),
             SavedContextWindows[None](partial(saved_context_window, store)),
             model_defaults,
-            _SavedModelOverrides(_saved_overrides(store, model_name)),
+            _SavedModelOverrides(_acp_model_overrides(store, model_name)),
         ]
         session_agent = template.with_plugins(bound, model=selected_model)
         await stack.enter_async_context(session_agent)
         surfaces = tuple(loader.acp_surfaces().values())
-        config = await _session_config(session, store=store, effective=effective, configured=plugin_capabilities)
+        config = await _session_config(
+            session,
+            store=store,
+            effective=effective,
+            configured=plugin_capabilities,
+            global_file_paths=active_global_file_paths(loader.loaded_plugins()),
+        )
     except BaseException:
         with CancelScope(shield=True):
             await _close_session_parts(loader, stack, 'error')
@@ -610,10 +620,10 @@ async def open_acp_agent(
 
     `workspace` is where `pax acp` started; each session loads its own `SessionPlugins` rooted at the folder
     the client opens (`session.cwd`) and closes it on `session/close` or when this context exits. By default,
-    loads the user's enabled, drop-in, and `-x` plugins (excluding `ask_user`, and without reading
-    `.clai/settings.json`), applying their capabilities and model providers, with `acp.*` settings configuring
+    loads the user's enabled, drop-in, and `-x` plugins (excluding `ask_user` and `project_hooks`, and without
+    reading `.pax/settings.json`), applying their capabilities and model providers, with `acp.*` settings configuring
     approval, sub-agents, prompt capabilities, the model list, and client MCP servers. Pass `stock=True` to opt
-    out and serve `open_stock_agent` alone.
+    out and serve `open_configured_stock_agent` alone.
 
     ACP fixes its surface at `initialize`, before any session exists, so the plugins' `ACPSurface`s come from a
     launch-scoped load rooted at `workspace` that fires no session events; `commands` and `usage` then run on
@@ -637,7 +647,7 @@ async def open_acp_agent(
             raise ValueError('--stock cannot be combined with launch_plugins')
         composed = compose(())
         permissions = Permissions[None](effective.acp_approval)
-        async with open_stock_agent(
+        async with open_configured_stock_agent(
             workspace=workspace,
             model=model,
             capabilities=[permissions, KeepDelegatesChecked[None](permissions=permissions)],
@@ -657,8 +667,9 @@ async def open_acp_agent(
                 await adapter.close()
         return
 
-    if 'ask_user' in launch_plugins:
-        raise ValueError('`ask_user` cannot run under `acp` (requires a terminal)')
+    for plugin_name in launch_plugins:
+        if (excluded_reason := _EXCLUDED_PLUGINS.get(plugin_name)) is not None:
+            raise ValueError(f'`{plugin_name}` cannot run under `acp` ({excluded_reason})')
     console = Console(file=sys.stderr, force_terminal=False)
     process = ProcessPlugins[None](store=store, builtin=STOCK_PLUGINS, launch=launch_plugins)
     if launch_plugins:
@@ -717,7 +728,7 @@ async def open_acp_agent(
         session_events=False,
     )
     try:
-        await surface_loader.load_all(exclude=_EXCLUDED_PLUGINS)
+        await surface_loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
         composed = compose(tuple(surface_loader.acp_surfaces().values()))
     finally:
         with CancelScope(shield=True):

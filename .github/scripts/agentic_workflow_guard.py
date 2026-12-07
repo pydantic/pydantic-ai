@@ -39,6 +39,7 @@ budget before anyone noticed, documented in #6766:
   every lock's wrapper put the checkout ahead of installed packages on `sys.path` (#12815).
 - `engine_runtime_lock` — an agent job that does not install the imported engine definition's
   hash-locked runtime first gets dependency versions that vary from run to run.
+- `agent_setup_checkout` — an agent job's setup steps run before any pull request checkout.
 - `compiler_version_compatibility` — the compiler version in every generated lock
   must not appear in gh-aw's live blocked-version policy.
 - `lock_regenerated` — `.github/workflows/AGENTS.md` requires a recompiled
@@ -133,7 +134,7 @@ SYS_PATH_PREPEND = re.compile(r'^\s*sys\.path\.insert\(\s*0\s*,', re.MULTILINE)
 
 # The agent-start recheck fetches the controller through the contents API with no `ref`,
 # which serves the default branch, then runs `check` from the file it fetched. A workspace
-# copy can come from the PR head or its base branch.
+# copy can come from the branch a run is dispatched on.
 AGENT_START_HEALTH_CHECK = re.compile(
     r'/contents/\.github/scripts/agent_provider_health\.py"(?:\s|\\)*>\s*(?P<path>"[^"]+")\s*'
     r'python3\s+(?P=path)\s+check\b'
@@ -160,6 +161,37 @@ ENGINE_RUNTIME_VALUES = {'lock_version': r'\d+\.\d+\.\d+', 'lock_blob': '[0-9a-f
 # The program or module of a package install: pip under any name, `-m pip`, `uv pip` or pipx. `uv tool`
 # is the other form. Flags may stand anywhere in the command.
 PACKAGE_INSTALLER = re.compile(r'(?:-m)?pip[\d.]*|pipx')
+
+DEFAULT_BRANCH_REF = '${{ github.event.repository.default_branch }}'
+# A checkout of one of these refs, or without `ref`, takes the commit the event runs on. That is the
+# merge commit under the events below, and a branch of this repository under any other event.
+EVENT_REFS = frozenset({'', '${{ github.ref }}', '${{ github.sha }}', '${{ job.workflow_sha }}'})
+PULL_REQUEST_EVENTS = ('pull_request', 'merge_group')
+# gh-aw's `Checkout PR branch` script, and the commands that can put other content in the workspace.
+PULL_REQUEST_CHECKOUT = re.compile(
+    r'checkout_pr_branch\.cjs|\bgh\s+(?:pr\s+checkout|repo\s+clone)(?![\w-])|'
+    r'\bgit(?:\s+-[cC]\s+[^\s-]\S*|\s+-[\w-]+(?:=\S+)?)*\s+'
+    r'(?:am|apply|checkout|cherry-pick|clone|merge|pull|read-tree|rebase|reset|restore|switch|worktree)(?![\w-])'
+)
+# The actions an agent job may run on a pull request checkout. None of them sets up a tool.
+ACTIONS_ON_PULL_REQUEST_CHECKOUT = frozenset(
+    {'actions/checkout', 'actions/download-artifact', 'actions/github-script', 'actions/upload-artifact'}
+)
+# A package manager, a version manager, an install script, a script from the workspace, or Python other
+# than with `-I` or `-P` followed by `-c`, `-m` or a script under `$RUNNER_TEMP` or `/tmp`.
+SETUP_COMMAND = re.compile(
+    r'(?<![\w.-])(?:'
+    r'npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx|deno|node-gyp|'
+    r'uv|uvx|pip[\d.]*|pipx|poetry|pdm|hatch|rye|pixi|conda|mamba|virtualenv|'
+    r'python[\d.]*(?!\s+-(?=\w*[IP])\w+\s+(?:-[cm]|["\']?(?:\$\{?RUNNER_TEMP\}?|/tmp)/))|'
+    r'fnm|nvm|volta|pyenv|asdf|mise|brew|cargo|gem|bundle|apt|apt-get'
+    r')(?![\w./-])|\binstall[\w-]*\.sh\b|(?<![\w/.}-])\.github/|(?:^|[;&|])\s*\./|'
+    r'(?<![\w./-])(?:bash|sh|source)\s+["\']?(?:\$\{?GITHUB_WORKSPACE\b|[\w.])',
+    re.MULTILINE,
+)
+# A heredoc written to a file, whose text the step does not run.
+HEREDOC_FILE = re.compile(r'^cat <<-?[\'"]?(\w+)[\'"]? *>.*?^\1$', re.MULTILINE | re.DOTALL)
+COMMENT_LINE = re.compile(r'^\s*#.*$', re.MULTILINE)
 
 NEEDS_REFERENCE = re.compile(r'\bneeds\.([A-Za-z_][A-Za-z0-9_-]*)')
 EXPRESSION_BLOCK = re.compile(r'\$\{\{(.*?)\}\}', re.DOTALL)
@@ -870,6 +902,54 @@ def check_engine_sys_path_order(lock: Path) -> list[Violation]:
             'engine-sys-path-order',
             'The compiled engine wrapper (`AGENT_MODULE`) contains a `sys.path.insert(0, ...)` statement. '
             'Import an engine revision that includes #12818 in `shared/engine-zai.md` and recompile.',
+        )
+    ]
+
+
+def check_agent_setup_checkout(lock: Path) -> list[Violation]:
+    """An agent job's setup steps must all run before a step that puts pull request content in the workspace.
+
+    Only the steps before the engine count; a lock without an engine step has every step checked.
+    """
+    workflow = _as_mapping(yaml.safe_load(lock.read_text(encoding='utf-8')))
+    raw_events = workflow.get('on')
+    events = set(_as_mapping(raw_events)) or _as_strings(raw_events)
+    on_pull_request = any(event.startswith(PULL_REQUEST_EVENTS) for event in events)
+    steps = _as_mapping(_as_mapping(workflow.get('jobs')).get('agent')).get('steps')
+    checked_out_by: str | None = None
+    late: list[str] = []
+    for raw_step in steps if _is_object_sequence(steps) else ():
+        step = _as_mapping(raw_step)
+        if step.get('id') == 'agentic_execution':
+            break
+        inputs = _as_mapping(step.get('with'))
+        action = str(step.get('uses', '')).partition('@')[0]
+        label = str(step.get('name') or action or step.get('id') or 'an unnamed step')
+        script = f'{step.get("shell", "")}\n{step.get("run", "")}\n{inputs.get("script", "")}'
+        script = COMMENT_LINE.sub('', HEREDOC_FILE.sub('', script)).replace('\\\n', ' ')
+        if checked_out_by is None:
+            ref = str(inputs.get('ref') or '')
+            match = PULL_REQUEST_CHECKOUT.search(script)
+            if match is None and (
+                action != 'actions/checkout' or ref == DEFAULT_BRANCH_REF or (ref in EVENT_REFS and not on_pull_request)
+            ):
+                continue
+            checked_out_by = label
+            # The rest of the step that checks the pull request out counts too.
+            script = script[match.end() :] if match is not None else ''
+            action = ''
+        if (action and action not in ACTIONS_ON_PULL_REQUEST_CHECKOUT) or SETUP_COMMAND.search(script):
+            late.append(label)
+    if not late:
+        return []
+    return [
+        Violation(
+            str(lock),
+            'agent-setup-checkout',
+            f'The agent job runs setup steps after `{checked_out_by}` puts pull request content in the workspace: '
+            f'{", ".join(f"`{label}`" for label in late)}. Check out the default branch first, set '
+            '`checkout.pull-request: false`, check out a pull request in `pre-agent-steps:` after every setup step, '
+            'and recompile.',
         )
     ]
 
@@ -1852,6 +1932,51 @@ def check_at_claude_maintainer_threads(workflows_dir: Path = WORKFLOWS_DIR) -> l
     return violations
 
 
+def check_at_claude_setup_checkout(workflows_dir: Path = WORKFLOWS_DIR) -> list[Violation]:
+    """Every checkout in `at-claude.yml` must take the default branch, so the setup steps after it run its code.
+
+    `claude-code-action` checks out the pull request itself, after the setup steps.
+    """
+    source = workflows_dir / 'at-claude.yml'
+    if not source.is_file():
+        return [Violation(str(source), 'at-claude-setup-checkout', '@claude workflow is missing.')]
+    jobs = _as_mapping(_as_mapping(yaml.safe_load(source.read_text(encoding='utf-8'))).get('jobs'))
+    offending: list[str] = []
+    for name, raw_job in jobs.items():
+        steps = _as_mapping(raw_job).get('steps')
+        pending: list[object] = [*steps] if _is_object_sequence(steps) else []
+        # `pending` grows while it is read, so the steps of a `parallel:` group are checked too.
+        visited: set[int] = set()
+        for raw_step in pending:
+            # A YAML alias can put a group inside itself. `_as_mapping` copies, so track the parsed object.
+            if id(raw_step) in visited:
+                continue
+            visited.add(id(raw_step))
+            step = _as_mapping(raw_step)
+            group = step.get('parallel')
+            pending.extend(group if _is_object_sequence(group) else ())
+            inputs = _as_mapping(step.get('with'))
+            # The runner splits the action path on `/` and `\` and drops empty segments.
+            path = str(step.get('uses', '')).partition('@')[0].casefold()
+            if [part for part in re.split(r'[/\\]', path) if part][:2] == ['actions', 'checkout'] and (
+                inputs.get('ref') != DEFAULT_BRANCH_REF
+                or {str(key).lower() for key in inputs} & {'repository', 'github-server-url'}
+            ):
+                offending.append(name)
+                break
+    if not offending:
+        return []
+    return [
+        Violation(
+            str(source),
+            'at-claude-setup-checkout',
+            f'Every `actions/checkout` step must set `ref: {DEFAULT_BRANCH_REF}`, without `repository` or '
+            "`github-server-url`, so the setup steps after it run this repository's default branch; `claude-code-action` checks out the pull request itself. Jobs: "
+            f'{", ".join(f"`{name}`" for name in offending)}.',
+        )
+    ]
+
+
 def changed_files(base_ref: str) -> list[str]:
     """Return paths changed relative to `base_ref` (empty if git can't resolve it)."""
     try:
@@ -1892,6 +2017,7 @@ def run_checks(
         violations += check_daily_aic_guardrail(lock)
         violations += check_engine_sys_path_order(lock)
         violations += check_engine_runtime_lock(lock)
+        violations += check_agent_setup_checkout(lock)
     for source in sources:
         violations += check_safe_output_job_max(source)
         violations += check_timeout_declared(source)
@@ -1909,6 +2035,7 @@ def run_checks(
     violations += check_provider_health_monitor(workflows_dir)
     violations += check_assigned_alert_metadata_gate(workflows_dir)
     violations += check_at_claude_maintainer_threads(workflows_dir)
+    violations += check_at_claude_setup_checkout(workflows_dir)
     if compatibility is not None:
         violations += check_compiler_version_compatibility(locks, compatibility)
     if changed:

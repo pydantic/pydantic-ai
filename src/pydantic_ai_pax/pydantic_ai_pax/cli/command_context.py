@@ -2,12 +2,11 @@
 
 import threading
 from collections.abc import Callable, Collection, Iterable, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter
 
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_pax.commands import Command, set_completions
@@ -91,7 +90,7 @@ class CommandContext:
         project, root = self.project, self.project.root
         stored = self._stored_approvals()
         if root is None and not stored:
-            raise ValueError('No project file: Pax looks for .clai/settings.json from here up to the repository root.')
+            raise ValueError('No project file: Pax looks for .pax/settings.json from here up to the repository root.')
         match args:
             case [] | ['list']:
                 return _project_listing(project, stored)
@@ -195,10 +194,15 @@ class CommandContext:
         updated = self.settings.model_dump(exclude_unset=True)
         updated[SETTING_FIELDS[key]] = value
         settings = Settings.model_validate(updated)
-        if key == 'model' and settings.model:
+        checked = settings.model if key == 'model' else settings.decision_model if key == 'run.decision_model' else None
+        if checked:
             from pydantic_ai_pax.models.model_catalog import check_installed
 
-            check_installed(settings.model)
+            try:
+                check_installed(checked)
+            except ValueError as exc:
+                # The name can come from an approved project file, and the message is printed to the terminal.
+                raise ValueError(terminal_text(str(exc), keep='')) from exc
         return value, settings
 
     def model_settings(self, model: str) -> ModelSettings | None:
@@ -210,9 +214,9 @@ class CommandContext:
 
     def model_overrides(self, model: str) -> ModelSettings | None:
         """The saved overrides alone, for `agent.run(model_settings=...)`, where they beat every other setting."""
-        from pydantic_ai_pax.models.model_settings import model_settings_from_json
+        from pydantic_ai_pax.models.model_settings import saved_model_overrides
 
-        return model_settings_from_json(self.store.model_settings(model)).to_model_settings()
+        return saved_model_overrides(self.store, model)
 
     def live_model_overrides(self, model: str) -> Callable[[object], ModelSettings]:
         """`model_overrides(model)` for a run, read again before each model request.
@@ -221,15 +225,9 @@ class CommandContext:
         request. Invalid saved settings raise `ValidationError` now, before the run starts; an
         invalid read later keeps the last valid settings instead of failing the running turn.
         """
-        current = self.model_overrides(model) or ModelSettings()
+        from pydantic_ai_pax.models.model_settings import live_model_overrides
 
-        def resolve(_: object) -> ModelSettings:
-            nonlocal current
-            with suppress(ValidationError):
-                current = self.model_overrides(model) or ModelSettings()
-            return current
-
-        return resolve
+        return live_model_overrides(self.store, model)
 
     def model_defaults(self, model: str) -> 'FamilyDefaults':
         """Family defaults for a model name; for `model`, only those its saved overrides leave unset.
@@ -237,13 +235,9 @@ class CommandContext:
         Merged beneath `live_model_overrides(model)`, they make `model_settings(model)`. The saved
         overrides are read again on each call, so a field saved or reset mid-turn moves between the two.
         """
-        from pydantic_ai_pax.models.model_settings import default_model_settings
+        from pydantic_ai_pax.models.model_settings import family_model_defaults
 
-        def defaults(name: str) -> ModelSettings | None:
-            saved = self.store.model_settings(model)
-            return default_model_settings(model=name, saved=saved if name == model else {}, selected=saved)
-
-        return defaults
+        return family_model_defaults(self.store, model)
 
     def reset_setting(self, key: str) -> str:
         """Forget the saved override and apply the default now."""
