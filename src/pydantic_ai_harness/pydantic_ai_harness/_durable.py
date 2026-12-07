@@ -9,6 +9,7 @@ To carry more control-flow exceptions than `ModelRetry`, see `guardrails._shared
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -98,17 +99,18 @@ _unit_scope: ContextVar[str | None] = ContextVar('_unit_scope', default=None)
 def scoped_step_name(name: str) -> str:
     """`name`, scoped to the concurrent unit running now, if any, so its occurrences are counted apart from others'."""
     scope = _unit_scope.get()
-    return name if scope is None else f'{name}@{scope}'
+    return name if scope is None else f'{name}.unit-{scope}'
 
 
 async def run_in_unit_scope(key: str, body: Callable[[], Awaitable[T]]) -> T:
     """Run `body` with the step names it uses scoped under `key`, within the unit it runs in, if any.
 
     For an engine that identifies a step by its name and occurrence, so concurrent units can't read each other's
-    recorded results on recovery (https://github.com/pydantic/pydantic-ai/issues/14500).
+    recorded results on recovery (https://github.com/pydantic/pydantic-ai/issues/14500). The scope is a hash of the
+    keys, so it holds only characters the engines accept and two units' scopes don't collide.
     """
     outer = _unit_scope.get()
-    token = _unit_scope.set(key if outer is None else f'{outer}/{key}')
+    token = _unit_scope.set(hashlib.sha256(f'{outer}/{key}'.encode()).hexdigest()[:16])
     try:
         return await body()
     finally:

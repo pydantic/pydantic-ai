@@ -71,6 +71,12 @@ async def units_patched() -> bool:
         # Other work in the workflow started a step during the probe, which recorded nothing; recovery's probe finds
         # that step at this position, so it takes the same branch.
         patched = False
+    except BaseException as error:
+        # The probe didn't happen, so the next caller probes again.
+        del _units_patched[workflow_id]
+        probe.set_exception(error)
+        probe.exception()  # Retrieved here, so an unawaited probe doesn't warn.
+        raise
     probe.set_result(patched)
     return patched
 

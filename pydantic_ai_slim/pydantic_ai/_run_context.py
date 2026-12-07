@@ -1567,8 +1567,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
             UserError: If this `RunContext` isn't backed by a running agent in this process (e.g. the synthetic
                 context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
                 execution unit, where work it starts would be lost on replay, or the run is durable on an engine
-                that identifies each recorded unit by the order it starts in: DBOS, AWS Lambda, Absurd and pgtask
-                (https://github.com/pydantic/pydantic-ai/issues/14500).
+                that identifies each recorded unit by the order it starts in: DBOS, AWS Lambda, Absurd and pgtask,
+                until https://github.com/pydantic/pydantic-ai/issues/16537 lands.
         """
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):
@@ -1580,7 +1580,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
                     f'`ctx.in_flight` is not supported in {engine} runs yet: {engine} identifies each recorded {unit} '
                     f'by the order it starts in, so on recovery work running alongside the run could start its '
                     f'{durability.durable_unit_plural} in a different order and read the recorded result of another '
-                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call '
+                    f'{unit} (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call '
                     'itself instead.'
                 )
         # Read via `__dict__`, like `_cancellation` in `cancel`: the registry never crosses a durable boundary.

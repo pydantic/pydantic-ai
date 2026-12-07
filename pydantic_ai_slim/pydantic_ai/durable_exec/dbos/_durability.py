@@ -21,6 +21,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._enqueue import unit_bodies_run_here
+from pydantic_ai._usage_attribution import record_tool_call
 from pydantic_ai._utils import now_utc
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
@@ -42,6 +43,7 @@ from pydantic_ai.durable_exec._toolset import (
     DurableFunctionToolset,
     guarding_run_context,
     holds_tool_instance_defaults,
+    is_tool_return,
     record_tool_call_result,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
@@ -487,7 +489,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         """
         if not (self._child_workflow_toolsets and self.in_durable_context and ctx.workspace.attached):
             return tool_defs
-        if units_enabled():
+        if await self._units_patched():
             return tool_defs
         assert ctx.root_capability is not None
         set_metadata: list[SetToolMetadata[AgentDepsT]] = []
@@ -527,15 +529,18 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         return selects_child_workflow(tool_def.metadata, 'dbos')
 
     async def can_scope_concurrent_units(self) -> bool:
-        # A workflow recorded before units runs concurrent work as it did then.
-        return not self.in_durable_context or await units_patched()
+        return not self.in_durable_context or await self._units_patched()
+
+    async def _units_patched(self) -> bool:
+        """Whether this workflow runs concurrent work in units: not one recorded before them, nor a legacy one."""
+        return not self._in_legacy_workflow.get() and await units_patched()
 
     async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
         """Reserve the unit's step and run it in a workflow of its own, whose ID is derived from the run's and `key`.
 
         See `run_unit`. In a workflow recorded before units, the unit runs in the run's workflow, as it did then.
         """
-        if not self.in_durable_context or not await units_patched():
+        if not self.in_durable_context or not await self._units_patched():
             return await super().dispatch_concurrent_unit(ctx, key)
         workflow = self._concurrent_unit_workflow
         assert workflow is not None
@@ -548,7 +553,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if not units_enabled():
             return run
 
+        ran: list[bool] = []
+
         async def record(body: Callable[[], Awaitable[Any]]) -> CallToolResult:
+            ran.append(True)
             with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
                 return await record_tool_call_result(body())
 
@@ -557,6 +565,9 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
             # the unit re-applies them as a step's would.
             with unit_bodies_run_here() as run_here:
                 payload = await run(partial(record, body))
+            if not ran and is_tool_return(payload):
+                # The body counts a successful call as it returns; a replay skipped it.
+                record_tool_call(ctx.usage)
             return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
         return run_tool_call
@@ -575,7 +586,12 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         in_workflow = self.in_durable_context and not self._in_legacy_workflow.get()
         # A workflow recorded before units runs tools that make several workspace steps each alone, unless
         # child-workflow tools run alongside them (see `prepare_tools`).
-        if in_workflow and ctx.workspace.attached and not await units_patched() and not self._child_workflow_toolsets:
+        if (
+            self.in_durable_context
+            and ctx.workspace.attached
+            and not self._child_workflow_toolsets
+            and not await self._units_patched()
+        ):
             mode = 'sequential'
         key = (DBOS.workflow_id, ctx.run_id)
         reserve_events = (

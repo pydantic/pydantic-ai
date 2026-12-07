@@ -808,6 +808,11 @@ def guard_run_context(ctx: RunContext[AgentDepsT], *, unit_noun: str, container_
     )
 
 
+def is_tool_return(result: CallToolResult) -> bool:
+    """Whether a recorded tool call returned, which counts as a successful call."""
+    return isinstance(result, _ToolReturn | _ToolContentResult | _ToolReturnWithRawContent)
+
+
 _GUARDED_FIELDS = ('pending_messages', '_compaction_requests', '_cancellation')
 
 

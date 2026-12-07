@@ -1417,7 +1417,7 @@ async def test_in_flight_under_user_chosen_sequential_mode_follows_the_engine(st
         '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
         'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
         'units in a different order and read the recorded result of another unit '
-        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        '(https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
         if start_order
         else 'live work: 0'
     ]
@@ -1447,7 +1447,7 @@ async def test_in_flight_follows_an_engine_passed_per_run() -> None:
         '`ctx.in_flight` is not supported in Start-order journal stub runs yet: Start-order journal stub identifies '
         'each recorded unit by the order it starts in, so on recovery work running alongside the run could start its '
         'units in a different order and read the recorded result of another unit '
-        '(https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.'
+        '(https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.'
     ]
 
 

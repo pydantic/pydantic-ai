@@ -989,10 +989,17 @@ class TestParallelExecutionMode:
         assert returned == [[('r1', 'first'), ('r2', 'second')]] * 2
         step = 'par__function_toolset__tools.call_tool:record'
         stored = await checkpoints(pgtask_db, task_id)
-        assert {name.rsplit('-', 1)[1]: state for (name, _), state in stored.items() if name.startswith(step)} == {
-            'r1': {'result': 'first', 'kind': 'tool_return'},
-            'r2': {'result': 'second', 'kind': 'tool_return'},
+        # Each call's step is named after its own unit, so both are the first occurrence of their name.
+        units = {
+            (name, occurrence): state
+            for (name, occurrence), state in stored.items()
+            if name.startswith(f'{step}.unit-')
         }
+        assert {occurrence for _, occurrence in units} == {0}
+        assert list(units.values()) in (
+            [{'result': 'first', 'kind': 'tool_return'}, {'result': 'second', 'kind': 'tool_return'}],
+            [{'result': 'second', 'kind': 'tool_return'}, {'result': 'first', 'kind': 'tool_return'}],
+        )
 
     async def test_background_tools_are_refused_when_tools_run_concurrently(self, pgtask_db: PGTaskDatabase) -> None:
         # Suspending ends the run, which would cancel a background task and lose its result
@@ -1216,6 +1223,6 @@ async def test_in_flight_is_refused(
 
 
 IN_FLIGHT_REFUSALS = {
-    'sequential': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
-    'parallel_ordered_events': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'sequential': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in pgtask runs yet: pgtask identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
 }

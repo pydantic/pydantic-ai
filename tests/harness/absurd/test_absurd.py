@@ -874,10 +874,11 @@ class TestParallelExecutionMode:
         async with running_task_context(absurd) as ctx:
             first = await agent.run('go')
         stored = await checkpoints(absurd, ctx.task_id)
-        assert {name.rsplit('-', 1)[1]: state for name, state in stored.items() if name.startswith(step)} == {
-            'r1': 'first',
-            'r2': 'second',
-        }
+        # Each call's step is named after its own unit, so neither is the other's first occurrence.
+        assert sorted(str(state) for name, state in stored.items() if name.startswith(f'{step}.unit-')) == [
+            'first',
+            'second',
+        ]
         order.delay = False
         async with reenter_running_task(absurd, ctx.task_id):
             second = await agent.run('go')
@@ -1238,6 +1239,6 @@ async def test_in_flight_is_refused(
 
 
 IN_FLIGHT_REFUSALS = {
-    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
-    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/14500). Run the work in the tool call itself instead.',
+    'sequential': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
+    'parallel_ordered_events': '`ctx.in_flight` is not supported in Absurd runs yet: Absurd identifies each recorded step by the order it starts in, so on recovery work running alongside the run could start its steps in a different order and read the recorded result of another step (https://github.com/pydantic/pydantic-ai/issues/16537). Run the work in the tool call itself instead.',
 }

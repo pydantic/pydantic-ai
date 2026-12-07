@@ -563,6 +563,8 @@ has to release them in `flush`. Under `AWSLambdaDurability`, the calls that have
 without suspending first: one that waits on something else first, such as a concurrency limit,
 misses the operation and the script waits on it indefinitely. An exception that `run` raises
 itself reaches the script as a `RuntimeError` naming only its type.
+Under `DBOSDurability`, `AbsurdDurability` or `PGTaskDurability`, each call is named in the order the scheduler
+starts it, so a scheduler has to start calls in the same order on every execution of the workflow.
 
 ## API
 
