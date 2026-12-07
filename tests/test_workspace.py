@@ -2516,3 +2516,23 @@ async def test_a_wrapper_overriding_file_methods_gets_move_and_copy_through_them
     root = tmp_path.resolve()
     assert logged.writes == [str(root / 'copied' / 'x.txt'), str(root / 'b.txt')]
     assert tree() == {'b.txt': 'a', 'copied': None, 'copied/x.txt': 'x', 'dir': None, 'dir/x.txt': 'x'}
+
+
+@posix_only
+async def test_a_refused_write_leaves_a_symlink_at_the_destination(tmp_path: Path) -> None:
+    """The file methods replace a link by removing it and writing a file, so the write must be allowed first."""
+    (tmp_path / 'a.txt').write_text('a')
+    (tmp_path / 'b.txt').write_text('b')
+    (tmp_path / 'to_b').symlink_to('b.txt')
+    before = _local_tree(tmp_path)
+
+    class NoWrites(WrapperWorkspace):
+        async def write_bytes(self, path: str, data: bytes) -> None:
+            raise WorkspaceReadOnlyError(f'no writes to {path!r}')
+
+    blocked = NoWrites(Workspace(LocalWorkspaceBackend(tmp_path)))
+    for operation in (blocked.copy, blocked.move):
+        with pytest.raises(WorkspaceReadOnlyError, match='no writes'):
+            await operation('a.txt', 'to_b')
+
+    assert _local_tree(tmp_path) == before

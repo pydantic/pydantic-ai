@@ -845,14 +845,23 @@ class Workspace(WorkspaceBackend):
     ) -> None:
         paths = self.paths
         data = await self.read_bytes(source)
+        temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
         if mover is None:
             # `write_bytes` writes through a symlink, so a link at `destination` is replaced rather than its target.
             real_parent = await self.realpath(paths.dirname(destination))
-            if await self.realpath(destination) != paths.join(real_parent, paths.basename(destination)):
+            if await self.realpath(destination) == paths.join(real_parent, paths.basename(destination)):
+                return await self.write_bytes(destination, data)
+            # Stage the data beside the link first, so a write this workspace refuses fails while the link is
+            # still there.
+            try:
+                await self.write_bytes(temporary, data)
                 await self.remove(destination)
-            await self.write_bytes(destination, data)
+                await self.write_bytes(destination, data)
+            finally:
+                # Shield only this bounded removal of the staged copy, as the shell filesystem does.
+                with anyio.move_on_after(_SHELL_CLEANUP_TIMEOUT, shield=True), suppress(Exception):
+                    await self.remove(temporary)
             return
-        temporary = paths.join(paths.dirname(destination), f'.pydantic-ai-{uuid.uuid4().hex}.tmp')
         try:
             await self.write_bytes(temporary, data)
             await mover.move(temporary, destination)
