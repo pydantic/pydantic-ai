@@ -372,6 +372,11 @@ def _replies_to(message: ModelMessage, call_ids: set[str]) -> bool:
     )
 
 
+def _ends_with_empty_request(messages: Sequence[ModelMessage]) -> bool:
+    """Whether *messages* ends with a request with no parts, as core's `compact_history` adds for the next turn."""
+    return len(messages) > 1 and isinstance(last := messages[-1], ModelRequest) and not last.parts
+
+
 def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     """Find a cutoff index that keeps *keep* tail messages without splitting tool pairs.
 
@@ -380,6 +385,10 @@ def find_safe_cutoff(messages: list[ModelMessage], keep: int) -> int:
     The tail also reaches back to the latest response when it names a workspace, as the next run
     finds its workspace there.
     """
+    if _ends_with_empty_request(messages):
+        # Compacting between turns, core adds the request being answered with no parts: the newest message kept
+        # is the one before it, as in the run that continues the history.
+        return find_safe_cutoff(messages[:-1], keep)
     keep = max(keep, 1)
     if len(messages) <= keep:
         return 0
@@ -471,6 +480,8 @@ def find_token_cutoff(
     target retains the legacy behavior below. Either way the suffix also reaches back to the latest
     response when it names a workspace, as the next run finds its workspace there.
     """
+    if _ends_with_empty_request(messages):
+        return find_token_cutoff(messages[:-1], target_tokens, tokenizer)
     if has_reported_usage(messages):
         counts = estimate_message_tokens(messages, tokenizer)
 
