@@ -612,9 +612,14 @@ class UnmarkedRating(BaseModel):
     ] = Field(description='How severe is the problem?')
 
 
-async def test_a_rubric_over_the_limit_is_refused(allow_model_requests: None, capture_model: OpenAIDecisionsModel):
+async def test_a_rubric_over_the_limit_is_refused(allow_model_requests: None):
+    """The rubric is refused while the request is built, before anything is sent, so there is no exchange to record.
+
+    The transport fails the test if a request is sent anyway.
+    """
+    model = mock_model(lambda _: pytest.fail('a refused rubric must not send a request'))
     with pytest.raises(UserError, match='is a rubric of 11 levels, and this model scores at most 10'):
-        await Agent(capture_model, output_type=Rating).run('Checkout is down for every customer.')
+        await Agent(model, output_type=Rating).run('Checkout is down for every customer.')
 
 
 @pytest.mark.vcr
