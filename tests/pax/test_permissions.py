@@ -13,6 +13,7 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenie
 from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturn, ToolReturnPart
+from pydantic_ai.models import AbstractModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
@@ -51,6 +52,7 @@ from pydantic_ai_pax.runtime.permissions import (
     decision,
     proposed_diff,
     require_tool_approval,
+    review_call,
     session_permissions,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -535,6 +537,23 @@ async def test_auto_asks_the_runs_model_before_the_user(command: str, answer: st
     else:
         prompt = reviewed[0]
         assert 'please list the files' in prompt and 'REVIEWERS' not in prompt and command in prompt
+
+
+class _RealtimeLikeModel(AbstractModel):
+    """A model identity that is not a request-response `Model`, like a realtime model."""
+
+    @property
+    def model_name(self) -> str:
+        return 'voice'
+
+    @property
+    def system(self) -> str:
+        return 'realtime'
+
+
+async def test_without_a_request_response_model_the_review_leaves_the_call_to_the_user() -> None:
+    ctx = RunContext[None](deps=None, model=_RealtimeLikeModel(), usage=RunUsage())
+    assert await review_call(ctx, ToolCallPart('run_command', {'command': 'ls'})) is False
 
 
 def test_settings_copy_the_harness_permission_mode() -> None:

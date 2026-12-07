@@ -12,7 +12,7 @@ import difflib
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypeGuard, cast
+from typing import Any, Literal, TypeGuard
 
 from pydantic import BaseModel, ValidationError
 
@@ -25,7 +25,6 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
 from pydantic_ai.tools import (
     AgentDepsT,
     DeferredToolApprovalResult,
@@ -36,6 +35,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
+from pydantic_ai_harness._models import is_request_response_model
 from pydantic_ai_harness.approval_reviewer import ApprovalReviewer
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
@@ -57,8 +57,8 @@ from pydantic_ai_pax.runtime.task_prompts import is_delegate_tool
 MODES: dict[PermissionMode, str] = {
     'full': 'Full access: everything runs without asking.',
     'auto': (
-        'Auto: file edits run; a reviewer model clears other commands or asks you; '
-        'commands that delete, push, install, or reach the network always ask.'
+        'Auto: file edits run; a reviewer model clears commands or asks you; '
+        'commands matching a risky pattern (rm -rf, git push, sudo, curl, installs) always ask.'
     ),
     'read-only': 'Read only: every file write and command asks first.',
 }
@@ -112,8 +112,9 @@ async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
 
     It sees the call and the user's prompts, never tool results, so text the agent read can't talk it into approving.
     """
-    # Pax runs request-response models only.
-    reviewer = ApprovalReviewer[Any](cast('Model[Any]', ctx.model), question=REVIEW_QUESTION, include_conversation=True)
+    if not is_request_response_model(ctx.model):
+        return False
+    reviewer = ApprovalReviewer[Any](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
     cleared = await reviewer.handle_deferred_tool_calls(
         replace(ctx, messages=_user_prompts(ctx.messages)), requests=DeferredToolRequests(approvals=[call])
     )

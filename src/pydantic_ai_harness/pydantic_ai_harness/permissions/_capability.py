@@ -255,7 +255,12 @@ class Permissions(AbstractCapability[AgentDepsT]):
         """Refuse a call a rule denies, and hold one asked about until it is approved, unless remembered or reviewed."""
         mode = self.mode_for(ctx)
         decision = self._settle(ctx, call.tool_name, await self._decide(ctx, mode, tool_def=tool_def, args=args))
-        if decision.verdict == 'ask' and decision.review and self.review is not None and await self.review(ctx, call):
+        if (
+            decision.verdict == 'ask'
+            and decision.review
+            and self.review is not None
+            and await self.review(ctx, replace(call, args=args))
+        ):
             decision = decision._replace(verdict='allow', source='reviewed')
         _trace(ctx, mode, decision)
         if decision.verdict == 'allow':

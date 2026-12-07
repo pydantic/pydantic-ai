@@ -1052,6 +1052,27 @@ class TestPermissionsReview:
         runs = outcome == 'run' or (outcome == 'review' and clears)
         assert output == 'ran' if runs else isinstance(output, DeferredToolRequests)
 
+    async def test_the_review_sees_the_validated_arguments_the_tool_runs_with(self) -> None:
+        reviewed: list[object] = []
+
+        async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
+            reviewed.append(part.args)
+            return True
+
+        def change(x: int) -> str:
+            return f'ran {x!r}'
+
+        agent = Agent[None, 'str | DeferredToolRequests'](
+            _calls(('change', {'x': '1'})),
+            deps_type=type(None),
+            output_type=[str, DeferredToolRequests],
+            tools=[Tool(change, annotations=ToolAnnotations(read_only=False))],
+            capabilities=[Permissions('auto', review=review)],
+        )
+
+        assert (await agent.run('go')).output == 'ran 1'
+        assert reviewed == [{'x': 1}]
+
     async def test_a_cleared_call_still_needs_the_approval_its_tool_requires(self) -> None:
         async def review(ctx: RunContext[None], part: ToolCallPart) -> bool:
             return True

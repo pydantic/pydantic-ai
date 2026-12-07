@@ -469,12 +469,16 @@ Gotchas:
   recorded step or activity: keep the approver quick, and on Lambda set `timeout=...`.
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
+- `review=async (ctx, call) -> bool` decides, in `'auto'`, the calls nothing else decides (commands no rule or
+  `ask_commands` pattern matches, tools annotated `read_only=False`), inline before they run: `True` runs the call,
+  `False` holds it for the person. Wrap an `ApprovalReviewer` (`handle_deferred_tool_calls` with the one call) to ask
+  a model. A cleared call still needs any approval its own tool requires.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
   skips asking about the same tool and command or path for the rest of the conversation, via the caller-ownable
   `remembered` set; inside durable execution it is kept in the message history instead.
 - Delegates are only checked when `Permissions` reaches them: pass it in `SubAgents(shared_capabilities=[...])`.
 - Each decision is recorded on core's `execute_tool` span as `permissions.decision`, `.source` (`rule`, `mode`,
-  `approved`, `remembered`) and `.mode`; `.reason` only with `trace_include_content`.
+  `approved`, `remembered`, `reviewed`) and `.mode`; `.reason` only with `trace_include_content`.
 - `ask_commands` patterns and `rules` are a convenience, not a sandbox: use a sandbox workspace when the agent
   must not reach something. An allow rule trusts everything after its words (`find` allows `find . -delete`).
 - Commands with `$`, backticks, quoted operators, brace expansion, globbed command names, subshells,
