@@ -15,7 +15,7 @@ from ._types import TaskConfig
 
 
 def guard_task_enqueue(ctx: RunContext[AgentDepsT]) -> RunContext[AgentDepsT]:
-    """Make `ctx.enqueue()` raise inside a Prefect task-wrapped tool call."""
+    """Guard `ctx.enqueue()` inside a Prefect task-wrapped tool call: recorded where the task's result carries it, refused elsewhere."""
     return guard_run_context(ctx, unit_noun='task', container_noun='flow')
 
 

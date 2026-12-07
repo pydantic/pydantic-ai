@@ -6,7 +6,7 @@ The built-in `repo_context` plugin: the workspace's instruction files, through h
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 
 import anyio
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -64,10 +64,7 @@ class RepoContextSettings(BaseModel):
 class RepoContextPlugin(Plugin[RepoContextSettings, DepsT]):
     """`RepoContext`, anchored at the run workspace's working directory like the `coder` plugin."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[DepsT]) -> Self:
-        requires = {'global_files': [GLOBAL_FILES_FEATURE]}
-        return cls(host, host.settings(RepoContextSettings, requires=requires))
+    requires = {'global_files': [GLOBAL_FILES_FEATURE]}
 
     def __init__(self, host: PluginHost[DepsT], settings: RepoContextSettings) -> None:
         super().__init__(host, settings)

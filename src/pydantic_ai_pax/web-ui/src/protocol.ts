@@ -85,8 +85,8 @@ export interface Dialog {
 /** A tool call `/permissions` holds until the user approves it. */
 export interface ApprovalInfo {
   tool: string
-  action: 'command' | 'write'
-  /** The command, or the path the call writes. */
+  action: 'command' | 'write' | 'tool'
+  /** The command, the path the call writes, or the tool call and its arguments. */
   subject: string
   /** Why the session's permission mode asks. */
   reason: string

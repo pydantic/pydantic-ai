@@ -33,6 +33,7 @@ from pydantic_ai_pax.runtime.workspace_trust import (
     display_path,
     prompt_detail,
     repository_files,
+    repository_git_dirs,
     trust_command,
     trust_scope,
     undecided_notice,
@@ -132,6 +133,29 @@ async def test_trust_shows_what_it_covers(repository: Path) -> None:
             'Either way, these still wait for their own approval: ../.clai/settings.json (/project approve, /plugins enable).\n'
             '/trust yes trusts it; /trust no keeps it untrusted.'
         )
+    finally:
+        await shell.close('exit')
+
+
+async def test_trust_prefers_pax_over_legacy_clai_files(repository: Path) -> None:
+    """When both `.pax/` and `.clai/` files exist, `/trust` reports `.pax/`; otherwise it falls back to `.clai/`."""
+    (repository / '.clai').mkdir()
+    (repository / '.clai' / 'settings.json').write_text('{}')
+    (repository / '.clai' / 'mcp_servers.json').write_text('{}')
+    store = SettingsStore(repository.parent / 'config.db')
+    shell = shell_in(repository, store)
+    try:
+        output = await shell.commands.execute_async('/trust')
+        assert '.clai/settings.json (/project approve, /plugins enable)' in output
+        assert '.clai/mcp_servers.json (/mcp trust)' in output
+
+        (repository / '.pax').mkdir()
+        (repository / '.pax' / 'settings.json').write_text('{}')
+        (repository / '.pax' / 'mcp_servers.json').write_text('{}')
+        output = await shell.commands.execute_async('/trust')
+        assert '.pax/settings.json (/project approve, /plugins enable)' in output
+        assert '.pax/mcp_servers.json (/mcp trust)' in output
+        assert '.clai/' not in output
     finally:
         await shell.close('exit')
 
@@ -668,6 +692,62 @@ async def test_folder_authority_is_the_session_folder_s_trust_during_a_run(tmp_p
     assert await folder_authority(tmp_path) == 'operator'
 
 
+def test_repository_git_dirs_verifies_layouts_and_fails_closed(tmp_path: Path) -> None:
+    """`repository_git_dirs` verifies standard repos, bare-repo worktrees, and submodules, and fails closed on forged/invalid `.git`."""
+    repo = (tmp_path / 'repo').resolve()
+    (repo / '.git').mkdir(parents=True)
+    main_dirs = repository_git_dirs(trust_scope(repo))
+    assert main_dirs.repository == repo / '.git'
+    assert main_dirs.common_git == repo / '.git'
+    assert main_dirs.worktree_roots == frozenset()
+
+    # Bare repository with a verified linked worktree and a forged folder pointing at that worktree.
+    bare_git = (tmp_path / 'bare.git').resolve()
+    wt_gitdir = bare_git / 'worktrees' / 'wt'
+    wt_gitdir.mkdir(parents=True)
+    wt = (tmp_path / 'bare-wt').resolve()
+    wt.mkdir()
+    (wt / '.git').write_text(f'gitdir: {wt_gitdir}\n', encoding='utf-8')
+    (wt_gitdir / 'gitdir').write_text(f'{wt / ".git"}\n', encoding='utf-8')
+    (wt_gitdir / 'commondir').write_text('../..\n', encoding='utf-8')
+    bare_dirs = repository_git_dirs(trust_scope(wt))
+    assert bare_dirs.repository == bare_git
+    assert bare_dirs.common_git == bare_git
+    assert bare_dirs.worktree_roots == frozenset({wt})
+
+    forged = (tmp_path / 'forged').resolve()
+    forged.mkdir()
+    (forged / '.git').write_text(f'gitdir: {wt_gitdir}\n', encoding='utf-8')
+    forged_dirs = repository_git_dirs(trust_scope(forged))
+    assert forged_dirs.repository is None and forged_dirs.common_git is None
+
+    # Submodule resolves `repository` but keeps `common_git=None`.
+    sub_gitdir = repo / '.git' / 'modules' / 'sub'
+    sub_gitdir.mkdir(parents=True)
+    sub = (repo / 'sub').resolve()
+    sub.mkdir()
+    (sub / '.git').write_text(f'gitdir: {sub_gitdir}\n', encoding='utf-8')
+    sub_dirs = repository_git_dirs(trust_scope(sub))
+    assert sub_dirs.repository == sub_gitdir and sub_dirs.common_git is None
+
+    # Symlink `.git`, invalid `.git` file, and a stale TrustScope whose `.git` vanished fail closed.
+    sym_repo = tmp_path / 'sym-repo'
+    sym_repo.mkdir()
+    (sym_repo / '.git').symlink_to(repo / '.git')
+    assert repository_git_dirs(trust_scope(sym_repo)).repository is None
+
+    bad_git_repo = tmp_path / 'bad-git-repo'
+    bad_git_repo.mkdir()
+    (bad_git_repo / '.git').write_text('not a gitdir line\n', encoding='utf-8')
+    assert repository_git_dirs(trust_scope(bad_git_repo)).repository is None
+
+    vanished = (tmp_path / 'vanished').resolve()
+    (vanished / '.git').mkdir(parents=True)
+    stale_scope = trust_scope(vanished)
+    (vanished / '.git').rmdir()
+    assert repository_git_dirs(stale_scope).repository is None
+
+
 def test_display_path_abbreviates_home_and_sanitizes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = Path.home().resolve()
     home.mkdir(parents=True, exist_ok=True)
@@ -705,12 +785,20 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
         == 'No keeps its AGENTS.md and skills untrusted; .clai/settings.json still needs approval.'
     )
 
+    (repository / '.pax').mkdir()
+    (repository / '.pax' / 'settings.json').write_text('{}')
+    assert (
+        prompt_detail(trust, repository)
+        == 'No keeps its AGENTS.md and skills untrusted; .pax/settings.json still needs approval.'
+    )
+
     (repository / '.mcp.json').write_text('{}')
     assert (
         prompt_detail(trust, repository)
-        == 'No keeps its AGENTS.md and skills untrusted; .clai/settings.json and MCP servers still need approval.'
+        == 'No keeps its AGENTS.md and skills untrusted; .pax/settings.json and MCP servers still need approval.'
     )
 
+    (repository / '.pax' / 'settings.json').unlink()
     (repository / '.clai' / 'settings.json').unlink()
     assert (
         prompt_detail(trust, repository)

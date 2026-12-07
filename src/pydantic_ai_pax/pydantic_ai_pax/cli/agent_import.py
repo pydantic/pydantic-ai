@@ -11,7 +11,7 @@ import yaml
 from pydantic import ValidationError
 
 from pydantic_ai import Agent, AgentSpec
-from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.agent import AbstractAgent, ModelSpec
 from pydantic_ai.exceptions import UserError
 
 SPEC_SUFFIXES = ('.yaml', '.yml', '.json')
@@ -87,6 +87,12 @@ def _from_spec_file(path: str) -> tuple[AbstractAgent[None, object], str | None]
         raise TypeError(
             f'--agent {path}: the agent needs deps ({", ".join(str(field) for field in fields)}); '
             'pass deps from Python with chat(agent, deps=...) instead'
+        )
+    if isinstance(spec.model, ModelSpec):
+        # Pax's model resolver takes a model name, so a configured provider would be dropped without a word.
+        raise TypeError(
+            f'--agent {path}: a model with a configured provider is not supported yet; '
+            "give the model by name, as 'provider:model', or pass the agent from Python with chat(agent)"
         )
     try:
         agent = Agent.from_spec(spec, defer_model_check=True)
