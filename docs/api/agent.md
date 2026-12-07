@@ -23,6 +23,7 @@
             - InstrumentationSettings
             - EventStreamHandler
             - AgentSpec
+            - ModelSpec
             - CapabilityNamespace
             - AgentModelSettings
             - AgentInstructions
