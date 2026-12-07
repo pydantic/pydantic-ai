@@ -379,7 +379,8 @@ def _arg_matches(rule: PermissionRule[Any], value: object, glob: str, *, posix: 
 _WRITE_EVERY_OPERAND = frozenset({'tee', 'rm', 'truncate'})
 _WRITE_DESTINATION = frozenset({'cp', 'install', 'ln', 'mv'})
 _WRITE_IN_PLACE = frozenset({'sed', 'perl'})
-_IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i.*|--in-place.*')
+_IN_PLACE_OPTION = re.compile(r'-[A-Za-z]*i(.*)|--in-place=?(.*)')
+"""`sed -i` or `perl -i`, with the backup suffix, if any, as its group."""
 _WRITERS = _WRITE_EVERY_OPERAND | _WRITE_DESTINATION | _WRITE_IN_PLACE
 _TARGET_DIRECTORY = re.compile(r'--target-directory(?:=(.*))?|-[A-Za-z]*t(.*)')
 
@@ -417,9 +418,9 @@ def shell_write_targets(command: str) -> list[str] | None:
     """Best effort: the files a POSIX command writes, or `None` when it can't tell.
 
     `None` is for a command too complex or too long to split, holding a `#`, or naming its program with a pattern. Otherwise it is
-    the target of a `>`, `>>` or `>&` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, `ln`, and of
-    `sed -i` or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last
-    operand, also joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other
+    the target of a `>`, `>>` or `>&` redirection, the operands of `tee`, `rm`, `truncate`, `cp`, `install`, `ln` and
+    `mv`, with each in a `-t` directory or in the last operand, as for a directory, and the operands of `sed -i` or
+    `perl -i`, with their backup suffix. Scripts, `cd`, and commands that run other
     commands, such as `git apply` or `python x.py`, are not seen through.
     """
     # A `#` may start a comment, which the lexer would read as operands.
@@ -442,10 +443,13 @@ def shell_write_targets(command: str) -> list[str] | None:
         index, name = found
         options, operands = _split_options(segment.words[index + 1 :], target=name in _WRITE_DESTINATION)
         if name in _WRITE_DESTINATION:
-            # `mv` empties its sources, and a hard link from `ln` lets a later write reach its source.
-            targets += [*(operands if name in ('mv', 'ln') else ()), *_destinations(options, operands)]
-        elif name in _WRITE_EVERY_OPERAND or any(_IN_PLACE_OPTION.fullmatch(arg) for arg in options):
+            # Every operand, as an option's value can follow the destination, as in `install a b -m 0644`.
+            targets += [*operands, *_destinations(options, operands)]
+        elif name in _WRITE_EVERY_OPERAND:
             targets += operands
+        else:
+            suffixes = [match[1] or match[2] or '' for arg in options if (match := _IN_PLACE_OPTION.fullmatch(arg))]
+            targets += [f'{operand}{suffix}' for suffix in {*suffixes} for operand in operands] if suffixes else []
     return targets
 
 

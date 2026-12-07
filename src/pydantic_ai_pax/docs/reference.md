@@ -2613,7 +2613,7 @@ Outside `full`, Pax asks before every edit of a rule file: a file that steers la
 command and the files it writes, and for project settings which keys would still wait for `/project approve`.
 It offers **Approve** and **Deny** only: the answer covers that one call, so the next edit asks again.
 A file write is matched both as written and where its symlinks lead. Commands are matched on a best-effort
-reading of their write targets (redirections, `tee`, `rm`, `mv`, `cp`, `sed -i`, ...); a shell pattern there
+reading of their write targets (redirections, and the files `tee`, `rm`, `mv`, `cp`, `sed -i`, ... name); a shell pattern there
 asks, and scripts, `cd`, `git apply` and the like are not seen through. `run.rule_files` is user-only:
 a project file cannot set it, and removing a glob from it is how you let edits of those files run.
 
