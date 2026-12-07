@@ -105,7 +105,7 @@ def without_summaries(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
 
 
 SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
-"""How a release that stored a summary as a system prompt opened it."""
+"""The text opening the summary `SystemPromptPart` that earlier releases wrote; summaries are now a `CompactionPart`."""
 
 
 def is_legacy_summary(part: ModelRequestPart | ModelResponsePart) -> TypeGuard[SystemPromptPart]:

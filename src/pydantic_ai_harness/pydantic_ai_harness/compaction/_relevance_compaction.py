@@ -73,11 +73,10 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
     bridge_summary,
     extract_previous_summary,
     format_transcript,
-    is_legacy_summary,
     record_summary_calls,
     write_summary,
 )
-from pydantic_ai_harness.compaction._summary import WrittenSummary, is_summary_part, summary_request
+from pydantic_ai_harness.compaction._summary import WrittenSummary, is_legacy_summary, is_summary_part, summary_request
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span

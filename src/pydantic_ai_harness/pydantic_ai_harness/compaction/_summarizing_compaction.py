@@ -149,11 +149,6 @@ _DEFAULT_INSTRUCTIONS = (
     'You are a context summarization assistant. Extract the most important information from conversations.'
 )
 
-"""The text opening the summary `SystemPromptPart` that earlier releases wrote.
-
-Summaries are now a `CompactionPart`; this only recognizes ones in histories saved before that.
-"""
-
 # Anchored-incremental update instruction (opencode mechanism): the previous summary is fed
 # back as an anchor to update in place rather than a summary to re-summarize, which avoids
 # summary-of-summary decay.

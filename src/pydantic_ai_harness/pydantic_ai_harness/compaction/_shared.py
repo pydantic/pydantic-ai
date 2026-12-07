@@ -841,7 +841,7 @@ def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPro
     requests = takewhile(lambda message: isinstance(message, ModelRequest), messages)
     opening = takewhile(
         lambda part: isinstance(part, SystemPromptPart) or is_pinned(part) or is_receipt_part(part),
-        (part for message in requests for part in message.parts),
+        (part for message in requests if isinstance(message, ModelRequest) for part in message.parts),
     )
     latest = {
         part.context_id: part
