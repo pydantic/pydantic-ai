@@ -18,9 +18,8 @@ from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRu
 from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import KnownModelName, Model
-from pydantic_ai.output import OutputContext
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, RunContext
+from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend
 from pydantic_ai_harness._warn import (
@@ -697,33 +696,6 @@ class SubAgents(AbstractCapability[AgentDepsT]):
                 'Only one `SubAgents` on an agent can set `task_control`, since they would share the '
                 'task-control tools. Give the delegates to one of them.'
             )
-
-    async def after_output_process(
-        self, ctx: RunContext[AgentDepsT], *, output_context: OutputContext, output: Any
-    ) -> Any:
-        """Keep a top-level run with its own owner going while its background tasks work.
-
-        The run waits until they settle, or one asks a question, and their reports become its next request.
-        """
-        entry = RUN_OWNER.get()
-        # Only the run that opened the owner waits: not its delegations, nor runs its tools start.
-        if (
-            self.task_control is None
-            or entry is None
-            or entry[0] != (ctx.run_id or '')
-            or ctx.partial_output
-            or isinstance(output, DeferredToolRequests)
-        ):
-            return output
-        owner = entry[1]
-        # The run's own owner, so its top-level tasks are this run's.
-        if running := sum(record.parent_id is None and record.status == 'running' for record in owner.records.values()):
-            with ctx.tracer.start_as_current_span(
-                'sub_agents wait for tasks', attributes={'sub_agents.running_tasks': running}
-            ):
-                await owner.wait_children(None)
-        owner.queue_reports(conversation_id=ctx.conversation_id or ctx.run_id or '', parent_id=None)
-        return output
 
     def _require_bound_to(self, agent: Agent[Any, Any] | None) -> None:
         """Refuse a run where delegating to `agent` would not bring this capability along.

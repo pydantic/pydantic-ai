@@ -27,6 +27,7 @@ from pydantic_core import PydanticSerializationError
 from pydantic_ai import AgentRunResult, AgentStreamEvent, CapabilityEvent, RunContext, capture_run_messages
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler, on_event
 from pydantic_ai.exceptions import ModelRetry, RunCancelled, UserError
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
 from pydantic_ai.messages import (
     EnqueuedMessagesEvent,
     FinalResultEvent,
@@ -40,7 +41,6 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.output import OutputContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness._history import STORED_HISTORY_CONTEXT
 from pydantic_ai_harness._task_report import TaskOutputPart, TaskQuestionPart, make_task_output, make_task_question
@@ -261,6 +261,15 @@ UNSTARTED_OUTPUT = 'Task stopped before execution.'
 
 CANCELLED_ANSWER = 'No answer: this task is being cancelled. Stop working on it.'
 """What `ask_parent` returns to a task that was asked to stop while it waits for an answer."""
+
+
+@dataclass(kw_only=True)
+class _Tracked:
+    """A task's worker as in-flight work of the run that delegated it."""
+
+    registry: InFlightRegistry
+    detach: bool
+    work: InFlightWork[None]
 
 
 @dataclass(kw_only=True)
@@ -521,6 +530,7 @@ class DelegationTasks:
         self._emitters: dict[tuple[str, str | None], list[Emitter]] = {}
         self._starting: dict[str, int] = {}
         self._live: dict[str, _LiveRun] = {}
+        self._tracked: dict[str, _Tracked] = {}
         self._open = False
 
     @staticmethod
@@ -807,11 +817,15 @@ class DelegationTasks:
         task_id: str | None = None,
         resumable: bool = True,
         working_directory: str | None = None,
+        in_flight: InFlightRegistry | None = None,
+        detach: bool = False,
     ) -> str:
         """Start or resume a child; foreground waiting can be released by `background`.
 
         `task_id` names a new child, instead of a generated ID. A child is resumable unless `resumable`
-        is off or its agent is one of `one_shot`.
+        is off or its agent is one of `one_shot`. `in_flight`, the delegating run's registry, tracks the
+        child while it works: the run waits for it before ending, or with `detach` only lists it. A child
+        waiting for an answer isn't tracked, so the run doesn't wait for a question it may not answer.
         """
         if not self._open:
             raise RuntimeError('Delegation task owner is closed')
@@ -847,6 +861,9 @@ class DelegationTasks:
         # Even a worker cancelled before it ran ends a wait for its task.
         worker.add_done_callback(lambda _: self._wake())
         self._workers[record.id] = worker
+        worker.add_done_callback(lambda _: self._untrack(record.id, worker))
+        if in_flight is not None:
+            self._track(in_flight, record, detach=detach)
         if background:
             return self._receipt(record)
         waiter = asyncio.create_task(release.wait(), name=f'delegate-wait-{record.id}')
@@ -870,6 +887,38 @@ class DelegationTasks:
             waiter.cancel()
             with anyio.move_on_after(5, shield=True):
                 await asyncio.gather(waiter, return_exceptions=True)
+
+    def _track(self, in_flight: InFlightRegistry, record: DelegationTask, *, detach: bool) -> None:
+        """Track `record`'s worker in `in_flight`, unless the run that owns it has ended."""
+        worker = self._workers[record.id]
+
+        def cancel() -> None:
+            # A worker whose run ended is saving its record, which a cancellation would cut short.
+            if record.status == 'running':
+                worker.cancel()
+
+        try:
+            work = in_flight.register(
+                kind='delegation',
+                name=record.agent_name,
+                id=record.id,
+                on_end='detach' if detach else 'drain',
+                cancel=cancel,
+            )
+        except UserError:
+            return
+        self._tracked[record.id] = _Tracked(registry=in_flight, detach=detach, work=work)
+
+    def _untrack(self, task_id: str, worker: asyncio.Task[str] | None = None) -> _Tracked | None:
+        """Settle the task's in-flight work, as cancelled if its finished `worker` was."""
+        tracked = self._tracked.pop(task_id, None)
+        if tracked is None:
+            return None
+        if worker is not None and (worker.cancelled() or self.records[task_id].outcome == 'cancelled'):
+            tracked.work.cancel()
+        else:
+            tracked.registry.settle(tracked.work, error=None if worker is None else worker.exception())
+        return tracked
 
     def _prepare_record(
         self,
@@ -1187,7 +1236,7 @@ class DelegationTasks:
                 await self.save(record)
 
     async def wait_children(self, task_id: str | None) -> None:
-        """Wait for direct children before the child's final output can settle, or until one asks a question.
+        """Wait for direct children to settle, or until one asks a question.
 
         `None` waits for the children of the top-level run. A child waiting for an answer would otherwise
         wait for its parent forever, so its question ends the wait and the parent gets a turn to answer it.
@@ -1279,6 +1328,7 @@ class DelegationTasks:
             question_id=question_id, text=question, answer=asyncio.get_running_loop().create_future()
         )
         self._wake()
+        tracked = self._untrack(task_id)
         self.queue_reports(conversation_id=record.conversation_id, parent_id=record.parent_id)
         # Saved, so a process exit while it waits leaves the question in the interrupted task's output.
         record.pending_question = question
@@ -1294,6 +1344,8 @@ class DelegationTasks:
             record.pending_question = None
             if self._questions.get(task_id) is pending:
                 del self._questions[task_id]
+            if tracked is not None:
+                self._track(tracked.registry, record, detach=tracked.detach)
 
     def answer(self, task_id: str, *, question_id: str, answer: str) -> bool:
         """Answer the question a child is waiting on. `False` if it is not waiting on `question_id`."""
@@ -1342,7 +1394,7 @@ def enqueue_while_open(
 
 
 class DelegationReports(AbstractCapability[object]):
-    """Use core's queued-message seam for automated reports and child joins."""
+    """Use core's queued-message seam for automated reports."""
 
     def __init__(
         self,
@@ -1367,18 +1419,6 @@ class DelegationReports(AbstractCapability[object]):
             steer=lambda text: enqueue_while_open(ctx, UserPromptPart(text), priority='asap'),
         ):
             return await handler()
-
-    async def after_output_process(
-        self,
-        ctx: RunContext[object],
-        *,
-        output_context: OutputContext,
-        output: object,
-    ) -> object:
-        if self.task_id is not None and not ctx.partial_output:
-            await self.owner.wait_children(self.task_id)
-            self.owner.queue_reports(conversation_id=self.conversation_id, parent_id=self.task_id)
-        return output
 
     @on_event(EnqueuedMessagesEvent)
     async def delivered(self, ctx: RunContext[object], event: EnqueuedMessagesEvent) -> None:

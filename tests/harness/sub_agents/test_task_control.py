@@ -36,6 +36,7 @@ from pydantic_ai.exceptions import (
     UsageLimitExceeded,
     UserError,
 )
+from pydantic_ai.in_flight import InFlightWork, InFlightWorkEvent
 from pydantic_ai.messages import (
     CapabilityEvent,
     FinalResultEvent,
@@ -209,13 +210,14 @@ def echo_last_return(messages: list[ModelMessage]) -> ModelResponse:
 
 @dataclass
 class Recorder(AbstractCapability[Any]):
-    """Records every capability event the run emits, which in these runs are the `sub_agents` ones."""
+    """Records the `sub_agents` capability events the run emits."""
 
     events: list[CapabilityEvent] = field(default_factory=list[CapabilityEvent])
 
     @on_event(CapabilityEvent)
     async def record(self, ctx: RunContext[Any], event: CapabilityEvent) -> None:
-        self.events.append(event)
+        if event.kind.startswith('sub_agents.'):
+            self.events.append(event)
 
     def of(self, event_type: type[Any]) -> list[Any]:
         return [event for event in self.events if isinstance(event, event_type)]
@@ -2174,19 +2176,129 @@ def decisions(exporter: InMemorySpanExporter) -> list[tuple[str, dict[str, objec
 
 
 class OpensOnWait(SpanProcessor):
-    """Lets a blocked child finish only once the run waits for it, so the wait is certain to be recorded."""
+    """Lets a blocked child finish only once the run waits for it."""
 
     def __init__(self, gate: Gate) -> None:
         self.gate = gate
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
-        if span.name == 'sub_agents wait for tasks':
+        if span.name == 'in_flight drain':
             self.gate.opened.set()
+
+
+@dataclass
+class InFlightRecorder(AbstractCapability[Any]):
+    """Records the run's in-flight delegation events, and keeps their handles."""
+
+    events: list[InFlightWorkEvent] = field(default_factory=list[InFlightWorkEvent])
+    works: list[InFlightWork[Any]] = field(default_factory=list[InFlightWork[Any]])
+
+    @on_event(InFlightWorkEvent)
+    async def record(self, ctx: RunContext[Any], event: InFlightWorkEvent) -> None:
+        self.events.append(event)
+        if event.phase == 'started':
+            self.works.extend(ctx.in_flight.live(kind='delegation'))
+
+    def phases(self) -> list[tuple[str, str, str]]:
+        return [(event.phase, work.on_end, work.state) for event in self.events for work in event.work]
+
+
+class TestInFlight:
+    async def test_the_run_waits_for_its_background_task_before_it_ends(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        recorder = InFlightRecorder()
+        settings, _ = traced(False, OpensOnWait(gate))
+        parent = Agent(
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Slow.', background=True),
+                text('Waiting.'),
+                echo_last_return,
+            ),
+            capabilities=[controlled(researcher(slow)), recorder],
+        )
+        parent.instrument = settings
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert 'slow result' in task_texts(result.all_messages())[-1]
+        [work] = recorder.works
+        assert (work.kind, work.name, work.state) == ('delegation', 'researcher', 'succeeded')
+        assert sorted(recorder.phases()) == [
+            ('drained', 'drain', 'running'),
+            ('draining', 'drain', 'running'),
+            ('settled', 'drain', 'succeeded'),
+            ('started', 'drain', 'running'),
+        ]
+
+    async def test_a_failing_task_cancels_its_own_background_task(self) -> None:
+        gate = Gate()
+        inner = Agent(scripted(call('pause'), text('unreachable')), tools=[gate.pause], name='inner')
+        recorder = InFlightRecorder()
+
+        async def fail(messages: list[ModelMessage]) -> ModelResponse:
+            await gate.entered.wait()
+            raise RuntimeError('boom')
+
+        middle = Agent(
+            scripted(call('delegate_task', agent_name='inner', task='Slow.', background=True), fail),
+            name='middle',
+            capabilities=[SubAgents(agents=[SubAgent(inner)], task_control=TaskControl()), recorder],
+        )
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='middle', task='Go.'), echo_last_return),
+            capabilities=[SubAgents(agents=[SubAgent(middle)], task_control=TaskControl())],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert result.output.endswith('(failed):\nRuntimeError: boom')
+        [work] = recorder.works
+        assert (work.name, work.state) == ('inner', 'cancelled')
+
+    async def test_a_question_left_unanswered_does_not_keep_the_run_waiting(self) -> None:
+        asker = Agent(scripted(call('ask_parent', question='Which?'), text('unreachable')))
+        recorder = InFlightRecorder()
+        parent = Agent(
+            # The question may reach the model at its second request or a third.
+            scripted(
+                call('delegate_task', agent_name='researcher', task='Ask.', background=True),
+                text('Done.'),
+                text('Done.'),
+            ),
+            capabilities=[controlled(researcher(asker)), recorder],
+        )
+        with anyio.fail_after(WAIT):
+            result = await parent.run('Go.')
+        assert result.output == 'Done.'
+        assert '<task_question' in task_texts(result.all_messages())[-1]
+        # Settled when it asked; the run had ended by the time the owner stopped it.
+        [work] = recorder.works
+        assert work.state == 'succeeded'
+
+    async def test_an_application_owner_task_outlives_the_run_and_settles(self) -> None:
+        gate = Gate()
+        slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
+        recorder = InFlightRecorder()
+        parent = Agent(
+            scripted(call('delegate_task', agent_name='researcher', task='Slow.', background=True), text('Waiting.')),
+            capabilities=[controlled(researcher(slow)), recorder],
+        )
+        with anyio.fail_after(WAIT):
+            async with DelegationTasks().opened() as owner:
+                with owner.bind():
+                    await parent.run('Go.', conversation_id='session')
+                [work] = recorder.works
+                assert (work.on_end, work.state) == ('detach', 'running')
+                gate.opened.set()
+                await work.wait()
+        assert work.state == 'succeeded'
+        assert recorder.phases() == [('started', 'detach', 'running')]
+        [record] = owner.records.values()
+        assert (record.id, record.outcome) == (work.id, 'ok')
 
 
 class TestTaskControlTelemetry:
     @pytest.mark.parametrize('include_content', [False, True])
-    async def test_vetoes_backgrounding_and_waits_are_spans(self, include_content: bool) -> None:
+    async def test_vetoes_and_backgrounding_are_spans(self, include_content: bool) -> None:
         gate = Gate()
         slow = Agent(scripted(call('pause'), text('slow result')), tools=[gate.pause])
 
@@ -2217,7 +2329,6 @@ class TestTaskControlTelemetry:
                 {'sub_agents.agent_name': 'researcher', 'sub_agents.event': 'sub_agents.task_assigned', **reason},
             ),
             ('sub_agents task backgrounded', {'sub_agents.agent_name': 'researcher', 'sub_agents.reason': 'requested'}),
-            ('sub_agents wait for tasks', {'sub_agents.running_tasks': 1}),
         ]
 
     @pytest.mark.parametrize('include_content', [False, True])
@@ -2275,8 +2386,7 @@ class TestTaskControlTelemetry:
         with anyio.fail_after(WAIT):
             result = await parent.run('Go.')
         assert '">this</task_output>' in task_texts(result.all_messages())[-1]
-        spans = [span for span in decisions(exporter) if span[0] != 'sub_agents wait for tasks']
-        assert spans == [
+        assert decisions(exporter) == [
             (
                 'sub_agents vetoed',
                 {'sub_agents.agent_name': 'researcher', 'sub_agents.event': 'sub_agents.task_answer'},
@@ -3168,7 +3278,8 @@ class TestTaskControlBoundaries:
             return ModelResponse(parts=[ToolCallPart('delegate_task', args, tool_call_id='call_0')])
 
         parent = Agent(
-            scripted(delegate('First.'), delegate('Second.'), text('Waiting.'), text('Done.')),
+            # Each report may get a turn of its own.
+            scripted(delegate('First.'), delegate('Second.'), text('Waiting.'), text('Done.'), text('Done.')),
             name='durable',
             capabilities=[controlled(), *([RecordingDurability()] if durable else [])],
         )

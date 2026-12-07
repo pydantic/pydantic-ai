@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import warnings
 from collections.abc import AsyncIterable, Awaitable, Callable, Container, Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -33,6 +34,7 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.framing import register_tag, wrap
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.messages import (
     Authority,
     BaseToolReturnPart,
@@ -415,6 +417,25 @@ def _local_abilities(ctx: RunContext[AgentDepsT], sub_agent: SubAgent[AgentDepsT
     if ctx.in_durable_context:
         return False, False
     return sub_agent.resumable, sub_agent.can_ask_questions
+
+
+def _in_flight(
+    ctx: RunContext[Any], owner: DelegationTasks, background: bool
+) -> tuple[bool, InFlightRegistry | None, bool]:
+    """`background`, the run's in-flight registry, and whether the delegation outlives the run.
+
+    Only a top-level run of the application that bound `owner` leaves its delegations running. A durable run without
+    a registry, as on DBOS until https://github.com/pydantic/pydantic-ai/issues/14500, can't wait for a background
+    delegation, so it runs it in the foreground.
+    """
+    try:
+        in_flight = ctx.in_flight
+    except UserError as error:
+        if background and ctx.in_durable_context:
+            warnings.warn(f'`SubAgents` runs a background delegation in the foreground: {error}', stacklevel=2)
+            background = False
+        return background, None, False
+    return background, in_flight, not run_owned(owner) and DelegationTasks.child_id() is None
 
 
 def _new_task_id(ctx: RunContext[Any], owner: DelegationTasks) -> str:
@@ -880,6 +901,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         if (exhausted := self._call_budget_message(ctx, agent_name, sub_agent)) is not None:
             return exhausted
         if owner is not None:
+            background, in_flight, detach = _in_flight(ctx, owner, background)
 
             async def run(record: DelegationTask) -> str:
                 ended = await self._run_delegation(
@@ -898,6 +920,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                 backgroundable=_backgroundable(workspace),
                 resumable=sub_agent.resumable,
                 working_directory=directory,
+                in_flight=in_flight,
+                detach=detach,
             )
         ended = await self._delegate_recorded(ctx, agent_name, task, key)
         if ended is None:
@@ -1075,6 +1099,7 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
         backgroundable = _backgroundable(workspace)
         if background and not backgroundable:
             raise ModelRetry(NOT_BACKGROUNDABLE)
+        background, in_flight, detach = _in_flight(ctx, owner, background)
         remote = self._remote.get(agent_name)
         sub_agent: SubAgent[AgentDepsT] | None = None
         key: str | None = None
@@ -1141,6 +1166,8 @@ class SubAgentToolset(FunctionToolset[AgentDepsT]):
                     task_id=task_id,
                     resumable=resumable,
                     working_directory=directory,
+                    in_flight=in_flight,
+                    detach=detach,
                 )
                 # Read before leaving the group yields: a task that never yields, like one replayed from a durable
                 # journal, would otherwise settle first and skip the announcement its original run made.
