@@ -214,7 +214,7 @@ When the store creates its table, it also creates an index on `path COLLATE "C"`
 
 Use a namespace resolver when one `Agent` serves multiple users. It runs once per run from your typed dependencies, and its result is hidden from the model-facing tool schema.
 
-```python {run_agent="skip - the memory store reads `ctx.deps`, which the `TestModel` run does not supply"}
+```python {run_agent="skip - the memory store reads ctx.deps, which the TestModel run does not supply"}
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
@@ -251,7 +251,7 @@ When the agent is not the only writer, for example when people can also edit wha
 
 The model's files live at `{namespace}/{agent_name}/{file}`, so with the default `agent_name='main'` your UI edits `{user_id}/main/MEMORY.md` to change the notebook the agent reads.
 
-```python {run_agent="skip - the memory store reads `ctx.deps`, which the `TestModel` run does not supply"}
+```python {run_agent="skip - the memory store reads ctx.deps, which the TestModel run does not supply"}
 from dataclasses import dataclass
 
 from pydantic_ai import Agent
@@ -314,7 +314,7 @@ An agent can carry several `Memory` capabilities at once, for example a personal
 - All instances define the same tool names, so wrap every instance but one in `prefix_tools` to keep the tool schemas distinct.
 - Set a distinct `heading` on each instance so the model sees the blocks as separate sections. `agent_name` is a storage key and never appears in the prompt, so it can't label them.
 
-```python {run_agent="skip - the workspace directory `/var/lib/myapp/memory` does not exist here"}
+```python {run_agent="skip - the workspace directory /var/lib/myapp/memory does not exist here"}
 from pydantic_ai import Agent
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import Memory

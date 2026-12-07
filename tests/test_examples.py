@@ -816,7 +816,7 @@ def _run_agent_setting(prefix_settings: dict[str, str], module_dict: dict[str, A
     name = prefix_settings.get('run_agent', '')
     if not name or name.startswith('skip'):
         return
-    agent = module_dict.get(name)
+    agent: Agent[Any, Any] | None = module_dict.get(name)
     assert isinstance(agent, Agent), f'`run_agent="{name}"` must name a module-level `Agent`, got {agent!r}'
     with agent.override(model=TestModel(call_tools=[])):
         agent.run_sync(prefix_settings.get('run_prompt', 'Hello'))
