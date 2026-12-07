@@ -270,3 +270,22 @@ async def test_an_appended_prompt_whose_latest_statement_is_kept_keeps_an_empty_
         ('', 'db'),
     ]
     assert _system_prompts(again[0]) == [standing, changed]
+
+
+async def test_a_kept_first_user_request_holding_the_latest_statement_keeps_it():
+    """The latest statement in the kept first user request stays as it is, not replaced by an empty opening."""
+    opening = SystemPromptPart('Use the staging database.', dynamic_ref='db', context_id='system_prompt:db')
+    changed = SystemPromptPart('Use the production database.', dynamic_ref='db', context_id='system_prompt:db')
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[opening]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[changed, UserPromptPart('task')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('more')]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('again')]),
+    ]
+
+    compacted = await _compact(history, first=True)
+
+    assert _system_prompts(compacted[0]) == [changed]
