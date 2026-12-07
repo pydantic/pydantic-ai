@@ -153,7 +153,9 @@ async def _through(
         return RouteRun(loaded, native.ran)
     capabilities, observer = await build_lowered(calls, directory)
     # A sub-agent's run doesn't stream.
-    script = OneCallPerResponse(calls.made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent')
+    script = OneCallPerResponse(
+        calls.lowered_made or calls.made, wrap=_WRAPS.get(route), unstreamed=route == 'sub_agent'
+    )
     if route in ('vercel_ai', 'ag_ui'):
         agent = Agent(script.model, deps_type=type(None), capabilities=[*capabilities, observer])
         protocol: Literal['vercel', 'agui'] = 'vercel' if route == 'vercel_ai' else 'agui'

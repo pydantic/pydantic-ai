@@ -80,6 +80,8 @@ def _bridge_tool_def(name: str, server: str) -> ToolDefinition:
             'required': ['tool_name', 'args_json'],
             'additionalProperties': False,
         },
+        # Whatever the called tool returns, so it isn't a tool without a schema for a code mode that wraps the bridge.
+        return_schema={},
     )
 
 
@@ -272,6 +274,11 @@ class _ServerTools(WrapperToolset[AgentDepsT]):
                 tool_def=replace(
                     tool.tool_def,
                     capability_id=self.owner if tool.tool_def.capability_id is None else tool.tool_def.capability_id,
+                    # Stamped as `CombinedToolset` stamps a native tool: only an `id` chosen for the toolset, so a
+                    # policy keyed on `toolset_id` still sees the server's tools.
+                    toolset_id=tool.tool_def.toolset_id
+                    if tool.tool_def.toolset_id is not None
+                    else tool.toolset._explicit_id,  # pyright: ignore[reportPrivateUsage]
                     # The capability offers no native MCP tool at `'none'`, so a local tool never steps aside for one.
                     unless_native=None,
                 ),
