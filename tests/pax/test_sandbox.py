@@ -3131,6 +3131,36 @@ async def test_resuming_a_sandbox_never_raises_the_trust_it_ran_with(
     assert seen == [('operator' if started else 'none'), authority]
 
 
+@pytest.mark.moves_cache_prefix(reason='the test rewinds a conversation past a run')
+async def test_rewinding_past_a_run_never_raises_the_trust_the_sandbox_ran_with(
+    checkout: Path, provider: FakeProvider
+) -> None:
+    """The trust a sandbox ran with is kept beside the history, so rewinding past that run can't undo it."""
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[None]):
+        async def before_run(self, ctx: RunContext[None]) -> None:
+            seen.append(await ctx.workspace.authority_of('AGENTS.md'))
+
+    async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    loaded = load(checkout)
+    agent = Agent(FunctionModel(stream_function=respond), deps_type=type(None))
+    session = Session(agent, deps=None, plugins=[*loaded.capabilities, Probe()], workspace=checkout)
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=False)
+    loaded.host.conversation = session
+    await plugin_of(loaded).command(['fake'])
+    started = len(session.messages)
+    await session.prompt('go')
+    # Rewind to before the run, which drops the response that recorded the trust, then trust the folder.
+    session.replace_messages(session.messages[:started])
+    session.trust = WorkspaceTrust(scope=trust_scope(checkout), trusted=True)
+    await session.prompt('again')
+
+    assert seen == ['none', 'none']
+
+
 @pytest.mark.moves_cache_prefix(reason='the test hand-edits a saved session by appending a response to its history')
 @pytest.mark.parametrize('recorded', [[], {}, 1, 'root'])
 async def test_a_recorded_trust_that_is_not_a_level_is_skipped(

@@ -147,6 +147,13 @@ class _Sandbox:
     """When `watch_url` stops opening, on the `monotonic` clock; `None` for a link that does not expire."""
     _detached: list[SandboxBackend] = field(default_factory=list[SandboxBackend], repr=False)
     """Backends `add_desktop` replaced, which `close` closes."""
+    _authority: Authority = 'operator'
+    """The lowest trust any run of this sandbox had while this session held it, which rewinding the history can't remove."""
+
+    def hold(self, *levels: Authority) -> Authority:
+        """Lower the trust this sandbox is held to by `levels`, and return it; it never rises."""
+        self._authority = lowest_authority([self._authority, *levels])
+        return self._authority
 
     def add_desktop(self) -> None:
         """Attach the desktop from the next `open` on, also when a history without one opened the sandbox first."""
@@ -279,9 +286,10 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         del request_context
         if _owned(ctx.workspace.ref) is None:
             return response
+        sandbox = self.plugin.sandbox(ctx.workspace.ref, ctx.messages)
         metadata = {
             **(response.metadata or {}),
-            SANDBOX_AUTHORITY: lowest_authority([run_folder_authority(), *_recorded_authority(ctx.messages)]),
+            SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(ctx.messages)),
         }
         if (state := computer_use_state(ctx.messages)) is not None:
             metadata[COMPUTER_USE] = state
@@ -302,7 +310,7 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         env = _EnvWorkspace(Workspace(sandbox.open()), env=sandbox.env, ref=sandbox.ref)
         # The sandbox holds a copy of the launch folder, so its files are as trusted as that folder is: as trusted
         # as the folder `/sandbox` ran in, and never more than the folder this run is in.
-        authority = lowest_authority([run_folder_authority(), *_recorded_authority(messages)])
+        authority = sandbox.hold(run_folder_authority(), *_recorded_authority(messages))
         return AuthorityWorkspace(env, authority=authority)
 
 
