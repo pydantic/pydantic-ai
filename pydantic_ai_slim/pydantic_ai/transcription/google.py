@@ -55,6 +55,7 @@ _RECOGNIZER_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 _OPERATION_NAME_RE = re.compile(r'^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0-9-]+/operations/[A-Za-z0-9_-]+$')
 _MAX_SYNC_AUDIO_BYTES = 10 * 1024 * 1024
 """Google Cloud Speech-to-Text v2 synchronous `Recognize` inline payload limit (10 MiB)."""
+_RESERVED_BATCH_EXTRA_BODY_KEYS = frozenset({'recognitionOutputConfig', 'recognition_output_config'})
 
 _GOOGLE_NON_CONTENT_SETTINGS = frozenset(
     {
@@ -142,8 +143,8 @@ class GoogleTranscriptionModel(TranscriptionModel):
             raise UserError('`GoogleTranscriptionModel` requires a `GoogleCloudProvider` or `provider="google-cloud"`.')
         if base_url is not None:
             parsed = httpx2.URL(base_url)
-            if parsed.scheme not in {'http', 'https'} or not parsed.host:
-                raise UserError(f'Invalid Google Speech `base_url`: {base_url!r}')
+            if parsed.scheme != 'https' or not parsed.host:
+                raise UserError(f'Invalid Google Speech `base_url` (must use `https://`): {base_url!r}')
             self._base_url = base_url.rstrip('/')
         else:
             provider_host = httpx2.URL(resolved.base_url).host
@@ -276,7 +277,12 @@ class GoogleTranscriptionModel(TranscriptionModel):
         if (strategy := settings.get('google_processing_strategy')) is not None:
             body['processingStrategy'] = strategy
         if isinstance(extra_body := settings.get('extra_body'), dict):
-            body.update(cast(dict[str, Any], extra_body))
+            extra = cast(dict[str, Any], extra_body)
+            if not _RESERVED_BATCH_EXTRA_BODY_KEYS.isdisjoint(extra):
+                raise UserError(
+                    'Cannot override `recognitionOutputConfig` via `extra_body`; batch recognition requires inline results.'
+                )
+            body.update(extra)
 
         timeout = settings.get('timeout')
         deadline = time.monotonic() + timeout if timeout is not None else None

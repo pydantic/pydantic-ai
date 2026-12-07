@@ -1245,6 +1245,22 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             settings=AssemblyAITranscriptionSettings(assemblyai_redact_pii_policies=['person_name']),
         )
 
+    # Authenticated webhooks require HTTPS (both typed `assemblyai_webhook` and raw `extra_body`)
+    with pytest.raises(UserError, match='https://'):
+        await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings=AssemblyAITranscriptionSettings(
+                assemblyai_webhook=AssemblyAIWebhook(url='http://insecure.example/hook', auth_header_value='secret')
+            ),
+        )
+    with pytest.raises(UserError, match='https://'):
+        await AssemblyAITranscriptionModel('universal-2', provider=wh_provider).transcribe(
+            AudioUrl('https://example.com/a.mp3'),
+            settings={
+                'extra_body': {'webhook_url': 'http://insecure.example/hook', 'webhook_auth_header_value': 'secret'}
+            },
+        )
+
     # 3. Missing duration -> unmeasured_requests=1; zero duration -> RequestUsage(); missing words -> []
     for body, expected_usage in [
         ({'id': 'tr_1', 'status': 'completed', 'text': 'ok'}, RequestUsage(unmeasured_requests=1)),
@@ -1797,7 +1813,13 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
     with pytest.raises(UserError, match='custom `base_url`'):
         GoogleTranscriptionModel('chirp_3', provider=gw_provider)
     with pytest.raises(UserError, match='Invalid Google Speech `base_url`'):
-        GoogleTranscriptionModel('chirp_3', provider=gw_provider, base_url='ftp://bad')
+        GoogleTranscriptionModel('chirp_3', provider=gw_provider, base_url='http://gw.internal/speech/v2')
+
+    with pytest.raises(UserError, match='recognitionOutputConfig'):
+        await GoogleTranscriptionModel('chirp_3', provider=provider).transcribe(
+            UploadedFile(file_id='gs://bucket/a.wav', provider_name='google-cloud'),
+            settings={'extra_body': {'recognitionOutputConfig': {'gcsOutputConfig': {'uri': 'gs://other/'}}}},
+        )
 
     gw_requests: list[httpx2.Request] = []
     gw_model = GoogleTranscriptionModel(

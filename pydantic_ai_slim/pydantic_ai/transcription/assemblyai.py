@@ -394,6 +394,10 @@ def _build_submit_body(
             if settings.get(setting_key) is not None and wire_key in extra:
                 raise UserError(f'Cannot set both `{setting_key}` and `extra_body[{wire_key!r}]`.')
         body.update(extra)
+    if body.get('webhook_auth_header_value') is not None:
+        webhook_url = body.get('webhook_url')
+        if not isinstance(webhook_url, str) or httpx2.URL(webhook_url).scheme != 'https':
+            raise UserError('AssemblyAI webhooks with `auth_header_value` require an `https://` webhook URL.')
     return body
 
 
