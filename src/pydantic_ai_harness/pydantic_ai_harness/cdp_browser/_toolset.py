@@ -262,6 +262,8 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self.user_data_dir = user_data_dir
         self.extra_args = check_extra_args(extra_args)
         self.allowed_methods = frozenset(allowed_methods)
+        # Events of other domains, such as `Network`'s, can carry request headers, cookies included.
+        self._event_domains = frozenset(method.split('.', 1)[0] for method in self.allowed_methods)
         self._lazy = False
         self.overlay = overlay
         self.driver = driver
@@ -502,13 +504,18 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         Args:
             method: A CDP command, e.g. `'Runtime.evaluate'`.
             params: The command's parameters.
-            wait_for_event: A CDP event, e.g. `'Page.loadEventFired'`, to wait for after sending the command.
+            wait_for_event: A CDP event, e.g. `'Page.loadEventFired'`, to wait for after sending the command,
+                from the domain of an allowed command.
                 The return value is then `{'result': <command result>, 'event': <event params>}`.
             timeout: Seconds to wait for the command and, when given, `wait_for_event`.
         """
         params = params or {}
         if method not in self.allowed_methods:
             raise ModelRetry(f'{method} is not allowed, allowed commands: {", ".join(sorted(self.allowed_methods))}')
+        if wait_for_event is not None and wait_for_event.split('.', 1)[0] not in self._event_domains:
+            raise ModelRetry(
+                f'{wait_for_event} is not allowed: wait only for events of {", ".join(sorted(self._event_domains))}'
+            )
         if method == 'Page.navigate':
             await self._check_navigation(str(params.get('url')))
         tab = await self._ensure_tab()

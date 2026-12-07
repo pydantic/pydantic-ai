@@ -194,6 +194,18 @@ class TestCDPBrowser:
         )
         assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
 
+    async def test_only_events_of_allowed_domains_are_awaited(self, chrome: FakeChrome):
+        navigate = {'method': 'Page.navigate', 'params': {'url': 'https://example.com'}}
+        agent = Agent(
+            calls_then_reply({**navigate, 'wait_for_event': 'Network.requestWillBeSentExtraInfo'}),
+            capabilities=[CDPBrowser()],
+        )
+        result = await agent.run('go')
+        assert tool_returns(result.all_messages()) == [
+            'Network.requestWillBeSentExtraInfo is not allowed: wait only for events of DOM, Input, Page, Runtime'
+        ]
+        assert 'Page.navigate' not in commands(chrome, PAGE_SESSION)
+
     async def test_allowed_methods_can_be_narrowed(self, chrome: FakeChrome):
         agent = Agent(
             calls_then_reply({'method': 'Input.insertText', 'params': {'text': 'hi'}}),
@@ -1189,26 +1201,34 @@ class TestCDPBrowserProfile:
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
 
-    async def test_a_launch_drops_the_host_file_grants_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
+    async def test_a_launch_drops_the_host_grants_the_profile_holds(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'profile'
         kept: dict[str, object] = {'geolocation': {}}
+        granted = json.dumps(
+            {
+                'profile': {
+                    'content_settings': {'exceptions': {**kept, 'file_system_write_guard': {}, 'media_stream_mic': {}}}
+                }
+            }
+        )
         preferences = {
-            'Default': json.dumps(
-                {'profile': {'content_settings': {'exceptions': {**kept, 'file_system_write_guard': {}}}}}
-            ),
+            'Default': granted,
             'Profile 1': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
             'Profile 2': '[]',
             'Profile 3': '{',
         }
-        for name, text in preferences.items():
+        for name, text in {**preferences, '../elsewhere': granted}.items():
             (profile / name).mkdir(parents=True)
             (profile / name / 'Preferences').write_text(text)
+        # A linked sub-profile is another profile's, so it is left as it is.
+        (profile / 'Linked').symlink_to(tmp_path / 'elsewhere')
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
             'profile': {'content_settings': {'exceptions': kept}}
         }
         for name in ('Profile 1', 'Profile 2', 'Profile 3'):
             assert (profile / name / 'Preferences').read_text() == preferences[name]
+        assert (tmp_path / 'elsewhere' / 'Preferences').read_text() == granted
 
     async def test_a_missing_profile_directory_is_created_for_its_owner_only(self, chrome: FakeChrome, tmp_path: Path):
         profile = tmp_path / 'new' / 'profile'
