@@ -234,8 +234,8 @@ def test_the_d1_exemptions_are_the_cases_a_table_refuses_or_breaks() -> None:
         'https://github.com/pydantic/pydantic-ai/issues/14403'
     )
     assert DURABLE_PREFECT.exempt['FileSystem'].reason.endswith('https://github.com/pydantic/pydantic-ai/issues/15909')
-    assert DURABLE_AWS_LAMBDA.exempt['PydanticAIDocs'].reason.endswith(
-        'https://github.com/pydantic/pydantic-ai/issues/14403'
+    assert DURABLE_AWS_LAMBDA.exempt['ModelFallback'].reason.endswith(
+        'https://github.com/pydantic/pydantic-ai/issues/15912'
     )
 
 
