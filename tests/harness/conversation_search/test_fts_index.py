@@ -9,10 +9,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
@@ -37,7 +37,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.conversation_search import ConversationSearchToolset, SearchScope, SnapshotHistorySource
-from pydantic_ai_harness.conversation_search._fts import IndexedMessage, SqliteSearchIndex
 from pydantic_ai_harness.media import FileMediaStore
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, InMemoryStepStore, RunRecord, SqliteStepStore
 
@@ -455,22 +454,24 @@ class TestFullTextIndex:
         database = tmp_path / 'sessions.db'
         store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('my MARMOT note')], conversation_id='c1', minute=1)
-        original = SqliteSearchIndex.refresh
+        original = SnapshotHistorySource.run_history
+        reused: list[str] = []
 
-        async def refresh(
-            index: SqliteSearchIndex, run_ids: Sequence[str], load: Callable[[str], Awaitable[list[IndexedMessage]]]
-        ) -> None:
-            await original(index, run_ids, load)
-            if run_ids == ['r1']:
+        async def run_history(source: SnapshotHistorySource, *, run_id: str) -> list[ModelMessage]:
+            history = await original(source, run_id=run_id)
+            if not reused:
+                reused.append(run_id)
                 # Another process deletes the run, reuses its id in another conversation, and indexes it.
                 await _write(database, "DELETE FROM runs WHERE run_id = 'r1'")
                 await _seed_run(store, 'r1', [_user('their MARMOT secret')], conversation_id='c2', minute=2)
-                await original(index, ['r1', 'other'], load)
+                await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c2')
+            return history
 
-        monkeypatch.setattr(SqliteSearchIndex, 'refresh', refresh)
+        monkeypatch.setattr(SnapshotHistorySource, 'run_history', run_history)
 
         rendered = await _search(_toolset(store, scope='conversation'), 'marmot', conversation_id='c1')
         assert 'secret' not in rendered
+        assert 'secret' in str(_rows(database, 'SELECT text FROM conversation_search_messages'))
 
     async def test_a_run_reregistered_while_indexing_keeps_none_of_the_old_text(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -550,17 +551,25 @@ def _option_unused(_name: str) -> int:
 
 
 class TestIndexFallback:
-    async def test_sqlite_without_fts5_scans_instead(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_sqlite_without_fts5_scans_instead(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
-        # Report a build without FTS5, as some system Pythons ship.
-        conn.create_function('sqlite_compileoption_used', 1, _option_unused)
-        store = SqliteStepStore(connection=conn)
+        store = SqliteStepStore(database=database)
         await _seed(store)
         memory = InMemoryStepStore()
         await _seed(memory)
         toolset = _toolset(store)
         tracer, exporter = _recording_tracer()
+        connect = sqlite3.connect
+
+        def connect_without_fts5(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            conn = connect(*args, **kwargs)
+            # Report a build without FTS5, as some system Pythons ship.
+            conn.create_function('sqlite_compileoption_used', 1, _option_unused)
+            return conn
+
+        monkeypatch.setattr(sqlite3, 'connect', connect_without_fts5)
 
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             assert await _search(toolset, 'zebra', tracer=tracer) == await _search(_toolset(memory), 'zebra')
@@ -574,22 +583,27 @@ class TestIndexFallback:
         (span,) = exporter.get_finished_spans()
         assert span.name == 'conversation_search index fallback'
         assert dict(span.attributes or {}) == {'conversation_search.fallback_reason': 'Fts5Unavailable'}
-        assert conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'").fetchall() == []
-        conn.close()
+        assert _rows(database, "SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'") == []
 
-    async def test_a_locked_database_scans_instead(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_a_locked_database_scans_instead(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False, isolation_level=None, timeout=0)
-        conn.execute('PRAGMA journal_mode=WAL')
-        store = SqliteStepStore(connection=conn)
+        store = SqliteStepStore(database=database)
         await _seed(store)
         memory = InMemoryStepStore()
         await _seed(memory)
         expected = await _search(_toolset(memory), 'zebra')
         toolset = _toolset(store)
-
         writer = sqlite3.connect(database, isolation_level=None)
         writer.execute('BEGIN IMMEDIATE')
+        connect = sqlite3.connect
+
+        def connect_without_waiting(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            return connect(*args, **{**kwargs, 'timeout': 0})
+
+        monkeypatch.setattr(sqlite3, 'connect', connect_without_waiting)
+
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             assert await _search(toolset, 'zebra') == expected
         assert [record.getMessage() for record in caplog.records] == [
@@ -600,122 +614,48 @@ class TestIndexFallback:
 
         # Once the lock is gone the same toolset builds and uses the index.
         assert await _search(toolset, 'zebra') == expected
-        assert conn.execute('SELECT COUNT(*) FROM conversation_search_runs').fetchone() == (6,)
-        conn.close()
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_runs') == [(6,)]
 
-    async def test_a_failed_commit_releases_the_write_lock(self, tmp_path: Path) -> None:
-        """A `COMMIT` a reader blocks rolls back, so the connection does not keep holding the write lock."""
+    async def test_a_broken_index_scans_instead(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """A failed index write rolls back, leaving nothing half-written."""
         database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False, isolation_level=None, timeout=0)
-        store = SqliteStepStore(connection=conn)
-        await _seed_run(store, 'r1', [_user('the HERON note')], minute=1)
-        toolset = _toolset(store)
-        assert 'the HERON note' in await _search(toolset, 'heron')
-        await _seed_run(store, 'r2', [_user('another HERON note')], minute=2)
-
-        reader = sqlite3.connect(database, isolation_level=None)
-        reader.execute('BEGIN')
-        reader.execute('SELECT COUNT(*) FROM runs').fetchone()
-        assert 'another HERON note' in await _search(toolset, 'heron')
-        reader.execute('ROLLBACK')
-        reader.close()
-
-        assert not conn.in_transaction
-        conn.close()
-
-    @pytest.mark.parametrize('open_transaction', [False, True])
-    async def test_a_broken_index_scans_instead(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, open_transaction: bool
-    ) -> None:
-        """A failed index write rolls back, including inside a transaction the caller holds open."""
-        database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False)
         # Occupies the FTS5 table's name, so writing to the index fails.
-        conn.execute('CREATE TABLE conversation_search_fts (unrelated TEXT)')
-        conn.commit()
-        store = SqliteStepStore(connection=conn)
+        await _write(database, 'CREATE TABLE conversation_search_fts (unrelated TEXT)')
+        store = SqliteStepStore(database=database)
         await _seed(store)
         memory = InMemoryStepStore()
         await _seed(memory)
-        if open_transaction:
-            conn.execute("INSERT INTO conversation_search_fts VALUES ('caller work')")
-        else:
-            conn.commit()
-        assert conn.in_transaction is open_transaction
 
         toolset = _toolset(store)
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             for _ in range(2):
                 assert await _search(toolset, 'zebra') == await _search(_toolset(memory), 'zebra')
 
-        # Retried on each search, since the cause may pass; nothing half-written is left.
+        # Retried on each search, since the cause may pass.
         assert len(caplog.records) == 2
-        assert conn.in_transaction is open_transaction
-        assert conn.execute('SELECT COUNT(*) FROM conversation_search_messages').fetchone() == (0,)
-        assert conn.execute('SELECT COUNT(*) FROM conversation_search_fts').fetchone() == (int(open_transaction),)
-        conn.close()
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(0,)]
+        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_fts') == [(0,)]
 
-    async def test_an_index_rolled_back_with_the_caller_is_rebuilt(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False)
-        store = SqliteStepStore(connection=conn)
-        await _seed_run(store, 'r1', [_user('the GECKO note')], minute=1)
-        conn.commit()
-        toolset = _toolset(store)
-
-        conn.execute('BEGIN')
-        assert 'the GECKO note' in await _search(toolset, 'gecko')
-        conn.rollback()
-
-        with caplog.at_level(logging.WARNING, logger=_LOGGER):
-            assert 'the GECKO note' in await _search(toolset, 'gecko')
-        assert caplog.records == []
-        assert _rows(database, 'SELECT run_id FROM conversation_search_runs') == [('r1',)]
-        conn.close()
-
-    async def test_an_open_caller_transaction_is_joined_not_committed(self, tmp_path: Path) -> None:
-        database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False)
-        store = SqliteStepStore(connection=conn)
-        await _seed_run(store, 'r1', [_user('the WALRUS note')], minute=1)
-        assert conn.in_transaction
-
-        assert 'the WALRUS note' in await _search(_toolset(store), 'walrus')
-
-        assert conn.in_transaction
-        assert _rows(database, 'SELECT COUNT(*) FROM runs') == [(0,)]
-        conn.commit()
-        assert _rows(database, 'SELECT COUNT(*) FROM conversation_search_messages') == [(1,)]
-        conn.close()
-
-    @pytest.mark.parametrize('open_transaction', [False, True])
     async def test_an_error_sqlite_rolled_back_itself_is_the_one_reported(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, open_transaction: bool
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """On a full disk or an I/O error SQLite rolls the whole transaction back itself.
 
         The rollback that follows must not replace that error with its own "no transaction is
-        active" or "no such savepoint", which would hide the cause in the fallback warning.
+        active", which would hide the cause in the fallback warning.
         """
         database = tmp_path / 'sessions.db'
-        conn = sqlite3.connect(database, check_same_thread=False)
-        store = SqliteStepStore(connection=conn)
+        store = SqliteStepStore(database=database)
         await _seed_run(store, 'r1', [_user('the GECKO note')], minute=1)
-        conn.commit()
         toolset = _toolset(store)
         assert 'the GECKO note' in await _search(toolset, 'gecko')
         # Answers the next index write the way SQLite answers a full disk: by rolling back itself.
-        conn.execute(
+        await _write(
+            database,
             'CREATE TRIGGER full_disk BEFORE INSERT ON conversation_search_messages '
-            "BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END"
+            "BEGIN SELECT RAISE(ROLLBACK, 'database or disk is full'); END",
         )
-        conn.commit()
         await _seed_run(store, 'r2', [_user('another GECKO note')], minute=2)
-        if not open_transaction:
-            conn.commit()
-        assert conn.in_transaction is open_transaction
 
         with caplog.at_level(logging.WARNING, logger=_LOGGER):
             assert 'the GECKO note' in await _search(toolset, 'gecko')
@@ -723,5 +663,15 @@ class TestIndexFallback:
         assert [record.getMessage() for record in caplog.records] == [
             'Conversation search index unavailable, scanning persisted history instead: database or disk is full'
         ]
-        assert not conn.in_transaction
+
+    async def test_a_callers_connection_scans_without_an_index(self, tmp_path: Path) -> None:
+        """On a shared `connection=` the index's transactions would take in other runs' snapshot saves."""
+        conn = sqlite3.connect(tmp_path / 'sessions.db', check_same_thread=False, isolation_level=None)
+        store = SqliteStepStore(connection=conn)
+        await _seed(store)
+        memory = InMemoryStepStore()
+        await _seed(memory)
+
+        assert await _search(_toolset(store), 'zebra') == await _search(_toolset(memory), 'zebra')
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'conversation_search%'").fetchall() == []
         conn.close()

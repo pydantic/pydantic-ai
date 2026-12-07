@@ -117,8 +117,8 @@ _LAYOUT_ADAPTER: TypeAdapter[list[tuple[int, int, int]]] = TypeAdapter(list[tupl
 DEFAULT_MAX_SCANNED_MESSAGES = 2_000
 """How many of the newest indexed messages one search scores by default.
 
-Scoring runs synchronously on the event loop, so this bounds how long one search holds it:
-a 32-term query over 2,000 short messages takes tens of milliseconds.
+This bounds how long a scan holds the event loop, and how much work one indexed search does
+on a worker thread: a 32-term query over 2,000 short messages takes tens of milliseconds.
 """
 
 

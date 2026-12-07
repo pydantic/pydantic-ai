@@ -130,22 +130,11 @@ def _match_expression(terms: Sequence[str]) -> str:
 
 @contextmanager
 def _transaction(conn: sqlite3.Connection, begin: str) -> Generator[None]:
-    """Run the statements inside as one transaction, or join a caller's open one through a savepoint.
+    """Run the statements inside as one transaction.
 
     On some errors (a full disk, an I/O error) SQLite rolls the whole transaction back itself, so
     there is nothing left to roll back, and the original error is the one raised.
     """
-    if conn.in_transaction:
-        conn.execute('SAVEPOINT conversation_search')
-        try:
-            yield
-            conn.execute('RELEASE conversation_search')
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute('ROLLBACK TO conversation_search')
-                conn.execute('RELEASE conversation_search')
-            raise
-        return
     conn.execute(begin)
     try:
         yield
@@ -224,12 +213,18 @@ class SqliteSearchIndex:
         Exact types only: the index is shared by every search of the database, so a subclass
         that changes what `run_history` returns (to redact it, say) must not read, or fill,
         rows that another source rendered. A store whose media backend keeps large text outside
-        the database scans too, so the index never copies that text into the file.
+        the database scans too, so the index never copies that text into the file, as does a
+        store on a caller's `connection=`, where the index's transactions would take in the
+        snapshot saves of other runs sharing that connection.
         """
         if type(source) is not SnapshotHistorySource:
             return None
         store = source._store  # pyright: ignore[reportPrivateUsage]
-        if type(store) is not SqliteStepStore or not store._text_in_database:  # pyright: ignore[reportPrivateUsage]
+        if (
+            type(store) is not SqliteStepStore
+            or store._connection is not None  # pyright: ignore[reportPrivateUsage]
+            or not store._text_in_database  # pyright: ignore[reportPrivateUsage]
+        ):
             return None
         return SqliteSearchIndex(store)
 
@@ -255,8 +250,7 @@ class SqliteSearchIndex:
             with _transaction(conn, 'BEGIN IMMEDIATE'):
                 for statement in (*_TABLES, _CREATE_FTS_TABLE, *_TRIGGERS):
                     conn.execute(statement)
-        # Inside a transaction the caller holds open, the schema exists only if they commit it.
-        self._ready = not conn.in_transaction
+        self._ready = True
 
     async def refresh(self, run_ids: Sequence[str], load: Callable[[str], Awaitable[list[IndexedMessage]]]) -> None:
         """Re-index each of `run_ids` whose registration or `complete` snapshots changed since it was indexed.
