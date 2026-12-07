@@ -213,8 +213,10 @@ class ElevenLabsTranscriptionModel(TranscriptionModel):
 
     def _map_response(self, payload: dict[str, Any], *, request_id: str | None) -> TranscriptionResult:
         text, raw_words, language_code, language_probability, transcripts = _extract_channel_payload(payload)
-        timestamps = _map_words(raw_words)
-        provider_details = _collect_provider_details(payload, language_code, language_probability, transcripts)
+        timestamps, audio_events = _map_words(raw_words)
+        provider_details = _collect_provider_details(
+            payload, language_code, language_probability, transcripts, audio_events
+        )
         usage = _map_usage(payload.get('audio_duration'))
         response_id = payload.get('transcription_id') or request_id
         return TranscriptionResult(
@@ -363,26 +365,31 @@ def _append_optional_fields(fields: dict[str, str | list[str]], settings: Eleven
         )
 
 
-def _map_words(raw_words: list[dict[str, Any]]) -> list[SpeechTimestamp]:
+def _map_words(raw_words: list[dict[str, Any]]) -> tuple[list[SpeechTimestamp], list[dict[str, Any]]]:
     timestamps: list[SpeechTimestamp] = []
+    audio_events: list[dict[str, Any]] = []
     for item in raw_words:
-        if item.get('type') == 'spacing':
+        item_type = item.get('type')
+        if item_type == 'spacing':
+            continue
+        if item_type == 'audio_event':
+            audio_events.append(item)
             continue
         start = item.get('start')
         end = item.get('end')
         if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
             continue
-        speaker = item.get('speaker_id')
+        speaker_id = item.get('speaker_id')
         timestamps.append(
             SpeechTimestamp(
                 text=str(item.get('text', '')),
                 start_ms=round(float(start) * 1000),
                 duration_ms=max(0, round((float(end) - float(start)) * 1000)),
                 granularity='word',
-                speaker=speaker if isinstance(speaker, str) else None,
+                speaker_id=speaker_id if isinstance(speaker_id, str) else None,
             )
         )
-    return timestamps
+    return timestamps, audio_events
 
 
 def _collect_provider_details(
@@ -390,6 +397,7 @@ def _collect_provider_details(
     language_code: Any,
     language_probability: Any,
     transcripts: Any,
+    audio_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
     details: dict[str, Any] = {}
     if language_code is not None:
@@ -401,4 +409,6 @@ def _collect_provider_details(
             details[key] = payload[key]
     if isinstance(transcripts, list):
         details['transcripts'] = transcripts
+    if audio_events:
+        details['audio_events'] = audio_events
     return details

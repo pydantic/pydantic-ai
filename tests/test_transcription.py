@@ -188,7 +188,7 @@ def test_transcription_result_cost_rejects_unmeasured_usage():
         result.cost()
 
 
-def test_speech_timestamp_speaker_omitted_when_none():
+def test_speech_timestamp_speaker_id_serializes_as_null():
     from pydantic import TypeAdapter
 
     adapter = TypeAdapter(SpeechTimestamp)
@@ -198,9 +198,10 @@ def test_speech_timestamp_speaker_omitted_when_none():
         'start_ms': 0,
         'duration_ms': 100,
         'granularity': 'word',
+        'speaker_id': None,
     }
-    with_speaker = SpeechTimestamp(text='hi', start_ms=0, duration_ms=100, speaker='speaker_0')
-    assert adapter.dump_python(with_speaker)['speaker'] == 'speaker_0'
+    with_speaker = SpeechTimestamp(text='hi', start_ms=0, duration_ms=100, speaker_id='speaker_0')
+    assert adapter.dump_python(with_speaker)['speaker_id'] == 'speaker_0'
 
 
 async def test_transcription_model_opens_download_budget():
@@ -296,7 +297,7 @@ def test_infer_transcription_model_requires_provider_prefix():
         infer_transcription_model('whisper-1')
 
 
-@pytest.mark.parametrize('model', ['anthropic:claude-sonnet-4-5', 'cohere:command', 'gateway/azure:whisper'])
+@pytest.mark.parametrize('model', ['anthropic:claude-sonnet-4-5', 'bedrock:claude', 'gateway/azure:whisper'])
 def test_infer_transcription_model_rejects_provider_without_transcription_support(model: str):
     """Unsupported providers are rejected before the provider resolves, so no credentials are needed."""
     provider_factory = MagicMock()
@@ -978,6 +979,11 @@ async def test_openai_shared_timestamps_timeout_and_profile_override():
     assert result.language == 'english'
     assert _form(requests[0])['response_format'] == 'verbose_json'
     assert _form(requests[0])['timestamp_granularities[]'] == 'word'
+
+    # `timestamps=True` selects `verbose_json` without setting `timestamp_granularities[]`
+    await whisper.transcribe(AUDIO, settings={'timestamps': True})
+    assert _form(requests[1])['response_format'] == 'verbose_json'
+    assert 'timestamp_granularities[]' not in _form(requests[1])
 
     # Custom Azure deployment name can opt into multi-language hints via `profile=`.
     azure_requests: list[httpx2.Request] = []

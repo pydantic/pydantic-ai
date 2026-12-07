@@ -24,6 +24,8 @@
 
 ::: pydantic_ai.transcription.google
 
+::: pydantic_ai.transcription.cohere
+
 ::: pydantic_ai.transcription.test
 
 ::: pydantic_ai.transcription.wrapper

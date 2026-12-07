@@ -117,6 +117,18 @@ class TranscriptionModel(ABC):
         """
         raise NotImplementedError
 
+    def merge_settings(
+        self,
+        base: TranscriptionSettings | None,
+        overrides: TranscriptionSettings | None,
+    ) -> TranscriptionSettings | None:
+        """Merge base and override settings for this model.
+
+        Defaults to [`merge_transcription_settings`][pydantic_ai.transcription.merge_transcription_settings].
+        Adapters with provider-specific merge invariants can override this method.
+        """
+        return merge_transcription_settings(base, overrides)
+
     def prepare_transcribe(
         self, audio: TranscriptionInput, settings: TranscriptionSettings | None = None
     ) -> TranscriptionSettings:
@@ -144,4 +156,4 @@ class TranscriptionModel(ABC):
 
         # Read the property, not the field: wrappers leave `_settings` unset and delegate `settings`
         # to the model they wrap, so the field would drop that model's defaults.
-        return merge_transcription_settings(self.settings, settings) or {}
+        return self.merge_settings(self.settings, settings) or {}

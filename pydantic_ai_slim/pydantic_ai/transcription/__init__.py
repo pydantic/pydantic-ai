@@ -71,6 +71,9 @@ KnownTranscriptionModelName = TypeAliasType(
         'assemblyai:universal-2',
         'google-cloud:chirp_3',
         'google-cloud:chirp_2',
+        'cohere:cohere-transcribe-2.0',
+        'cohere:cohere-transcribe-2.0-nano',
+        'cohere:cohere-transcribe-03-2026',
     ],
 )
 """Known model names that can be used with the `model` parameter of [`Transcriber`][pydantic_ai.transcription.Transcriber].
@@ -129,6 +132,10 @@ def infer_transcription_model(
         from .google import GoogleTranscriptionModel
 
         return GoogleTranscriptionModel(model_name, provider=provider_factory(provider_name))
+    if model_kind == 'cohere':
+        from .cohere import CohereTranscriptionModel
+
+        return CohereTranscriptionModel(model_name, provider=provider_factory(provider_name))
 
     # `openai-chat` / `openai-responses` aren't listed: there's no chat-vs-responses split for the
     # transcriptions API, and `normalize_gateway_provider` returns `gateway/openai` as `openai`.
@@ -301,7 +308,7 @@ class Transcriber:
 
         instrument = self._instrument_default if self.instrument is None else self.instrument
         model = instrument_transcription_model(model, instrument)
-        settings = merge_transcription_settings(self._settings, settings)
+        settings = model.merge_settings(self._settings, settings)
         return await model.transcribe(audio, settings=settings)
 
     def transcribe_sync(

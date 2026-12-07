@@ -399,7 +399,7 @@ def _map_timestamps(
                 start_ms=round(float(utt.get('start', 0.0)) * 1000),
                 duration_ms=max(0, round((float(utt.get('end', 0.0)) - float(utt.get('start', 0.0))) * 1000)),
                 granularity='segment',
-                speaker=str(utt['speaker']) if utt.get('speaker') is not None else None,
+                speaker_id=str(utt['speaker']) if utt.get('speaker') is not None else None,
             )
             for utt in cast(list[dict[str, Any]], utterances)
         ]
@@ -420,7 +420,7 @@ def _map_timestamps(
                     start_ms=round(start * 1000),
                     duration_ms=max(0, round((end - start) * 1000)),
                     granularity='word',
-                    speaker=str(speaker) if speaker is not None else None,
+                    speaker_id=str(speaker) if speaker is not None else None,
                 )
             )
     return words

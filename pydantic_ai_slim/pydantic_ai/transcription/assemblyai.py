@@ -24,7 +24,7 @@ from ._helpers import (
 from .base import TranscriptionInput, TranscriptionModel
 from .profiles import TranscriptionModelProfile, TranscriptionModelProfileSpec
 from .result import TranscriptionResult
-from .settings import TranscriptionSettings
+from .settings import TranscriptionSettings, merge_transcription_settings
 
 LatestAssemblyAITranscriptionModelNames = Literal[
     'assemblyai-stt-3-7',
@@ -92,7 +92,7 @@ class AssemblyAITranscriptionSettings(TranscriptionSettings, total=False):
     """Delete the transcript and any temporary upload on AssemblyAI immediately after fetching the completed result."""
 
     assemblyai_webhook_url: str
-    """Webhook URL for completion notifications (primarily useful with `submit()`)."""
+    """Webhook URL for completion notifications."""
 
     assemblyai_webhook_auth_header_name: str
     """Header name sent with webhook requests."""
@@ -108,7 +108,7 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
     Uses [`AssemblyAIProvider`][pydantic_ai.providers.assemblyai.AssemblyAIProvider] directly over `httpx2`.
     Handles direct remote `audio_url` passthrough (when `AudioUrl.force_download=False`), `/v2/upload` for
     binary bytes, pre-uploaded `UploadedFile(provider_name='assemblyai')` references, and async job submission
-    + polling (`submit()`, `get_transcript()`, `delete_transcript()` are also exposed for webhook / durable workflows).
+    and polling.
     """
 
     _model_name: AssemblyAITranscriptionModelName = field(repr=False)
@@ -168,49 +168,59 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         """The transcription model provider."""
         return self._provider.name
 
-    async def submit(self, audio: TranscriptionInput, *, settings: TranscriptionSettings | None = None) -> str:
+    def merge_settings(
+        self,
+        base: TranscriptionSettings | None,
+        overrides: TranscriptionSettings | None,
+    ) -> TranscriptionSettings | None:
+        """Merge settings while stripping inherited webhook auth headers if `assemblyai_webhook_url` changes."""
+        merged = merge_transcription_settings(base, overrides)
+        if not (base and overrides and merged):
+            return merged
+        result: dict[str, object] = dict(merged)
+        _strip_inherited_webhook_auth(result, base, overrides)
+        return cast(TranscriptionSettings, result)
+
+    async def _submit(self, audio: TranscriptionInput, *, settings: AssemblyAITranscriptionSettings) -> str:
         """Upload (if needed) and submit a transcription job, returning its `transcript_id`."""
         check_allow_model_requests()
-        typed_settings = cast(AssemblyAITranscriptionSettings, self.prepare_transcribe(audio, settings))
         profile = self.profile
-        warn_unsupported_common_settings(self.model_name, typed_settings, profile)
+        warn_unsupported_common_settings(self.model_name, settings, profile)
 
-        headers = self._headers(typed_settings)
-        timeout = typed_settings.get('timeout')
+        headers = self._headers(settings)
+        timeout = settings.get('timeout')
         # Build and validate request settings before uploading binary audio so rejected requests never leave orphan uploads.
-        body = _build_submit_body(self.model_name, '', typed_settings, profile)
+        body = _build_submit_body(self.model_name, '', settings, profile)
         body['audio_url'] = await self._resolve_audio_url(audio, headers, timeout=timeout)
         payload = await self._request_json(
             'POST', f'{self.base_url}/v2/transcript', headers=headers, json_body=body, timeout=timeout
         )
         transcript_id = payload.get('id')
-        if not isinstance(transcript_id, str) or not transcript_id:
-            raise ModelAPIError(model_name=self.model_name, message=f'Missing transcript id in response: {payload!r}')
+        if not isinstance(transcript_id, str) or not transcript_id or not _TRANSCRIPT_ID_RE.fullmatch(transcript_id):
+            raise ModelAPIError(
+                model_name=self.model_name, message=f'Invalid or missing transcript id in response: {payload!r}'
+            )
         return transcript_id
 
-    async def get_transcript(
+    async def _get_transcript(
         self,
         transcript_id: str,
         *,
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Fetch the raw transcript job payload for `transcript_id`."""
-        _validate_transcript_id(transcript_id)
         headers = self._headers({'extra_headers': extra_headers} if extra_headers else {})
         return await self._request_json(
             'GET', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers, timeout=timeout
         )
 
-    async def delete_transcript(
+    async def _delete_transcript(
         self,
         transcript_id: str,
         *,
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> None:
-        """Delete a completed transcript and any temporary upload from AssemblyAI."""
-        _validate_transcript_id(transcript_id)
         headers = self._headers({'extra_headers': extra_headers} if extra_headers else {})
         await self._request_json(
             'DELETE', f'{self.base_url}/v2/transcript/{transcript_id}', headers=headers, timeout=timeout
@@ -224,14 +234,14 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         if typed_settings.get('assemblyai_delete_after_transcribe') and isinstance(audio, UploadedFile):
             raise UserError(
                 'Cannot combine `assemblyai_delete_after_transcribe=True` with `UploadedFile`, because deleting an '
-                'AssemblyAI transcript also deletes its referenced upload; call `delete_transcript()` explicitly.'
+                'AssemblyAI transcript also deletes its referenced upload.'
             )
         timeout = typed_settings.get('timeout')
         deadline = time.monotonic() + timeout if timeout is not None else None
-        transcript_id = await self.submit(audio, settings=typed_settings)
+        transcript_id = await self._submit(audio, settings=typed_settings)
         payload = await self._poll_transcript(transcript_id, typed_settings, deadline=deadline)
         if typed_settings.get('assemblyai_delete_after_transcribe'):
-            await self.delete_transcript(transcript_id, extra_headers=typed_settings.get('extra_headers'))
+            await self._delete_transcript(transcript_id, extra_headers=typed_settings.get('extra_headers'))
         return self._map_response(payload, typed_settings)
 
     async def _poll_transcript(
@@ -245,11 +255,11 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         extra_headers = settings.get('extra_headers')
         while True:
             remaining = _remaining_timeout(deadline, self.model_name, f'AssemblyAI transcript {transcript_id!r}')
-            payload = await self.get_transcript(transcript_id, extra_headers=extra_headers, timeout=remaining)
+            payload = await self._get_transcript(transcript_id, extra_headers=extra_headers, timeout=remaining)
             status = payload.get('status')
             if deadline is not None and time.monotonic() >= deadline:
                 if status == 'completed' and settings.get('assemblyai_delete_after_transcribe'):
-                    await self.delete_transcript(transcript_id, extra_headers=extra_headers)
+                    await self._delete_transcript(transcript_id, extra_headers=extra_headers)
                 raise ModelTimeoutError(
                     model_name=self.model_name,
                     message=f'Timed out waiting for AssemblyAI transcript {transcript_id!r}',
@@ -355,9 +365,27 @@ class AssemblyAITranscriptionModel(TranscriptionModel):
         )
 
 
-def _validate_transcript_id(transcript_id: str) -> None:
-    if not _TRANSCRIPT_ID_RE.fullmatch(transcript_id):
-        raise UserError(f'Invalid AssemblyAI transcript ID {transcript_id!r}.')
+def _strip_inherited_webhook_auth(
+    merged: dict[str, object],
+    base: TranscriptionSettings,
+    overrides: TranscriptionSettings,
+) -> None:
+    # Bind webhook auth headers to the webhook URL they were configured alongside: overriding
+    # `assemblyai_webhook_url` to a different destination must never send inherited credentials
+    # (whether typed or in inherited `extra_body`) to the new destination.
+    if 'assemblyai_webhook_url' not in overrides or overrides.get('assemblyai_webhook_url') == base.get(
+        'assemblyai_webhook_url'
+    ):
+        return
+    if 'assemblyai_webhook_auth_header_value' not in overrides:
+        merged.pop('assemblyai_webhook_auth_header_name', None)
+        merged.pop('assemblyai_webhook_auth_header_value', None)
+    if 'extra_body' not in overrides and isinstance(base_extra := base.get('extra_body'), dict):
+        merged['extra_body'] = {
+            k: v
+            for k, v in base_extra.items()  # pyright: ignore[reportUnknownVariableType]
+            if k not in {'webhook_auth_header_name', 'webhook_auth_header_value'}
+        }
 
 
 def _remaining_timeout(deadline: float | None, model_name: str, label: str) -> float | None:
@@ -446,7 +474,7 @@ def _map_timestamps(
                 start_ms=int(utt.get('start', 0)),
                 duration_ms=max(0, int(utt.get('end', 0)) - int(utt.get('start', 0))),
                 granularity='segment',
-                speaker=str(utt['speaker']) if utt.get('speaker') is not None else None,
+                speaker_id=str(utt['speaker']) if utt.get('speaker') is not None else None,
             )
             for utt in cast(list[dict[str, Any]], utterances)
         ]
@@ -458,7 +486,7 @@ def _map_timestamps(
                 start_ms=int(word.get('start', 0)),
                 duration_ms=max(0, int(word.get('end', 0)) - int(word.get('start', 0))),
                 granularity='word',
-                speaker=str(word['speaker']) if word.get('speaker') is not None else None,
+                speaker_id=str(word['speaker']) if word.get('speaker') is not None else None,
             )
             for word in cast(list[dict[str, Any]], words)
         ]

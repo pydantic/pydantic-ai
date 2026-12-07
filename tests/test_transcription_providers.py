@@ -60,9 +60,14 @@ with try_import() as google_imports_successful:
     from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.transcription.google import GoogleTranscriptionModel, GoogleTranscriptionSettings
 
+with try_import() as cohere_imports_successful:
+    from pydantic_ai.providers.cohere import CohereProvider
+    from pydantic_ai.transcription.cohere import CohereTranscriptionModel, CohereTranscriptionSettings
+
 requires_mistral = pytest.mark.skipif(not mistral_imports_successful(), reason='mistralai not installed')
 requires_groq = pytest.mark.skipif(not groq_imports_successful(), reason='groq not installed')
 requires_google = pytest.mark.skipif(not google_imports_successful(), reason='google-genai not installed')
+requires_cohere = pytest.mark.skipif(not cohere_imports_successful(), reason='cohere not installed')
 
 
 def _httpx2_client(
@@ -84,6 +89,7 @@ def _httpx2_client(
 @requires_groq
 @requires_mistral
 @requires_google
+@requires_cohere
 def test_infer_transcription_model_native_providers(env: TestEnv):
     """Not a VCR test: pins `infer_transcription_model` routing across all native providers without network I/O."""
     env.set('GROQ_API_KEY', 'k')
@@ -91,6 +97,7 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
     env.set('ELEVENLABS_API_KEY', 'k')
     env.set('DEEPGRAM_API_KEY', 'k')
     env.set('ASSEMBLYAI_API_KEY', 'k')
+    env.set('CO_API_KEY', 'k')
     env.set('PYDANTIC_AI_GATEWAY_API_KEY', 'k')
     env.set('PYDANTIC_AI_GATEWAY_BASE_URL', 'https://gateway.pydantic.dev/proxy')
 
@@ -100,6 +107,7 @@ def test_infer_transcription_model_native_providers(env: TestEnv):
     assert isinstance(infer_transcription_model('elevenlabs:scribe_v3'), ElevenLabsTranscriptionModel)
     assert isinstance(infer_transcription_model('deepgram:nova-3'), DeepgramTranscriptionModel)
     assert isinstance(infer_transcription_model('assemblyai:assemblyai-stt-3-7'), AssemblyAITranscriptionModel)
+    assert isinstance(infer_transcription_model('cohere:cohere-transcribe-2.0'), CohereTranscriptionModel)
 
     google_provider = GoogleCloudProvider(client=GoogleGenAIClient(vertexai=True, api_key='k'))
     google_model = infer_transcription_model(
@@ -173,7 +181,9 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv,
     assert result.text == 'Hello Marcelo.'
     assert result.language == 'en'
     assert result.timestamps == [
-        SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=1500, granularity='segment', speaker='speaker_1')
+        SpeechTimestamp(
+            text='Hello Marcelo.', start_ms=0, duration_ms=1500, granularity='segment', speaker_id='speaker_1'
+        )
     ]
     assert result.usage == RequestUsage(audio_seconds=5.0)
     assert result.provider_details == {'service_tier': 'standard'}
@@ -201,12 +211,24 @@ async def test_mistral_transcription_diarize_url_and_uploaded_file(env: TestEnv,
         await no_pt_model.transcribe(AudioUrl('https://example.com/clip.mp3'))
     assert b'downloaded-mistral-audio' in requests[2].content
     assert b'file_url' not in requests[2].content
+    # `force_download=True` downloads locally even on default `supports_url_passthrough=True`, and `timestamps=True` sends segment granularities without `diarize`
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            'pydantic_ai.transcription.mistral.download_audio_bytes',
+            AsyncMock(return_value=(b'force-dl-mistral', 'audio/ogg')),
+        )
+        await model.transcribe(
+            AudioUrl('https://example.com/clip.mp3', force_download=True), settings={'timestamps': True}
+        )
+    force_body = requests[3].content.decode('latin-1')
+    assert 'force-dl-mistral' in force_body and 'file_url' not in force_body
+    assert 'name="timestamp_granularities"' in force_body and 'segment' in force_body
     env.set('MISTRAL_API_KEY', 'test-key')
     assert MistralTranscriptionModel('voxtral-mini-transcribe-3-0', provider='mistral').system == 'mistral'
 
     # 3. `UploadedFile` (`file_id`)
     await model.transcribe(UploadedFile(file_id='file-abc', provider_name='mistral'))
-    assert b'file-abc' in requests[3].content
+    assert b'file-abc' in requests[4].content
 
     # Wrong provider_name on UploadedFile raises UserError
     with pytest.raises(UserError, match="UploadedFile\\(provider_name='mistral'\\)"):
@@ -505,13 +527,15 @@ async def test_elevenlabs_transcription_url_diarize_multichannel_and_errors():
     assert result.provider_response_id == 'tr_123'
     assert result.usage == RequestUsage(audio_seconds=4.5)
     assert result.timestamps == [
-        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word', speaker='speaker_0'),
-        SpeechTimestamp(text='(laughter)', start_ms=450, duration_ms=450, granularity='word', speaker='speaker_0'),
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word', speaker_id='speaker_0'),
     ]
     assert result.provider_details == {
         'language_code': 'eng',
         'language_probability': 0.99,
         'entities': [{'text': 'Marcelo', 'entity_type': 'person'}],
+        'audio_events': [
+            {'text': '(laughter)', 'start': 0.45, 'end': 0.9, 'type': 'audio_event', 'speaker_id': 'speaker_0'}
+        ],
     }
 
     # 2. Binary upload + scribe_v2 multi-language warning + timestamps=False + explicit granularity + string entity_detection
@@ -725,7 +749,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
     # Multichannel billing: 10s * 2 channels = 20 billed audio_seconds
     assert res.usage == RequestUsage(audio_seconds=20.0)
     assert res.timestamps == [
-        SpeechTimestamp(text='Hello world.', start_ms=0, duration_ms=1200, granularity='segment', speaker='0')
+        SpeechTimestamp(text='Hello world.', start_ms=0, duration_ms=1200, granularity='segment', speaker_id='0')
     ]
 
     # 2. Binary upload + word timestamps + single language + extra_body warning + deepgram_detect_language=True
@@ -740,7 +764,7 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
         )
     assert requests[1].headers['content-type'] == 'audio/ogg'
     assert word_res.timestamps == [
-        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker='0')
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker_id='0')
     ]
     await model.transcribe(
         AudioUrl('https://example.com/no-extra.wav'),
@@ -951,7 +975,7 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
     assert res.provider_response_id == 'tr_aai_1'
     assert res.usage == RequestUsage(audio_seconds=24.0)  # 12s * 2 channels
     assert res.timestamps == [
-        SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=1200, granularity='segment', speaker='A')
+        SpeechTimestamp(text='Hello Marcelo.', start_ms=0, duration_ms=1200, granularity='segment', speaker_id='A')
     ]
 
     # Prompt mapping on `assemblyai-stt-3-7`
@@ -972,7 +996,7 @@ async def test_assemblyai_upload_submit_poll_and_delete(monkeypatch: pytest.Monk
             settings=AssemblyAITranscriptionSettings(languages=['en', 'de'], timestamps='word'),
         )
     assert word_res.timestamps == [
-        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word', speaker='A')
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word', speaker_id='A')
     ]
 
     poll_count = 1
@@ -1060,20 +1084,23 @@ async def test_assemblyai_error_and_timeout_paths(monkeypatch: pytest.MonkeyPatc
             settings=AssemblyAITranscriptionSettings(assemblyai_delete_after_transcribe=True),
         )
 
-    # Path-traversal / non-opaque transcript_id rejected in get_transcript and delete_transcript
-    aai_model = AssemblyAITranscriptionModel('universal-2', provider=err_provider)
+    # Malformed / path-traversal transcript ID returned by server is rejected before polling
     for bad_id in ('..', '../other', 'a/b', 'id?x=1', ''):
-        with pytest.raises(UserError, match='Invalid AssemblyAI transcript ID'):
-            await aai_model.get_transcript(bad_id)
-        with pytest.raises(UserError, match='Invalid AssemblyAI transcript ID'):
-            await aai_model.delete_transcript(bad_id)
+        bad_id_provider = AssemblyAIProvider(
+            api_key='k',
+            http_client=_httpx2_client(lambda req, bid=bad_id: httpx2.Response(200, json={'id': bid}), []),
+        )
+        with pytest.raises(ModelAPIError, match='Invalid or missing transcript id'):
+            await AssemblyAITranscriptionModel('universal-2', provider=bad_id_provider).transcribe(
+                AudioUrl('https://example.com/a.mp3')
+            )
 
-    # `ALLOW_MODEL_REQUESTS=False` blocks standalone `get_transcript()` and `delete_transcript()`
+    # `ALLOW_MODEL_REQUESTS=False` blocks AssemblyAI transcription requests
     with override_allow_model_requests(False):
         with pytest.raises(RuntimeError, match='Model requests are not allowed'):
-            await aai_model.get_transcript('tr_123')
-        with pytest.raises(RuntimeError, match='Model requests are not allowed'):
-            await aai_model.delete_transcript('tr_123')
+            await AssemblyAITranscriptionModel('universal-2', provider=err_provider).transcribe(
+                AudioUrl('https://example.com/a.mp3')
+            )
 
     # `profile={'supports_url_passthrough': False}` forces local download instead of forwarding the URL
     el_no_pt_reqs: list[httpx2.Request] = []
@@ -1373,7 +1400,7 @@ async def test_google_cloud_recognize_and_batch_recognize(monkeypatch: pytest.Mo
     assert res.language == 'en-US'
     assert res.usage == RequestUsage(audio_seconds=15.0)
     assert res.timestamps == [
-        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker='1')
+        SpeechTimestamp(text='Hello', start_ms=0, duration_ms=500, granularity='word', speaker_id='1')
     ]
 
     # 2. Async `:batchRecognize` with `UploadedFile` (`gs://`), `DYNAMIC_BATCHING`, custom `google_location`
@@ -1710,3 +1737,140 @@ async def test_google_cloud_validation_errors_and_edge_cases(monkeypatch: pytest
         await GoogleTranscriptionModel(
             'chirp_3', provider=provider, http_client=_httpx2_client(raise_connect, [])
         ).transcribe(AUDIO)
+
+
+# ---------------------------------------------------------------------------
+# Cohere Transcribe 2.0 / 03-2026
+# ---------------------------------------------------------------------------
+
+
+def _cohere_model(
+    model_name: str,
+    respond: Callable[[httpx.Request], httpx.Response],
+    requests: list[httpx.Request],
+) -> CohereTranscriptionModel:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return respond(request)
+
+    provider = CohereProvider(api_key='co-test', http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return CohereTranscriptionModel(model_name, provider=provider)
+
+
+@requires_cohere
+async def test_cohere_transcription_v2_timestamps_modes_and_errors(env: TestEnv):
+    """Not a VCR test: `CO_API_KEY` is not yet configured; pins `/v2/audio/transcriptions`, `cohere-transcribe-2.0` timestamps/modes, `03-2026` required language, and errors."""
+    env.set('CO_API_KEY', 'co-test')
+    assert CohereTranscriptionModel('cohere-transcribe-2.0', provider='cohere').system == 'cohere'
+
+    requests: list[httpx.Request] = []
+    model = _cohere_model(
+        'cohere-transcribe-2.0',
+        lambda req: httpx.Response(
+            200,
+            headers={'x-request-id': 'co_req_1'},
+            json={
+                'text': 'Hello Marcelo.',
+                'language': 'en',
+                'duration': 5.0,
+                'words': [
+                    {'word': 'Hello', 'start': 0.0, 'end': 0.4},
+                    {'word': 'bad', 'start': None, 'end': None},
+                ],
+            },
+        ),
+        requests,
+    )
+    assert model.base_url == 'https://api.cohere.com'
+    assert model.system == 'cohere'
+
+    # 1. `cohere-transcribe-2.0` with word timestamps, `cohere_transcript_mode`, `cohere_temperature`, multi-language warning
+    with pytest.warns(UnsupportedSettingWarning, match='single language'):
+        res = await Transcriber(model).transcribe(
+            AUDIO,
+            settings=CohereTranscriptionSettings(
+                languages=['en', 'fr'],
+                timestamps='word',
+                cohere_temperature=0.0,
+                cohere_transcript_mode='verbatim',
+                timeout=20.0,
+                extra_headers={'x-trace': 'co'},
+                extra_body={'custom_obj': {'k': 1}},
+                extra_query={'tag': 'v2'},
+            ),
+        )
+    assert requests[0].url.path == '/v2/audio/transcriptions'
+    assert 'tag=v2' in str(requests[0].url.query)
+    assert requests[0].headers['authorization'] == 'Bearer co-test'
+    assert requests[0].headers['x-trace'] == 'co'
+    body = requests[0].content.decode('latin-1')
+    assert 'name="model"\r\n\r\ncohere-transcribe-2.0\r\n' in body
+    assert 'name="language"\r\n\r\nen\r\n' in body
+    assert 'name="temperature"\r\n\r\n0.0\r\n' in body
+    assert 'name="transcript_mode"\r\n\r\nverbatim\r\n' in body
+    assert 'name="timestamp_granularities"\r\n\r\nword\r\n' in body
+    assert res.text == 'Hello Marcelo.'
+    assert res.language == 'en'
+    assert res.provider_response_id == 'co_req_1'
+    assert res.usage == RequestUsage(audio_seconds=5.0)
+    assert res.timestamps == [SpeechTimestamp(text='Hello', start_ms=0, duration_ms=400, granularity='word')]
+
+    # 2. Nested `segments[].words` fallback + omitted language (auto-detect on 2.0) + `timestamps=False`
+    seg_model = _cohere_model(
+        'cohere-transcribe-2.0-nano',
+        lambda req: httpx.Response(
+            200,
+            json={
+                'text': 'Hi.',
+                'duration': 0.0,
+                'segments': [{'text': 'Hi.', 'words': [{'text': 'Hi.', 'start': 0.0, 'end': 0.3}]}, {'text': ''}],
+            },
+        ),
+        [],
+    )
+    seg_res = await seg_model.transcribe(AUDIO)
+    assert seg_res.usage == RequestUsage()
+    assert seg_res.timestamps == [SpeechTimestamp(text='Hi.', start_ms=0, duration_ms=300, granularity='word')]
+    assert seg_res.provider_details is not None and 'segments' in seg_res.provider_details
+    assert (await seg_model.transcribe(AUDIO, settings={'timestamps': False})).timestamps == []
+
+    # 3. `cohere-transcribe-03-2026`: requires `languages`, warns on timestamps, omitted duration -> unmeasured_requests=1
+    v1_requests: list[httpx.Request] = []
+    v1_model = _cohere_model(
+        'cohere-transcribe-03-2026', lambda req: httpx.Response(200, json={'text': 'Bonjour.'}), v1_requests
+    )
+    with pytest.raises(UserError, match='requires `languages`'):
+        await v1_model.transcribe(AUDIO)
+    with pytest.warns(UnsupportedSettingWarning, match='timestamps'):
+        v1_res = await v1_model.transcribe(AUDIO, settings={'languages': ['fr'], 'timestamps': True})
+    assert v1_res.usage == RequestUsage(unmeasured_requests=1)
+    assert b'timestamp_granularities' not in v1_requests[0].content
+
+    # 4. Validation & HTTP/JSON/transport errors
+    with pytest.raises(UserError, match='CohereProvider'):
+        CohereTranscriptionModel('cohere-transcribe-2.0', provider=DeepgramProvider(api_key='k'))
+    with pytest.raises(UserError, match='UploadedFile'):
+        await model.transcribe(UploadedFile(file_id='f', provider_name='openai'))
+    with pytest.raises(UserError, match='Cohere transcription supports'):
+        await model.transcribe(BinaryContent(data=b'aac', media_type='audio/aac'))
+
+    cohere_error_cases: list[tuple[Callable[[httpx.Request], httpx.Response], type[Exception]]] = [
+        (lambda req: httpx.Response(401, json={'message': 'invalid token'}), ModelAuthenticationError),
+        (lambda req: httpx.Response(200, text='not json'), ModelAPIError),
+        (lambda req: httpx.Response(200, json=['not', 'dict']), ModelAPIError),
+    ]
+    for factory, exc in cohere_error_cases:
+        with pytest.raises(exc):
+            await _cohere_model('cohere-transcribe-2.0', factory, []).transcribe(AUDIO)
+
+    def raise_status(req: httpx.Request) -> httpx.Response:
+        raise httpx.HTTPStatusError('429', request=req, response=httpx.Response(429, request=req))
+
+    with pytest.raises(ModelRateLimitError):
+        await _cohere_model('cohere-transcribe-2.0', raise_status, []).transcribe(AUDIO)
+
+    def raise_connect(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError('down', request=req)
+
+    with pytest.raises(ModelConnectionError):
+        await _cohere_model('cohere-transcribe-2.0', raise_connect, []).transcribe(AUDIO)

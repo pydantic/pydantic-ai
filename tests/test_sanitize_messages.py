@@ -959,7 +959,7 @@ POLICY: dict[type, Fields | Dropped] = {
             'start_ms': _CONVERSATION,
             'duration_ms': _CONVERSATION,
             'granularity': _CONVERSATION,
-            'speaker': _CONVERSATION,
+            'speaker_id': _CONVERSATION,
         }
     ),
     BaseToolReturnPart: Fields(
@@ -1345,7 +1345,7 @@ _SURVIVAL_HISTORY: list[ModelMessage] = [
                 interrupted_at_ms=5,
                 timestamps=[
                     SpeechTimestamp(
-                        text='Hello.', start_ms=1, duration_ms=2, granularity='segment', speaker='speaker_0'
+                        text='Hello.', start_ms=1, duration_ms=2, granularity='segment', speaker_id='speaker_0'
                     )
                 ],
                 id='speech-1',

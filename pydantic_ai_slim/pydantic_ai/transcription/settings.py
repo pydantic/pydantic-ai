@@ -40,7 +40,7 @@ class TranscriptionSettings(TypedDict, total=False):
 
     diarize: bool
     """Whether to request speaker diarization, populating
-    [`SpeechTimestamp.speaker`][pydantic_ai.messages.SpeechTimestamp.speaker] where supported.
+    [`SpeechTimestamp.speaker_id`][pydantic_ai.messages.SpeechTimestamp.speaker_id] where supported.
 
     Models whose profile sets `supports_diarization=False` emit an
     [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when `diarize=True`.
@@ -95,31 +95,7 @@ def merge_transcription_settings(
     """
     # A shallow merge: an override replaces a whole value, `extra_headers`, `extra_body`, and
     # `extra_query` included, rather than being merged key by key. Matches `merge_model_settings`.
-    if not (base and overrides):
+    if base and overrides:
+        return base | overrides
+    else:
         return base or overrides
-    merged: dict[str, object] = {**base, **overrides}
-    _strip_inherited_webhook_auth(merged, base, overrides)
-    return merged  # type: ignore[return-value]
-
-
-def _strip_inherited_webhook_auth(
-    merged: dict[str, object],
-    base: TranscriptionSettings,
-    overrides: TranscriptionSettings,
-) -> None:
-    # Bind webhook auth headers to the webhook URL they were configured alongside: overriding
-    # `assemblyai_webhook_url` to a different destination must never send inherited credentials
-    # (whether typed or in inherited `extra_body`) to the new destination.
-    if 'assemblyai_webhook_url' not in overrides or overrides.get('assemblyai_webhook_url') == base.get(
-        'assemblyai_webhook_url'
-    ):
-        return
-    if 'assemblyai_webhook_auth_header_value' not in overrides:
-        merged.pop('assemblyai_webhook_auth_header_name', None)
-        merged.pop('assemblyai_webhook_auth_header_value', None)
-    if 'extra_body' not in overrides and isinstance(base_extra := base.get('extra_body'), dict):
-        merged['extra_body'] = {
-            k: v
-            for k, v in base_extra.items()  # pyright: ignore[reportUnknownVariableType]
-            if k not in {'webhook_auth_header_name', 'webhook_auth_header_value'}
-        }

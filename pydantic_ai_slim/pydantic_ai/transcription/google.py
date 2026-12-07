@@ -529,7 +529,7 @@ def _map_google_words(words: list[dict[str, Any]]) -> list[SpeechTimestamp]:
                 start_ms=round(start_s * 1000),
                 duration_ms=max(0, round((end_s - start_s) * 1000)),
                 granularity='word',
-                speaker=str(speaker) if speaker is not None else None,
+                speaker_id=str(speaker) if speaker is not None else None,
             )
         )
     return mapped

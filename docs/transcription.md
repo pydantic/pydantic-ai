@@ -1,6 +1,6 @@
 ---
 title: Transcription
-description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Mistral, Groq, ElevenLabs, Deepgram, AssemblyAI, Google Cloud, and OpenAI-compatible providers."
+description: "Transcribe recorded speech to text with Pydantic AI's Transcriber API across OpenAI, Mistral, Groq, ElevenLabs, Deepgram, AssemblyAI, Google Cloud, Cohere, and OpenAI-compatible providers."
 ---
 
 # Transcription
@@ -91,8 +91,9 @@ recognizes for autocompletion; any other name is passed through unchanged.
 | [Groq](#groq) | `groq:`, `gateway/groq:` | `groq` | `GROQ_API_KEY` | Yes | No | No | `word`, `segment` | No | `whisper-large-v3` also supports `groq_task='translate'` |
 | [ElevenLabs](#elevenlabs) | `elevenlabs:` | _(core)_ | `ELEVENLABS_API_KEY` | Yes | No | Yes | `word` (`character` via provider setting) | Yes | `scribe_v3` supports secondary language hints |
 | [Deepgram](#deepgram) | `deepgram:` | _(core)_ | `DEEPGRAM_API_KEY` | Yes | No | Yes | `word`, `segment` | `nova-3` | `nova-3` supports multi-language code-switching |
-| [AssemblyAI](#assemblyai) | `assemblyai:` | _(core)_ | `ASSEMBLYAI_API_KEY` | Yes | Yes (upload URL) | Yes | `word`, `segment` | Yes | Async submit + poll; exposes `submit()`, `get_transcript()`, `delete_transcript()` |
+| [AssemblyAI](#assemblyai) | `assemblyai:` | _(core)_ | `ASSEMBLYAI_API_KEY` | Yes | Yes (upload URL) | Yes | `word`, `segment` | Yes | Async submit + poll |
 | [Google Cloud](#google-cloud) | `google-cloud:` | `google` | ADC / `GOOGLE_CLOUD_PROJECT` | `gs://` | Yes (`gs://` URI) | `chirp_3` | `word` | Yes | Auto-routes `gs://` URIs to `:batchRecognize` LRO |
+| [Cohere](#cohere) | `cohere:` | `cohere` | `CO_API_KEY` | No | No | No | `2.0` (`word`) | No | `cohere-transcribe-2.0` / `2.0-nano` / `03-2026` |
 
 ### OpenAI
 
@@ -214,10 +215,7 @@ transcriber = Transcriber('assemblyai:assemblyai-stt-3-7')
 ```
 
 `transcribe()` uploads binary audio to `/v2/upload` (or passes `AudioUrl`/`VideoUrl`/`UploadedFile` directly), submits a
-job, and polls until completion. For webhook or durable-execution workflows where you manage polling yourself, call
-[`submit()`][pydantic_ai.transcription.assemblyai.AssemblyAITranscriptionModel.submit],
-[`get_transcript()`][pydantic_ai.transcription.assemblyai.AssemblyAITranscriptionModel.get_transcript], and
-[`delete_transcript()`][pydantic_ai.transcription.assemblyai.AssemblyAITranscriptionModel.delete_transcript].
+job, and polls until completion.
 
 ### Google Cloud Speech-to-Text {#google-cloud}
 
@@ -241,6 +239,23 @@ omitted; legacy models (`long`, `short`) require explicit BCP-47 `languages` suc
     authorize any caller-supplied `gs://` URI before submitting it — see
     [user-side download vs. direct file URL](input.md#user-side-download-vs-direct-file-url).
 
+### Cohere
+
+[`CohereTranscriptionModel`][pydantic_ai.transcription.cohere.CohereTranscriptionModel] calls Cohere's
+`/v2/audio/transcriptions` API using [`CohereProvider`][pydantic_ai.providers.cohere.CohereProvider] (install
+`pydantic-ai-slim[cohere]`, set `CO_API_KEY`):
+
+```python {title="cohere_transcription.py" test="skip"}
+from pydantic_ai import Transcriber
+
+transcriber = Transcriber('cohere:cohere-transcribe-2.0')
+```
+
+`cohere-transcribe-2.0` and `cohere-transcribe-2.0-nano` support automatic language detection, word timestamps, and
+`cohere_transcript_mode` (`'clean'` or `'verbatim'`) via
+[`CohereTranscriptionSettings`][pydantic_ai.transcription.cohere.CohereTranscriptionSettings]. `cohere-transcribe-03-2026`
+requires an explicit ISO-639-1 language in `languages`.
+
 ## Settings
 
 [`TranscriptionSettings`][pydantic_ai.transcription.TranscriptionSettings] holds the settings shared across providers:
@@ -250,7 +265,7 @@ omitted; legacy models (`long`, `short`) require explicit BCP-47 `languages` suc
   with `supports_multiple_languages=True` receive the full list; single-language models use the first entry and emit an
   [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] when more than one language is passed.
 - `timestamps`: `True` (provider default granularity), `False` (disable timestamps), `'word'`, or `'segment'`.
-- `diarize`: enable or disable speaker diarization (`SpeechTimestamp.speaker`).
+- `diarize`: enable or disable speaker diarization (`SpeechTimestamp.speaker_id`).
 - `keyterms`: domain terms, names, or phrases to bias recognition toward.
 - `timeout`: per-request or polling timeout in seconds.
 - `extra_headers`, `extra_body`, `extra_query`: low-level HTTP request escape hatches.
@@ -320,7 +335,7 @@ async def print_subtitles(audio: BinaryContent) -> None:
     )
     for ts in result.timestamps:
         end_ms = ts.start_ms + ts.duration_ms
-        speaker = f'{ts.speaker}: ' if ts.speaker else ''
+        speaker = f'{ts.speaker_id}: ' if ts.speaker_id else ''
         print(f'[{ts.start_ms / 1000:.1f}s - {end_ms / 1000:.1f}s] {speaker}{ts.text}')
 ```
 
@@ -328,7 +343,7 @@ async def print_subtitles(audio: BinaryContent) -> None:
 
 [`TranscriptionResult`][pydantic_ai.transcription.TranscriptionResult] carries the transcript `text`, detected
 `language` (when reported by the provider), timed `timestamps`
-([`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in milliseconds, with optional `speaker` when
+([`SpeechTimestamp`][pydantic_ai.messages.SpeechTimestamp] entries in milliseconds, with optional `speaker_id` when
 diarization is enabled, matching realtime's [`SpeechPart.timestamps`][pydantic_ai.messages.SpeechPart.timestamps]),
 request `usage`, model and provider identity, and any `provider_details` returned by the backend.
 

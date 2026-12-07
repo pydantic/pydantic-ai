@@ -196,7 +196,7 @@ class MistralTranscriptionModel(TranscriptionModel):
                 start_ms=round((segment.start or 0.0) * 1000),
                 duration_ms=max(0, round(((segment.end or 0.0) - (segment.start or 0.0)) * 1000)),
                 granularity='segment',
-                speaker=segment.speaker_id if isinstance(segment.speaker_id, str) else None,
+                speaker_id=segment.speaker_id if isinstance(segment.speaker_id, str) else None,
             )
             for segment in (response.segments or ())
         ]
