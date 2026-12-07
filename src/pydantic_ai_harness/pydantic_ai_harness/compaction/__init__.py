@@ -20,6 +20,7 @@ from pydantic_ai_harness.compaction._pinning import PinSource, is_pinned, pin, r
 from pydantic_ai_harness.compaction._prune_tool_results import PruneToolResults
 from pydantic_ai_harness.compaction._receipts import CompactionReceiptPart, TranscriptHandleProvider
 from pydantic_ai_harness.compaction._relevance_compaction import RelevanceCompaction
+from pydantic_ai_harness.compaction._removed import REMOVED_NAMES, removed_name_error
 from pydantic_ai_harness.compaction._report_context_usage import ContextUsage, ReportContextUsage
 from pydantic_ai_harness.compaction._reset_compaction import (
     CurrentStatePart,
@@ -88,4 +89,6 @@ def __getattr__(name: str) -> object:
     if renamed is not None:
         warn_class_renamed(name, renamed.__name__, 'pydantic_ai_harness.compaction')
         return renamed
+    if name in REMOVED_NAMES:
+        raise removed_name_error(name, __name__)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

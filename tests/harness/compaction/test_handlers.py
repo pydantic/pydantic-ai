@@ -3,6 +3,8 @@ handler ids, the kept tail, the layout around the part, and the usage of its own
 
 from __future__ import annotations
 
+import importlib
+import warnings
 from typing import Any
 
 import pytest
@@ -29,6 +31,7 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
     DeduplicateFileReads,
@@ -124,6 +127,25 @@ class TestRemovedTriggerFields:
         )
         result = await Agent(TestModel(), capabilities=[fallback]).run('next', message_history=_tool_turns(3))
         assert result.compactions == []
+
+
+class TestRemovedNames:
+    @pytest.mark.parametrize(
+        ('module', 'name', 'replacement'),
+        [
+            ('pydantic_ai_harness.compaction', 'CompactionStrategy', '`compact_history`'),
+            ('pydantic_ai_harness.compaction', 'SupportsFocus', '`CompactionRequest.focus`'),
+            ('pydantic_ai_harness.experimental.compaction', 'CompactionStrategy', '`compact_history`'),
+        ],
+    )
+    def test_importing_a_removed_name_says_what_replaces_it(self, module: str, name: str, replacement: str) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', HarnessDeprecationWarning)
+            imported = importlib.import_module(module)
+        with pytest.raises(ImportError, match=rf'`{name}` was removed from `{module}`\..*{replacement}'):
+            exec(f'from {module} import {name}', {})
+        with pytest.raises(ImportError, match=f'`{name}` was removed'):
+            getattr(imported, name)
 
 
 class TestHandlers:

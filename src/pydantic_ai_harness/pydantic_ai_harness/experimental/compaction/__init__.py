@@ -19,6 +19,7 @@ from pydantic_ai_harness.compaction import (
     pin,
     reinject_pinned,
 )
+from pydantic_ai_harness.compaction._removed import REMOVED_NAMES, removed_name_error
 from pydantic_ai_harness.experimental._warn import warn_moved
 
 warn_moved('compaction', 'compaction')
@@ -41,3 +42,9 @@ __all__ = [
     'pin',
     'reinject_pinned',
 ]
+
+
+def __getattr__(name: str) -> object:
+    if name in REMOVED_NAMES:
+        raise removed_name_error(name, __name__)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

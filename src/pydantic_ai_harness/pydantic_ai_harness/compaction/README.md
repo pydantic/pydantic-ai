@@ -112,7 +112,10 @@ one oversized part, not a large total.
 > no message-count trigger, so replace `max_messages` with a token or fraction threshold.
 > `DeduplicateFileReads`, which ran on every request without a trigger, now runs when compaction is
 > requested. `SummarizingCompaction` no longer takes `preserve_first_user_message`: [its
-> summary](#model-inheritance) carries the user's original request.
+> summary](#model-inheritance) carries the user's original request. The `CompactionStrategy` and
+> `SupportsFocus` protocols were removed: a strategy is a capability that compacts in its
+> `compact_history` hook and reads the focus from `CompactionRequest.focus`. Importing either raises
+> an `ImportError` saying so.
 
 Token counts anchor on the latest response's provider-reported `input_tokens`, which measured the
 whole request, so only messages added since are estimated, with a `tokenizer` callable such as
