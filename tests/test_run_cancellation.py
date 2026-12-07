@@ -3208,3 +3208,26 @@ async def test_cancel_from_a_tool_lets_its_shielded_cleanup_finish():
         await agent.run('go')
 
     assert log == ['cleanup finished']
+
+
+async def test_cancel_from_before_model_request_skips_prepare_model_request():
+    """A `before_model_request` hook's `RunContext.cancel()` stops the attempt before the `prepare_model_request`
+    hooks, which may do I/O of their own (#16334)."""
+    prepared: list[int] = []
+
+    class Prepare(AbstractCapability[None]):
+        async def prepare_model_request(  # pragma: no cover
+            self, ctx: RunContext[None], request_context: ModelRequestContext
+        ) -> ModelRequestContext:
+            # The regression this test pins: never reached once the cancellation is delivered.
+            prepared.append(1)
+            return request_context
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:  # pragma: no cover
+        return ModelResponse(parts=[TextPart('never sent')])
+
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=[_CancelBeforeRequest(), Prepare()])
+    with pytest.raises(RunCancelled):
+        await agent.run('go')
+
+    assert prepared == []

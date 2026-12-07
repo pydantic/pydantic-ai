@@ -4897,9 +4897,11 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         compacting failed, the rest of the preparation is skipped: the attempt fails with that error.
         """
         root_capability = ctx.deps.root_capability
+        # Before the `prepare_model_request` hooks, which may do I/O, and again after them, before compacting, counting
+        # tokens or sending the attempt, which may all call a model.
+        await _deliver_requested_cancellation(ctx)
         processed_context = await root_capability.prepare_model_request(run_context, request_context)
         _raise_if_output_submitted(ctx)
-        # Before compacting, counting tokens or sending the attempt, which may all call a model.
         await _deliver_requested_cancellation(ctx)
         # Like the before-chain, a hook may return a copy: keep the object outer wrappers hold.
         attempt_model = processed_context.model
