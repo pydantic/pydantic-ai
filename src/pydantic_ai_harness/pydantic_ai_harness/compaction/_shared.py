@@ -835,8 +835,8 @@ def _standing_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPro
     """The system prompt a history opens with, before its first response or other request part, as it stands now.
 
     A prompt for one request only, or a summary an earlier release stored as a system prompt, isn't standing. A
-    dynamic prompt appended to as it changes (with a `context_id`) is as its latest statement says, and left out
-    once that withdrew it, so a compaction doesn't send superseded or withdrawn text again.
+    dynamic prompt appended to as it changes (with a `context_id`) is its latest statement, so a compaction doesn't
+    send superseded or withdrawn text again; an empty one sends nothing but keeps its function running.
     """
     requests = takewhile(lambda message: isinstance(message, ModelRequest), messages)
     opening = takewhile(
@@ -859,8 +859,7 @@ def _as_standing(part: ModelRequestPart, latest: Mapping[str, SystemPromptPart])
         return None
     if part.context_id is None:
         return part
-    current = latest[part.context_id]
-    return current if current.content else None
+    return latest[part.context_id]
 
 
 def prepend_first_user_message(

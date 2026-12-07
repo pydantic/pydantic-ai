@@ -173,10 +173,36 @@ def test_a_summary_an_earlier_release_stored_as_a_system_prompt_isnt_restored():
 
 
 def test_an_appended_prompt_is_restored_as_its_latest_statement():
-    """A dynamic prompt appended to as it changes is put back as it now reads, and not at all once withdrawn."""
+    """A dynamic prompt appended to as it changes is put back as it now reads, an empty statement once withdrawn."""
     opening = SystemPromptPart('Use the staging database.', context_id='system_prompt:db')
     changed = SystemPromptPart('Use the production database.', context_id='system_prompt:db')
     withdrawn = SystemPromptPart('', context_id='system_prompt:db')
 
     assert _restored([opening], [ModelRequest(parts=[changed, UserPromptPart('go')])]) == [changed]
-    assert _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == []
+    assert _restored([opening], [ModelRequest(parts=[withdrawn, UserPromptPart('go')])]) == [withdrawn]
+
+
+async def test_an_appended_prompt_that_opened_empty_still_reaches_the_model_after_a_compaction():
+    """The empty opening statement of an appended prompt keeps its function running after the window drops it."""
+    mode: list[str] = []
+    seen: list[bool] = []
+    agent = _agent(_stepping_model(seen), 'sliding_window', preserve_first_user_message=False)
+
+    @agent.system_prompt(on_change='append')
+    def current_mode() -> str:  # pyright: ignore[reportUnusedFunction]
+        return mode[-1] if mode else ''
+
+    first = await agent.run('do the task')
+    mode.append('Mode: careful.')
+    model_saw: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        model_saw.extend(
+            str(part.content) for message in messages if isinstance(message, ModelRequest) for part in message.parts
+        )
+        return ModelResponse(parts=[TextPart('ok')])
+
+    with agent.override(model=FunctionModel(respond)):
+        await agent.run('again', message_history=first.all_messages())
+
+    assert any('Mode: careful.' in content for content in model_saw), model_saw
