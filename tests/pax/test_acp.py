@@ -25,9 +25,7 @@ from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, PaxACPAgent, open_acp_agent
 from pydantic_ai_pax.config import PluginSettings, Settings
 from pydantic_ai_pax.config.project_settings import load_project_settings
-from pydantic_ai_pax.config.settings_store import SettingsStore, file_sha256
-from pydantic_ai_pax.models.accounts import Account
-from pydantic_ai_pax.models.resolver import ModelResolver
+from pydantic_ai_pax.config.settings_store import SettingsStore, StoredAccount, file_sha256
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import IsStr
 from tests.harness.experimental.acp._acp_clients import RecordingClientBase
@@ -1076,34 +1074,39 @@ async def test_acp_strips_plugin_approval_handlers_so_client_approves_writes(tmp
     assert (workspace / 'hello.txt').read_text(encoding='utf-8') == 'from-acp'
 
 
-async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path) -> None:
     """Explicit `settings=` passed to `open_acp_agent` applies, including `accounts.pool` resolution."""
     workspace = tmp_path / 'work'
     workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
-
-    async def fake_built(self: ModelResolver, name: str) -> FunctionModel:
-        async def _stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-            yield f'resolved={name} has_explicit={"EXPLICIT_ACP_INST" in (info.instructions or "")}'
-
-        return FunctionModel(stream_function=_stream)
-
-    accounts = [
-        Account(provider='openai', profile='first', label=None, plugin_login=None, signed_in=True),
-        Account(provider='openai', profile='second', label=None, plugin_login=None, signed_in=True),
-    ]
-
-    async def fake_pool(self: ModelResolver, provider: str) -> list[Account]:
-        return accounts if provider == 'openai' else []
-
-    monkeypatch.setattr(ModelResolver, '_one_account', fake_built)
-    monkeypatch.setattr(ModelResolver, '_pool', fake_pool)
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'claude_pool.py').write_text(
+        'from pydantic_ai.models.function import FunctionModel\n'
+        'from pydantic_ai_pax.plugins import ModelProvider, Plugin\n'
+        'def _model(label):\n'
+        '    async def _stream(messages, info):\n'
+        "        yield f\"profile={label} has_explicit={'EXPLICIT_ACP_INST' in (info.instructions or '')}\"\n"
+        '    return FunctionModel(stream_function=_stream)\n'
+        'class ClaudePool(Plugin):\n'
+        '    def get_model_providers(self):\n'
+        '        return (\n'
+        '            ModelProvider(\n'
+        '                prefix="claude-code",\n'
+        '                resolve=lambda name: _model("default"),\n'
+        '                resolve_profile=lambda name, profile: _model(profile),\n'
+        '            ),\n'
+        '        )\n',
+        encoding='utf-8',
+    )
+    store.add_account(StoredAccount(provider='claude-code', profile=None, plugin_login='claude'))
+    store.add_account(StoredAccount(provider='claude-code', profile='work', plugin_login='claude'))
+    store.move_account(provider='claude-code', profile='work', offset=-1)
 
     async def run_with(pool_accounts: bool) -> str:
         explicit = Settings(instructions='EXPLICIT_ACP_INST', pool_accounts=pool_accounts)
         async with open_acp_agent(
             workspace=workspace,
-            model='openai:gpt-5.2',
+            model='claude-code:opus',
             store=store,
             usage_limits=UsageLimits(),
             settings=explicit,
@@ -1114,8 +1117,8 @@ async def test_acp_honors_explicit_settings_and_accounts_pool(tmp_path: Path, mo
                 await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('hi')])
         return client.text()
 
-    assert await run_with(pool_accounts=True) == 'resolved=openai@first:gpt-5.2 has_explicit=True'
-    assert await run_with(pool_accounts=False) == 'resolved=openai:gpt-5.2 has_explicit=True'
+    assert await run_with(pool_accounts=True) == 'profile=work has_explicit=True'
+    assert await run_with(pool_accounts=False) == 'profile=default has_explicit=True'
 
 
 async def test_acp_respects_plugin_supplied_workspace(tmp_path: Path) -> None:
