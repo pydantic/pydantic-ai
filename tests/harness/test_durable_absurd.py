@@ -107,7 +107,8 @@ class _Run:
 class AbsurdEngine:
     """Absurd on a real schema: a run is a task, and recovery is Absurd's retry of it from its stored checkpoints."""
 
-    dsn: str
+    dsn: str = field(repr=False)
+    """Kept out of the repr, so a password in it never reaches a failing test's traceback."""
     name: str = 'absurd'
     runs: dict[str, _Run] = field(default_factory=dict[str, _Run])
     """The tasks the suite started, by task id."""
