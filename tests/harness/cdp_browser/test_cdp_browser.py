@@ -1206,7 +1206,7 @@ class TestCDPBrowserProfile:
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
-        assert f'--user-data-dir={profile}' in args and '--disable-extensions' in args
+        assert f'--user-data-dir={profile}' in args and {'--disable-extensions', '--disable-quic'} <= set(args)
         assert args.index('--window-size=1280,900') > args.index('--disable-features=FedCm')
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
@@ -1233,6 +1233,8 @@ class TestCDPBrowserProfile:
         (profile / 'Default' / 'Network').mkdir()
         (profile / 'Default' / 'Network' / 'Reporting and NEL').write_text('reports')
         (profile / 'Default' / 'Network Action Predictor').write_text('preconnects')
+        (profile / 'Default' / 'Device Bound Sessions').write_text('sessions')
+        (profile / 'Default' / 'Network' / 'Device Bound Sessions-journal').write_text('sessions')
         (profile / 'Default' / 'Cookies').write_text('kept')
         (profile / 'Default' / 'Sessions').mkdir()
         (profile / 'Default' / 'Secure Preferences').write_text(json.dumps(reset))
@@ -1634,6 +1636,8 @@ class TestCDPBrowserProfile:
             CDPBrowser(extra_args=['--disable-seccomp-filter-sandbox'])
         with pytest.raises(UserError, match=r'extra_args cannot set --disable-extensions-except, --load-extension'):
             CDPBrowser(extra_args=['--load-extension=/x', '--disable-extensions-except=/x'])
+        with pytest.raises(UserError, match=r'extra_args cannot set --disk-cache-dir'):
+            CDPBrowser(extra_args=['--disk-cache-dir=/tmp/shared'])
 
     async def test_a_headless_run_does_not_attach_to_a_headed_chrome(
         self, chrome: FakeChrome, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

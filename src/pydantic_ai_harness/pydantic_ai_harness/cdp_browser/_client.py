@@ -30,10 +30,13 @@ A kept profile (`user_data_dir`) relies on more, checked on Chrome for Testing 1
   `protocol_handler.allowed_origin_protocol_pairs`, and startup pages in `session`. Source:
   <https://chromium.googlesource.com/chromium/src/+/main/chrome/common/pref_names.h>.
 - The `STARTUP_STATE` names are the sub-profile's stores for service workers (with their Background Fetch jobs),
-  the download service, Reporting and NEL (also under `Network/`), and the network action predictor.
+  the download service, Reporting and NEL and device-bound sessions (both also under `Network/`), and the network
+  action predictor.
 - `Network.setBypassServiceWorker` takes effect only while the target's `Network` domain is enabled, and
   `Network.disable` lifts it; with it, a navigation a stored service worker would preload is paused by `Fetch`.
 - `--disable-extensions` keeps an installed extension's proxy setting from replacing `--proxy-server`.
+- `--disable-quic` keeps Chrome from opening an HTTP/3 connection to an `Alt-Svc` host saved in
+  `Network Persistent State`.
 """
 
 from __future__ import annotations
@@ -104,9 +107,12 @@ STARTUP_STATE = (
     'Reporting and NEL',
     'Network/Reporting and NEL',
     'Network Action Predictor',
+    'Device Bound Sessions',
+    'Network/Device Bound Sessions',
 )
 """Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
-guard: stored service workers and their Background Fetch jobs, pending downloads and reports, and learned preconnects."""
+guard: stored service workers and their Background Fetch jobs, pending downloads and reports, learned preconnects, and
+device-bound session refreshes. A best-effort reset of the stores known to send requests, not a complete list."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""

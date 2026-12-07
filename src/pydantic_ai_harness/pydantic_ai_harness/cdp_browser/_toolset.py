@@ -85,12 +85,14 @@ SETUP_TIMEOUT_SECONDS = 10.0
 GUARD_ARGS = ('--disable-features=FedCm',)
 """Chrome flags `CDPBrowser` always launches with."""
 
-KEPT_PROFILE_ARGS = ('--disable-extensions',)
-"""Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`."""
+KEPT_PROFILE_ARGS = ('--disable-extensions', '--disable-quic')
+"""Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`,
+and a saved `Alt-Svc` host could be reached over QUIC with no request for the egress guard to check."""
 
 RESERVED_FLAGS = frozenset(
     {
         '--user-data-dir',
+        '--disk-cache-dir',
         '--remote-debugging-port',
         '--remote-debugging-pipe',
         '--remote-debugging-address',

@@ -174,32 +174,31 @@ browser = CDPBrowser(user_data_dir='~/.cache/my-agent/chrome-profile')
 
 Chrome runs one process per profile. A run whose `user_data_dir` a running Chrome already uses, such as a
 concurrent run of the same agent, opens a tab of its own in that Chrome and closes only that tab, and the popups it
-opened, when it ends. It
-finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new one when the file is
-missing or nothing answers on its port. The shared Chrome keeps the launch options (`headless`, `chrome_path`,
-`chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and closes when that run ends,
-taking the other runs' tabs with it.
+opened, when it ends. It finds the Chrome through the `DevToolsActivePort` file in the profile, and launches a new
+one when the file is missing or nothing answers on its port. The shared Chrome keeps the launch options
+(`headless`, `chrome_path`, `chrome_sandbox`, `extra_args`) and the WebSocket proxy of the run that started it, and
+closes when that run ends, taking the other runs' tabs with it.
 
 A run attaches only to a Chrome that `CDPBrowser` launched with the same egress settings, `chrome_sandbox`,
-`headless` and `extra_args`, whose launching process is still running, since
-the WebSocket proxy is the launching run's. The launch records them, with the Chrome's DevTools address, in
-`pydantic-ai-cdp-browser.json` in the profile. Any other Chrome running on the profile, such as one a person
-started, fails the run with a `RuntimeError`, as does a profile directory another user owns or can write to, or
-one under a directory another user can change. A
-`policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with runs holding
-the same policy object, in the same process. Each run on a kept profile drives a new tab of its own, never a tab
-the profile restored.
+`headless` and `extra_args`, whose launching process is still running, since the WebSocket proxy is the launching
+run's. The launch records them, with the Chrome's DevTools address, in `pydantic-ai-cdp-browser.json` in the
+profile. Any other Chrome running on the profile, such as one a person started, fails the run with a
+`RuntimeError`, as does a profile directory another user owns or can write to, or one under a directory another
+user can change. A `policy` subclass can refuse on state its fields do not show, so its Chrome is shared only with
+runs holding the same policy object, in the same process. Each run on a kept profile drives a new tab of its own,
+never a tab the profile restored.
 
 A kept profile holds whatever the agent signed in to. Anyone who can read the directory can reuse those sessions,
 so keep it private to the user the agent runs as.
 
-Chrome runs with extensions turned off, since an extension's proxy setting would take precedence over the egress
-guard's. Each launch resets the profile's site settings: permissions and their defaults, remembered approvals to open
-desktop apps, and the pages to open at startup. It also removes the stored service workers (with the sites' offline
-data and Background Fetch jobs), pending downloads and reports, and learned preconnects, whose requests Chrome
-would send outside the egress guard. A linked sub-profile such as `Default` fails the run. Tabs also skip service
-workers, which takes the `Network` domain, whose events can carry cookies, so `wait_for_event` then takes only events
-of a domain `allowed_methods` has commands for.
+Chrome runs with extensions and QUIC turned off, since an extension's proxy setting would take precedence over the
+egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. Each launch resets
+the profile's site settings: permissions and their defaults, remembered approvals to open desktop apps, and the
+pages to open at startup. It also removes, as a best effort, the stores Chrome is known to send requests from
+outside the egress guard: stored service workers (with the sites' offline data and Background Fetch jobs), pending
+downloads and reports, learned preconnects, and device-bound session refreshes. A linked sub-profile such as
+`Default` fails the run. Tabs also skip service workers, which takes the `Network` domain, whose events can carry
+cookies, so `wait_for_event` then takes only events of a domain `allowed_methods` has commands for.
 
 ## Two of them
 
@@ -323,9 +322,12 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
   [#14329](https://github.com/pydantic/pydantic-ai/issues/14329).
 - It attaches to a running browser only when that Chrome uses the same `user_data_dir`; attaching to any other
   browser is tracked in [#14246](https://github.com/pydantic/pydantic-ai/issues/14246).
+- A kept profile keeps browser-internal network state that Chrome can act on outside the egress guard; the launch
+  reset covers only the stores listed in [Keeping a profile](#keeping-a-profile), and a Chrome release can add
+  more. Where egress must be strict, use the throwaway profile or enforce egress outside the browser.
 - Runs sharing a Chrome through `user_data_dir` each intercept the requests of every tab in it, the others' tabs
-  included, and each answers dialogs on the others' tabs too. Give them the same egress settings.
-  A run that attached loses its tab when the run that launched Chrome ends. The download denial is the launching
+  included, and each answers dialogs on the others' tabs too. Give them the same egress settings. A run that
+  attached loses its tab when the run that launched Chrome ends. The download denial is the launching
   run's setting, which Chrome keeps only while that run's connection is open.
 - Runs sharing a Chrome are not isolated from each other: they share its cookies and storage, and a run's CDP
   commands can read pages in another run's tab, for example through DOM node ids. Give runs that must not see
