@@ -9,6 +9,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pytest
 from inline_snapshot import snapshot
@@ -29,6 +30,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import SessionStart
 from pydantic_ai_pax.plugins.loader import PluginLoader, PluginSettingsError
+from pydantic_ai_pax.plugins.process_plugins import ProcessPlugins
 from pydantic_ai_pax.runtime.capability_guard import PluginGuard
 from pydantic_ai_pax.runtime.plugin_loading import LOAD_TOOL, LoadAuthoredPlugin
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -284,15 +286,27 @@ async def test_a_loaded_plugin_that_hooks_the_run_is_left_to_the_user(tmp_path: 
 
 
 @pytest.mark.parametrize('preload', [True, False], ids=['loaded', 'new'])
-async def test_a_process_scoped_plugin_is_left_to_the_user(tmp_path: Path, preload: bool) -> None:
+async def test_a_process_scoped_plugin_is_left_to_the_user(
+    tmp_path: Path, preload: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     shared = GREETER.replace(
         'class Greeter(Plugin[NoSettings, None]):', "class Greeter(Plugin[NoSettings, None]):\n    scope = 'process'"
     )
+    shared_with: list[str] = []
+    real_share = ProcessPlugins.share
+
+    async def share(self: ProcessPlugins[None], name: str, *args: Any, **kwargs: Any) -> None:
+        shared_with.append(name)
+        await real_share(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(ProcessPlugins, 'share', share)
     script, _, loader = await converse(tmp_path, source=shared, preload=preload)
-    assert returns(script.requests[2]) == [
+    # The model's load never shares it with other sessions; only the user's start-up load did.
+    assert shared_with == (['greeter'] if preload else [])
+    assert (
         'Plugin greeter is shared by every session; reload it with /plugins reload greeter.'
-        '\nNothing was loaded; fix the file and call load_plugin again.'
-    ]
+        in (returns(script.requests[2])[0])
+    )
     # One already loaded stays as the user loaded it; a new one is taken out again.
     assert [entry.name for entry in loader.entries() if entry.loaded] == (['greeter'] if preload else [])
     await loader.close('exit')

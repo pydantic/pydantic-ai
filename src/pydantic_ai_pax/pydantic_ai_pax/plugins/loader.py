@@ -268,6 +268,8 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins the model loaded mid-conversation, whose instructions append rather than rewrite, with the guarded
         # wrapper built for each of their capabilities, so the snapshot a run binds keeps its identity.
         self._appending: dict[str, dict[int, tuple[AgentCapability[DepsT], AgentCapability[DepsT]]]] = {}
+        # Set while `reload_here` loads, which refuses a process-scoped plugin before it joins other sessions.
+        self._session_only = False
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
@@ -586,6 +588,8 @@ class SessionPlugins(Generic[DepsT]):
             module = self._process.import_module(name, entry.declaration, fresh=fresh)
             activating = True
             process = scope(module, declaration) == 'process'
+            if process and self._session_only:
+                raise ValueError(_shared_only(name))
             plugin = build(module, declaration, self._host(entry, declaration, process=process))
             built = settings_capability(plugin)
             if built is not None:
@@ -1031,15 +1035,14 @@ class SessionPlugins(Generic[DepsT]):
 
     async def reload_here(self, name: str) -> None:
         """`reload` in this session only, for a load the model asked for; a process-scoped plugin is refused."""
-        shared = f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.'
         if self._process.shared(name) is not None:
-            raise ValueError(shared)
+            raise ValueError(_shared_only(name))
         async with self._process.changing:
-            await self._reload(name)
-            # It only turns out process-scoped once imported: take it out before any other session joins.
-            if self._process.shared(name) is not None:
-                await self.unload(name)
-                raise ValueError(shared)
+            self._session_only = True
+            try:
+                await self._reload(name)
+            finally:
+                self._session_only = False
 
     async def _reload(self, name: str) -> None:
         if not self.wanted(self._entry(name)):
@@ -1274,6 +1277,10 @@ class _HerePlugins(Generic[DepsT]):
 
     async def edit_settings(self, name: str, edit: Callable[[SettingsMenu], Awaitable[ResultT]]) -> ResultT:
         return await self._here().edit_settings(name, edit)
+
+
+def _shared_only(name: str) -> str:
+    return f'Plugin {name} is shared by every session; reload it with /plugins reload {name}.'
 
 
 def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:

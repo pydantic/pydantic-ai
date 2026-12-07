@@ -5,7 +5,8 @@ folder through `SessionPlugins.reload_here`, the path `/plugins reload NAME` tak
 failure leaves the session as it was and other live sessions are untouched. Then:
 
 - The run that loaded it can call its tools from the next model request: a per-step dynamic toolset serves the
-  toolsets of the plugins this run loaded, except a capability that hooks tool calls, whose tools wait for its hooks.
+  toolsets of the plugins this run loaded, except a capability that hooks the run or lowers its authority, whose
+  tools wait for the next prompt, bound as its own.
   Core binds capabilities once per run, so the plugin's instructions and hooks wait for the next prompt.
 - From the next prompt the plugin is bound like any other, with its instructions wrapped in `AppendedInstructions`,
   so they reach the model as a change appended to the conversation and the instructions earlier requests were sent
