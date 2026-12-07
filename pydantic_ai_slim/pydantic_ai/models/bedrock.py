@@ -1107,7 +1107,7 @@ class BedrockConverseModel(Model[BaseClient]):
         model_settings = model_settings or {}
         inference_config: InferenceConfigurationTypeDef = {}
 
-        if max_tokens := model_settings.get('max_tokens'):
+        if (max_tokens := model_settings.get('max_tokens')) is not None:
             inference_config['maxTokens'] = max_tokens
         if (temperature := model_settings.get('temperature')) is not None:
             inference_config['temperature'] = temperature
