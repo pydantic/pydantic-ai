@@ -1,4 +1,7 @@
-"""Tests for `ConversationSearch` over a `SearchableHistorySource`."""
+"""Tests for `ConversationSearch` over a `SearchableHistorySource`.
+
+Not VCR tests: the behavior is how the tool calls a source and renders what it returns, which no provider affects.
+"""
 
 from __future__ import annotations
 
@@ -147,6 +150,7 @@ User: first\
         assert answer.startswith(answer_start)
 
     async def test_a_run_without_a_conversation_id_does_not_reach_the_source(self) -> None:
+        # `Agent.run` always assigns a conversation id, so only a direct toolset call reaches this.
         source = _IndexedSource()
         toolset = ConversationSearchToolset[None](
             source, tool_id='t', max_matches=1, context_lines=0, bm25_k1=1.5, bm25_b=0.75, scope='conversation'
@@ -207,6 +211,16 @@ another tool or a compaction receipt referenced.\
                 },
             )
         )
+
+    async def test_a_failing_search_fails_the_run(self) -> None:
+        class FailingSource:
+            async def search(
+                self, query: str, *, conversation_id: str | None, run_id: str | None, limit: int, context_lines: int
+            ) -> Sequence[HistoryMatch]:
+                raise RuntimeError('index unavailable')
+
+        with pytest.raises(RuntimeError, match='index unavailable'):
+            await _search(ConversationSearch[None](FailingSource(), scope='all'), {'query': 'q'})
 
     async def test_query_bounds_apply_before_the_source_is_called(self) -> None:
         source = _IndexedSource()

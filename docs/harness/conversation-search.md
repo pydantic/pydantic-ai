@@ -81,7 +81,7 @@ Compaction keeps the live history inside the context window, so an exact detail 
 
 ## Indexed search
 
-A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading it, pass a `SearchableHistorySource` instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships no searchable source; you write one against your own storage.
+A search over a `HistorySource` loads every in-scope run and scores only the newest `max_scanned_messages`. To search the whole history without loading it, pass a [`SearchableHistorySource`][pydantic_ai_harness.conversation_search.SearchableHistorySource] instead: a source with a `search` method that finds and ranks matches in its own index, such as SQLite FTS5, PostgreSQL full-text search or a vector store. Pydantic AI Harness ships no searchable source; you write one against your own storage.
 
 ```python
 from collections.abc import Sequence
@@ -120,6 +120,7 @@ What the source is responsible for:
 - **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches.
 - **Corpus.** The original messages, not compaction summaries.
 - **Failures.** An exception from `search` propagates like any other tool error.
+- **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 
 The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`.
 
@@ -140,7 +141,7 @@ async def ask(question: str, user_id: str, chat_id: str) -> str:
     return result.output
 ```
 
-Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets `HistoryMatch.conversation_id`. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the store holds a single principal's history.
+Over a `HistorySource`, scoping applies to the `RunRecord`s it returns, so a custom source must populate `conversation_id` on them. A [searchable source](#indexed-search) filters its own search and sets [`HistoryMatch.conversation_id`][pydantic_ai_harness.conversation_search.HistoryMatch]. `scope='all'` searches everything the source holds and returns verbatim excerpts from any of them; use it only when the store holds a single principal's history.
 
 ### Migrating from the `scope='all'` default
 
@@ -201,3 +202,7 @@ use two, give each its own `id` and wrap them in [PrefixTools](../capabilities/p
 ## API reference
 
 ::: pydantic_ai_harness.conversation_search.ConversationSearch
+
+::: pydantic_ai_harness.conversation_search.SearchableHistorySource
+
+::: pydantic_ai_harness.conversation_search.HistoryMatch

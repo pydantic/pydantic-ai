@@ -115,6 +115,7 @@ What the source is responsible for:
 - **Results.** Up to `limit` matches, best first, each with `context_lines` messages either side and no message repeated across matches.
 - **Corpus.** The original messages, not compaction summaries.
 - **Failures.** An exception from `search` propagates like any other tool error.
+- **Event loop.** `search` is awaited on the event loop, so run blocking index queries in a thread, for example with `asyncio.to_thread`.
 
 The search still rejects over-long queries, refuses a conversation-scoped search from a run with no `conversation_id`, and renders and clips the excerpts. The tool description given to the model does not mention BM25, and results carry no score. `max_scanned_messages`, `bm25_k1` and `bm25_b` configure the scan, so setting one to a non-default value with a searchable source raises a `UserError`.
 
