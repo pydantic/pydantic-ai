@@ -4563,7 +4563,10 @@ def test_vercel_openai_gpt():
 
 @pytest.mark.skipif(not openai_imports(), reason='openai not installed')
 def test_vercel_vertex_gemini():
-    """Vercel routes `vertex/...` through `google_cloud_model_profile`, which adds the TIFF images Vertex AI reads."""
+    """Vercel routes `vertex/...` through `google_cloud_model_profile`, which adds the TIFF images Vertex AI reads.
+
+    The Word and Excel narrowing is `GoogleModel`'s, where Vertex AI's 400 was recorded, so it stays out of here.
+    """
 
     profile = VercelProvider.model_profile('vertex/gemini-3.0-pro')
     assert _normalize(profile) == snapshot(
@@ -4601,9 +4604,6 @@ def test_vercel_vertex_gemini():
                     'image/tiff',
                     'image/webp',
                 }
-            ),
-            'supported_document_media_types': frozenset(
-                {'application/pdf', 'text/csv', 'text/html', 'text/markdown', 'text/plain'}
             ),
             'may_tokenize_special_tokens_in_content': False,
         }

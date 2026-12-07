@@ -15,6 +15,7 @@ import httpx2
 
 from .. import UnexpectedModelBehavior, _model_errors, _utils, usage
 from .._context_size import mark_context_input_tokens
+from .._file_input import KNOWN_DOCUMENT_MEDIA_TYPES
 from .._gateway_cost import fill_gateway_header_cost, gateway_reported_cost
 from .._run_context import RunContext
 from ..computer_use import COMPUTER_KIND, ComputerCallPart
@@ -73,6 +74,7 @@ from ..native_tools import (
 from ..output import OutputObjectDefinition
 from ..profiles import ModelProfile, ModelProfileSpec, merge_profile
 from ..profiles.google import (
+    _OFFICE_DOCUMENT_MEDIA_TYPES,  # pyright: ignore[reportPrivateUsage]
     GoogleModelProfile,
     _with_google_cloud_media_types,  # pyright: ignore[reportPrivateUsage]
 )
@@ -759,7 +761,16 @@ class GoogleModel(Model[Client]):
             profile = merge_profile(
                 profile, GoogleModelProfile(google_supports_batch_api=False, google_supports_computer_use=False)
             )
-            return _with_google_cloud_media_types(profile)
+            profile = _with_google_cloud_media_types(profile)
+            if profile.get('supported_image_media_types') is None:
+                return profile
+            # Vertex AI answers Word and Excel files with a 400 that the Gemini API reads
+            # (`tests/models/test_file_format_support.py`). Set here rather than in `google_cloud_model_profile`, as
+            # that's where it was recorded: gateways that reuse that profile weren't probed.
+            documents = profile.get('supported_document_media_types', KNOWN_DOCUMENT_MEDIA_TYPES)
+            return merge_profile(
+                profile, ModelProfile(supported_document_media_types=documents - _OFFICE_DOCUMENT_MEDIA_TYPES)
+            )
         profile = merge_profile(
             profile, GoogleModelProfile(google_supports_batch_api=True, google_supports_penalties=False)
         )
