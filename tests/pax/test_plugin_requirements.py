@@ -96,7 +96,7 @@ class Harness:
             store=self.store,
             console=Console(file=self.output, width=200),
             commands=Commands(),
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=builtin,
         )
 
@@ -587,7 +587,7 @@ async def test_repo_context_global_files_setting_is_tagged_for_older_builds(
         store=harness.store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=harness.store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
     await older.load('repo_context')
     entry = next(entry for entry in older.entries() if entry.name == 'repo_context')

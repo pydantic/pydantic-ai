@@ -320,7 +320,7 @@ MODEL_CONFIGS: dict[ProviderName, tuple[str, Any]] = {
     'google_vertex': ('gemini-3-flash-preview', google_available),
     'openai_chat': ('gpt-5-mini', openai_available),
     'openai_responses': ('gpt-5-mini', openai_available),
-    'groq': ('meta-llama/llama-4-maverick-17b-128e-instruct', groq_available),
+    'groq': ('qwen/qwen3.8-27b', groq_available),
     'mistral': ('mistral-medium-latest', mistral_available),
     'xai': ('grok-4-1-fast-non-reasoning', xai_available),
 }
@@ -973,7 +973,7 @@ async def test_non_pdf_document_url_mistral() -> None:
         ),
     ]
 
-    with patch('pydantic_ai.models.mistral.download_item', new_callable=AsyncMock) as mock_download:
+    with patch('pydantic_ai.models.mistral._download_item', new_callable=AsyncMock) as mock_download:
         mock_download.return_value = {'data': file_text, 'data_type': 'text/plain'}
         mapped = await m._map_messages(messages, ModelRequestParameters())  # pyright: ignore[reportPrivateUsage]
 
@@ -1810,15 +1810,13 @@ async def test_google_framed_media_precedes_tool_return_content() -> None:
     )
 
 
-SPILLING_PROVIDERS = [pytest.param(name, id=name) for name in ('openai_chat', 'mistral', 'xai', 'google_2_5')]
+SPILLING_PROVIDERS = [pytest.param(name, id=name) for name in ('openai_chat', 'groq', 'mistral', 'xai', 'google_2_5')]
 """Providers in `SUPPORT_MATRIX` whose tool result channel is text-only, so images are framed.
 
 Bedrock also frames, but only on the model families that reject media in a `toolResult`; those are
-covered by the mapper tests in `tests/models/test_bedrock.py`. Groq is absent because its recorded
-cassettes can no longer be regenerated — `MODEL_CONFIGS['groq']` now returns `model_not_found` and no
-model the test credentials reach takes image input (#7829) — and Hugging Face is absent from
-`ProviderName` entirely (#7651); both are pinned by
-`test_tool_media_is_framed_with_its_originating_call` instead.
+covered by the mapper tests in `tests/models/test_bedrock.py`. Hugging Face is absent from
+`ProviderName` entirely (#7651), so it is pinned by `test_tool_media_is_framed_with_its_originating_call`
+instead.
 """
 
 
