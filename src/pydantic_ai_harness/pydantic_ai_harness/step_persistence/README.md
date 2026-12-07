@@ -31,20 +31,18 @@ also run the agent on
 ```mermaid
 flowchart TB
     accTitle: Step Persistence: save a run so you can continue or fork it later
-    accDescr: An agent run passes through StepPersistence hooks, which write a RunRecord, step events, tool effects, and complete snapshots to a StepStore. If the worker crashes mid-tool-call, the in-flight tool effect stays unresolved in the store. Later, your code calls continue_run or fork_run to load the latest complete snapshot from the StepStore and start a new Agent.run with message_history.
-    run["Agent.run"]
-    hooks["StepPersistence hooks<br/>events, tool effects,<br/>complete snapshots"]:::capability
+    accDescr: An agent run goes through StepPersistence hooks, which write RunRecord, StepEvent, tool-effect, and complete snapshot records to a StepStore. If the worker crashes mid-tool-call, the in-flight tool effect stays started. Later, your code calls list_runs and continue_run or fork_run to load the latest complete snapshot from the StepStore and start a new Agent.run with message_history.
+    run(["Agent.run"])
+    hooks["StepPersistence hooks<br/>RunRecord, StepEvents,<br/>tool effects, snapshots"]:::capability
     store[("StepStore<br/>runs, events,<br/>snapshots, tool effects")]:::external
-    crash["Worker crashes<br/>in-flight tool stays started"]:::blocked
-    recover["continue_run / fork_run<br/>latest complete snapshot"]:::capability
-    next["New Agent.run<br/>message_history=history"]
-
+    crash["worker crashes mid-tool<br/>in-flight effect stays started"]:::blocked
+    recover["list_runs,<br/>continue_run / fork_run"]:::capability
+    next(["new Agent.run<br/>message_history=history"])
     run --> hooks
     hooks -->|"record each step"| store
     hooks -.-x|"mid-tool crash"| crash
-    store -->|"list_runs, latest snapshot"| recover
+    store -->|"later: latest complete snapshot"| recover
     recover --> next
-
     classDef capability stroke:#E520E9,stroke-width:2px
     classDef external stroke:#0E9C86,stroke-width:2px
     classDef blocked stroke:#E5533D,stroke-width:2px,stroke-dasharray:4 3
@@ -436,23 +434,21 @@ natively async.
 
 ### What `MongoStepStore` creates on first write
 
-On its first write, `MongoStepStore` creates indexes across its collections (and
-the default `MongoMediaStore` creates its own index; see
+On its first write, `MongoStepStore` creates the indexes its collections need
+(the default `MongoMediaStore` creates its own; see
 [Media Externalization](../media/)). Before pointing the store at an existing
 deployment:
 
 - The connecting user needs index-creation privileges; a restricted Atlas role
   fails on the first write, not at construction.
-- The unique index build fails if `tool_effects` already holds duplicate
+- Unique index creation fails if `tool_effects` already holds duplicate
   `(run_id, tool_call_id)` pairs.
-- Building indexes on populated collections costs time and I/O on that first
+- Building indexes on populated collections adds latency and I/O on that first
   call.
-
-`RunRecord.metadata` and `StepEvent.metadata` are nested documents, so their
-keys are BSON field names: keys containing `.` or starting with `$` need
-[MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/),
-and the BSON encoder rejects a key with a NULL byte before it reaches the
-server.
+- `RunRecord.metadata` and `StepEvent.metadata` keys containing `.` or starting
+  with `$` require
+  [MongoDB 5.0 or later](https://www.mongodb.com/docs/manual/core/dot-dollar-considerations/),
+  and keys containing a NULL byte are rejected client-side by the BSON encoder.
 
 Install MongoDB support:
 
@@ -470,24 +466,24 @@ pip install "pydantic-ai-harness[mongodb]"
 
 ### What `PostgresStepStore` creates on first use
 
-On its first operation (including reads), `PostgresStepStore` creates any
-missing tables and indexes listed under [Backends](#backends); the default
-`PostgresMediaStore` creates `{table}_media` on its own first use. Before
+Each store instance creates its tables and indexes with
+`CREATE ... IF NOT EXISTS` on its first operation, reads included (the default
+`PostgresMediaStore` creates `{table}_media` on its own first use). Before
 pointing the store at an existing database:
 
-- Schema creation is skipped when all tables already exist, so only the first
-  run needs `CREATE` on the schema. After that, a role with `SELECT`, `INSERT`,
-  `UPDATE`, and `DELETE` on the tables is enough, plus `SELECT` and `INSERT` on
-  `{table}_media` unless you pass `media_store=None`. A role without `CREATE` on
-  a database missing a table fails on the first operation, not at construction.
-- Processes starting together are serialized during schema creation, so
-  concurrent first runs do not collide in the catalog.
+- Schema creation is skipped when all of the store's tables already exist, so
+  only the initial creator needs `CREATE` on the schema. After that, a role with
+  `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the tables is enough, plus
+  `SELECT` and `INSERT` on `{table}_media` unless you pass `media_store=None`. A
+  role without `CREATE` on a database missing a table fails on the first
+  operation, not at construction.
+- Processes starting together serialize schema creation rather than colliding in
+  the catalog.
 - `table` must match `[a-z_][a-z0-9_]*` and be at most 40 characters (lowercase
   only, to avoid PostgreSQL identifier folding and stay within the 63-byte
-  identifier limit); otherwise construction raises `ValueError`.
-- There is no automatic migration: an existing same-named table with a different
-  layout is left as is and fails on the first statement that uses a missing
-  column.
+  identifier limit). Anything else raises `ValueError` at construction.
+- There is no migration: an existing same-named table with a different layout is
+  left as is, and fails on the first statement that references a missing column.
 
 `PostgresStepStore` takes the driver-neutral `PostgresPool` protocol (exported
 from `pydantic_ai_harness.media`), so you install and manage a driver yourself,
@@ -581,12 +577,12 @@ a run directory stays readable and greppable on its own.
 
 ## Persisting media
 
-Inline base64 `BinaryContent` (images, audio, documents, video) and large text
-parts bloat every snapshot containing them and can push a `MongoStepStore`
+Inline base64 `BinaryContent` (images, audio, documents, video) bloats every
+snapshot containing it, and a large text part can push a `MongoStepStore`
 message past MongoDB's 16 MiB document cap. Every store except
 `InMemoryStepStore` moves any `BinaryContent.data` or string part `content` at
 or above `media_threshold_bytes` (default 64 KiB, shared by binary and text) to
-a `MediaStore` and leaves a content-addressed `media+sha256://<hex>` URI in the
+a `MediaStore` and leaves a content-addressed `media+sha256://` URI in the
 snapshot; `media_store=None` is the only opt-out. Reads are transparent:
 `latest_snapshot(...).messages` returns the original bytes and text.
 
@@ -632,15 +628,16 @@ FileStepStore('runs', media_store=None)
 SqliteStepStore(database='runs.db', media_store=None)
 ```
 
-For the built-in `MediaStore` backends (`FileMediaStore`, `SqliteMediaStore`,
-`S3MediaStore`, `MongoMediaStore`, `PostgresMediaStore`), public URL resolvers,
-`MediaContext`, and `key_strategy`, see [Media Externalization](../media/).
+See [Media Externalization](../media/) for the built-in `MediaStore` backends
+(`FileMediaStore`, `SqliteMediaStore`, `S3MediaStore`, `MongoMediaStore`,
+`PostgresMediaStore`), `public_url` resolvers, `MediaContext`, `key_strategy`,
+and the walker helpers.
 
-### Custom backends
+### Persisting to unsupported backends
 
-DynamoDB, Redis, GCS, and other backends are not built in. Implement the
-`StepStore` protocol (ten methods) or the `MediaStore` protocol (five methods:
-`put`, `get`, `exists`, `public_url`, `get_metadata`) and pass it as `store=` or
+DynamoDB, Redis, GCS, and other backends are not built in. Write your own
+`StepStore` (a protocol of ten methods) or `MediaStore` (five methods: `put`,
+`get`, `exists`, `public_url`, `get_metadata`) and pass it as `store=` /
 `media_store=`.
 
 ## Moving sessions to a `ConversationStore`
@@ -650,9 +647,9 @@ run as
 [Using a conversation store](https://pydantic.dev/docs/ai/core-concepts/persistence/#using-a-conversation-store)
 shows. Where a session's history lives decides what to copy:
 
-- If you saved [conversation heads](#conversation-heads) with
-  `SqliteSessionStore`, each head is the conversation, including edits between
-  runs such as compaction. `move_heads` copies every head.
+- If you saved [conversation heads](#conversation-heads-and-background-names)
+  with `SqliteSessionStore`, each head is the conversation, including
+  edits between runs such as compaction. `move_heads` copies every head.
 - Otherwise, a run's latest `complete` snapshot holds the history it continued
   plus what the run added, so the newest run of a conversation that has one
   holds the conversation up to that point. Call `move_conversation` for each ID
@@ -722,55 +719,68 @@ async def move_heads(
   [Conversation Search](https://pydantic.dev/docs/ai/harness/conversation-search/),
   which reads its store.
 
-## Conversation heads
+## Conversation heads and background names
 
 `pydantic_ai_harness.step_persistence.conversations` provides
-`SqliteSessionStore`, `ConversationSummary`, and `SavedConversation`, the local
-session store behind Pax's resume browser: alongside the messages it keeps
-workspace, title, naming, and busy-process metadata. It was called
-`SqliteConversationStore` before the [conversation stores](../conversation_store/)
-took that name; the old name still imports from this module with a
-`HarnessDeprecationWarning`. For conversations in an application, use core's
-`ConversationStore`; to copy heads already saved here, see
-[Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
+`SqliteSessionStore`, `ConversationSummary`, and `SavedConversation`, the
+local session store behind Pax's resume browser: alongside the messages it
+keeps Pax's workspace, title, naming, and busy-process metadata. It was
+called `SqliteConversationStore` before the [conversation
+stores](../conversation_store/) took that name; the old name still imports from
+this module, with a `HarnessDeprecationWarning`. For conversations in an
+application, use core's `ConversationStore`; to copy heads already saved here,
+see [Moving sessions to a `ConversationStore`](#moving-sessions-to-a-conversationstore).
 A conversation head is separate from run checkpoints: it includes accepted
-prompts and between-run edits such as compaction, so do not rebuild it by
+prompts and between-run edits such as compaction, so don't rebuild it by
 concatenating overlapping run snapshots.
 
 `save(summary=..., messages=...)` checks the content revision and returns the
-committed summary; a stale writer or deleted session raises `SessionConflict`.
-`get(conversation_id=...)` restores messages through the step-snapshot media
-format. `listing(query=..., limit=..., offset=...)` returns summaries without
-loading messages, searching user and assistant text (including text in
-multimodal prompts) and metadata case-insensitively, without indexing tool
-output, reasoning, or discarded pre-compaction history; unknown metadata schema
-versions are rejected. `ConversationSummary.checkout` can store a `GitCheckout`
-(repository, name, checkout root, branch), and `ConversationSummary.created_at`
-is set on first save so `listing(order_by='created_at')` pages stably
-(conversations saved before the field existed read `None` until their next save
-sets it to the previous `updated_at`).
+committed summary; a stale writer or deleted session raises
+`SessionConflict`. `get(conversation_id=...)` restores messages through the
+step-snapshot media format. `listing(query=..., limit=..., offset=...)` returns
+summaries without loading messages. Search case-folds (Unicode) over saved user
+and assistant text, including text in multimodal prompts, and metadata, but not
+tool output, reasoning, or discarded pre-compaction history. Unknown metadata
+schema versions are rejected. `ConversationSummary.checkout` may hold the
+workspace's `GitCheckout` (repository, name, checkout root, branch), saved as
+given, so a browser can group the conversation by repository after the folder is
+removed.
 
-`name(source=..., title=..., ...)` cannot overwrite a newer content revision,
-newer name, or manual title, and leaves the activity timestamp alone.
-`delete(source=...)` atomically removes the conversation and its run records
-from the same SQLite database while keeping shared media; it is not secure
-erasure. A live local PID marks an unfinished conversation busy; this is not a
-distributed lease, so do not share the database between hosts, and outside Linux
-PID reuse is conservatively treated as busy.
+`ConversationSummary.created_at` is set on first save and kept after, so
+`listing(order_by='created_at')` pages stably and reusing an old conversation
+doesn't move it to the first page. Conversations saved before the field existed
+read `None` until their next save sets it to the previous `updated_at`.
+
+Naming has its own metadata version: `name(source=..., title=..., ...)` cannot
+overwrite a newer content revision, newer name, or manual title, and leaves the
+activity timestamp alone. `delete(source=...)` atomically removes the
+conversation and its run records from the same SQLite database, keeping shared
+media; it is not secure erasure. A live local PID marks an unfinished
+conversation busy. This is not a distributed lease: don't share the database
+between hosts. On Linux, a process started after the last save means the PID was
+reused, so the conversation is not busy; elsewhere PID reuse is conservatively
+treated as busy.
 
 `set_archived(conversation_id=..., archived=...)` sets or clears
-`ConversationSummary.archived_at` without modifying messages or activity
-timestamps; saving new content unarchives, and `listing(archived=...)` filters
-archived sessions. `ConversationSummary.forked_from` records a source
-conversation ID when copying a conversation and can be filtered with
-`listing(forked_from=...)`. The database is created owner-only where supported,
-is not encrypted, and has no automatic TTL or media garbage collection.
+`ConversationSummary.archived_at`, a metadata-only change that keeps messages,
+content revision, and activity timestamp, and deletes nothing. Saving new
+content unarchives. `listing(archived=False)` excludes archived conversations,
+`archived=True` lists only them, and the default `None` lists both.
+
+An application that copies a conversation may set
+`ConversationSummary.forked_from` to the source conversation's `id` (not a
+message); later saves keep it, and the application decides which copies record
+it. `listing(forked_from=...)` filters by it.
+
+The database is created owner-only where supported and is not encrypted. There
+is no automatic conversation TTL or media garbage collection.
 
 `pydantic_ai_harness.step_persistence.naming` is deprecated and emits
-`HarnessDeprecationWarning` on import; Pax now has its own copy. Copy what you
-use before the module is removed in a future release. Until then, join the
-`SessionNamer` worker before closing its model clients or storage; failed or
-timed-out naming requests can still incur provider usage.
+`HarnessDeprecationWarning` on import; Pax now has its own copy, and the
+conversation store is unaffected. Copy what you use before the module is removed
+in a future release. Until then, `SessionNamer` users must join the worker
+before closing its model clients or storage; failed or timed-out naming requests
+may still incur provider usage.
 
 ## Earlier checkpoints and notifications
 
