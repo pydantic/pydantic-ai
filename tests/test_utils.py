@@ -868,6 +868,12 @@ def test_validate_empty_kwargs_preserves_order():
         pytest.param('https:///files/abc123', True, id='no-host'),
         pytest.param('https://example.com\\@generativelanguage.googleapis.com/files/abc123', True, id='backslash'),
         pytest.param('https://[generativelanguage.googleapis.com/files/abc123', True, id='unparseable'),
+        pytest.param(
+            'https://\uff47enerativelanguage.googleapis.com/v1beta/files/abc123', True, id='files-full-width-letter'
+        ),
+        pytest.param('https://storage.googleapis.com\u3002/bucket/key.pdf', True, id='storage-ideographic-full-stop'),
+        pytest.param('https://a..b/report.pdf', True, id='no-idna-form'),
+        pytest.param('https://b\u00fccher.example/report.pdf', False, id='public-idn'),
         pytest.param('https://example.com/report.pdf', False, id='public'),
         pytest.param('http://example.com/report.pdf', False, id='public-http'),
         pytest.param('https://generativelanguage.googleapis.com.example.com/files/abc123', False, id='lookalike'),
