@@ -34,6 +34,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import HarnessDeprecationWarning
 from pydantic_ai_harness.compaction import (
     ClearToolResults,
+    CompactOnRequest,
     DeduplicateFileReads,
     FallbackCompaction,
     RelevanceCompaction,
@@ -337,6 +338,30 @@ class TestSummaryUsage:
         assert bool(summaries) == summarized
         assert [record.handler for record in result.compactions] == (['summarizing'] if summarized else [])
         assert result.usage.requests == (2 if summarized else 1)
+
+    async def test_a_summary_the_model_asks_for_declines_when_it_would_spend_the_last_turn(self) -> None:
+        """A summary the model asks for through the tool on its last turn isn't written: the run wraps up."""
+        summaries: list[str] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            asked = any(
+                isinstance(part, ToolReturnPart) and part.tool_name == 'compact_context'
+                for message in messages
+                for part in message.parts
+            )
+            if not asked:
+                return ModelResponse(parts=[ToolCallPart('compact_context', {})])
+            return _reply('done')
+
+        agent = Agent(
+            FunctionModel(respond),
+            capabilities=[CompactOnRequest(), SummarizingCompaction(_summarizer(summaries), keep_messages=2)],
+        )
+        result = await agent.run('next', message_history=_tool_turns(3), usage_limits=UsageLimits(request_limit=2))
+        assert result.output == 'done'
+        assert summaries == []
+        assert result.compactions == []
+        assert result.usage.requests == 2
 
 
 class TestIncrementalInstruction:
