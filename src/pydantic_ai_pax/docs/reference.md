@@ -4022,8 +4022,10 @@ driver is off`); **Profile directory** keeps Chrome's profile (a relative path i
 under Pax's state directory), so sign-ins carry over and anyone who can read it
 can use them; **Model shows window** lets the model pass `headless=False`;
 **Model keeps Chrome open** (with a profile directory) lets it pass
-`keep_open=True`, after which Chrome has no egress guard and its DevTools port on
-127.0.0.1 takes no authentication until the next turn attaches to it. The built-in
+`keep_open=True`, which reopens its page's site in a plain Chrome window after the
+turn, for example so you can sign in: that window has no DevTools port and is
+outside the egress guard, and browser calls on the profile fail until you close
+it. The built-in
 `repo_context` plugin reads the instruction files (`AGENTS.md`, else `CLAUDE.md`)
 of the launch directory and its ancestors into the agent's
 instructions, and a subdirectory's as the agent works there; `/plugins disable
