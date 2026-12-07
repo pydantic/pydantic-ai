@@ -25,7 +25,7 @@ Everything in Pax is a plugin, the coding agent included, so you can add tools,
 commands and menus without forking anything, or swap any piece out. Sandboxes and
 workspaces are plugins too, so where the agent runs and where it works are yours to
 choose. To run an agent of your own instead, use `pax --agent my_module:agent`, which
-loads that agent on its own without Pax's plugins.
+loads that agent on its own without Pax's plugins, unless you name some with `-x`.
 
 ![Pax in a terminal running anthropic:claude-opus-5-5: the PAX banner, a question about how a forecast is fetched, the tool calls it made with counts, a three-step answer, and the status row with the model, its context meter at 12k of 1m tokens and the cost](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/hero.png)
 
@@ -372,7 +372,7 @@ You can also type a model name directly, such as `/model anthropic:claude-sonnet
 ### Find a new one: `/model add`
 
 `/model add` lists every provider, then that provider's models, with the context size and
-price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Ctrl</kbd>+<kbd>S</kbd> to change its
+price of each. Type to filter. Press <kbd>Enter</kbd> to use a model, or <kbd>Tab</kbd> to change its
 settings first, such as reasoning effort or thinking.
 
 ![/model add showing Anthropic models with context size and prices](https://raw.githubusercontent.com/pydantic/pydantic-ai/main/src/pydantic_ai_pax/docs/images/model-add.png)

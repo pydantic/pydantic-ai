@@ -463,9 +463,10 @@ agent = Agent(
 Gotchas:
 
 - Without a handler a held call ends the run as `DeferredToolRequests` output, like `requires_approval=True`.
-- `approval_ask` takes a resume token, which durable runs on engines other than AWS Lambda (`AWSLambdaDurability`)
-  refuse; there, pass the two-parameter handler `lambda ctx, requests: ask_permissions(requests, approve)`. On
-  Lambda, `approval_ask` answers in place in a recorded step: keep the approver quick and set `timeout=...`.
+- `approval_ask` takes a resume token, which durable runs on engines other than Temporal (`TemporalDurability`),
+  AWS Lambda (`AWSLambdaDurability`) and Absurd (`AbsurdDurability`) refuse; there, pass the two-parameter handler
+  `lambda ctx, requests: ask_permissions(requests, approve)`. On those three, `approval_ask` answers in place in a
+  recorded step or activity: keep the approver quick, and on Lambda set `timeout=...`.
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
 - `mode` may be a function of the run context, read on every call. `PermissionDecision(remember=True)`
@@ -631,11 +632,12 @@ print(agent.run_sync('Set up storage').output)
 - Each question is a deferred call marked `kind='question'` (`requests.kind(id) == 'question'`); `AskUser`
   answers its own in `handle_deferred_tool_calls`, after the step's other tool calls finish, one question
   at a time, through core `wait_for_external_event` like a token-taking `HandleDeferredToolCalls` handler: in process by default, journaled
-  and suspended on AWS Lambda durable functions and on Temporal (`TemporalDurability`: the answerer runs in
+  and suspended on AWS Lambda durable functions, on Absurd (an Absurd event, resolved with
+  `await pydantic_ai_harness.absurd.resolve_external_event(client, token, payload)`) and on Temporal (`TemporalDurability`: the answerer runs in
   the capability's own activity on the worker's agent, with the worker-side context a tool gets, whose result the history records (keep the `id` stable), the workflow waits on a condition, and the token is
   resolved with `await pydantic_ai_harness.temporal.resolve_external_event(client, token, payload)`,
   which signals the workflow; the tool runs in an activity, whose result can't carry an event dispatched
-  immediately, so `AskUserRequestedEvent` isn't emitted there); on DBOS/Prefect the engine refuses it with `UserError`
+  immediately, so `AskUserRequestedEvent` isn't emitted there), and on DBOS (`DBOSDurability`: the answerer runs in a step that records its response, the workflow waits in `DBOS.recv_async`, and the token is resolved with `await pydantic_ai.durable_exec.dbos.resolve_external_event(token, payload)`); on Prefect the engine refuses it with `UserError`
   (an unrecorded wait could diverge from the journal on replay). Works under `run_stream()` too: the
   tool body defers, so streaming doesn't stop on the call.
 - Three required positional parameters receive `(ctx, request, token)` (`TokenAnswerer[DepsT]`): return the

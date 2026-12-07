@@ -131,12 +131,12 @@ browser-use's hosted `ChatBrowserUse` model is opt-in: pass
 account and API key (`BROWSER_USE_API_KEY`), billed by browser-use, and page
 content leaves your own provider stack.
 
-Two options control cost:
+Two options affect cost:
 
 - `use_vision` (default `True`) sends a screenshot with every step, which
-  improves accuracy on visual layouts but adds image tokens to each model call.
-  Use `'auto'` to follow the model's declared vision support, or `False` for
-  text-heavy tasks on a budget.
+  helps the sub-agent on visual layouts but adds image tokens to each model
+  call. Use `'auto'` to follow the model's declared vision support, or `False`
+  for text-heavy tasks on a budget.
 - browser-use runs a **judge** model call at the end of each task by default to
   evaluate the result. Disable it with `BrowserAgentSettings(use_judge=False)`.
 
@@ -182,7 +182,7 @@ the same inputs as `llm`. See `BrowserAgentSettings` for the full list.
 
 Set `output_schema` to a Pydantic model class and the sub-agent is asked to
 produce its final result in that shape (browser-use's `output_model_schema`).
-The tool then returns the validated result as JSON; a final result that fails
+The tool returns the validated result as JSON; a final result that fails
 validation is returned to the host model as a retry prompt instead of malformed
 output:
 
@@ -230,8 +230,8 @@ nested form shown above when the allowed domains are not known in advance.
 Flat values are substituted only on the hosts the allowlist names, not on
 `data:` pages, which browser-use's navigation guard always admits.
 
-browser-use substitutes a placeholder in any action, not only when typing. So
-whenever `sensitive_data` is configured, BrowserUse:
+browser-use substitutes a placeholder in any action, not only when typing. When
+`sensitive_data` is configured, `BrowserUse`:
 
 - disables cross-origin iframe processing, so a secret is not typed into a field
   from another origin;
@@ -239,11 +239,9 @@ whenever `sensitive_data` is configured, BrowserUse:
   script can send a value to any origin and the allowlist only checks
   navigations;
 - replaces each secret value in the `browse_web` result with its placeholder
-  (including JSON-escaped and form-URL-encoded forms) so values written into
-  the sub-agent's answer do not reach the host model. Other encodings or case
-  changes are not matched, and substring replacement can garble results if a
-  secret value is very short. Structured output stays valid JSON after
-  redaction.
+  (matching literal, JSON-escaped, and form URL-encoded forms, but not other
+  encodings or case changes), keeping structured JSON output valid. Very short
+  secret values can match inside unrelated words.
 
 A domain-scoped secret is still substituted into a navigation made from its own
 domain, so add `allowed_domains` to bound where such a request can go.
@@ -452,7 +450,6 @@ The `llm`, `browser_profile`, `output_schema`, `agent_settings`, and
 `browser_agent` fields are not spec-serializable; spec-loaded instances run the
 sub-agent on the host run's model, with default browser and agent configuration,
 prose output, and the default agent factory.
-
 
 ## Further reading
 

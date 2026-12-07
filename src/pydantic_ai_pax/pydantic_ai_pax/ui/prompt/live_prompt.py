@@ -1208,7 +1208,8 @@ class LivePrompt:
         inner = max(1, height - len(rows) - 4 - bool(pinned))
         popup_want = min(6, len(self._completions))
         draft = self.buffer.rows(width=width - 2, limit=max(1, min(height // 3, inner - popup_want)))
-        rows.append(f'{theme.sgr(theme.ACCENT)}❯{reset} {draft[0]}')
+        accent = theme.sgr(theme.ACCENT)
+        rows.append(f'{accent}❯{reset} {draft[0]}')
         rows.extend(map('  {}'.format, draft[1:]))
         popup_limit = max(0, min(6, len(self._completions), inner - len(draft)))
         start = max(0, self._selection - popup_limit + 1)
@@ -1216,7 +1217,7 @@ class LivePrompt:
             line = truncate(
                 ' '.join(terminal_text(f'{item.display or item.text}  {item.display_meta or ""}').split()), width
             )
-            rows.append(('\x1b[7m' if index == self._selection else muted) + line + reset)
+            rows.append((accent if index == self._selection else muted) + line + reset)
         rows.append(muted + '─' * width + reset)
         if pinned:
             rows.append(truncate(pinned, width) + reset)
