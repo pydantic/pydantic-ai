@@ -47,6 +47,9 @@ _GROUP_OPENERS = '*?+@!'
 _GROUP = '\0'
 """Stands in for a pattern's group or zsh glob qualifier in `_shell_pattern`, as a character no shell word holds."""
 
+_FOLDERS = '\1'
+"""Stands in for a recursive `**/` in `_shell_pattern`, which zsh, or bash with `globstar`, expands to any folders."""
+
 _READING_PROGRAMS = frozenset(
     {
         'cat',
@@ -136,12 +139,21 @@ def matches(location: str, globs: Sequence[str], *, posix: bool, pattern: bool =
     # A trailing `/` names a folder, as in `.gitignore`; locations never end in one, so it is dropped.
     folded = [(glob if posix else glob.replace('\\', '/')).lower().rstrip('/') or '/' for glob in globs]
     # `*` crosses `/` in a glob, so `{glob}/*` covers everything in a matching folder, as `.gitignore` does.
-    forms = [form for glob in folded for form in (glob, f'{glob.rstrip("/")}/*', f'*/{glob}', f'*/{glob}/*')]
+    # Only a relative glob also matches the end of a path.
+    forms = [_forms(glob, glob, f'{glob.rstrip("/")}/*') for glob in folded]
     if pattern:
         # A command naming the folder that holds a protected path, as `cp x .git/` does, may put a file there.
-        parents = {parent for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))}
-        forms += [form for parent in parents for form in (parent, f'*/{parent}')]
-    return any(_matches_glob(location, wildcards, form) for form in forms)
+        forms += [_forms(parent, parent) for glob in folded if (parent := glob.rpartition('/')[0].rstrip('/'))]
+    return any(_matches_glob(location, wildcards, form) for group in forms for form in group)
+
+
+def _forms(glob: str, *forms: str) -> tuple[str, ...]:
+    """`forms`, and for a relative `glob` each also after any folders."""
+    return forms if _absolute(glob) else (*forms, *(f'*/{form}' for form in forms))
+
+
+def _absolute(glob: str) -> bool:
+    return glob.startswith('/') or glob[1:2] == ':'
 
 
 def _windows_path(location: str) -> str:
@@ -184,7 +196,7 @@ def _shell_pattern(text: str, *, posix: bool) -> list[_Char] | None:
     PowerShell's wildcards match a leading `.` too, so on Windows every wildcard may.
     """
     parts: list[_Char] = []
-    for n, name in enumerate(_without_groups(text).split('/')):
+    for n, name in enumerate(_without_groups(text).replace('**/', _FOLDERS).split('/')):
         if n:
             parts.append(_Char('/'))
         name_parts = _name_pattern(name, posix=posix)
@@ -238,6 +250,8 @@ def _name_pattern(name: str, *, posix: bool) -> list[_Char] | None:
         end = _bracket_end(name, i, classes=True) if char == '[' else None
         if char == _GROUP:
             parts.append(_Char(None, slash=False, star=True))
+        elif char == _FOLDERS:
+            parts.append(_Char(None, star=True))
         elif char in '*?':
             parts.append(_Char(None, slash=False, star=char == '*', dot=dot))
         elif end == -1:
