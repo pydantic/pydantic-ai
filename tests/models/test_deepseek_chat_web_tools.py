@@ -488,6 +488,29 @@ async def test_streamed_calls_the_last_chunk_completes(
     )
 
 
+@pytest.mark.parametrize('announced', [True, False], ids=['announced', 'last_chunk_only'])
+async def test_streamed_text_held_as_a_tag_start_is_released_before_a_web_tool_call(
+    announced: bool, request_capture: RequestCapture, allow_model_requests: None
+) -> None:
+    """Text that may start a thinking tag is released as its own part before the call, so the order of parts holds.
+
+    Whether a held partial tag is released depends on when the stream ends the text, which a recording can't be made to do.
+    """
+    choices: list[dict[str, JsonValue]] = [{'delta': {'content': '<thi'}}]
+    if announced:
+        choices.append({'server_tool_event': {'type': 'call_started', 'step': 0, 'call': READ_CALL}})
+    choices.append(
+        {'delta': {'content': '', 'server_tool_calls': [{'index': 0, 'calls': [READ_DONE]}]}, 'finish_reason': 'stop'}
+    )
+    model = DeepSeekChatModel('deepseek-flash', provider=_mock_provider(request_capture, _stream(*choices)))
+    async with model.request_stream([ModelRequest.user_text_prompt('Look.')], None, ModelRequestParameters()) as stream:
+        events = [event async for event in stream]
+
+    started = [event.part for event in events if isinstance(event, PartStartEvent)]
+    assert [type(part).__name__ for part in started] == ['TextPart', 'NativeToolCallPart', 'NativeToolReturnPart']
+    assert started[0] == TextPart(content='<thi')
+
+
 async def test_failed_search_and_usage_counts(request_capture: RequestCapture, allow_model_requests: None) -> None:
     """A failed call maps to a failed result, and each non-zero web tool count lands in the usage details.
 
