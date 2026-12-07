@@ -884,6 +884,18 @@ class TestWebFetchLocalTool:
             with pytest.raises(ModelRetry, match='Failed to decode'):
                 await tool('https://example.com')
 
+    async def test_unknown_header_charset_decodes_as_utf8(self):
+        """A header charset Python doesn't know falls back to UTF-8 rather than failing the fetch."""
+        with patch(
+            'pydantic_ai.common_tools.web_fetch.safe_download',
+            new_callable=AsyncMock,
+            return_value=_html_response('<p>café</p>', content_type='text/plain; charset=no-such-charset'),
+        ):
+            tool = WebFetchLocalTool(max_content_length=None, allow_local_urls=False, timeout=30)
+            result = await tool('https://example.com')
+            assert isinstance(result, dict)
+            assert result['content'] == '<p>café</p>'
+
     async def test_declared_charset_is_honored(self):
         """The body is decoded with the charset the server declares, with undecodable bytes replaced."""
         response = httpx2.Response(
@@ -2009,9 +2021,9 @@ async def test_meta_charset_is_ignored_outside_html():
     assert result == '<meta charset="latin-1"> café'
 
 
-@pytest.mark.parametrize('charset', ['rot_13', 'no-such-charset'])
+@pytest.mark.parametrize('charset', ['rot_13', 'idna', 'no-such-charset'])
 async def test_unusable_meta_charset_falls_back_to_utf8(charset: str):
-    """A page naming an unknown codec, or one that isn't a text encoding, is decoded as UTF-8 instead of failing."""
+    """A page naming a codec that can't decode it (unknown, not a text encoding, or `idna`) is decoded as UTF-8."""
     response = _charset_response(
         f'<html><head><meta charset="{charset}"></head><body><p>café</p></body></html>'.encode()
     )

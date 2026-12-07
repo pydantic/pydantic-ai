@@ -232,34 +232,31 @@ _DECLARED_CHARSET_PREFIX_BYTES = 1024
 def _decode_text(response: httpx2.Response, media_type: str) -> str:
     """Decode with the HTTP charset, then, for HTML, the charset the page declares, or UTF-8.
 
-    This goes through `bytes.decode` rather than `response.text` so that a label naming a
-    registered codec that isn't a text encoding (`rot_13`, `base64_codec`) raises `LookupError`
-    instead of failing inside the codec with whatever it happens to raise.
+    The header charset goes through `response.encoding`, which falls back to UTF-8 for an unknown label. It's decoded
+    with `bytes.decode` rather than `response.text` so that a label naming a registered codec that isn't a text
+    encoding (`rot_13`, `base64_codec`) raises `LookupError` instead of failing inside the codec with whatever it
+    happens to raise.
+
+    The page's own declaration is a hint, unlike the server's header: if decoding with it fails for any reason (an
+    unknown name, a codec that isn't a text encoding, or one like `idna` that rejects the replacement error handler),
+    the page is decoded as UTF-8 instead of failing the fetch.
     """
-    charset = response.charset_encoding
-    if charset is None:
-        charset = _declared_charset(response.content) if media_type in _HTML_MEDIA_TYPES else None
-    return response.content.decode(charset or 'utf-8', errors='replace')
+    content = response.content
+    if response.charset_encoding is None and media_type in _HTML_MEDIA_TYPES:
+        declared = _declared_charset(content)
+        if declared is not None:
+            try:
+                return content.decode(declared, errors='replace')
+            except (LookupError, UnicodeError):
+                pass
+    return content.decode(response.encoding or 'utf-8', errors='replace')
 
 
 def _declared_charset(content: bytes) -> str | None:
-    """The text encoding an HTML page declares with `<meta charset>` or `http-equiv`, if Python has it.
-
-    The page's own declaration is a hint, unlike the server's header: one naming an unknown codec, or one that isn't
-    a text encoding (`rot_13`), is ignored rather than failing the fetch.
-    """
+    """The text encoding an HTML page declares with `<meta charset>` or `http-equiv`, if any."""
     # The HTML spec puts the declaration in the first 1024 bytes. The detector would otherwise scan a share of the
     # whole body with a regex that backtracks on input like repeated `<meta `, so its cost grows with the page.
-    declared = EncodingDetector.find_declared_encoding(content[:_DECLARED_CHARSET_PREFIX_BYTES], is_html=True)
-    if declared is None:
-        return None
-    try:
-        # Encoding refuses both an unknown name and a codec that isn't a text encoding with `LookupError`. Empty input
-        # would skip the lookup, so this encodes one character.
-        'a'.encode(declared)
-    except LookupError:
-        return None
-    return declared
+    return EncodingDetector.find_declared_encoding(content[:_DECLARED_CHARSET_PREFIX_BYTES], is_html=True)
 
 
 def _format_json(text: str, max_length: int | None) -> str:
