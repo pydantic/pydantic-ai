@@ -1488,6 +1488,55 @@ async def test_a_float_rubric_is_the_unrounded_position(allow_model_requests: No
     assert one_based.response.provider_details['probabilities'] == snapshot({'impact': {'1': 0.1, '2': 0.8, '3': 0.1}})
 
 
+class OvershootingDecisionModel(InMemoryDecisionModel):
+    """Scores every rubric a rounding error past its top level, as probabilities summing to a hair over 1 can."""
+
+    async def decide(self, request: DecisionRequest, model_settings: DecisionModelSettings) -> DecisionResponse:
+        response = await super().decide(request, model_settings)
+        for name, question in request.questions.items():
+            if isinstance(question, ScoreQuestion):  # pragma: no branch
+                top = len(question.criteria) - 1
+                response.answers[name] = ScoreAnswer(
+                    score=top + 4e-16,
+                    confidence=0.9,
+                    probabilities={level: float(level == top) for level in range(top + 1)},
+                )
+        return response
+
+
+async def test_a_float_rubric_position_stays_within_its_levels(allow_model_requests: None):
+    """Not a VCR test: the overshoot is a rounding error a recording can't be made to show on demand."""
+    result = await Agent(OvershootingDecisionModel(), output_type=OneBasedPositionReview).run('Triage this.')
+
+    assert result.output == OneBasedPositionReview(impact=3.0)
+    assert result.response.provider_details is not None
+    assert result.response.provider_details['scores'] == {'impact': 3 + 4e-16}
+
+
+async def test_an_unmarked_number_field_is_still_rounded_to_a_level(allow_model_requests: None):
+    """Only a marked rubric gives the position: an inferred one keeps today's nearest level until it is a pick-one.
+
+    Not a VCR test: `DecisionModel` builds its questions locally and the in-memory backend makes no HTTP request, so
+    there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        impact: Annotated[
+            float,
+            WithJsonSchema(
+                {
+                    'type': 'number',
+                    'anyOf': [{'const': level, 'description': text} for level, text in enumerate(CRITERIA)],
+                }
+            ),
+        ]
+
+    with pytest.warns(PydanticAIDeprecationWarning, match="'impact' is scored as a rubric only because"):
+        result = await Agent(ScoringDecisionModel(), output_type=Review).run('Triage this.')
+
+    assert result.output == Review(impact=2)
+
+
 async def test_a_float_probability_is_still_a_probability(allow_model_requests: None):
     class Review(BaseModel):
         likely: Annotated[float, Field(ge=0, le=1, description='How likely?')]

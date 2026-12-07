@@ -1448,10 +1448,13 @@ def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: Sco
     # so it is rounded to the nearest; the likeliest level would throw away the ordering that makes a
     # rubric a rubric. A half goes up, unlike `round`. The position counts from the lowest level, which is
     # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
-    lowest = min(_options(prop) or {0: None})
-    if prop.get('type') == 'number':
-        # A rubric typed `float` is the position itself, so there is no nearest level to round to.
-        _set(read.args, name, lowest + answer.score)
+    options = _options(prop)
+    lowest = min(options or {0: None})
+    if prop.get('type') == 'number' and _marked_rubric(prop, options):
+        # A rubric typed `float` is the position itself, so there is no nearest level to round to. It is
+        # still kept between the lowest and highest level, which the field is validated against: a score
+        # worked out from probabilities that sum to a hair over 1 can land just past the top.
+        _set(read.args, name, lowest + min(max(answer.score, 0), max(answer.probabilities)))
     else:
         _set(read.args, name, lowest + min(int(answer.score + 0.5), max(answer.probabilities)))
     read.confidence[name] = read.by_question[name] = answer.confidence
