@@ -1450,7 +1450,7 @@ def _read_score(read: _ReadAnswers, name: str, prop: dict[str, Any], answer: Sco
     # not 0 on a rubric numbered from 1, so it is shifted into the field's own numbers on the way out.
     options = _options(prop)
     lowest = min(options or {0: None})
-    if prop.get('type') == 'number' and _marked_rubric(prop, options):
+    if _position_span(prop) is not None and _marked_rubric(prop, options):
         # A rubric typed `float` is the position itself, so there is no nearest level to round to. It is
         # still kept at or under the highest level, like a rounded score: one worked out from probabilities
         # that sum to a hair over 1 can land just past the top. A score under the lowest level is not noise,
@@ -2164,9 +2164,23 @@ def _options(prop: dict[str, Any]) -> dict[Any, str | None] | None:
     """The options of a pick-one schema, each with its description, or `None` when the schema is not one."""
     if 'enum' in prop:
         return dict.fromkeys(prop['enum'])
-    if 'anyOf' in prop and all('const' in option for option in prop['anyOf']):
-        return {option['const']: option.get('description') for option in prop['anyOf']}
+    if 'anyOf' in prop:
+        # A rubric typed `float` lists its levels beside the range of positions between them, which is not an option.
+        span = _position_span(prop)
+        consts = [option for option in prop['anyOf'] if option != span]
+        if all('const' in option for option in consts):
+            return {option['const']: option.get('description') for option in consts}
     return None
+
+
+def _position_span(prop: dict[str, Any]) -> dict[str, Any] | None:
+    """The branch of a `float` rubric's `anyOf` that lets through any position from its lowest level to its highest.
+
+    `Annotated[float, MyRubric]` emits it beside the levels, so the schema allows the positions it is filled with. A
+    `type: number` field that lists only the levels allows only them, so it is scored to the nearest level instead.
+    """
+    span = {'type': 'number', 'minimum': prop.get('minimum'), 'maximum': prop.get('maximum')}
+    return span if prop.get('type') == 'number' and span in prop.get('anyOf', ()) else None
 
 
 def _pickable(options: dict[Any, str | None]) -> bool:
@@ -2211,8 +2225,8 @@ def _marked_rubric(prop: dict[str, Any], options: dict[Any, str | None] | None) 
     ones that are not all described: `{'enum': [1, 2, 3], 'minimum': 1, 'maximum': 3}` is a common way to write a
     bounded choice by hand, in a tool's parameters from MCP or AG-UI as much as anywhere, and it says nothing a rubric
     needs about its levels. `Rubric()` and `UseAsRubric` refuse to build a rubric with a level left undescribed. A
-    `type: number` field carrying them is a rubric whose value is the position between the levels,
-    `Annotated[float, MyRubric]`.
+    `type: number` field that also allows the range between its lowest and highest level is a rubric whose value is
+    the position between the levels, `Annotated[float, MyRubric]`.
     """
     return (
         bool(options)

@@ -791,7 +791,11 @@ def _build_choices(
             cls, core_schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
         ) -> JsonSchemaValue:
             if core_schema['type'] == 'float':
-                return {**json_schema, 'type': 'number'}
+                # The levels stay described, as the points a position is read against, and the range beside them
+                # lets through every position between them: without it the `const`s would say only the levels
+                # themselves are valid.
+                span = {'type': 'number', 'minimum': json_schema['minimum'], 'maximum': json_schema['maximum']}
+                return {**json_schema, 'type': 'number', 'anyOf': [*json_schema['anyOf'], span]}
             return dict(json_schema)
 
     _Choices.__name__ = _Choices.__qualname__ = name

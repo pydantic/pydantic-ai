@@ -1622,6 +1622,32 @@ async def test_an_unmarked_number_field_is_still_rounded_to_a_level(allow_model_
     assert result.output == Review(impact=2)
 
 
+async def test_a_number_field_that_allows_only_its_levels_is_rounded_to_a_level(allow_model_requests: None):
+    """A marked rubric typed `number` whose schema lists only its levels, as a tool's own schema may, gets a level.
+
+    Its schema allows nothing between the levels, so the position is only given where the range is allowed too, as
+    `Annotated[float, MyRubric]` says. Not a VCR test: `DecisionModel` builds its questions locally and the in-memory
+    backend makes no HTTP request, so there is no provider exchange to record.
+    """
+
+    class Review(BaseModel):
+        impact: Annotated[
+            float,
+            WithJsonSchema(
+                {
+                    'type': 'number',
+                    'anyOf': [{'const': level, 'description': text} for level, text in enumerate(CRITERIA)],
+                    'minimum': 0,
+                    'maximum': len(CRITERIA) - 1,
+                }
+            ),
+        ]
+
+    result = await Agent(ScoringDecisionModel(), output_type=Review).run('Triage this.')
+
+    assert result.output == Review(impact=2)
+
+
 async def test_a_float_probability_is_still_a_probability(allow_model_requests: None):
     """A bounded `float` without described levels is not a rubric, so it is asked as before.
 
@@ -1676,6 +1702,7 @@ def test_a_float_rubric_schema_and_validation():
                 {'const': 1, 'description': 'It can wait a few days.'},
                 {'const': 2, 'description': 'It should be handled today.'},
                 {'const': 3, 'description': 'Money is at risk until someone acts.'},
+                {'maximum': 3, 'minimum': 1, 'type': 'number'},
             ],
             'minimum': 1,
             'maximum': 3,
