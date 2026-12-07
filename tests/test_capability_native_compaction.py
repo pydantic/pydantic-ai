@@ -43,7 +43,7 @@ from pydantic_ai.capabilities import (
     WrapRunHandler,
     on_event,
 )
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UserError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UserError
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -721,6 +721,53 @@ async def test_a_summary_is_where_every_model_starts():
         system_prompt, summary_part, *_ = opening.parts
         assert isinstance(system_prompt, SystemPromptPart) and system_prompt.content == 'Be brief.'
         assert summary_part is record.part
+
+
+async def summarized_history() -> tuple[list[ModelMessage], CompactionPart]:
+    """A conversation whose history before its last request was summarized after the system prompt."""
+    agent = Agent(CompactingModel('primary', supports=False), system_prompt='Be brief.')
+    first = await agent.run('My name is Bob.')
+    agent = Agent(CompactingModel('primary', supports=False), capabilities=[SummarizeAfterSystemPrompt()])
+    result = await agent.run('What is my name?', message_history=first.all_messages(), compact=True)
+    [record] = result.compactions
+    return result.all_messages(), record.part
+
+
+def assert_sent_from(sent: list[ModelMessage], summary: CompactionPart) -> None:
+    assert 'Bob.' not in sent_text(sent)
+    opening = sent[0]
+    assert isinstance(opening, ModelRequest)
+    assert [type(part).__name__ for part in opening.parts][:2] == ['SystemPromptPart', 'CompactionPart']
+    assert opening.parts[1] is summary
+
+
+async def test_a_streamed_request_starts_at_the_summary_too():
+    """A streamed request is sent the history from the latest summary on, like a request that isn't streamed."""
+    messages, summary = await summarized_history()
+    other = CompactingModel('other', supports=False)
+
+    async with Agent(other).run_stream('And now?', message_history=messages) as stream:
+        assert await stream.get_output() == 'answered by other'
+
+    [sent] = other.seen
+    assert_sent_from(sent, summary)
+
+
+async def test_a_fallback_to_another_model_starts_at_the_summary_too():
+    """When `FallbackModel` moves on to its next model, that model is sent the history from the summary on as well."""
+    messages, summary = await summarized_history()
+
+    def overloaded(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(503, 'down', 'overloaded')
+
+    other = CompactingModel('other', supports=False)
+    result = await Agent(FallbackModel(FunctionModel(overloaded, model_name='down'), other)).run(
+        'And now?', message_history=messages
+    )
+
+    assert result.output == 'answered by other'
+    [sent] = other.seen
+    assert_sent_from(sent, summary)
 
 
 async def test_a_summary_written_in_place_of_the_history_is_sent_with_what_it_kept_ahead_of_it():
