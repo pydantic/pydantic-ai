@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
-from pydantic_ai.durable_exec import BaseDurabilityCapability
+from pydantic_ai._run_context import find_durability
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
 from pydantic_ai.tools import RunContext
@@ -93,14 +93,16 @@ def durable_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
     )
 
 
-def start_order_engine_spec(agent: AbstractAgent[Any, Any] | None) -> DurabilityEngineSpec | None:
-    """The spec of the engine `agent` runs this code durably on, if it identifies each recorded unit by start order.
+def start_order_engine_spec(source: RunContext[Any] | AbstractAgent[Any, Any]) -> DurabilityEngineSpec | None:
+    """The spec of the engine a run or agent runs this code durably on, if it identifies recorded units by start order.
+
+    A run's own capability tree is searched, so an engine passed to `run(capabilities=...)` counts too.
 
     Concurrent units could start in a different order on recovery there and read each other's recorded results, so
     features that would run units concurrently run them one at a time instead
     (https://github.com/pydantic/pydantic-ai/issues/14500).
     """
-    durability = BaseDurabilityCapability.from_agent(agent) if agent is not None else None
+    durability = find_durability(source.root_capability)
     if durability is None or not durability.in_durable_context:
         return None
     spec = durability.engine_spec

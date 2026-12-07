@@ -25,14 +25,14 @@ def _two_calls(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
 
 
 def _agent(
-    durability: RecordingDurability, *capabilities: AbstractCapability[object], workspace: Path | None = None
+    *capabilities: AbstractCapability[object], workspace: Path | None = None
 ) -> tuple[Agent[object, str], list[str]]:
     """An agent whose two tools log when they start and end, the first yielding in between."""
     log: list[str] = []
     agent = Agent(
         FunctionModel(_two_calls),
         name='start_order',
-        capabilities=[*capabilities, *([LocalWorkspace(str(workspace))] if workspace else []), durability],
+        capabilities=[*([LocalWorkspace(str(workspace))] if workspace else []), *capabilities],
     )
 
     @agent.tool_plain(metadata={'background': True})
@@ -60,12 +60,14 @@ async def test_tools_run_one_at_a_time_with_a_workspace(durability: type[Recordi
         assert log == ['first started', 'second started', 'first ended']
 
 
-async def test_background_tools_run_in_the_foreground_alone() -> None:
-    agent, log = _agent(StartOrderDurability(), BackgroundTools())
+@pytest.mark.parametrize('per_run', [False, True])
+async def test_background_tools_run_in_the_foreground_alone(per_run: bool) -> None:
+    durability = StartOrderDurability()
+    agent, log = _agent(BackgroundTools(), *([] if per_run else [durability]))
     with pytest.warns(
         UserWarning, match=r"runs 'first' in the foreground because recording identifies each recorded unit"
     ):
-        result = await agent.run('go')
+        result = await agent.run('go', capabilities=[durability] if per_run else None)
     assert result.output == 'done'
     assert log == ['first started', 'first ended', 'second started']
 

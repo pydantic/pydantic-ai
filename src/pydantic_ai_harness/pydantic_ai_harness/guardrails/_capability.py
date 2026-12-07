@@ -462,7 +462,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if content is None:
             return await handler(request_context)
         prompt = _prompt_text(content)
-        if not self.parallel or start_order_engine_spec(ctx.agent) is not None:
+        if not self.parallel or start_order_engine_spec(ctx) is not None:
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
