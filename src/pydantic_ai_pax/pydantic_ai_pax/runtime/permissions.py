@@ -9,14 +9,21 @@ harness `approval_ask`. A call no handler answered, as in a session no one can b
 """
 
 import difflib
+import inspect
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    DynamicCapability,
+    HandleDeferredToolCalls,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import (
@@ -27,7 +34,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
     ToolDenied,
 )
-from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse, Question, QuestionOption
+from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse, Question, QuestionOption
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.permissions import (
     Approver,
@@ -166,6 +173,55 @@ def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
     if isinstance(capability, ApprovalHandler):
         return True
     return isinstance(capability, WrapperCapability) and _is_approval_handler(capability.wrapped)
+
+
+def _is_ask_user(capability: AbstractCapability[AgentDepsT]) -> bool:
+    if isinstance(capability, AskUser):
+        return True
+    return isinstance(capability, WrapperCapability) and _is_ask_user(capability.wrapped)
+
+
+def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+    def visit(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        if _is_approval_handler(cap) or _is_ask_user(cap):
+            return None
+        if isinstance(cap, DynamicCapability):
+            return DynamicCapability(_filter_callable_capability(cap.capability_func))
+        return cap
+
+    return capability.visit_and_replace(visit)
+
+
+def _filter_callable_capability(
+    factory: Callable[
+        [RunContext[AgentDepsT]],
+        AbstractCapability[AgentDepsT] | None | Awaitable[AbstractCapability[AgentDepsT] | None],
+    ],
+) -> Callable[[RunContext[AgentDepsT]], Awaitable[AbstractCapability[AgentDepsT] | None]]:
+    async def wrapped(ctx: RunContext[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
+        produced = factory(ctx)
+        if inspect.isawaitable(produced):
+            produced = await produced
+        return _strip_interactive(produced) if produced is not None else None
+
+    return wrapped
+
+
+def without_interactive_handlers(
+    capabilities: Sequence[AgentCapability[AgentDepsT]],
+) -> list[AgentCapability[AgentDepsT]]:
+    """Drop `ApprovalHandler` and `AskUser` capabilities (including wrapped, combined, or per-run callables).
+
+    Used by hosts without a terminal or browser answerer (such as `pax acp`) so held approvals always reach
+    the host's permission boundary and `ask_user_question` cannot hang waiting for an unreachable prompt.
+    """
+    result: list[AgentCapability[AgentDepsT]] = []
+    for capability in capabilities:
+        if callable(capability):
+            result.append(_filter_callable_capability(capability))
+        elif (filtered := _strip_interactive(capability)) is not None:
+            result.append(filtered)
+    return result
 
 
 def approval_question(request: PermissionRequest) -> AskUserRequest:

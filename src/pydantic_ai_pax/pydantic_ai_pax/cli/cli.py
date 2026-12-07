@@ -167,7 +167,7 @@ def run(*, splash: Splash | None = None) -> None:
     parser.add_argument(
         '--stock',
         action='store_true',
-        help='With acp, serve the stock agent alone without saved, drop-in, or project plugins',
+        help='With acp, serve the stock agent alone without saved or drop-in plugins',
     )
     parser.add_argument('--version', action='store_true', help='Print the installed Pax version and exit')
     parser.add_argument('--request-limit', type=int)
@@ -360,17 +360,17 @@ def _ran_without_a_session(args: argparse.Namespace, store: 'SettingsStore') -> 
 def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
     """`pax acp`: serve Pax over ACP on stdio, on the model `-m`, `CLAI_MODEL`, or your settings name it.
 
-    With `--stock`, serves `open_stock_agent` without saved, drop-in, or project plugins.
+    Reads no `.clai/settings.json`: each ACP session opens a folder of its own.
+    With `--stock`, serves `open_stock_agent` without saved or drop-in plugins.
     """
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.cli.acp import serve_acp
     from pydantic_ai_pax.cli.install import command_name
-    from pydantic_ai_pax.config.project_settings import ProjectSettings, load_project_settings
+    from pydantic_ai_pax.config.project_settings import ProjectSettings
     from pydantic_ai_pax.models.chains import chain_name
 
     model = args.model or os.getenv('CLAI_MODEL')
-    project = ProjectSettings() if args.stock else load_project_settings(Path.cwd(), store=store)
-    settings = _settings_for(store, model=model, request_limit=args.request_limit)(project)
+    settings = _settings_for(store, model=model, request_limit=args.request_limit)(ProjectSettings())
     if settings.model is None:
         raise ValueError('Choose a model with -m PROVIDER:NAME')
     if args.stock and chain_name(settings.model) is not None:
@@ -385,7 +385,6 @@ def _serve_acp(args: argparse.Namespace, store: 'SettingsStore') -> None:
             store=store,
             usage_limits=UsageLimits(request_limit=settings.request_limit),
             settings=settings,
-            project=project,
             stock=args.stock,
             launch_plugins=args.plugin,
         )
@@ -848,7 +847,8 @@ def _validate_login_args(args: argparse.Namespace, parser: argparse.ArgumentPars
         or (args.plugin and args.command != 'acp')
     ):
         parser.error(
-            '--login can only be combined with acp, --model, --request-limit, and --database: it signs in and exits'
+            '--login can only be combined with acp (with --stock or --plugin), --model, --request-limit, and'
+            ' --database: it signs in and exits'
         )
 
 
