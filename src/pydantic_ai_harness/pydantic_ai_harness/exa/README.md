@@ -61,8 +61,8 @@ agent.
 
 ## The solution
 
-`ExaSearch` provides the research tools, per-tool output budgets, and short
-research guidance in the system prompt: survey cheaply with excerpts, then read
+`ExaSearch` adds the research tools, caps what each returns, and adds short
+research guidance to the system prompt: survey cheaply with excerpts, then read
 the pages that matter in full.
 
 ```python
@@ -234,8 +234,8 @@ By default (`execution='inline'`) the capability resolves its own deferred
 calls within the agent run by polling the Exa run to completion, so the tool
 behaves like a regular (if slow) tool. With `execution='external'` the calls
 bubble up as `DeferredToolRequests` output for the host application to resolve
-out of band. Resolution can happen in a different process, since the Exa run ID
-survives in the request metadata under `RUN_ID_METADATA_KEY`. The agent's
+out of band. They can be resolved from a different process, since the Exa run
+ID survives in the request metadata under `RUN_ID_METADATA_KEY`. The agent's
 `output_type` must include `DeferredToolRequests`, otherwise the run raises
 instead of returning the deferred requests:
 
@@ -314,7 +314,7 @@ ExaAgent(
 ```
 
 An `output_schema` model class is validated against
-the completed run's structured output (mismatches raise `ModelRetry`),
+the completed run's structured output (a mismatch raises `ModelRetry`),
 while a dict schema is forwarded without client-side validation and is the
 agent-spec form. Terminal failures (`failed`, `cancelled`) are returned to the
 model as a structured message rather than raised, so the agent can decide how
@@ -323,20 +323,19 @@ to proceed. Each result includes the run ID, which the model can pass back as
 
 With inline execution:
 
-- **Timeouts**: runs are polled sequentially and `timeout_ms` applies to each
-  run individually, so a turn that starts multiple runs can wait up to
-  `timeout_ms` per run. A timed-out run keeps running on Exa, and the retry
-  prompt gives the model its run ID to follow up on.
-- **Cancellation on abort**: if the agent run is cancelled while polling, or
-  polling fails with an unrecoverable error, the capability cancels any Exa
-  runs nothing will read (runs it hasn't finished polling, and runs it left for
-  the model to follow up on). This requires a `cancel` method on the `runs`
-  client (provided by `exa_py`) and waits up to about 5 seconds for Exa to
-  accept the cancellations. Under durable execution, runs are left active so
-  the engine can resume waiting.
-- **Ambiguous creation failures**: if creating a run fails after Exa may have
-  accepted the request (a 5xx response or a post-send network error), the error
-  is raised rather than retried so the model cannot start a duplicate run.
+- Runs are polled sequentially and `timeout_ms` applies to each run, so a turn
+  starting several runs can wait up to `timeout_ms` per run.
+- A timed-out run keeps running on Exa, and the retry prompt gives the model its
+  run ID to follow up on.
+- If the agent run is cancelled while polling, or polling fails with an
+  unrecoverable error, the capability cancels Exa runs nothing will read (runs
+  not finished polling and runs left for the model to follow up on). This needs
+  a `cancel` method on `runs` (provided by `exa_py`) and waits up to about 5
+  seconds for Exa to accept the cancellations. Under durable execution, runs
+  stay active so the engine can resume waiting.
+- If creating a run fails after Exa may have accepted it (a 5xx response or a
+  post-send network error), the error is raised rather than retried so the model
+  cannot start a duplicate run.
 
 ## Multiple instances
 
@@ -398,17 +397,16 @@ in-flight runs then cannot find.
 
 ## Custom client
 
-The default client wraps an `exa_py.AsyncExa` configured from `EXA_API_KEY` and
-exposes only the methods the capabilities call. If `EXA_API_KEY` is unset, the
-capability still constructs, and building the `Agent` fails with a setup hint.
-Because an `AsyncExa` connection pool is tied to its event loop, the default
-client rebuilds `AsyncExa` when the agent runs on a new asyncio event loop
-after the previous one stops (for example, in a second `asyncio.run`). Under
-Trio it keeps the existing client.
+The default client wraps `exa_py.AsyncExa` from `EXA_API_KEY` and exposes only
+the methods the capabilities call. Without `EXA_API_KEY`, the capability still
+constructs, and building the `Agent` fails with a setup hint. Because an
+`AsyncExa` connection pool belongs to its event loop, the default client
+rebuilds `AsyncExa` on a new asyncio loop after the previous one stops (such as
+a second `asyncio.run`); under Trio it keeps the existing client.
 
-Pass a custom client to configure authentication or the base URL explicitly, or
-to substitute a fake in tests. Any object satisfying the `ExaClient` protocol
-(the subset of `AsyncExa` the toolset calls) works and is used as is:
+Pass any object satisfying `ExaClient` (the subset of `AsyncExa` the toolset
+calls) to set authentication or the base URL explicitly, or to use a fake in
+tests. A passed client is used as is:
 
 ```python
 from exa_py import AsyncExa

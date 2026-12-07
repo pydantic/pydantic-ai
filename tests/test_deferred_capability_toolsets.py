@@ -8,7 +8,9 @@ from typing import Any, Self
 import pytest
 
 from pydantic_ai import Agent, RunContext, ToolReturn
-from pydantic_ai.capabilities import Capability, Hooks, Toolset
+from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks, Toolset
+from pydantic_ai.durable_exec import DurabilityEngineSpec
+from pydantic_ai.durable_exec._toolset import Lifecycle
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     ModelMessage,
@@ -165,6 +167,48 @@ async def test_a_failed_load_is_a_readable_failure_and_the_capability_stays_unlo
     assert len(failed) == 1
     # The second load connects, and the run goes on.
     assert (result.output, probe.enters, probe.exits) == ('A1: refunded', 1, 1)
+
+
+class _InContainer(AbstractCapability[Any]):
+    """Says the run executes in a durable container of the engine `spec` describes."""
+
+    def __init__(self, spec: DurabilityEngineSpec) -> None:
+        self.spec = spec
+
+    def _durable_container_spec(self) -> DurabilityEngineSpec:
+        return self.spec
+
+
+@pytest.mark.parametrize(
+    ('replays', 'lifecycle', 'propagates'),
+    [
+        pytest.param(True, 'enter-always', True, id='replays-and-connects-in-container-code'),
+        pytest.param(False, 'enter-always', False, id='does-not-replay'),
+        pytest.param(True, 'enter-in-durable-unit', False, id='connects-in-a-durable-unit'),
+        pytest.param(True, 'enter-outside-durable', False, id='connects-outside-the-container'),
+        pytest.param(True, 'enter-never', False, id='never-connects'),
+    ],
+)
+async def test_a_failed_load_propagates_only_where_a_replay_could_connect_in_unrecorded_code(
+    replays: bool, lifecycle: Lifecycle, propagates: bool
+) -> None:
+    spec = DurabilityEngineSpec(
+        engine_name='Replaying',
+        durable_unit_noun='step',
+        durable_container_noun='handler',
+        replays_orchestrator_code=replays,
+        toolset_lifecycles={'function': 'enter-always', 'mcp': lifecycle, 'dynamic': 'enter-never'},
+    )
+    probe = _Probe(fail_enters=1)
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
+
+    if propagates:
+        with pytest.raises(RuntimeError, match='Client failed to connect'):
+            await agent.run('hi')
+        assert (probe.enters, probe.exits) == (0, 0)
+    else:
+        result = await agent.run('hi')
+        assert "Couldn't load capability 'billing'" in result.output
 
 
 async def test_a_failure_in_an_exception_group_is_described_by_its_first_leaf() -> None:

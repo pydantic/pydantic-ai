@@ -19,6 +19,7 @@ from pydantic_ai._enqueue import CapabilityLoadRecord, PendingMessage, PendingMe
 from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import BaseExceptionGroup
+from pydantic_ai.capabilities.abstract import durable_container_spec
 from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
@@ -174,7 +175,8 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
 
         Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
-        why, and a later load tries again.
+        why, and a later load tries again. Where the engine replays container code that connects MCP servers outside
+        any recorded unit, the error propagates instead, so the invocation fails and retries.
         """
         owned = owned_toolsets(self, capability)
         tool_defs: dict[str, ToolDefinition] = {}
@@ -187,12 +189,23 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         except Exception as error:
             for toolset in owned:
                 await toolset.deactivate()
+            if _connects_in_replayed_container_code(ctx):
+                # Connecting happens in container code no unit records, so on a replay the connect may succeed where
+                # this one failed, and the run would take the success branch against the recorded failure's
+                # response. Failing the invocation retries it, as a connect failure at run start does.
+                raise
             raise ToolFailed(
                 LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
                     capability_id=capability_id, error=_describe_error(error)
                 )
             ) from error
         return tool_defs
+
+
+def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:
+    """Whether the run's durable engine replays container code and enters MCP toolsets in it, unrecorded."""
+    spec = durable_container_spec(list(ctx.capabilities.values()))
+    return spec is not None and spec.replays_orchestrator_code and spec.toolset_lifecycles.get('mcp') == 'enter-always'
 
 
 def owned_toolsets(
