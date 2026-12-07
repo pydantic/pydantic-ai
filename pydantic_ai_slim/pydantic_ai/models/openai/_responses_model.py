@@ -56,6 +56,7 @@ from pydantic_core import to_json
 from typing_extensions import TypedDict
 
 from ... import ModelHTTPError, UnexpectedModelBehavior, _utils, usage
+from ..._file_input import NamedToolFiles
 from ..._http import to_httpx2_timeout
 from ..._instrumentation import current_model_request_span, get_instructions
 from ..._run_context import RunContext
@@ -94,6 +95,7 @@ from ...messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSettingsDeltaPart,
+    MultiModalContent,
     NativeToolCallPart,
     NativeToolReturnPart,
     NativeToolSearchReturnPart,
@@ -141,6 +143,7 @@ from .. import (
     OpenAIResponsesCompatibleProvider,
     StreamedResponse,
     ToolVisibility,
+    _download_item,  # pyright: ignore[reportPrivateUsage]
     _effort_window_baseline,  # pyright: ignore[reportPrivateUsage]
     _sendable_request_parts,  # pyright: ignore[reportPrivateUsage]
     _unconverted_speech_part_error,  # pyright: ignore[reportPrivateUsage]
@@ -150,7 +153,6 @@ from .. import (
     _with_default_user_agent,  # pyright: ignore[reportPrivateUsage]
     _without_model_settings_deltas,  # pyright: ignore[reportPrivateUsage]
     check_allow_model_requests,
-    download_item,
     get_user_agent,
 )
 from .._decode_errors import check_json_response, map_decode_errors
@@ -181,6 +183,7 @@ from ._citations import (
 from ._computer import (
     block_computer_calls,
     computer_calls_by_id,
+    extra_result_images,
     map_computer_call,
     map_computer_result,
     stored_computer_call,
@@ -664,7 +667,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         _, timeout = self._build_request_options(settings)
         stream_id_lanes = self.profile.get('openai_responses_supports_websocket_stream_id')
         if stream_id_lanes is None:
-            # This is the one host-based exception `models/AGENTS.md` names: lanes on an endpoint that doesn't route
+            # This is one of the host-based exceptions `models/AGENTS.md` names: lanes on an endpoint that doesn't route
             # events by `stream_id` hand one conversation another's answer, while lanes off only send concurrent
             # requests over HTTP. OpenAI runs named lanes; Azure OpenAI and xAI document one response in flight per
             # connection, and xAI accepts a `stream_id` without echoing it on its events. The socket's host is
@@ -877,6 +880,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
         )
 
     async def _responses_compact(
@@ -1284,6 +1288,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             provider_name=self._provider.name,
             provider_url=self._provider.base_url,
             canonical_system=self._canonical_system_stamp,
+            pricing_provider=self._pricing_provider_stamp,
             finish_reason=finish_reason,
             state=state,
             provider_details=provider_details or None,
@@ -1533,6 +1538,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             _citation_content_offsets=self.profile.get('openai_responses_url_citation_content_offsets', False),
         )
         streamed_response.canonical_system = self._canonical_system_stamp
+        streamed_response.pricing_provider = self._pricing_provider_stamp
         if tool_call_ids_are_response_scoped:
             # Response-scoped tool-call IDs are qualified with the response ID as chunks arrive, so the
             # ID must be known before iteration. This is only needed (and only set eagerly) for the
@@ -3070,6 +3076,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if additional_tools['tools']:
             context.openai_messages.append(additional_tools)
 
+    def _named_tool_files(
+        self, messages: Sequence[ModelMessage], model_request_parameters: ModelRequestParameters | None
+    ) -> NamedToolFiles:
+        """Only the message after a `computer_call_output` names files, where the request sends the computer tool."""
+        if (
+            model_request_parameters is None
+            or ComputerTool not in self.profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS)
+            or self._native_computer_name(model_request_parameters) is None
+        ):
+            return self._tool_files_named_by_identifier
+        return functools.partial(self._computer_result_files, computer_calls=computer_calls_by_id(messages))
+
+    def _computer_result_files(
+        self, part: ToolReturnPart, *, computer_calls: dict[str, ToolCallPart]
+    ) -> Sequence[MultiModalContent]:
+        call = computer_calls.get(part.tool_call_id)
+        return () if call is None or call.provider_name != self.system else extra_result_images(part)
+
     async def _map_tool_return_part(self, part: ToolReturnPart, context: _ResponsesMapMessagesContext) -> None:
         call_id = _guard_tool_call_id(t=part)
         call_id, _ = split_combined_tool_call_id(call_id)
@@ -3816,7 +3840,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if metadata := item.vendor_metadata:
                 detail = metadata.get('detail', 'auto')
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 image_url = downloaded['data']
             return ResponseInputImageContentParam(
                 image_url=image_url,
@@ -3825,7 +3849,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
         elif isinstance(item, (AudioUrl, DocumentUrl)):
             if item.force_download:
-                downloaded = await download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
                 return ResponseInputFileContentParam(
                     type='input_file',
                     file_data=downloaded['data'],

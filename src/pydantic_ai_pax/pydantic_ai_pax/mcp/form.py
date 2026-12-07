@@ -337,8 +337,8 @@ class ServerForm:
 def _json_problem(text: str) -> str | None:
     try:
         json.loads(text)
-    except json.JSONDecodeError as exc:
-        return f'Invalid JSON: {exc.msg}'
+    except (ValueError, RecursionError) as exc:  # also integers past the digit limit, and deeply nested JSON
+        return f'Invalid JSON: {exc.msg if isinstance(exc, json.JSONDecodeError) else exc}'
     return None
 
 
@@ -438,7 +438,7 @@ async def _edit_json(form: ServerForm, dialogs: Dialogs, editor: Editor | None) 
 def _one_line(config: str) -> str:
     try:
         return json.dumps(json.loads(config))
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also integers past the digit limit, and deeply nested JSON
         return config
 
 

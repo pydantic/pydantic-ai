@@ -170,6 +170,7 @@ from ...batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, FailingBatchTestMo
 from ...continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 from ...realtime_connections import InferredConnection
 from ...schema_too_complex_utils import CompilingModel
+from ..durable_unsupported_cases import RUN_CAPABILITY_CASES, DurableUnsupportedCapability, durable_unsupported_message
 from ..override_rebind_cases import REBIND_CASES, RebindCase
 from ..span_utils import drop_fastmcp_client_spans
 
@@ -215,6 +216,7 @@ try:
         temporalize_function_toolset,
     )
     from pydantic_ai.durable_exec.temporal._run_context import TemporalRunContext
+    from pydantic_ai.durable_exec.temporal._spec import TEMPORAL_ENGINE_SPEC
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
 
 except ImportError:  # pragma: lax no cover
@@ -261,6 +263,7 @@ with workflow.unsafe.imports_passed_through():
     # https://github.com/temporalio/sdk-python/blob/3244f8bffebee05e0e7efefb1240a75039903dda/tests/test_client.py#L112C1-L113C1
 
     from ..._inline_snapshot import snapshot
+    from ...clock_utils import LONG_TIMEOUT, Clock
 
     # Loads `vcr`, which Temporal doesn't like without passing through the import
     from ...conftest import IsDatetime, IsInt, IsList, IsSameStr, IsStr
@@ -385,6 +388,19 @@ class SubmitOutputInWorkflowWorkflow:
     @workflow.run
     async def run(self, prompt: str) -> str:
         return (await submit_output_in_workflow_agent.run(prompt)).output
+
+
+def test_durability_engine_spec_declares_how_workflow_code_runs():
+    """Workflow code replays, runs on a loop other threads can't wake, and is stopped by the deadlock detector.
+
+    Not a VCR test: the spec is a static declaration that involves no provider request for a cassette to cover.
+    """
+    spec = TemporalDurability.engine_spec
+    assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop, spec.bounds_blocking_orchestrator_code) == (
+        True,
+        False,
+        True,
+    )
 
 
 async def test_durability_submit_output_needs_the_tool_in_the_workflow(client: Client):
@@ -552,6 +568,58 @@ async def test_durability_override_capabilities_in_workflow(client: Client):
     assert 'Capabilities added per-run inside a Temporal workflow are not supported: _OverrideExtra.' in str(
         exc_info.value.cause
     )
+
+
+# --- Capabilities that can't run durably ---
+
+
+def test_durability_refuses_a_durable_unsupported_capability_when_it_binds():
+    with pytest.raises(UserError) as exc_info:
+        Agent(
+            TestModel(),
+            name='durable_unsupported',
+            capabilities=[DurableUnsupportedCapability(id='live', defer_loading=True), TemporalDurability()],
+        )
+    assert str(exc_info.value) == durable_unsupported_message(TEMPORAL_ENGINE_SPEC)
+
+
+@workflow.defn
+class DurableUnsupportedRunWorkflow:
+    @workflow.run
+    async def run(self, case: str) -> str:
+        if case == 'override':
+            with simple_durable_agent.override(
+                capabilities=[*simple_durable_agent.root_capability.capabilities, DurableUnsupportedCapability()]
+            ):
+                result = await simple_durable_agent.run('Hello')
+        else:
+            result = await simple_durable_agent.run('Hello', capabilities=[RUN_CAPABILITY_CASES[case]()])
+        return result.output  # pragma: no cover
+
+
+@pytest.mark.parametrize('case', [*RUN_CAPABILITY_CASES, 'override'])
+async def test_durability_refuses_a_durable_unsupported_run_capability_in_workflow(client: Client, case: str):
+    """Refused once the run resolves it, before the per-run registration check, including a capability function or
+    a `DynamicCapability` (#15737)."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[DurableUnsupportedRunWorkflow],
+        plugins=[AgentPlugin(simple_durable_agent)],
+    ):
+        with workflow_raises(UserError, durable_unsupported_message(TEMPORAL_ENGINE_SPEC)):
+            await client.execute_workflow(
+                DurableUnsupportedRunWorkflow.run,
+                args=[case],
+                id=f'{DurableUnsupportedRunWorkflow.__name__}_{case}',
+                task_queue=TASK_QUEUE,
+            )
+
+
+async def test_durability_takes_a_durable_unsupported_run_capability_outside_a_workflow():
+    """Outside a workflow the durability capability is transparent."""
+    result = await simple_durable_agent.run('Hello', capabilities=[DurableUnsupportedCapability()])
+    assert result.output == 'Echo: Hello'
 
 
 # --- Durability with the `ModelFallback` capability ---
@@ -1915,6 +1983,68 @@ async def test_durability_model_error_retry_after_delays_next_attempt(
     assert _retry_after_attempts[1] - _retry_after_attempts[0] < 10
 
 
+_fallback_retry_after_attempts: list[float] = []
+
+
+def _fallback_rate_limited_fn(retry_after: float) -> Callable[[list[ModelMessage], AgentInfo], ModelResponse]:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if retry_after == 0.05:
+            _fallback_retry_after_attempts.append(time.monotonic())
+        raise ModelHTTPError.for_category(
+            ModelRateLimitError, status_code=429, model_name='test-model', retry_after=retry_after
+        )
+
+    return model_fn
+
+
+# Both models are rate-limited; the retry policy's own backoff would wait 30 seconds before the second attempt.
+fallback_retry_after_agent = Agent(
+    FallbackModel(FunctionModel(_fallback_rate_limited_fn(0.2)), FunctionModel(_fallback_rate_limited_fn(0.05))),
+    name='durability_fallback_retry_after',
+    capabilities=[
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),
+                retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=30)),
+            )
+        )
+    ],
+)
+
+
+@workflow.defn
+class FallbackRetryAfterWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            return (await fallback_retry_after_agent.run('hi')).output
+        except Exception as error:
+            cause: BaseException | None = error
+            while cause is not None and not isinstance(cause, ApplicationError):
+                cause = cause.__cause__
+            assert isinstance(cause, ApplicationError)
+            return f'{cause.type} {cause.next_retry_delay}'
+
+
+async def test_durability_fallback_group_waits_the_shortest_retry_after(client: Client):
+    """When every model in a `FallbackModel` chain asked for a wait, Temporal waits the shortest of them before
+    attempting the model request again, rather than the retry policy's backoff."""
+    _fallback_retry_after_attempts.clear()
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackRetryAfterWorkflow],
+        plugins=[AgentPlugin(fallback_retry_after_agent)],
+    ):
+        output = await client.execute_workflow(
+            FallbackRetryAfterWorkflow.run, id=FallbackRetryAfterWorkflow.__name__, task_queue=TASK_QUEUE
+        )
+    assert output == 'FallbackExceptionGroup 0:00:00.050000'
+    assert len(_fallback_retry_after_attempts) == 2
+    # Well before the policy's 30-second backoff.
+    assert _fallback_retry_after_attempts[1] - _fallback_retry_after_attempts[0] < 10
+
+
 # --- Subclasses of the framework's non-retryable errors aren't retried either ---
 
 
@@ -2792,16 +2922,22 @@ async def test_durability_does_not_retry_a_fallback_model_whose_models_all_ignor
 # --- `ModelSettings['first_event_timeout']` runs in the model activity, which sees the stream's events ---
 
 
+# The activity runs on the test's event loop, so the stream functions move its clock past the deadline rather than wait.
+first_event_clock = Clock()
+
+
 async def _stalls_before_first_event_fn(
     messages: list[ModelMessage], info: AgentInfo
 ) -> AsyncIterator[str | DeltaToolCalls]:
     yield {}  # opens the stream without producing an event
+    first_event_clock.advance()
     await asyncio.sleep(3600)
 
 
 async def _pauses_after_first_event_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
     yield 'partial '
-    await asyncio.sleep(0.1)
+    first_event_clock.advance(2 * LONG_TIMEOUT)
+    await anyio.lowlevel.checkpoint()  # a first-event deadline that survived the first event would cancel here
     yield 'answer'
 
 
@@ -2811,7 +2947,7 @@ def _first_event_timeout_agent(name: str, stream_function: StreamFunctionDef) ->
         name=name,
         deps_type=type(None),
         capabilities=[ProcessEventStream(_drain_events), TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG)],
-        model_settings={'first_event_timeout': 0.05},
+        model_settings={'first_event_timeout': LONG_TIMEOUT},
     )
 
 
@@ -2837,15 +2973,18 @@ class FirstEventTimeoutWorkflow:
 @pytest.mark.parametrize(
     ('agent', 'expected'),
     [
-        pytest.param(stalled_first_event_agent, 'ModelRequestTimeout first_event_timeout 0.05', id='stalled'),
+        pytest.param(
+            stalled_first_event_agent, f'ModelRequestTimeout first_event_timeout {LONG_TIMEOUT}', id='stalled'
+        ),
         pytest.param(paused_first_event_agent, 'partial answer', id='paused-after-first-event'),
     ],
 )
 async def test_durability_first_event_timeout_runs_in_the_model_activity(
-    client: Client, agent: Agent[None, str], expected: str
+    client: Client, monkeypatch: pytest.MonkeyPatch, agent: Agent[None, str], expected: str
 ):
     """The workflow only gets a streamed response once the activity has consumed it, so the activity enforces the
     deadline: a stream that stalls before its first event times out, and one that pauses after it doesn't."""
+    first_event_clock.install(monkeypatch)
     async with Worker(
         client,
         task_queue=TASK_QUEUE,
@@ -4912,6 +5051,40 @@ async def test_durability_structured_output_after_preamble_text_in_workflow(clie
     assert output == await plain_run_and_stream()
 
 
+_fallback_preamble_text_agents = preamble_text_agents(
+    lambda: TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG), fallback=True
+)
+
+
+@workflow.defn
+class FallbackStructuredOutputAfterPreambleTextWorkflow:
+    @workflow.run
+    async def run(self) -> list[RunAndStreamResult]:
+        return [await run_and_stream(agent) for agent in _fallback_preamble_text_agents]
+
+
+async def test_durability_fallback_model_structured_output_after_preamble_text_in_workflow(client: Client) -> None:
+    """Behind a `FallbackModel`, text streamed before a tool call isn't the final result either.
+
+    Preparing the request again in the workflow leaves `'auto'` to the candidate, so the activity returns the mode the
+    candidate that answered resolved it to with the response, and the workflow prepares the replay's parameters with
+    it.
+    """
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FallbackStructuredOutputAfterPreambleTextWorkflow],
+        plugins=[AgentPlugin(agent) for agent in _fallback_preamble_text_agents],
+    ):
+        output = await client.execute_workflow(
+            FallbackStructuredOutputAfterPreambleTextWorkflow.run,
+            id=FallbackStructuredOutputAfterPreambleTextWorkflow.__name__,
+            task_queue=TASK_QUEUE,
+        )
+
+    assert output == await plain_run_and_stream()
+
+
 _rejected_native_output_agent = Agent(
     FunctionModel(
         stream_function=preamble_text_before_output_tool, profile=ModelProfile(supports_json_schema_output=False)
@@ -5304,8 +5477,8 @@ class CapabilityEventWorkflow:
 async def test_durability_capability_event_reaches_event_stream_handler_activity(client: Client) -> None:
     """A capability event emitted workflow-side reaches the handler activity as a typed event.
 
-    This is the one emission path Temporal supports today: hooks run in workflow code, so the event
-    reaches the run's event stream and is dispatched to the durability handler in its own activity,
+    Hooks run in workflow code, so the event reaches the run's event stream directly, rather than being
+    carried in an activity's result, and is dispatched to the durability handler in its own activity,
     where it has to survive the payload round trip rather than degrading to `UnknownCapabilityEvent`.
 
     Class identity survives too. The sandbox re-executes application modules, so the workflow side
@@ -6208,6 +6381,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -6259,6 +6433,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='tool_call',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
                 ModelRequest(
                     parts=[
@@ -6302,6 +6477,7 @@ async def test_durability_agent_with_model_retry(allow_model_requests: None, cli
                     finish_reason='stop',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    metadata={'__pydantic_ai__': {'context_window': {'model_name': 'gpt-4o', 'tokens': 128000}}},
                 ),
             ]
         )
