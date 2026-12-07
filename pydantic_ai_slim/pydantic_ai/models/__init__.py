@@ -5629,10 +5629,24 @@ def _lookalike_texts(
 def _user_prompt_lookalike_texts(
     part: UserPromptPart, *, inlines_text_file: InlinesTextFile, file_texts: _FileTexts
 ) -> Iterator[tuple[LookalikeSource, str | None]]:
-    """The `_lookalike_texts` of user prompt `part`: the user's own, then its text files'."""
+    """The `_lookalike_texts` of user prompt `part`: the user's own, then its text files'.
+
+    Each run of adjacent text items is also checked joined, since a template that renders them without a separator
+    (Qwen2.5-VL's) turns a tag split across them into a whole one.
+    """
     items: Sequence[UserContent] = [part.content] if isinstance(part.content, str) else part.content
+    run: list[str] = []
     for item in items:
-        yield 'user', _text_of(item)
+        text = _text_of(item)
+        yield 'user', text
+        if text is not None:
+            run.append(text)
+            continue
+        if len(run) > 1:
+            yield 'user', ''.join(run)
+        run = []
+    if len(run) > 1:
+        yield 'user', ''.join(run)
     for text in file_texts(part):
         yield 'user', text
     for item in items:
