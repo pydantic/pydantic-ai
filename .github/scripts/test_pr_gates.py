@@ -676,7 +676,7 @@ class ReviewGitHub:
     )
     events: list[review_gates.IssueEvent] = field(default_factory=list[review_gates.IssueEvent])
     pushed: datetime | None = datetime(2026, 11, 26, 12, tzinfo=UTC)
-    """When this PR's newest CI run on the head started."""
+    """When the default activity log's only push, the one that created the branch at the head, happened."""
     permissions: dict[str, str] = field(default_factory=dict[str, str])
     """The permission of each user other than the author."""
     # The other open PRs at the head.
@@ -736,10 +736,6 @@ class ReviewGitHub:
     def issue_events(self) -> list[review_gates.IssueEvent]:
         return self.events.copy()
 
-    def pushed_at(self, head: str) -> datetime | None:
-        assert head == self.head
-        return self.pushed
-
     def pulls_sharing_head(self, pull: review_gates.ReviewPullRequest) -> list[int]:
         return self.shared.copy()
 
@@ -768,8 +764,10 @@ class ReviewGitHub:
     def head_pushes(self, repo: str, ref: str) -> list[review_gates.Push]:
         assert (repo, ref) == ('head/r', 'feature')
         if self.pushes is None:
+            if self.pushed is None:
+                return []
             author = review_gates.ReviewUser(id=5, login=self.author[0], type=self.author[1])
-            return [push(review_gates.NO_COMMIT, self.head, author)]
+            return [push(review_gates.NO_COMMIT, self.head, author, self.pushed)]
         return self.pushes.copy()
 
     def protected_files(self, sha: str) -> dict[str, str]:
@@ -791,8 +789,13 @@ class ReviewGitHub:
         self.statuses.append((head, gate, state))
 
 
-def push(before: str, after: str, actor: review_gates.ReviewUser | None) -> review_gates.Push:
-    return review_gates.Push(before=before, after=after, actor=actor)
+def push(
+    before: str,
+    after: str,
+    actor: review_gates.ReviewUser | None,
+    timestamp: datetime = datetime(2026, 11, 26, 12, tzinfo=UTC),
+) -> review_gates.Push:
+    return review_gates.Push(before=before, after=after, actor=actor, timestamp=timestamp)
 
 
 def verdicts(github: ReviewGitHub) -> dict[review_gates.ReviewGate, pr_gates.Verdict]:
@@ -2474,7 +2477,12 @@ def test_gh_cli_reads_the_head_branch_activity_and_github_dir_tree():
             calls.append(args)
             match args[-1]:
                 case 'repos/fork/r/activity?ref=refs%2Fheads%2Ffix%2Fa%26b&per_page=100':
-                    activity = {'id': 1, 'ref': 'refs/heads/fix/a&b', 'activity_type': 'push'}
+                    activity = {
+                        'id': 1,
+                        'ref': 'refs/heads/fix/a&b',
+                        'activity_type': 'push',
+                        'timestamp': '2026-11-26T12:00:00Z',
+                    }
                     return json.dumps(
                         [
                             [activity | {'before': BRANCHED, 'after': HEAD, 'actor': APP.model_dump()}],
@@ -2928,12 +2936,26 @@ def test_an_approval_from_before_the_head_doesnt_count(at: datetime, events: lis
     ]
 
 
-def test_a_head_no_run_of_the_pr_shows_fails_closed():
-    """A fork PR's runs aren't linked to it, so when its head was pushed is unknown."""
+def test_a_head_the_activity_log_shows_no_push_of_fails_closed():
     failures = compliance(locked_pr(approval(), pushed=None)).failures
     assert failures == [
         'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
-        'no workflow run of this PR shows when its head was pushed.'
+        "the repository activity log shows no push of this PR's head."
+    ]
+
+
+def test_an_approval_from_before_the_branch_returned_to_the_head_doesnt_count():
+    """The newest push of the head dates it, so leaving the head and fast-forwarding back needs a new approval."""
+    maintainer = review_gates.ReviewUser(id=5, login='contributor', type='User')
+    pushes = [
+        push(OLD_HEAD, HEAD, maintainer, COMPLIANCE_PUSHED_AT + timedelta(minutes=10)),
+        push(HEAD, OLD_HEAD, maintainer, COMPLIANCE_PUSHED_AT + timedelta(minutes=8)),
+        push(review_gates.NO_COMMIT, HEAD, maintainer, COMPLIANCE_PUSHED_AT),
+    ]
+    failures = compliance(locked_pr(approval(), pushes=pushes)).failures
+    assert failures == [
+        'Changes compliance-locked tests/models/test_claude_agent_compliance.py: '
+        "its approval predates the head's last push; a maintainer approves the head again."
     ]
 
 
@@ -2950,10 +2972,7 @@ def test_the_lock_covers_the_compliance_tests_and_itself():
         assert (Path(__file__).parents[2] / path).is_file(), path
 
 
-def test_the_gh_client_reads_history_and_this_prs_last_push_of_the_head(monkeypatch: pytest.MonkeyPatch):
-    """The newest CI run of this PR on the head dates its push: a branch that left the head and fast-forwarded back to
-    it is dated by the return. A run started for another branch with the same head isn't this PR's.
-    """
+def test_the_gh_client_reads_the_prs_history(monkeypatch: pytest.MonkeyPatch):
     responses = {
         'repos/o/r/issues/7/events?per_page=100': [
             [
@@ -2961,23 +2980,12 @@ def test_the_gh_client_reads_history_and_this_prs_last_push_of_the_head(monkeypa
                 {'event': 'head_ref_force_pushed', 'actor': None, 'created_at': '2026-11-26T12:01:00Z'},
             ]
         ],
-        f'repos/o/r/actions/workflows/ci.yml/runs?head_sha={HEAD}&event=pull_request&per_page=100': [
-            {
-                'workflow_runs': [
-                    {'created_at': '2026-11-26T13:00:00Z', 'pull_requests': [{'number': 8}]},
-                    {'created_at': '2026-11-26T12:05:00Z', 'pull_requests': [{'number': 7}]},
-                    {'created_at': '2026-11-26T12:03:00Z', 'pull_requests': [{'number': 7}]},
-                ]
-            }
-        ],
     }
 
     def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert args[:4] == ['gh', 'api', '--paginate', '--slurp']
-        return subprocess.CompletedProcess(args, 0, json.dumps(responses.get(args[-1], [{'workflow_runs': []}])), '')
+        return subprocess.CompletedProcess(args, 0, json.dumps(responses[args[-1]]), '')
 
     monkeypatch.setattr(pr_gates.subprocess, 'run', fake_run)
     client = review_gates.ReviewGhCli('o/r', 7, 'status-token')
     assert [event.event for event in client.issue_events()] == ['labeled', 'head_ref_force_pushed']
-    assert client.pushed_at(HEAD) == datetime(2026, 11, 26, 12, 5, tzinfo=UTC)
-    assert client.pushed_at(OLD_HEAD) is None
