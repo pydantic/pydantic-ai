@@ -84,7 +84,7 @@ from .._cancel import (
 )
 from .._compaction_requests import RequestedCompaction, claim_compaction_only_run
 from .._deferred_capabilities import registered_loaded_capability_ids
-from .._instructions import AgentInstructions, lowered_block_id
+from .._instructions import AgentInstructions, lowered_block_label
 from .._output import OutputToolset
 from .._run_context import (
     RealtimeEventBuffer,
@@ -6407,7 +6407,7 @@ def _session_loaded_capability_ids(
     ]
     _warn_lowered_instructions_not_sent(
         [
-            *(lowered_block_id(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
+            *(lowered_block_label(source.capability) for source in run_capability._lowered_instruction_sources()),  # pyright: ignore[reportPrivateUsage]
             *(capability_id for capability_id, _ in loaded if capability_id not in ids),
         ]
     )

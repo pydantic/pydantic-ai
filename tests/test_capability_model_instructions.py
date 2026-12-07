@@ -404,7 +404,7 @@ class InstructionSpy(AbstractCapability[None]):
     [
         (
             'gpt-6-luna',
-            snapshot([[('agent', 'Be brief.'), ('capability:model_instructions:text', 'GPT-6')]]),
+            snapshot([[('agent', 'Be brief.'), ('capability::id:model_instructions:text', 'GPT-6')]]),
             snapshot(
                 [
                     [

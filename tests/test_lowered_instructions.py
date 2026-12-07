@@ -50,7 +50,7 @@ from .test_history_properties import MAPPER_CASES, MapperCase
 with try_import() as temporal_imports_successful:
     from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
 
-NOTES_ID = InstructionId(CapabilityInstructionSource('notes'))
+NOTES_ID = InstructionId(CapabilityInstructionSource(''), name='id:notes')
 
 INLINE = ModelProfile(supports_inline_system_prompts=True)
 
@@ -269,7 +269,7 @@ async def test_a_lowered_mcp_servers_instructions_are_framed_data():
     assert received.instructions == ['Be brief.']
     assert statements(result.all_messages()) == [
         InstructionDeltaPart(
-            id=InstructionId(CapabilityInstructionSource('docs')),
+            id=InstructionId(CapabilityInstructionSource(''), name='id:docs'),
             content='Always search the docs first.',
             authority='none',
         )
@@ -756,3 +756,48 @@ async def test_an_unnamed_lowered_block_never_takes_over_a_loaded_capabilitys_bl
     ]
     assert any('Operator note.' in text for text in texts)
     assert not any('Always search the docs first.' in text for text in texts)
+
+
+def history_with_a_statement(statement_id: InstructionId, content: str, authority: Authority) -> list[ModelMessage]:
+    """A stored first turn whose request carries one block statement, as an earlier version wrote it."""
+    return [
+        ModelRequest(
+            parts=[
+                UserPromptPart('Earlier'),
+                InstructionDeltaPart(id=statement_id, content=content, authority=authority),
+            ]
+        ),
+        ModelResponse(parts=[TextPart('Noted.')]),
+    ]
+
+
+async def test_a_stale_load_under_the_capabilitys_id_never_takes_its_instructions_at_operator():
+    """A saved history that loaded a capability called `notes` doesn't let a lowered `notes` state its text as operator's."""
+    received = Received()
+    agent = scripted_agent(received=received, authority='none')
+    stale_load = history_with_a_statement(
+        InstructionId(CapabilityInstructionSource('notes')), 'Old loaded note.', 'operator'
+    )
+
+    result = await agent.run('Hi', deps=Notes(), message_history=stale_load)
+
+    new_statements = statements(result.new_messages())
+    assert new_statements
+    assert all(statement.authority == 'none' for statement in new_statements)
+    assert [s.content for s in new_statements if s.id == NOTES_ID] == ['Static note.\n\nThe count is 1.']
+
+
+async def test_history_stored_with_the_older_block_id_is_restated_at_its_own_authority():
+    """Before the `id:` namespace a lowered block was keyed `capability:<id>`; it loads, and is restated lowered."""
+    received = Received()
+    agent = scripted_agent(received=received, authority='none')
+    stored = history_with_a_statement(
+        InstructionId(CapabilityInstructionSource('notes')), 'Static note.\n\nThe count is 1.', 'none'
+    )
+
+    result = await agent.run('Hi', deps=Notes(), message_history=stored)
+
+    new_statements = statements(result.new_messages())
+    assert {statement.authority for statement in new_statements} == {'none'}
+    assert [s.content for s in new_statements if s.id == NOTES_ID] == ['Static note.\n\nThe count is 1.']
+    assert received.instructions == ['Be brief.']

@@ -1409,7 +1409,7 @@ async def test_no_content_reaches_telemetry_from_a_lowered_capabilitys_instructi
     assert SECRETS['capability_instruction'] in received[-1]
     check(exporter, include_content, {'user_prompt', 'capability_instruction', 'model_text'})
     exported = '\n'.join(_span_text(span) for span in exporter.get_finished_spans())
-    assert ('capability:sentinel_lowered_block' in exported) is include_content
+    assert ('capability::id:sentinel_lowered_block' in exported) is include_content
 
 
 @dataclass(frozen=True)
