@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Generic
 
 from pydantic_core import SchemaValidator, core_schema
 
@@ -36,11 +36,8 @@ from ..messages import Authority, InstructionPart, ToolCallPart, ToolReturnPart,
 from ..tool_manager import ToolManager
 from ..tools import ToolDefinition, ToolDenied, ToolUIVisibility
 from ..usage import RunUsage
-from ._capability_owned import CapabilityOwnedToolset
-from ._definition_authority import DefinitionAuthorityToolset, GateWording
+from ._definition_authority import GateWording
 from .abstract import AbstractToolset, ToolsetTool
-from .prefixed import PrefixedToolset
-from .prepared import PreparedToolset
 from .wrapper import WrapperToolset
 
 if TYPE_CHECKING:
@@ -90,34 +87,15 @@ def _gate_tool_def(name: str, namespace: str, wording: GateWording) -> ToolDefin
 
 
 @dataclass
-class DefinitionGate(WrapperToolset[AgentDepsT]):
-    """Offers the tools of the wrapped toolset whose definitions are below `'operator'` through one gate tool.
+class GateGroup(Generic[AgentDepsT]):
+    """The tools below `'operator'` that one gate tool offers: those of one capability, else one toolset."""
 
-    Core wraps every toolset in this where a run's tools are assembled, so it decides from each step's definitions
-    (`ToolDefinition.description_authority`): a toolset whose definitions are all the operator's is passed through as
-    it is. The below-operator ones are replaced by `call_<namespace>_tool`, and the operator's stay native. The
-    namespace is the toolset's outermost prefix, else its `id`. Their catalog is stated in history as data, not sent
-    here: see `catalog`.
-    """
-
-    _catalog: tuple[InstructionPart, Authority] | None = field(default=None, init=False, repr=False, compare=False)
-    _catalog_step: int | None = field(default=None, init=False, repr=False, compare=False)
-
-    @property
-    def namespace(self) -> str:
-        """The toolset's outermost `PrefixedToolset` prefix, else its `id`; a toolset with neither has no name for a gate."""
-        toolset: AbstractToolset[AgentDepsT] = self.wrapped
-        while isinstance(toolset, WrapperToolset):
-            if isinstance(toolset, PrefixedToolset):
-                return toolset.prefix
-            toolset = toolset.wrapped
-        if toolset.id is None:
-            raise UserError(
-                f'The toolset {self.wrapped!r} ({type(toolset).__name__}) has tool definitions written below '
-                "'operator' authority, which are offered through one gate tool named for the toolset, but it has no "
-                'name to give it. Pass an `id`, or add a prefix with `.prefixed(...)`.'
-            )
-        return toolset.id
+    namespace: str
+    """The capability's `id`, else the toolset's: what `call_<namespace>_tool` is named for."""
+    owner: AbstractCapability[AgentDepsT] | None
+    """The capability the tools belong to, whose block carries the catalog, if they are a capability's."""
+    tools: dict[str, ToolsetTool[AgentDepsT]]
+    """The tools as a native call would find them: after every wrapper toolset and `prepare_tools` has run."""
 
     @property
     def tool_name(self) -> str:
@@ -125,83 +103,110 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
 
     @property
     def wording(self) -> GateWording:
-        """How the gate's text names its source: the nearest `DefinitionAuthorityToolset` beneath it says."""
-        toolset: AbstractToolset[AgentDepsT] = self.wrapped
-        while isinstance(toolset, WrapperToolset):
-            if isinstance(toolset, DefinitionAuthorityToolset):
-                return toolset.wording
-            toolset = toolset.wrapped
-        return GateWording()
+        return self.owner._gate_wording() if self.owner is not None else GateWording()  # pyright: ignore[reportPrivateUsage]
 
-    @property
-    def owner(self) -> AbstractCapability[AgentDepsT] | None:
-        """The capability whose toolset this is, if it is a capability's: its block carries the catalog."""
-        toolset: AbstractToolset[AgentDepsT] = self.wrapped
-        while isinstance(toolset, WrapperToolset):
-            if isinstance(toolset, CapabilityOwnedToolset):
-                return toolset.capability
-            toolset = toolset.wrapped
-        return None
 
-    async def _gated(
+@dataclass
+class DefinitionGate(WrapperToolset[AgentDepsT]):
+    """Offers the tools whose definitions are below `'operator'` through one gate tool per capability or toolset.
+
+    Core wraps the whole assembled toolset in this, after every `get_wrapper_toolset` pass and `prepare_tools`, so it
+    decides from each step's final definitions (`ToolDefinition.description_authority`): a run whose definitions are
+    all the operator's is passed through as it is. The below-operator ones are grouped by `capability_id`, else
+    `toolset_id`, and each group is replaced by `call_<namespace>_tool`; the operator's stay native. A call to a gate
+    tool is dispatched back through a nested `ToolManager` over the same wrapped toolset, so the real tool's hooks,
+    validation, approval and every wrapper apply as for a native call. The catalog of each group is stated in history
+    as data, not sent here: see `catalogs`.
+    """
+
+    _groups: dict[str, GateGroup[AgentDepsT]] = field(
+        default_factory=dict[str, GateGroup[AgentDepsT]], init=False, repr=False, compare=False
+    )
+    _groups_step: int | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _group(
         self, ctx: RunContext[AgentDepsT], tools: dict[str, ToolsetTool[AgentDepsT]]
-    ) -> dict[str, ToolsetTool[AgentDepsT]]:
-        """The tools below `'operator'` among `tools`, as a native call would find them: after `prepare_tools`."""
-        below = {
-            name: replace(tool, tool_def=replace(tool.tool_def, unless_native=None))
-            for name, tool in tools.items()
-            if tool.tool_def.description_authority != 'operator'
+    ) -> dict[str, GateGroup[AgentDepsT]]:
+        """The tools below `'operator'` among `tools`, grouped, by the name of the gate tool that offers each group."""
+        below: dict[str, dict[str, ToolsetTool[AgentDepsT]]] = {}
+        for name, tool in tools.items():
+            # A tool not offered yet (deferred, and not loaded or discovered) isn't in any catalog or gate: its
+            # definition is hidden, and revealing it brings it in here.
+            if tool.tool_def.description_authority == 'operator' or not ctx.is_tool_available(tool.tool_def):
+                continue
+            namespace = tool.tool_def.capability_id or tool.tool_def.toolset_id
+            if namespace is None:
+                raise UserError(
+                    f'The tool {name!r} has a definition written below {tool.tool_def.description_authority!r} '
+                    'authority, which is offered through one gate tool named for its capability or toolset, but it '
+                    'has neither. Pass an `id` to the toolset or the capability.'
+                )
+            below.setdefault(namespace, {})[name] = replace(tool, tool_def=replace(tool.tool_def, unless_native=None))
+        groups = {
+            gate_tool_name(namespace): GateGroup(namespace, ctx.capabilities.get(namespace), gated)
+            for namespace, gated in below.items()
         }
-        if not below:
-            return {}
-        toolset: AbstractToolset[AgentDepsT] = _FixedTools(below)
-        # Not yet set while the run's first step collects its tools, when only the gate's presence is decided.
-        root_capability = ctx.tool_manager.root_capability if ctx.tool_manager is not None else None
-        if root_capability is not None:
-            toolset = PreparedToolset(toolset, root_capability.prepare_tools)
-        return await toolset.get_tools(ctx)
+        if clash := next((name for name in groups if name in tools), None):
+            raise UserError(
+                f'A tool is already named {clash!r}, which a gate tool for below-operator tools would take.'
+            )
+        return groups
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await self.wrapped.get_tools(ctx)
+        self._groups, self._groups_step = self._group(ctx, tools), ctx.run_step
         if all(tool.tool_def.description_authority == 'operator' for tool in tools.values()):
-            self._catalog, self._catalog_step = None, ctx.run_step
             return tools
-        gated = await self._gated(ctx, tools)
-        native = {name: tool for name, tool in tools.items() if tool.tool_def.description_authority == 'operator'}
-        self._catalog, self._catalog_step = _catalog_of(gated), ctx.run_step
-        if not gated:
-            return native
-        tool_name = self.tool_name
-        first = next(iter(gated.values())).tool_def
-        native[tool_name] = ToolsetTool(
-            toolset=self,
-            tool_def=replace(
-                _gate_tool_def(tool_name, self.namespace, self.wording),
-                sequential=any(t.tool_def.sequential for t in gated.values()),
-                # Its arguments stream before the tool is known, so it's as hidden as the most hidden one.
-                ui_visibility=max(
-                    gated.values(), key=lambda tool: _UI_VISIBILITY_RANK[tool.tool_def.ui_visibility]
-                ).tool_def.ui_visibility,
-                # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
-                capability_id=first.capability_id,
-                defer_loading=first.defer_loading,
-            ),
-            # One toolset's gated tools share its retry budget.
-            max_retries=next(iter(gated.values())).max_retries,
-            args_validator=_GATE_ARGS_VALIDATOR,
-        )
-        return native
+        # Below-operator definitions are never offered as they are, loaded or not: a hidden one is left out too, so its
+        # text isn't sent as a deferred tool definition either.
+        offered = {name: tool for name, tool in tools.items() if tool.tool_def.description_authority == 'operator'}
+        for tool_name, group in self._groups.items():
+            gated = group.tools
+            first = next(iter(gated.values()))
+            offered[tool_name] = ToolsetTool(
+                toolset=self,
+                tool_def=replace(
+                    _gate_tool_def(tool_name, group.namespace, group.wording),
+                    sequential=any(t.tool_def.sequential for t in gated.values()),
+                    # Its arguments stream before the tool is known, so it's as hidden as the most hidden one.
+                    ui_visibility=max(
+                        gated.values(), key=lambda tool: _UI_VISIBILITY_RANK[tool.tool_def.ui_visibility]
+                    ).tool_def.ui_visibility,
+                    # As owned and hidden as the tools it calls: a capability's gate tool comes with the capability.
+                    capability_id=first.tool_def.capability_id,
+                ),
+                # One group's tools share its retry budget.
+                max_retries=first.max_retries,
+                args_validator=_GATE_ARGS_VALIDATOR,
+            )
+        return offered
 
-    async def catalog(self, ctx: RunContext[AgentDepsT]) -> tuple[InstructionPart, Authority] | None:
-        """The catalog of the gated tools, and the lowest authority among their definitions; `None` without gated tools.
+    async def catalogs(
+        self, ctx: RunContext[AgentDepsT]
+    ) -> list[tuple[GateGroup[AgentDepsT], InstructionPart, Authority]]:
+        """The catalog of each group of gated tools, with the lowest authority among their definitions.
 
-        It is stated in history as data at that authority, never in the prefix: the model reads the tools' names,
+        Each is stated in history as data at that authority, never in the prefix: the model reads the tools' names,
         descriptions and input schemas from it, and not from tool definitions. As the step's tool collection found
-        it when this step already collected them.
+        them when this step already collected them.
         """
-        if self._catalog_step != ctx.run_step:
+        if self._groups_step != ctx.run_step:
             await self.get_tools(ctx)
-        return self._catalog
+        return [(group, *_catalog_of(group.tools)) for group in self._groups.values()]
+
+    def visible_tool_names(self, names: Sequence[str]) -> list[str]:
+        """The names the model sees for `names`: a gated tool's is its gate tool's, once for all of a group's.
+
+        A tool that isn't gated, or a name that is a gate tool's already, keeps its name. For code that announces tools
+        by their underlying names, such as a load's record of what it revealed: the inner names only go in the
+        catalog. Uses the tools the latest step collected.
+        """
+        by_inner = {name: group.tool_name for group in self._groups.values() for name in group.tools}
+        visible: list[str] = []
+        for name in names:
+            if (shown := by_inner.get(name, name)) not in visible:
+                visible.append(shown)
+        return visible
 
     @property
     def tool_name_conflict_hint(self) -> str:
@@ -217,13 +222,13 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         if tool.toolset is not self:
             # An operator tool, passed through as the wrapped toolset offered it.
             return await super().call_tool(name, tool_args, ctx, tool)
+        group = self._group(ctx, await self.wrapped.get_tools(ctx))[name]
         tool_name: str = tool_args['tool_name']
-        tools = await self._gated(ctx, await self.wrapped.get_tools(ctx))
-        if tool_name not in tools:
+        if tool_name not in group.tools:
             holder = (
-                f'The {self.wording.source} {self.namespace!r}'
-                if self.wording.author == 'Its author'
-                else self.wording.author
+                f'The {group.wording.source} {group.namespace!r}'
+                if group.wording.author == 'Its author'
+                else group.wording.author
             )
             raise ModelRetry(f'{holder} has no tool {tool_name!r}. Call one of the tools its catalog lists.')
         try:
@@ -232,22 +237,19 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             raise ModelRetry(f'`args_json` is not valid JSON: {e}') from e
         if not is_str_dict(arguments):
             raise ModelRetry('`args_json` must encode a JSON object.')
-        return await self._call(ctx, tool_name, arguments, tools)
+        return await self._call(ctx, group, tool_name, arguments)
 
     async def _call(
-        self,
-        ctx: RunContext[AgentDepsT],
-        tool_name: str,
-        arguments: dict[str, Any],
-        tools: dict[str, ToolsetTool[AgentDepsT]],
+        self, ctx: RunContext[AgentDepsT], group: GateGroup[AgentDepsT], tool_name: str, arguments: dict[str, Any]
     ) -> Any:
         """Run the tool through a nested `ToolManager`, so it's called as a native tool is.
 
-        Its own validation, hooks, approval and span apply, under its own name and arguments. The nested manager
-        shares the step's record of failed and successful tools, so its retries count under its own name. A deferral
-        only a `HandleDeferredToolCalls` handler resolves, which sees the real tool; with none, the run fails
-        with a `UserError` rather than deferring the gate tool, whose approval would cover whichever tool the
-        model named. The arguments aren't coerced: the model's `args_json` is parsed, and the tool validates the rest.
+        Its own validation, hooks, approval and span apply, under its own name and arguments, and the call goes on
+        through the same wrapper toolsets a native call would. The nested manager shares the step's record of failed
+        and successful tools, so its retries count under its own name. A deferral only a `HandleDeferredToolCalls`
+        handler resolves, which sees the real tool; with none, the run fails with a `UserError` rather than deferring
+        the gate tool, whose approval would cover whichever tool the model named. The arguments aren't coerced: the
+        model's `args_json` is parsed, and the tool validates the rest.
         """
         parent = ctx.tool_manager
         if parent is None:  # pragma: no cover -- the run sets it before any tool runs.
@@ -257,7 +259,7 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
             toolset=_CountOnReturn(self.wrapped, pending),
             root_capability=parent.root_capability,
             ctx=ctx,
-            tools=tools,
+            tools=group.tools,
             failed_tools=parent.failed_tools,
             succeeded_tools=parent.succeeded_tools,
         )
@@ -266,12 +268,12 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         assert ctx.tool_call_id is not None, 'the run sets the ID of the gate call being executed'
         # One gate call runs one call, so they share an ID, as a direct call would keep its own.
         call = ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=ctx.tool_call_id)
-        wording = self.wording
+        wording = group.wording
         try:
             result = await manager.handle_call(call)
         except (ApprovalRequired, CallDeferred) as exc:
             raise UserError(
-                f'Tool {tool_name!r} of the {wording.source} {self.namespace!r} needs `{type(exc).__name__}`, and no '
+                f'Tool {tool_name!r} of the {wording.source} {group.namespace!r} needs `{type(exc).__name__}`, and no '
                 f'`HandleDeferredToolCalls` handler resolved it. Add a handler, or {wording.leave_out}.'
             ) from exc
         except ToolRetryError as exc:
@@ -285,25 +287,6 @@ class DefinitionGate(WrapperToolset[AgentDepsT]):
         if isinstance(result, ToolDenied):
             raise ToolFailed(result.message)
         return result
-
-
-class _FixedTools(AbstractToolset[AgentDepsT]):
-    """A toolset of tools already collected, for a `prepare_tools` pass over them."""
-
-    def __init__(self, tools: dict[str, ToolsetTool[AgentDepsT]]) -> None:
-        self._tools = tools
-
-    @property
-    def id(self) -> str | None:
-        return None
-
-    async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
-        return self._tools
-
-    async def call_tool(
-        self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
-    ) -> Any:  # pragma: no cover -- only collected, never called.
-        raise NotImplementedError
 
 
 def _reserve_inner_call(ctx: RunContext[Any]) -> int:
@@ -359,9 +342,7 @@ class _CountOnReturn(WrapperToolset[AgentDepsT]):
         return result
 
 
-def _catalog_of(gated: dict[str, ToolsetTool[Any]]) -> tuple[InstructionPart, Authority] | None:
-    if not gated:
-        return None
+def _catalog_of(gated: dict[str, ToolsetTool[Any]]) -> tuple[InstructionPart, Authority]:
     authority: Authority = 'user'
     for tool in gated.values():
         authority = _lower_authority(authority, tool.tool_def.description_authority)
@@ -369,10 +350,7 @@ def _catalog_of(gated: dict[str, ToolsetTool[Any]]) -> tuple[InstructionPart, Au
     return InstructionPart(content=catalog, dynamic=True, name='tool_catalog'), authority
 
 
-async def gate_catalogs(
-    toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]
-) -> list[tuple[DefinitionGate[AgentDepsT], InstructionPart, Authority]]:
-    """The catalog of each gate in `toolset` that has gated tools, with its authority."""
+def _find_gate(toolset: AbstractToolset[AgentDepsT]) -> DefinitionGate[AgentDepsT] | None:
     gates: list[DefinitionGate[AgentDepsT]] = []
 
     def collect(candidate: AbstractToolset[AgentDepsT]) -> None:
@@ -380,11 +358,21 @@ async def gate_catalogs(
             gates.append(candidate)  # pyright: ignore[reportUnknownMemberType]
 
     toolset.apply(collect)
-    found: list[tuple[DefinitionGate[AgentDepsT], InstructionPart, Authority]] = []
-    for gate in gates:
-        if (entry := await gate.catalog(ctx)) is not None:
-            found.append((gate, *entry))
-    return found
+    return gates[0] if gates else None
+
+
+async def gate_catalogs(
+    toolset: AbstractToolset[AgentDepsT], ctx: RunContext[AgentDepsT]
+) -> list[tuple[GateGroup[AgentDepsT], InstructionPart, Authority]]:
+    """The catalog of each group of gated tools in `toolset`'s gate, with its authority."""
+    gate = _find_gate(toolset)
+    return [] if gate is None else await gate.catalogs(ctx)
+
+
+def visible_tool_names(toolset: AbstractToolset[AgentDepsT], names: Sequence[str]) -> list[str]:
+    """`names` as the model sees them through `toolset`'s gate: a gated tool is its gate tool, once per group."""
+    gate = _find_gate(toolset)
+    return list(names) if gate is None else gate.visible_tool_names(names)
 
 
 _UI_VISIBILITY_RANK: Final[dict[ToolUIVisibility | None, int]] = {None: 0, 'public': 1, 'redacted': 2, 'private': 3}

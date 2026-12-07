@@ -359,6 +359,14 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             return []
         return super().get_native_tools()
 
+    def _gate_wording(self) -> GateWording:
+        return GateWording(
+            source='MCP server',
+            author='The server',
+            provenance=' from the capability that connects to it',
+            leave_out='leave the tool out with `allowed_tools`',
+        )
+
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
         authority = self._effective_authority
         toolset = super().get_toolset()
@@ -384,16 +392,7 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             # policies keyed on them still match.
             if (prefix or self.id) is None:
                 raise UserError(f"MCP with {authority!r} authority needs an `id` to name its gate tool. Pass `id='…'`.")
-            toolset = DefinitionAuthorityToolset(
-                toolset,
-                authority=authority,
-                wording=GateWording(
-                    source='MCP server',
-                    author='The server',
-                    provenance=' from the capability that connects to it',
-                    leave_out='leave the tool out with `allowed_tools`',
-                ),
-            )
+            toolset = DefinitionAuthorityToolset(toolset, authority=authority)
         return toolset
 
     @classmethod

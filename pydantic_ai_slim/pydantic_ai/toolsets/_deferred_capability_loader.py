@@ -151,7 +151,7 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        tools = capability_tool_names(ctx.tools, capability_id)
+        tools = revealed_tool_names(ctx, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
 
 
@@ -202,8 +202,8 @@ async def resolve_capability_block_instructions(
     # What a gate tool of the capability's calls, below `'operator'`: its catalog, with the rest of the block.
     from ._definition_gate import gate_catalogs
 
-    for gate, catalog, _ in await gate_catalogs(toolset, ctx):
-        if gate.owner is capability:
+    for group, catalog, _ in await gate_catalogs(toolset, ctx):
+        if group.owner is capability:
             parts.append(catalog)
 
     source = CapabilityInstructionSource(block_id)
@@ -277,7 +277,7 @@ def load_capability(capability: str | AbstractCapability[AgentDepsT], ctx: RunCo
     records: list[CapabilityLoadRecord] = [
         CapabilityLoadDeltaPart(loaded=[capability_id], tool_call_id=ctx.tool_call_id)
     ]
-    if tools := capability_tool_names(ctx.tools, capability_id):
+    if tools := revealed_tool_names(ctx, capability_id):
         records.append(ToolAvailabilityDeltaPart(tools_added=tools, tool_call_id=ctx.tool_call_id))
     # Delivered with the request being prepared (from `before_model_request`) or the next one; if a tool call's step
     # ends the run instead (a tool call needs approval or is deferred, or output is produced), the load is dropped
@@ -384,6 +384,14 @@ def _load_calls_in(response: ModelResponse, capability_id: str) -> list[LoadCapa
 def capability_tool_names(tool_defs: Mapping[str, ToolDefinition], capability_id: str) -> list[str]:
     """The tools a load of `capability_id` reveals, the same for a model's load and a load from code."""
     return sorted(name for name, tool_def in tool_defs.items() if tool_def.capability_id == capability_id)
+
+
+def revealed_tool_names(ctx: RunContext[AgentDepsT], capability_id: str) -> list[str]:
+    """The tools a load of `capability_id` reveals, as the model sees them: a bridged tool is its gate tool, once."""
+    from ._definition_gate import visible_tool_names
+
+    names = capability_tool_names(ctx.tools, capability_id)
+    return names if ctx.tool_manager is None else visible_tool_names(ctx.tool_manager.toolset, names)
 
 
 def _beneath(capability: AbstractCapability[Any]) -> list[AbstractCapability[Any]]:

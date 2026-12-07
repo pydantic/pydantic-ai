@@ -40,9 +40,6 @@ class DefinitionAuthorityToolset(WrapperToolset[AgentDepsT]):
 
     authority: Authority
 
-    wording: GateWording = GateWording()
-    """How the gate tool for these definitions, if any, names this source."""
-
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         tools = await super().get_tools(ctx)
         if self.authority == 'operator':

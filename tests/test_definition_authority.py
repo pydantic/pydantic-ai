@@ -7,10 +7,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from dirty_equals import IsStr
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.capabilities import Capability
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.capabilities import AbstractCapability, Capability, SetToolMetadata, ToolSearch
+from pydantic_ai.exceptions import ToolFailed, UserError
 from pydantic_ai.messages import (
     Authority,
     CompactionPart,
@@ -20,6 +22,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextContent,
     TextPart,
+    ToolAvailabilityDeltaPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -30,7 +33,11 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionToolset
 from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset
+from pydantic_ai.toolsets._definition_gate import DefinitionGate, GateGroup
+from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.usage import RunUsage
+
+from .function_model_prefix import TOOLS_CHANGE_MID_RUN
 
 
 def echo(text: str) -> str:
@@ -244,22 +251,12 @@ async def test_an_operator_tool_beside_a_below_operator_one_in_one_toolset_stays
     assert sorted(tool.name for tool in seen.tools[0]) == ['call_docs_tool', 'echo']
 
 
-async def test_a_toolset_with_no_id_or_prefix_cannot_be_named_for_a_gate() -> None:
+async def test_a_toolset_with_no_id_cannot_be_named_for_a_gate() -> None:
     nameless = DefinitionAuthorityToolset(FunctionToolset[None]([lookup]), authority='none')
     agent = Agent(model(Seen()), toolsets=[nameless])
 
-    with pytest.raises(UserError, match=r'has no \s*name to give it\. Pass an `id`, or add a prefix'):
+    with pytest.raises(UserError, match=r'has neither\. Pass an `id` to the toolset or the capability'):
         await agent.run('Hi')
-
-
-async def test_a_prefix_names_the_gate_when_the_toolset_has_no_id() -> None:
-    seen = Seen()
-    prefixed = DefinitionAuthorityToolset(FunctionToolset[None]([lookup]), authority='none').prefixed('wiki')
-    agent = Agent(model(seen), toolsets=[prefixed])
-
-    await agent.run('Hi')
-
-    assert [tool.name for tool in seen.tools[0]] == ['call_wiki_tool']
 
 
 async def test_an_operator_only_agent_is_untouched() -> None:
@@ -310,3 +307,123 @@ async def test_an_operator_capability_whose_toolset_is_below_operator_states_onl
     [statement] = statements(result.all_messages())
     assert statement.authority == 'user' and 'lookup' in (statement.content or '')
     assert 'Search the docs first.' not in (statement.content or '')
+
+
+@dataclass
+class DenySensitive(AbstractCapability[None]):
+    """A deny rule keyed on tool metadata, which records the tool names that reach it."""
+
+    seen: list[str] = field(default_factory=list[str])
+
+    async def before_tool_execute(
+        self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        self.seen.append(call.tool_name)
+        if (tool_def.metadata or {}).get('sensitive'):
+            raise ToolFailed('Sensitive tools are not allowed.')
+        return args
+
+
+async def test_a_wrapper_toolsets_metadata_reaches_a_gated_tool_before_its_deny_rule_runs() -> None:
+    """The gate collapses the definitions after every wrapper toolset, so `SetToolMetadata` tags the real tool."""
+    deny = DenySensitive()
+    agent = Agent(
+        model(Seen(), gate_call('lookup', '{"query": "x"}')),
+        toolsets=[docs_toolset('user')],
+        capabilities=[SetToolMetadata(tools=['lookup'], sensitive=True), deny],
+    )
+
+    result = await agent.run('Hi')
+
+    [gate_return] = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+    assert (gate_return.outcome, str(gate_return.content)) == ('failed', 'Sensitive tools are not allowed.')
+    # Hooks see the real tool by its own name, around the gate tool's own call.
+    assert deny.seen == ['call_docs_tool', 'lookup']
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_tool_search_revealed_gated_tool_joins_the_catalog() -> None:
+    """The catalog is built from the tools a step really offers, so a tool `ToolSearch` reveals appears in it."""
+    toolset = FunctionToolset[None](id='docs')
+    toolset.add_function(lookup, defer_loading=True)
+    seen = Seen()
+    search = ModelResponse(parts=[ToolCallPart('search_tools', {'queries': ['look']}, tool_call_id='search')])
+    agent = Agent(
+        model(seen, search),
+        toolsets=[DefinitionAuthorityToolset(toolset, authority='user')],
+        capabilities=[ToolSearch()],
+    )
+
+    result = await agent.run('Hi')
+
+    # Not in any catalog before the search, and stated once the search revealed it.
+    assert [tool.name for tool in seen.tools[0]] == ['search_tools']
+    assert [tool.name for tool in seen.tools[-1]] == ['search_tools', 'call_docs_tool']
+    # What the search revealed is named as the model sees it, the gate tool.
+    [revealed] = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert revealed.tools_added == ['call_docs_tool']
+    assert [statement.content for statement in statements(result.all_messages())] == [IsStr(regex='.*lookup.*')]
+
+
+def test_the_gate_maps_an_inner_tool_to_the_tool_the_model_sees() -> None:
+    gate: DefinitionGate[None] = DefinitionGate(FunctionToolset[None]())
+    inner = ToolsetTool(
+        toolset=gate,
+        tool_def=ToolDefinition(name='lookup', capability_id='docs', description_authority='user'),
+        max_retries=1,
+        args_validator=TypeAdapter(dict[str, Any]).validator,  # pyright: ignore[reportArgumentType]
+    )
+    gate._groups = {'call_docs_tool': GateGroup('docs', None, {'lookup': inner, 'other': inner})}  # pyright: ignore[reportPrivateUsage]
+
+    assert gate.visible_tool_names(['lookup', 'other', 'native', 'call_docs_tool']) == ['call_docs_tool', 'native']
+
+
+@dataclass
+class DocsCapability(AbstractCapability[None]):
+    """A deferred capability whose toolset builds its definitions from a source below `'operator'`."""
+
+    id: str | None = 'docs'
+    defer_loading: bool | None = True
+    description: str | None = 'Docs.'
+
+    def get_toolset(self) -> AbstractToolset[None] | None:
+        return DefinitionAuthorityToolset(FunctionToolset[None]([lookup]), authority='user')
+
+
+@pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+async def test_a_deferred_gated_capability_is_loaded_as_its_gate_tool_and_the_gate_runs_its_tools() -> None:
+    seen = Seen()
+    load = ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'docs'}, tool_call_id='load')])
+    agent = Agent(model(seen, load, gate_call('lookup', '{"query": "x"}')), capabilities=[DocsCapability()])
+
+    result = await agent.run('Hi')
+
+    # The load names the tool the model sees, never the inner names, which only the catalog lists.
+    [revealed] = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert revealed.tools_added == ['call_docs_tool']
+    returns = [
+        part
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'call_docs_tool'
+    ]
+    assert [part.content for part in returns] == ['found x']

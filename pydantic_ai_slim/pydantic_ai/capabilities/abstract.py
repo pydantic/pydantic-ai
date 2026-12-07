@@ -46,6 +46,7 @@ from pydantic_ai.tools import (
     ToolDefinition,
 )
 from pydantic_ai.toolsets import AbstractToolset, AgentToolset
+from pydantic_ai.toolsets._definition_authority import GateWording
 from pydantic_ai.workspaces import Workspace, WorkspaceBackend, WorkspaceRef
 
 from ._merge import merge_capability_fields
@@ -712,6 +713,10 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
                 stacklevel=2,
             )
         return [replace(source, own=False) for source in sources]
+
+    def _gate_wording(self) -> GateWording:
+        """How the gate tool for this capability's below-`'operator'` definitions names it, in text the framework writes."""
+        return GateWording()
 
     def _keep_authority(self, resolved: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
         """Carry this instance's authority to what its `for_run` or `for_agent` returned.

@@ -2303,11 +2303,11 @@ async def _add_gate_catalogs(
     gate's catalog is a block of its own: its capability's, when the capability isn't lowered, or one named for the
     toolset. A deferred capability's is delivered when it loads.
     """
-    for gate, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
-        owner = gate.owner
+    for group, catalog, authority in await gate_catalogs(ctx.deps.tool_manager.toolset, run_context):
+        owner = group.owner
         if owner is not None and owner.defer_loading is True:
             continue
-        block_id = lowered_block_id(owner) if owner is not None else f':toolset.{gate.namespace}'
+        block_id = lowered_block_id(owner) if owner is not None else f':toolset.{group.namespace}'
         if block_id not in parts:
             parts[block_id] = [
                 replace(
