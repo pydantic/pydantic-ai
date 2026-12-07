@@ -28,7 +28,7 @@ import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability, ModelFallback, ToolSearch
+from pydantic_ai.capabilities import AbstractCapability, ModelFallback, ReinjectSystemPrompt, ToolSearch
 from pydantic_ai.exceptions import (
     FallbackExceptionGroup,
     ModelAPIError,
@@ -148,7 +148,7 @@ from pydantic_ai_harness.compaction._summary import (
 from pydantic_ai_harness.memory import InMemoryMemoryStore
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
-from tests.conftest import legacy_retry_prompt_part, try_import
+from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 from tests.harness._recording_durability import SerializedContextDurability
 from tests.harness.conftest import agent_run_names
@@ -814,6 +814,46 @@ class TestSlidingWindowCompaction:
         result = await sw.before_model_request(ctx, rc)
         assert estimate_token_count(result.messages) <= 10
         assert len(result.messages) < 10
+
+    @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+    async def test_resumed_run_with_reinjected_system_prompt_excludes_resumed_request(self):
+        """A window that drops messages after the resumed request, with the system prompt replaced on every step.
+
+        `ReinjectSystemPrompt(replace_existing=True)` used to rebuild the resumed request on every step, so a step that
+        also dropped messages after it put it in `new_messages()`:
+        https://github.com/pydantic/pydantic-ai/issues/15205.
+        """
+        calls = 0
+
+        def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                return ModelResponse(parts=[ToolCallPart('lookup', {}, tool_call_id=f'call_{calls}')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(
+            FunctionModel(model_function),
+            system_prompt='Server prompt',
+            capabilities=[
+                ReinjectSystemPrompt(replace_existing=True),
+                SlidingWindowCompaction(max_messages=4, keep_messages=2),
+            ],
+        )
+
+        @agent.tool_plain
+        def lookup() -> str:
+            return 'value'
+
+        result = await agent.run(message_history=[ModelRequest(parts=[UserPromptPart('Q')])])
+
+        assert result.new_messages() == result.all_messages()[1:]
+        assert result.all_messages()[0].parts == snapshot(
+            [
+                SystemPromptPart(content='Server prompt', timestamp=IsDatetime()),
+                UserPromptPart(content='Q', timestamp=IsDatetime()),
+            ]
+        )
 
 
 class TestFallbackCompaction:
