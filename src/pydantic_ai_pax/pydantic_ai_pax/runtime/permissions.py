@@ -86,8 +86,11 @@ PROTECTED_COMMANDS = (
     ),
     # It can set `core.hooksPath`, which points a repository's hooks at any folder, without naming `.git/config`.
     'git config',
+    # With `--template`, it copies hooks into an existing repository's `.git/hooks` without naming it.
+    'git init',
 )
-"""The `pax` subcommands that change its settings, and `git config`, which ask outside `full` like a write to them."""
+"""The `pax` subcommands that change its settings, `git config` and `git init`, which ask outside `full` like a write
+to them."""
 TOOL_UNANSWERED = (
     'No one could be asked to approve it here; it runs without asking under /permissions full with plan mode off.'
 )

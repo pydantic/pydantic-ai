@@ -2612,10 +2612,10 @@ folder `--database` names, to any `.pax/` or `.clai/` folder, or to a repository
 that names one of these in an argument or redirection, unless it only reads them with a program such as `cat` or
 `grep`; `pax config set` or `reset` and `pax plugins add`, `enable`, `disable`, or `remove`; and `git config`,
 which can set `core.hooksPath` (reads such as `git config --get` ask too, as does any `git` command with a later
-`config` word, such as `git add config`). Under `auto`, Code Mode's `run_code`
+`config` word, such as `git add config`), and `git init`, which can copy a template's hooks in. Under `auto`, Code Mode's `run_code`
 mounts the workspace read-only, so `pathlib` can't make such a change unasked. A session no one
 can be asked in denies them. Commands are matched by their words, so one that builds the path as it runs, such as
-`cd .pax && ...` or a script the agent wrote, is not caught: like the command patterns, this is a convenience, not
+`cd .pax && ...` or a script the agent wrote, or a relative path after an approved `cd` into such a folder, is not caught: like the command patterns, this is a convenience, not
 a sandbox. `full` lets these run too.
 
 ### Plan mode

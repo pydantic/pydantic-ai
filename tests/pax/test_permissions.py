@@ -612,6 +612,8 @@ async def test_a_reviewer_that_says_safe_still_asks(tmp_path: Path, config_home:
         'pydantic-ai-pax config reset model',
         'uvx pydantic-clai2 plugins add x',
         'git config core.hooksPath /tmp/hooks',
+        'git init --template=./template',
+        'git init --template ./template',
         'echo x > .pax/settings.json',
         'echo x > "my dir/.pax/settings.json"',
     ],
