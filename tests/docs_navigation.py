@@ -42,4 +42,4 @@ ROUTES = {
     if 'path' in entry and 'slug' in entry
     for route in (entry['slug'], *entry.get('aliases', []))
 }
-"""Each route the site serves a page at, its slug or an alias, mapped to the page under `docs/`."""
+"""Each page's slug, and each alias that `docs/navigation.yml` redirects to it, mapped to the page under `docs/`."""

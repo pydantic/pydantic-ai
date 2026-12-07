@@ -82,7 +82,7 @@ def test_docs_url_names_a_published_page_and_section(reference: Reference):
     page = ROUTES.get(route)
     assert page is not None, (
         f'{reference}: no page has the slug or alias {route!r} in `docs/navigation.yml`. Link the page by its '
-        'canonical slug, not an old route the site happens to redirect.'
+        'slug, or by an alias `docs/navigation.yml` keeps for it, not by a route that only the site redirects.'
     )
     if anchor:
         assert anchor in _anchors(DOCS / page), f'{reference}: `docs/{page}` has no heading with the anchor #{anchor}'
