@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Generic, Protocol
+from typing import Generic, Protocol, cast
 
 import anyio
 from pydantic_monty import MontyError, ResourceLimits
@@ -16,8 +16,14 @@ from pydantic_ai_harness._monty_exec import MontyRunState, call_monty
 
 _logger = logging.getLogger(__name__)
 
-_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v1\n'
-"""Starts every saved state, ahead of the JSON `resource_limits` line and the Monty dump."""
+_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v2\n'
+"""Starts every saved state, ahead of the JSON `resource_limits` line, the JSON file record line and the Monty dump."""
+
+_V1_STATE_HEADER = b'pydantic-ai-harness code-mode REPL v1\n'
+"""Starts a state saved before the file record was kept: the JSON `resource_limits` line and the Monty dump.
+
+It restores with an empty record, so a file it holds reaches the model as the data it is.
+"""
 
 SAVE_TIMEOUT_SECONDS = 10.0
 """How long the end of a run waits for the REPL dump and `CodeModeReplStore.save`.
@@ -101,8 +107,8 @@ class PersistentRepl(Generic[AgentDepsT]):
         """
         if self.pending is None:
             return False
-        dump = self._decode(self.pending)
-        if dump is None:
+        decoded = self._decode(self.pending)
+        if decoded is None:
             self.pending = None
             _logger.warning(
                 'CodeMode is not restoring the saved REPL state, which was saved in another format or under '
@@ -113,6 +119,7 @@ class PersistentRepl(Generic[AgentDepsT]):
             type_check=False, type_check_stubs=None, limits=limits, in_temporal_workflow=in_temporal_workflow
         )
         self.pending = None
+        dump, file_digests = decoded
         try:
             await call_monty(run_state.portal, session.load_session, dump)
         except MontyError as error:
@@ -121,6 +128,8 @@ class PersistentRepl(Generic[AgentDepsT]):
             await run_state.reset()
             return False
         run_state.has_executed_feed = True
+        # The files tool results handed the saved session, so one it kept is still rebuilt when a snippet returns it.
+        run_state.file_digests = file_digests
         return True
 
     def restart(self, ctx: RunContext[AgentDepsT]) -> None:
@@ -162,12 +171,28 @@ class PersistentRepl(Generic[AgentDepsT]):
                 await self.store.save(ctx, None)
             return
         dump = await call_monty(run_state.portal, session.dump)
-        await self.store.save(ctx, _STATE_HEADER + self._limits_line() + dump)
+        record = json.dumps(sorted(run_state.file_digests)).encode() + b'\n'
+        await self.store.save(ctx, _STATE_HEADER + self._limits_line() + record + dump)
 
     def _limits_line(self) -> bytes:
         return json.dumps(self.limits, sort_keys=True).encode() + b'\n'
 
-    def _decode(self, state: bytes) -> bytes | None:
-        """The Monty dump in `state`, or `None` when it was saved in another format or under other limits."""
+    def _decode(self, state: bytes) -> tuple[bytes, set[str]] | None:
+        """The Monty dump and file record in `state`, or `None` when it was saved in another format or under other limits."""
+        v1_prefix = _V1_STATE_HEADER + self._limits_line()
+        if state.startswith(v1_prefix):
+            return state[len(v1_prefix) :], set()
         prefix = _STATE_HEADER + self._limits_line()
-        return state[len(prefix) :] if state.startswith(prefix) else None
+        if not state.startswith(prefix):
+            return None
+        record, newline, dump = state[len(prefix) :].partition(b'\n')
+        try:
+            digests: object = json.loads(record) if newline else None
+        except ValueError:
+            return None
+        if not isinstance(digests, list):
+            return None
+        entries = cast(list[object], digests)
+        if not all(isinstance(entry, str) for entry in entries):
+            return None
+        return dump, {str(entry) for entry in entries}

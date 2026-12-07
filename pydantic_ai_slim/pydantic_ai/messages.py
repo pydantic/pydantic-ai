@@ -1557,7 +1557,13 @@ def _rebuild_recorded_file(value: Any, record: frozenset[str]) -> Any:  # pyrigh
     if not isinstance(value, Mapping):
         return value
     mapping = cast(Mapping[str, Any], value)
-    if mapping.get('kind') not in _RECORDABLE_FILE_KINDS or _file_digest(mapping) not in record:
+    kind = mapping.get('kind')
+    if not record or not isinstance(kind, str) or kind not in _RECORDABLE_FILE_KINDS:
+        return mapping
+    # Only a mapping with the keys a dump of its kind can write can match the record, so skip hashing anything else.
+    if (keys := _FILE_ITEM_KEYS.get(kind)) is not None and not mapping.keys() <= keys:
+        return mapping
+    if _file_digest(mapping) not in record:
         return mapping
     token = _loaded_file_digests.set(record)
     try:

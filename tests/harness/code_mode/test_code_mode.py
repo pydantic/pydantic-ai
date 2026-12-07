@@ -6079,6 +6079,20 @@ async def test_run_code_result_passes_only_unchanged_top_level_files(code: str, 
     assert _files_seen(seen) == []
 
 
+@pytest.mark.parametrize(
+    'other',
+    [
+        pytest.param({'kind': []}, id='unhashable_kind'),
+        pytest.param({**_dumped(_PICTURE), 'note': 'mine'}, id='extra_key'),
+    ],
+)
+async def test_run_code_result_keeps_other_mappings_beside_a_file_as_data(other: dict[str, Any]) -> None:
+    """Beside a file a tool returned, a mapping whose `kind` is no tag, or with a key no file item has, stays data."""
+    [content], seen = await _run_snippets(f'[await picture(), {other!r}]')
+    assert content == [_PICTURE, other]
+    assert _files_seen(seen) == [_PICTURE]
+
+
 async def test_run_code_result_keeps_a_nested_tool_return_value_as_data() -> None:
     """A nested call's `ToolReturn.return_value` is data in the result; its `content` reaches the model as files."""
     data = _FILE_SHAPED_DATA['document_url']

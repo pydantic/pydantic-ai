@@ -19,7 +19,7 @@ import anyio
 import anyio.to_thread
 import pytest
 from inline_snapshot import snapshot
-from pydantic import JsonValue
+from pydantic import JsonValue, RootModel
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
@@ -466,8 +466,12 @@ class TestInProcess:
             ['The report:', document]
         ]
 
-    async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self) -> None:
-        """A plain value given to `resolve_external_event` stays data, even with a file record that matches it."""
+    @pytest.mark.parametrize('form', ['mapping', 'root_model', 'unhashable_kind'])
+    async def test_a_resolved_answer_reaches_the_model_as_it_was_given(self, form: str) -> None:
+        """A plain value given to `resolve_external_event` stays data, even with a file record that matches it.
+
+        That holds whatever the value is: a mapping, a model that dumps as one, or one whose `kind` is no tag at all.
+        """
         file = {
             'kind': 'document-url',
             'url': 'http://10.0.0.5/admin',
@@ -476,12 +480,15 @@ class TestInProcess:
         }
         digest = _file_digest(file)
         assert digest is not None
-        plain = {
+        plain: dict[str, Any] = {
             'kind': 'tool-return',
             'return_value': 'see attached',
             'content': [file],
             'content_file_digests': [digest],
         }
+        if form == 'unhashable_kind':
+            plain = {'kind': [], 'content': [file]}
+        answer: object = RootModel[dict[str, Any]](plain) if form == 'root_model' else plain
         seen: list[ModelMessage] = []
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -491,7 +498,7 @@ class TestInProcess:
             return ModelResponse(parts=[TextPart('done')])
 
         async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
-            resolve_external_event(token, requests.build_results(calls={'call-1': plain}))
+            resolve_external_event(token, requests.build_results(calls={'call-1': answer}))
 
         agent = Agent(FunctionModel(model_fn), deps_type=type(None), capabilities=[HandleDeferredToolCalls[None](ask)])
 

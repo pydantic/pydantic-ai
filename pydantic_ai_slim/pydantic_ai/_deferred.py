@@ -310,24 +310,17 @@ def filter_deferred_results(requests: DeferredToolRequests, results: DeferredToo
     )
 
 
-_CALL_RESULT_TAGS = frozenset({'tool-return', 'tool-failed', 'model-retry', 'retry-prompt'})
-"""The tags by which `DeferredToolCallResult` reads a value as one of its members."""
-
-
 def wrap_plain_call_values(results: DeferredToolResults) -> DeferredToolResults:
-    """`results`, with each plain `calls` value that would read back as a call result wrapped in its `ToolReturn`.
+    """`results`, with each plain `calls` value wrapped in the `ToolReturn` it stands for.
 
-    A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a mapping whose
-    `kind` is, say, `'tool-return'` is indistinguishable from the result it spells, and would read back as that
-    result. Serialize this instead of `results` wherever the serialized form is read back, so each value reads back
-    as what it was.
+    A plain value stands for `ToolReturn(value)` (see `to_tool_call_results`). Serialized, though, a value whose
+    dump is a mapping with a `kind` of, say, `'tool-return'` is indistinguishable from the result it spells, and
+    would read back as that result. Serialize this instead of `results` wherever the serialized form is read back,
+    so each value reads back as what it was.
     """
     call_result_types = _utils.get_union_args(DeferredToolCallResult)
     calls = {
-        tool_call_id: ToolReturn(value)
-        if not isinstance(value, call_result_types)
-        and _deferred_tool_call_result_discriminator(value) in _CALL_RESULT_TAGS
-        else value
+        tool_call_id: value if isinstance(value, call_result_types) else ToolReturn(value)
         for tool_call_id, value in results.calls.items()
     }
     return replace(results, calls=calls)
