@@ -300,7 +300,8 @@ def _parse_frontmatter(frontmatter: str, source: str) -> _SkillFrontmatter:
         raise ValueError(f'Invalid Agent Skill frontmatter in {source}: {exc}') from exc
 
 
-def _normalize_name(name: str) -> str:
+def normalize_skill_name(name: str) -> str:
+    """`name` in the form skill names and selections are matched in: Unicode NFKC."""
     return unicodedata.normalize('NFKC', name)
 
 
@@ -330,7 +331,7 @@ async def _discover_skills(
                 skipped.append(SkippedSkill(path=directory, reason='unreadable', message=message))
                 continue
             if is_skill:
-                discovered.append((_normalize_name(child.name), skill_file))
+                discovered.append((normalize_skill_name(child.name), skill_file))
     return discovered, skipped
 
 
@@ -420,7 +421,7 @@ def skip_duplicate_name(name: str, kept: str, skipped: str, duplicate_names: Dup
 
 
 def _validate_name(name: str, source: str) -> str:
-    normalized = _normalize_name(name)
+    normalized = normalize_skill_name(name)
     if (
         not normalized
         or len(normalized) > 64
@@ -445,7 +446,7 @@ def parse_skill(text: str, skill_file: str) -> SkillDefinition:
     directory_name = posixpath.basename(posixpath.dirname(skill_file))
     name = frontmatter.name if frontmatter.name is not None else directory_name
     normalized_name = _validate_name(name, skill_file)
-    if frontmatter.name is not None and normalized_name != _normalize_name(directory_name):
+    if frontmatter.name is not None and normalized_name != normalize_skill_name(directory_name):
         raise ValueError(f'Skill name {name!r} in {skill_file} must match its parent directory {directory_name!r}.')
 
     ignored_fields = tuple(sorted(_BEHAVIORAL_FRONTMATTER_FIELDS.intersection(frontmatter.model_extra or {})))
@@ -492,7 +493,7 @@ async def load_skill_libraries(
     libraries, skipped = await _libraries(workspace, directories, missing_directories)
     discovered, unreadable = await _discover_skills(workspace, libraries)
     # An unreadable skill directory still names a skill, so selecting it reports it as skipped, not unknown.
-    unreadable_named = [(_normalize_name(posixpath.basename(entry.path)), entry) for entry in unreadable]
+    unreadable_named = [(normalize_skill_name(posixpath.basename(entry.path)), entry) for entry in unreadable]
     available_names = frozenset(name for name, _ in discovered).union(name for name, _ in unreadable_named)
     selected_names = _selected_names(
         available_names, include=include, exclude=exclude, unknown_names=unknown_names, skipped=[*skipped, *unreadable]
@@ -524,8 +525,8 @@ def _selected_names(
     skipped: Sequence[SkippedSkill],
 ) -> frozenset[str]:
     """The normalized names `include` and `exclude` select from `available_names`, validated per `unknown_names`."""
-    normalized_include = None if include is None else frozenset(_normalize_name(name) for name in include)
-    normalized_exclude = frozenset(_normalize_name(name) for name in exclude)
+    normalized_include = None if include is None else frozenset(normalize_skill_name(name) for name in include)
+    normalized_exclude = frozenset(normalize_skill_name(name) for name in exclude)
     if unknown_names == 'error':
         _validate_selection('include', normalized_include, available_names, skipped)
         _validate_selection('exclude', normalized_exclude, available_names, skipped)

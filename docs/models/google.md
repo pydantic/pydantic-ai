@@ -14,6 +14,8 @@ Two providers wrap those endpoints:
 
 Both [`gateway/google:<model>`](../gateway.md) and [`gateway/google-cloud:<model>`](../gateway.md) use [`GoogleCloudProvider`][pydantic_ai.providers.google_cloud.GoogleCloudProvider] through Pydantic AI Gateway. Gemini API-only features, such as [`FileSearchTool`][pydantic_ai.native_tools.FileSearchTool], require the direct Gemini API through [`GoogleProvider`][pydantic_ai.providers.google.GoogleProvider].
 
+To choose between Google's Gemini models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=gemini). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use `GoogleModel`, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `google` optional group:
@@ -159,6 +161,20 @@ routes `gemini-2.5-pro` to it, that setting fails there.
 `NativeOutput` with function tools, and native tools with function tools, stay unavailable on these model names, as on
 Gemini 2.5. To use the new models' features, change the model name.
 
+## Gemini 4 {#gemini-4}
+
+!!! note "Gemini 4 notes"
+    - **Thinking can't be turned off.** `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon`
+      accept no thinking level below `low`. [Configure thinking](#configure-thinking) says what `thinking=False` and
+      `thinking='minimal'` send to each.
+    - **Prompt tokens include a fixed overhead.** For the same content, Google counts about 33 more prompt tokens per
+      request and about 4 more per message on Gemini 4 than on Gemini 3 (measured on `gemini-4-neon` and
+      `gemini-4-hydrogen`, 2026-11). These tokens are billed, and
+      [`RunUsage.input_tokens`][pydantic_ai.usage.RunUsage.input_tokens] reports them as Google does.
+    - **Implicit caching needs a warm-up.** Gemini caches prompts implicitly, with nothing to configure. A long prefix
+      sent again a few seconds after its first request may not be read from the cache yet; later requests that repeat
+      it are.
+
 ## Interactions API
 
 Choose Google's [Interactions API](https://ai.google.dev/gemini-api/docs/interactions-overview) when you need
@@ -293,8 +309,8 @@ Input file URLs are resolved by Google on both transports. Set `force_download=T
 file URL to download it locally with the library's address and response-size checks instead.
 Google Cloud can reject URLs blocked by the host's `robots.txt`; local downloading also handles that case.
 
-Native tool results accept PDF, MP3 audio and MP4 video for the Gemini 3.8 Flash, Gemini 4 Argon, Gemini 4 Carbon
-and Gemini 4 Hydrogen families, as defined by [`google_interactions_model_profile`][pydantic_ai.profiles.google.google_interactions_model_profile].
+Native tool results accept PDF, MP3 audio and MP4 video for the Gemini 3.8 Flash, Gemini 4 Argon, Gemini 4 Carbon,
+Gemini 4 Hydrogen and Gemini 4 Neon families, as defined by [`google_interactions_model_profile`][pydantic_ai.profiles.google.google_interactions_model_profile].
 This support has expanded since the [initial PDF/audio probes](https://github.com/pydantic/pydantic-ai/issues/6192).
 Other models retain the conservative GenerateContent MIME profile; unsupported result files are
 sent in a framed user turn that identifies their originating tool call.
@@ -565,19 +581,17 @@ agent = Agent(model, model_settings=model_settings)
 ```
 
 Pydantic AI resolves each model's supported levels from Google's documented thinking table and snaps a
-requested effort to the nearest supported level. `gemini-3.1-flash-image` and `gemini-4-neon` are the exceptions:
-Pydantic AI applies their levels only when the client talks to the Gemini API, and Vertex AI keeps the default
-levels. Google [documents](https://ai.google.dev/gemini-api/docs/image-generation) `minimal, high` for
-`gemini-3.1-flash-image`, but only the Gemini API enforces them, and
-[Vertex's thinking table](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking) doesn't
-list `gemini-4-neon` yet. For a model id the table doesn't cover, declare its
+requested effort to the nearest supported level. `gemini-3.1-flash-image` is the exception: Pydantic AI applies its
+levels only when the client talks to the Gemini API, and Vertex AI keeps the default levels. Google
+[documents](https://ai.google.dev/gemini-api/docs/image-generation) `minimal, high` for `gemini-3.1-flash-image`, but
+only the Gemini API enforces them. For a model id the table doesn't cover, declare its
 levels with [`GoogleModelProfile.google_thinking_levels`][pydantic_ai.profiles.google.GoogleModelProfile.google_thinking_levels]
 (default: every level but `xhigh`); unsupported efforts resolve to the nearest supported level.
 
-`gemini-4-argon`, `gemini-4-carbon` and `gemini-4-hydrogen`, and `gemini-4-neon` on the Gemini API, support the
-`low`, `medium` and `high` levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and, on
-the Gemini API, `gemini-4-neon` also support `xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'`
-select; on models without it, they resolve to `high`. On Google Cloud, `gemini-4-neon` keeps the default levels. The
+`gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon` support the `low`, `medium` and `high`
+levels, so `thinking=False` and `'minimal'` resolve to `low`. `gemini-4-hydrogen` and `gemini-4-neon` also support
+`xhigh`, their deepest reasoning, which `thinking='xhigh'` and `'max'` select; on models without it, they resolve to
+`high`. The
 `google-genai` SDK's `ThinkingLevel` enum doesn't list `XHIGH` yet, so the SDK warns
 `XHIGH is not a valid ThinkingLevel` and sends the level anyway.
 

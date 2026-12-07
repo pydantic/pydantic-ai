@@ -70,7 +70,7 @@ def test_durable_guidance_lives_in_the_workspace_guide() -> None:
     assert 'FileChangeRequestedEvent' in guide
     assert '.pydantic-ai-harness/shell/run-state/' in guide
     temporal = (_ROOT / 'docs/durable_execution/temporal.md').read_text()
-    assert 'agent_folders=None' in temporal and 'start_to_close_timeout=timedelta(minutes=30)' in temporal
+    assert 'leave `agent_folders` unset' in temporal and 'start_to_close_timeout=timedelta(minutes=30)' in temporal
     for name, module in (('coder', 'coder'), ('filesystem', 'file_system'), ('shell', 'shell')):
         for page, link in (
             (f'docs/harness/{name}.md', '(../workspace.md#durable-execution)'),

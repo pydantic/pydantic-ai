@@ -49,7 +49,7 @@ from urllib.parse import urlparse
 
 import anyio
 from anyio.to_thread import run_sync
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, SecretStr, TypeAdapter
 from pydantic._internal import _decorators, _typing_extra
 from pydantic.json_schema import JsonSchemaValue
 from typing_extensions import ParamSpec, TypeIs, TypeVar, is_typeddict
@@ -356,6 +356,21 @@ async def cancel_and_drain(*tasks: asyncio.Task[Any], msg: object = None) -> Non
     # then can finish normal async `finally` cleanup before we re-raise.
     with anyio.CancelScope(shield=True):
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def acquire_shielded(lock: anyio.Lock) -> AsyncGenerator[None]:
+    """Hold `lock` for the block, shielding only the acquire from `anyio` cancellation.
+
+    A cancelled scope can't stop an exit before it releases its entry, but it still cuts an `await` in the block
+    that doesn't shield itself.
+    """
+    with anyio.CancelScope(shield=True):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def in_cancelled_anyio_scope() -> bool:
@@ -710,8 +725,28 @@ def sync_anext(iterator: Iterator[T]) -> T:
         raise StopAsyncIteration() from e
 
 
+_now_utc_clock: ContextVar[Callable[[], datetime] | None] = ContextVar('pydantic_ai.now_utc_clock', default=None)
+"""A replay-safe clock a durable execution engine installs for `now_utc`, or `None` for the system clock."""
+
+
 def now_utc() -> datetime:
+    if (clock := _now_utc_clock.get()) is not None:
+        return clock()
     return datetime.now(tz=UTC)
+
+
+@contextmanager
+def override_now_utc(clock: Callable[[], datetime]) -> Generator[None]:
+    """Make `now_utc` read `clock` in this context, so a durable engine's replays stamp the same times.
+
+    Durable execution engines whose replay checks what a durable unit is called with install their
+    deterministic clock with this, the way Temporal's workflow sandbox makes `datetime.now` replay-safe.
+    """
+    token = _now_utc_clock.set(clock)
+    try:
+        yield
+    finally:
+        _now_utc_clock.reset(token)
 
 
 def fill_run_metadata(message: _messages.ModelMessage, *, run_id: str | None, conversation_id: str | None) -> None:
@@ -1295,6 +1330,19 @@ def is_str_dict(obj: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(obj, dict)
 
 
+@overload
+def secret_value(value: str | SecretStr) -> str: ...
+
+
+@overload
+def secret_value(value: str | SecretStr | None) -> str | None: ...
+
+
+def secret_value(value: str | SecretStr | None) -> str | None:
+    """The plain value of a secret, such as an API key, that may be wrapped in a `SecretStr`."""
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
+
 def is_str_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
     """Whether a value is a mapping whose keys are all strings."""
     if not isinstance(value, Mapping):
@@ -1355,8 +1403,21 @@ def has_yaml_structured_suffix(media_type: str) -> bool:
     return media_type.split(';', 1)[0].strip().endswith('+yaml')
 
 
+_INLINED_FILE_ATTRIBUTE_ESCAPES = str.maketrans(
+    {'"': '&quot;'} | {line_break: f'&#{ord(line_break)};' for line_break in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'}
+)
+"""A `"` and every character `str.splitlines` breaks a line at, as a character reference."""
+
+
 def format_inlined_text_file(text: str, *, media_type: str, identifier: str) -> str:
-    """Format text file content with delimiters for inlining into a text prompt."""
+    """Format text file content with delimiters for inlining into a text prompt.
+
+    The identifier and media type are written with `_INLINED_FILE_ATTRIBUTE_ESCAPES`, so each stays inside its quotes
+    on its own line. Everything else goes in as written: text in the file or in those values that resembles a framework
+    frame gets a lookalike note from `Model.prepare_messages` instead.
+    """
+    identifier = identifier.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
+    media_type = media_type.translate(_INLINED_FILE_ATTRIBUTE_ESCAPES)
     return '\n'.join(
         [
             f'-----BEGIN FILE id="{identifier}" type="{media_type}"-----',

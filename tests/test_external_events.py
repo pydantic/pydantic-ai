@@ -23,23 +23,31 @@ from pydantic import JsonValue
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import (
+    AbstractCapability,
     CapabilityOrdering,
     HandleDeferredToolCalls,
     RequestInput,  # pyright: ignore[reportDeprecated]
+    durable_operation,
 )
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
+    CapabilityOperationId,
     DurabilityEngineSpec,
     DurableOperationId,
     JournalCallableOperationBackend,
     RoleBasedOperationConfig,
     durable_unit_scope,
 )
+from pydantic_ai.durable_exec._capability_operation import (
+    dispatches_as_durable_operation,
+)
+from pydantic_ai.durable_exec._operation_backend import in_durable_unit
 from pydantic_ai.exceptions import CallDeferred, PydanticAIDeprecationWarning, UserError
 from pydantic_ai.external_events import (
     ExternalEventError,
     ExternalEventWaiter,
+    _OperationAsk,  # pyright: ignore[reportPrivateUsage]
     _pending_events,  # pyright: ignore[reportPrivateUsage]
     external_event_scope,
     fail_external_event,
@@ -676,3 +684,216 @@ async def test_the_wait_is_named_after_name() -> None:
 
     assert waiter.waits == [('approve_delete', None)]
     assert deleted == ['a.txt']
+
+
+class _OperationBackend(_ImmediateBackend):
+    """Runs each operation immediately, and records which ones ran."""
+
+    def __init__(self, agent_name: str, default_model_id: str | None, ran: list[DurableOperationId]) -> None:
+        super().__init__(agent_name, default_model_id)
+        self.ran = ran
+
+    async def execute(
+        self,
+        *,
+        operation_id: DurableOperationId,
+        name: str,
+        body: Callable[[], Awaitable[object]],
+        cache_key: tuple[object, ...],
+        config: None,
+    ) -> object:
+        if isinstance(operation_id, CapabilityOperationId):
+            self.ran.append(operation_id)
+        return await body()
+
+
+class _RecordingDurable(_AlwaysDurable):
+    def __init__(self, ran: list[DurableOperationId]) -> None:
+        super().__init__()
+        self.ran = ran
+
+    def get_durable_operation_backend(self) -> _OperationBackend:
+        return _OperationBackend(self.name, self.default_model_id, self.ran)
+
+
+class _AskWaiter(ExternalEventWaiter):
+    """Hands the token to `ask` as a waiter does, calling `ask.dispatch` when it can and the operation is not inline."""
+
+    def __init__(self, *, dispatch: bool, payload: JsonValue = None) -> None:
+        self.dispatch = dispatch
+        self.payload = payload
+        self.asks: list[object] = []
+
+    async def wait(
+        self, name: str, *, ask: Callable[[str], Awaitable[JsonValue]], timeout: timedelta | None
+    ) -> JsonValue:
+        self.asks.append(ask)
+        answer = await (ask.dispatch('token-1') if self.dispatch and isinstance(ask, _OperationAsk) else ask('token-1'))
+        return self.payload if answer is None else answer
+
+
+def _recording_agent(
+    capability: AbstractCapability[None], ran: list[DurableOperationId], deleted: list[str], *, durable: bool = True
+) -> Agent[None, str]:
+    agent = Agent(
+        FunctionModel(delete_only),
+        name='approver',
+        deps_type=type(None),
+        capabilities=[capability, *([_RecordingDurable(ran)] if durable else [])],
+    )
+
+    @agent.tool_plain(requires_approval=True)
+    def delete(path: str) -> str:
+        deleted.append(path)
+        return f'deleted {path}'
+
+    return agent
+
+
+class TestAskAsDurableOperation:
+    """A token handler with an `id` hands the waiter its wait's `ask` as the capability's own durable operation."""
+
+    async def test_a_waiter_that_dispatches_runs_the_operation_as_its_own_durable_unit(self) -> None:
+        ran: list[DurableOperationId] = []
+        deleted: list[str] = []
+        seen: list[tuple[str, bool]] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            seen.append((token, in_durable_unit()))
+
+        waiter = _AskWaiter(dispatch=True, payload={'approvals': {'call-1': True}})
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id='approvals'), ran, deleted)
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert isinstance(waiter.asks[0], _OperationAsk)
+        assert ran == [CapabilityOperationId('approvals', operation='ask')]
+        assert seen == [('token-1', True)]
+        assert deleted == ['a.txt']
+
+    async def test_an_answer_from_the_operation_ends_the_wait(self) -> None:
+        ran: list[DurableOperationId] = []
+        deleted: list[str] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            return requests.build_results(approvals={'call-1': True})
+
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id='approvals'), ran, deleted)
+        with external_event_scope(_AskWaiter(dispatch=True)):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert ran == [CapabilityOperationId('approvals', operation='ask')]
+        assert deleted == ['a.txt']
+
+    async def test_a_waiter_that_calls_ask_runs_the_handler_inline_in_its_own_unit(self) -> None:
+        """A third-party waiter is untouched: `ask` is a plain callable that runs the handler inside the waiter's unit."""
+        ran: list[DurableOperationId] = []
+        seen: list[bool] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> DeferredToolResults:
+            seen.append(in_durable_unit())
+            return requests.build_results(approvals={'call-1': True})
+
+        waiter = _AskWaiter(dispatch=False)
+        deleted: list[str] = []
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id='approvals'), ran, deleted)
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert seen == [True]
+        assert ran == [], "the operation ran inside the waiter's unit, not as a unit of its own"
+        assert deleted == ['a.txt']
+
+    async def test_a_handler_without_an_id_is_called_as_before(self) -> None:
+        ran: list[DurableOperationId] = []
+
+        def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            pass
+
+        waiter = _AskWaiter(dispatch=True, payload={'approvals': {'call-1': True}})
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask), ran, [])
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert not isinstance(waiter.asks[0], _OperationAsk)
+        assert ran == []
+
+    @pytest.mark.parametrize('capability_id', ['approvals', None])
+    async def test_outside_a_durable_run_the_wait_is_in_process_as_before(self, capability_id: str | None) -> None:
+        tokens: list[str] = []
+
+        async def ask(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            tokens.append(token)
+            resolve_external_event(token, {'approvals': {'call-1': True}})
+
+        agent = _recording_agent(HandleDeferredToolCalls[None](ask, id=capability_id), [], [], durable=False)
+        assert (await agent.run('clean up')).output == 'done'
+        assert len(tokens) == 1
+
+    async def test_a_request_input_with_an_id_gets_the_token_through_the_operation(self) -> None:
+        ran: list[DurableOperationId] = []
+        received: list[str] = []
+
+        def ask_with_token(ctx: RunContext[None], requests: DeferredToolRequests, token: str) -> None:
+            received.append(token)
+
+        with pytest.warns(PydanticAIDeprecationWarning):
+            capability = RequestInput[None](ask_with_token, id='approvals')  # pyright: ignore[reportDeprecated]
+        waiter = _AskWaiter(dispatch=True, payload={'approvals': {'call-1': True}})
+        agent = _recording_agent(capability, ran, [])
+        with external_event_scope(waiter):
+            assert (await agent.run('clean up')).output == 'done'
+
+        assert received == ['token-1']
+        assert ran == [CapabilityOperationId('approvals', operation='ask')]
+
+
+class _Operations(AbstractCapability[None]):
+    id = 'operations'
+
+    async def _plain(self, ctx: RunContext[None], token: str) -> None: ...  # pragma: no cover
+
+    @durable_operation('op')
+    async def op(self, ctx: RunContext[None], token: str) -> None: ...  # pragma: no cover
+
+
+def _call_probe(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    if len(messages) == 1:
+        return ModelResponse(parts=[ToolCallPart('probe', {}, tool_call_id='probe-1')])
+    return ModelResponse(parts=[TextPart('done')])
+
+
+@pytest.mark.parametrize('durable', [True, False])
+async def test_dispatches_as_durable_operation(durable: bool) -> None:
+    capability = _Operations()
+    answers: dict[str, bool] = {}
+
+    def function(token: str) -> None: ...  # pragma: no cover
+
+    agent = Agent(
+        FunctionModel(_call_probe),
+        name='approver',
+        deps_type=type(None),
+        capabilities=[capability, *([_RecordingDurable([])] if durable else [])],
+    )
+
+    @agent.tool
+    async def probe(ctx: RunContext[None]) -> None:
+        answers['ambient'] = dispatches_as_durable_operation(capability.op)
+        answers['explicit'] = dispatches_as_durable_operation(partial(capability.op, ctx))
+        answers['keyword'] = dispatches_as_durable_operation(partial(capability.op, token='t', ctx=ctx))
+        answers['not an operation'] = dispatches_as_durable_operation(capability._plain)  # pyright: ignore[reportPrivateUsage]
+        answers['function'] = dispatches_as_durable_operation(partial(function))
+
+    # Outside a run there is no context to find the run's dispatchers on.
+    assert not dispatches_as_durable_operation(capability.op)
+    assert not dispatches_as_durable_operation(partial(capability.op, token='t'))
+    await agent.run('go')
+
+    assert answers == {
+        'ambient': durable,
+        'explicit': durable,
+        'keyword': durable,
+        'not an operation': False,
+        'function': False,
+    }

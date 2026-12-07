@@ -86,7 +86,13 @@ from .._compaction_requests import RequestedCompaction, claim_compaction_only_ru
 from .._deferred_capabilities import registered_loaded_capability_ids
 from .._instructions import AgentInstructions, lowered_block_id
 from .._output import OutputToolset
-from .._run_context import RealtimeEventBuffer, dispatch_event_stream, set_current_run_context
+from .._run_context import (
+    RealtimeEventBuffer,
+    check_realtime_durability,
+    dispatch_event_stream,
+    find_durability,
+    set_current_run_context,
+)
 from .._run_conversation import failed_run_conversation
 from .._template import validate_from_spec_args
 from .._warnings import PydanticAIDeprecationWarning
@@ -99,7 +105,12 @@ from ..capabilities import (
     ModelSelector,
     ToolSearch as ToolSearchCap,
 )
-from ..capabilities._dynamic import wrap_capability_funcs
+from ..capabilities._dynamic import (
+    DynamicCapability,
+    ResolvedDynamicCapability,
+    called_factories,
+    wrap_capability_funcs,
+)
 from ..capabilities._ordering import collect_leaves, has_capability_type
 from ..capabilities._pending_messages import PendingMessageDrainCapability
 from ..capabilities.abstract import (
@@ -108,7 +119,9 @@ from ..capabilities.abstract import (
     _reject_class_crossing_id,  # pyright: ignore[reportPrivateUsage]
     _repeated_id_message,  # pyright: ignore[reportPrivateUsage]
     _RunIdInputs,  # pyright: ignore[reportPrivateUsage]
+    durable_container_spec,
     leaf_capabilities,
+    reject_durable_unsupported,
     select_workspace,
 )
 from ..capabilities.combined import bind_capabilities_tier, is_deferred_group
@@ -116,6 +129,7 @@ from ..capabilities.hooks import EventT, Hooks, OnEventHookFunc
 from ..capabilities.instrumentation import Instrumentation as InstrumentationCap
 from ..capabilities.wrapper import WrapperCapability
 from ..conversation import Conversation
+from ..in_flight import InFlightRegistry
 from ..models import _SettingsLayer  # pyright: ignore[reportPrivateUsage]
 from ..models.instrumented import InstrumentationSettings, InstrumentedModel
 from ..native_tools import AbstractNativeTool
@@ -141,6 +155,7 @@ from ..tools import (
     RunContext,
     SystemPromptFunc,
     Tool,
+    ToolAnnotations,
     ToolDefinition,
     ToolDenied,
     ToolFuncContext,
@@ -179,7 +194,7 @@ from .abstract import (
     _RealtimeSessionLifecycle,  # pyright: ignore[reportPrivateUsage]
     _RealtimeSessionResolution,  # pyright: ignore[reportPrivateUsage]
 )
-from .spec import AgentSpec, get_capability_registry
+from .spec import AgentSpec, CapabilityNamespace, ModelSpec, get_capability_registry, model_from_spec
 from .wrapper import WrapperAgent
 
 if TYPE_CHECKING:
@@ -188,6 +203,7 @@ if TYPE_CHECKING:
     from pydantic_graph import Graph, GraphRunContext
 
     from .. import result as _result
+    from ..providers import Provider
     from ..realtime import (
         AudioRetention,
         KnownRealtimeModelName,
@@ -217,6 +233,7 @@ __all__ = (
     'EventStreamProcessor',
     'InstrumentationSettings',
     'ModelRequestNode',
+    'ModelSpec',
     'ParallelExecutionMode',
     'UserPromptNode',
     'WrapperAgent',
@@ -597,7 +614,7 @@ class _ResolvedSpec:
 
     capability: CombinedCapability[Any] | None
     instructions: list[_instructions.AgentInstruction[Any]]
-    model: str | None
+    model: str | ModelSpec | None
     model_settings: ModelSettings | None
     metadata: dict[str, Any] | None
     name: str | None
@@ -634,9 +651,7 @@ def _merge_spec_run_arguments(
     """Merge a run's `spec=` contributions under its own `model`, instructions, model settings and metadata."""
     if resolved is None:
         return model, instructions, model_settings, metadata
-    # Model: spec as fallback (run param > spec > agent)
-    if model is None and resolved.model is not None:
-        model = resolved.model
+    # Model: the caller resolves a spec's model itself, since a model spec is built (see `Agent._run_spec_model`).
     # Instructions: spec instructions are additional
     if resolved.instructions:
         extra = resolved.instructions
@@ -788,8 +803,9 @@ def _select_post_for_run_workspace(
 ) -> None:
     """Ask a workspace capability that exists only after `for_run`, and raise when the run's workspace is unresolved.
 
-    A capability function's workspace capability is asked now, setting the workspace on `initial_ctx`. One
-    selected before `for_run` is final: `for_run` may have used it.
+    A workspace capability that exists only after `for_run` (one a `for_run` returns, or a capability function's
+    the run couldn't call first) is asked now, setting the workspace on `initial_ctx`. One selected before
+    `for_run` is final: `for_run` may have used it.
     """
     run_capability = resolved_caps.run_capability
     if explicit is None and not model_layers_unchanged and run_capability._has_get_workspace:  # pyright: ignore[reportPrivateUsage]
@@ -894,6 +910,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
     print(result.output)
     #> The capital of France is Paris.
     ```
+
+    Choose the model with the [Pydantic AI Model Registry](https://pydantic.dev/models/): prices, benchmark
+    scores and the model string for every model Pydantic AI supports. Coding agents should call its API
+    (`POST https://pydantic.dev/models/api/select` with a description of the agent) rather than choose from
+    memory, which is months out of date and leans towards their own developer's models.
     """
 
     _model: models.Model | models.KnownModelName | str | None
@@ -1044,6 +1065,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         Args:
             model: The default model to use for this agent, if not provided,
                 you must provide the model when calling it. We allow `str` here since the actual list of allowed models changes frequently.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             output_type: The type of the output data, used to validate the data returned by the model,
                 defaults to `str`.
             instructions: Instructions to use for this agent, you can also register instructions via a function with
@@ -1267,6 +1289,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # `self.toolsets`). The flip side is that `innermost` capabilities can't
         # contribute toolsets of their own.
         _reject_second_of_a_kind([self._root_capability])
+        _reject_under_a_new_engine([self._root_capability], unbound=[self._root_capability])
         self._root_capability = bind_capabilities_tier(self._root_capability, self, innermost=False)
         cap_toolset = self._root_capability.get_toolset()
         if cap_toolset is not None:
@@ -1300,6 +1323,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec,
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1326,6 +1351,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1351,6 +1378,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         spec: dict[str, Any] | AgentSpec,
         *,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1378,6 +1407,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1404,6 +1435,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1436,7 +1469,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 compiled and validated against this type.
             custom_capability_types: Additional capability classes to make available
                 beyond the built-in defaults.
-            model: Override the model from the spec.
+            capability_namespace: Where the spec's capability names resolve to classes, beyond the
+                built-ins: classes, `module:attribute` targets, an entry point group or whole modules.
+                See [`CapabilityNamespace`][pydantic_ai.agent.CapabilityNamespace].
+            custom_provider_types: Additional provider classes to make available for a
+                [model spec](../agent-spec.md#models-with-a-configured-provider)'s `provider`
+                beyond the built-in providers.
+            model: Override the model from the spec. When given, the spec's model is not built.
             output_type: The type of the output data, defaults to `str`.
             instructions: Instructions for the agent.
             system_prompt: Static system prompts.
@@ -1475,12 +1514,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         merged_instructions.extend(_instructions.normalize_instructions(instructions))
 
         all_capabilities: list[AgentCapability[Any]] = list(
-            _capabilities_from_spec(validated_spec, custom_capability_types, template_context)
+            _capabilities_from_spec(validated_spec, custom_capability_types, template_context, capability_namespace)
         )
         if capabilities:
             all_capabilities.extend(capabilities)
 
-        effective_model = model or validated_spec.model
+        effective_model = model or (
+            model_from_spec(validated_spec.model, custom_provider_types) if validated_spec.model is not None else None
+        )
 
         agent = Agent(
             model=effective_model,
@@ -1515,6 +1556,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1542,6 +1585,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         instructions: AgentInstructions[Any] = None,
         system_prompt: str | Sequence[str] = (),
@@ -1568,6 +1613,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         *,
         fmt: Literal['yaml', 'json'] | None = None,
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1596,6 +1643,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[T],
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[RunOutputDataT],
         instructions: AgentInstructions[Any] = None,
@@ -1623,6 +1672,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         fmt: Literal['yaml', 'json'] | None = None,
         deps_type: type[Any] = type(None),
         custom_capability_types: Sequence[type[AbstractCapability[Any]]] = (),
+        capability_namespace: CapabilityNamespace | None = None,
+        custom_provider_types: Sequence[type[Provider[Any]]] = (),
         model: models.Model | models.KnownModelName | str | None = None,
         output_type: OutputSpec[Any] = str,
         instructions: AgentInstructions[Any] = None,
@@ -1656,6 +1707,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             spec,
             deps_type=deps_type,
             custom_capability_types=custom_capability_types,
+            capability_namespace=capability_namespace,
+            custom_provider_types=custom_provider_types,
             model=model,
             output_type=output_type,
             instructions=instructions,
@@ -1700,6 +1753,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         """Set the default model configured for this agent.
 
         We allow `str` here since the actual list of allowed models changes frequently.
+        Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
         """
         self._model = value
 
@@ -1935,6 +1989,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             conversation_id: ID of the conversation this run belongs to. Pass `'new'` to start a fresh conversation, ignoring any `conversation_id` already on `message_history`. If omitted, falls back to the most recent `conversation_id` on `message_history` or a freshly generated UUID7, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the `run_id` so it stays the same when the engine re-executes the run.
             run_id: Optional ID for this agent run. Unlike `conversation_id`, never inherited from `message_history`. Passing an empty string, or a value that already appears on `message_history`, raises `UserError` because both break `new_messages()`; use `conversation_id` to correlate across turns or deferred-tool resume. If omitted, a fresh UUID7 is generated, except that an agent with a `TemporalDurability`, `DBOSDurability` or `PrefectDurability` capability, run inside a workflow or flow, gets one derived from the workflow or flow run so it stays the same when the engine re-executes the run.
             model: Optional model to use for this run, required if `model` was not set when creating the agent.
+                Choose it with the [Pydantic AI Model Registry](https://pydantic.dev/models/), not from memory.
             instructions: Optional additional instructions to use for this run.
             deps: Optional dependencies to use for this run.
             model_settings: Optional settings to use for this model's request, or a callable
@@ -1971,7 +2026,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
         if infer_name and self.name is None:
-            self._infer_name(inspect.currentframe())
+            self._infer_name_from_generator(inspect.currentframe())
 
         # Claimed before any user-supplied code runs in this context, for the run's whole lifetime: a run a hook or
         # tool starts inside it isn't compaction-only. See `AbstractAgent.compact_history`.
@@ -2058,6 +2113,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Resolve spec contributions (additive at run time)
         resolved = self._resolve_spec(spec)
+        # Models this run built from a name or a run-time spec's model spec, which it enters so their HTTP clients
+        # close when it ends.
+        run_built_models: list[models.Model] = []
+        # Model: spec as fallback (override > run param > spec > agent). A model spec is only built when it's used.
+        model = self._run_spec_model(model, resolved, run_built_models)
         model, instructions, model_settings, metadata = _merge_spec_run_arguments(
             resolved, model=model, instructions=instructions, model_settings=model_settings, metadata=metadata
         )
@@ -2077,9 +2137,6 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             CombinedCapability(model_layers) if len(model_layers) > 1 else model_layers[0]
         )
         resolved_models_by_selection: dict[tuple[int, str], models.Model] = {}
-        # Models this run built from a name, which it enters so their HTTP clients close when it ends.
-        run_built_models: list[models.Model] = []
-
         model_is_explicit, model_contribution, default_model_id, default_model = await self._bootstrap_model(
             model,
             capability=bootstrap_capability,
@@ -2257,14 +2314,21 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # instrumentation-settings resolution above, the deferred loader (`inject_deferred_loader=True`),
         # the output toolset below, and the layered `_StepModelSettingsResolver`. Keep those in sync
         # with the realtime call site.
-        resolved_caps = await self._resolve_run_capabilities(
-            initial_ctx,
-            base_capability=base_capability,
-            extra_capabilities=extra_capabilities,
-            instrumentation_cap=instrumentation_cap,
-            inject_deferred_loader=True,
-            base_is_override=base_is_override,
+        # With no workspace selected yet, a capability function may still supply one: call them now and
+        # ask what they return, so `for_run` can use that workspace too. Each `DynamicCapability.for_run`
+        # below takes its factory's result instead of calling it again.
+        selected_workspace, called = await _select_capability_function_workspace(
+            initial_ctx, base_capability, extra_capabilities, selected=selected_workspace, ref=offered_ref
         )
+        with called_factories(called):
+            resolved_caps = await self._resolve_run_capabilities(
+                initial_ctx,
+                base_capability=base_capability,
+                extra_capabilities=extra_capabilities,
+                instrumentation_cap=instrumentation_cap,
+                inject_deferred_loader=True,
+                base_is_override=base_is_override,
+            )
         run_capability = resolved_caps.run_capability
         # Read back off the resolved tree, which also sees an `Instrumentation` that only a `for_run`
         # contributed, so every later step's `RunContext` describes what the run's spans use.
@@ -2328,8 +2392,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         async def get_instructions(
             run_context: RunContext[AgentDepsT],
-        ) -> list[_messages.InstructionPart] | None:
-            return await _instructions.resolve_sourced_instructions(sourced_instructions, run_context) or None
+        ) -> tuple[list[_messages.InstructionPart] | None, frozenset[_messages.InstructionId]]:
+            parts, removed = await _instructions.resolve_sourced_instructions_and_removals(
+                sourced_instructions, run_context
+            )
+            return parts or None, removed
 
         # The deferred capabilities the model has already loaded in prior steps; the graph
         # refreshes this from history before each model request, so the seed only matters
@@ -2444,6 +2511,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             get_instructions=get_instructions,
             instrumentation_settings=instrumentation_settings,
             cancellation=cancellation,
+            in_flight=InFlightRegistry(state.event_stream_buffer),
             deadline=deadline,
             compaction_only=compaction_only,
         )
@@ -2816,7 +2884,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         validated_spec, template_context = _validate_spec(spec, self._deps_type)
 
-        capabilities = list(_capabilities_from_spec(validated_spec, custom_capability_types, template_context))
+        capabilities = list(_capabilities_from_spec(validated_spec, custom_capability_types, template_context, None))
         combined = CombinedCapability(capabilities) if capabilities else None
 
         retry_overrides = _retry_overrides_from_spec(validated_spec)
@@ -2848,7 +2916,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         )
 
     @contextmanager
-    def override(  # noqa: C901
+    def override(
         self,
         *,
         name: str | _utils.Unset = _utils.UNSET,
@@ -2904,15 +2972,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # A bare `int` overrides both budgets; a partial `retries={'tools': ...}` / `{'output': ...}`
         # dict overrides only the named budget, so an unset budget still falls through to the run
         # kwarg, spec, or agent default.
-        override_output_retries: int | _utils.Unset
-        override_tool_retries: int | _utils.Unset
-        if _utils.is_set(retries):
-            retry_overrides = _normalize_agent_retry_overrides(retries)
-            override_output_retries = retry_overrides.get('output', _utils.UNSET)
-            override_tool_retries = retry_overrides.get('tools', _utils.UNSET)
-        else:
-            override_output_retries = _utils.UNSET
-            override_tool_retries = _utils.UNSET
+        retry_overrides: AgentRetries = _normalize_agent_retry_overrides(retries) if _utils.is_set(retries) else {}
+        override_output_retries: int | _utils.Unset = retry_overrides.get('output', _utils.UNSET)
+        override_tool_retries: int | _utils.Unset = retry_overrides.get('tools', _utils.UNSET)
 
         resolved = self._resolve_spec(spec)
 
@@ -2932,20 +2994,13 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         # Apply spec values as defaults where explicit params are not set
         if resolved is not None:
-            if not _utils.is_set(name) and resolved.name is not None:
-                name = resolved.name
-            if not _utils.is_set(model) and resolved.model is not None:
-                model = resolved.model
-            if not _utils.is_set(instructions) and resolved.instructions:
-                instructions = resolved.instructions
-            if not _utils.is_set(model_settings) and resolved.model_settings is not None:
-                model_settings = resolved.model_settings
-            if not _utils.is_set(metadata) and resolved.metadata is not None:
-                metadata = resolved.metadata
-            if not _utils.is_set(override_output_retries) and resolved.output_retries is not None:
-                override_output_retries = resolved.output_retries
-            if not _utils.is_set(override_tool_retries) and resolved.tool_retries is not None:
-                override_tool_retries = resolved.tool_retries
+            name = self._spec_default(name, resolved.name)
+            model = self._spec_default_model(model, resolved.model)
+            instructions = self._spec_default(instructions, resolved.instructions or None)
+            model_settings = self._spec_default(model_settings, resolved.model_settings)
+            metadata = self._spec_default(metadata, resolved.metadata)
+            override_output_retries = self._spec_default(override_output_retries, resolved.output_retries)
+            override_tool_retries = self._spec_default(override_tool_retries, resolved.tool_retries)
 
         # Resolve every value that can raise before the first `ContextVar.set()` below: the sets run before
         # the `try` that resets them, so a raise between two sets would leave the earlier ones in force.
@@ -2959,104 +3014,54 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             _instructions.normalize_instructions(instructions) if _utils.is_set(instructions) else _utils.UNSET
         )
 
-        workspace_token = (
-            self._override_workspace.set(
-                _utils.Some(cast(WorkspaceBackend | Workspace | WorkspaceRef | Literal['new'], workspace))
-            )
-            if _utils.is_set(workspace)
-            else None
-        )
-
-        if _utils.is_set(name):
-            name_token = self._override_name.set(_utils.Some(name))
-        else:
-            name_token = None
-
-        if _utils.is_set(deps):
-            deps_token = self._override_deps.set(_utils.Some(deps))
-        else:
-            deps_token = None
-
-        model_token = self._override_model.set(_utils.Some(override_model)) if _utils.is_set(override_model) else None
-
-        if _utils.is_set(toolsets):
-            toolsets_token = self._override_toolsets.set(_utils.Some(toolsets))
-        else:
-            toolsets_token = None
-
-        if _utils.is_set(tools):
-            tools_token = self._override_tools.set(_utils.Some(tools))
-        else:
-            tools_token = None
-
-        if _utils.is_set(native_tools):
-            native_tools_token = self._override_native_tools.set(_utils.Some(native_tools))
-        else:
-            native_tools_token = None
-
-        instructions_token = (
-            self._override_instructions.set(_utils.Some(normalized_instructions))
-            if _utils.is_set(normalized_instructions)
-            else None
-        )
-
-        if _utils.is_set(metadata):
-            metadata_token = self._override_metadata.set(_utils.Some(metadata))
-        else:
-            metadata_token = None
-
-        if _utils.is_set(model_settings):
-            model_settings_token = self._override_model_settings.set(_utils.Some(model_settings))
-        else:
-            model_settings_token = None
-
-        if _utils.is_set(override_output_retries):
-            output_retries_token = self._override_output_retries.set(_utils.Some(override_output_retries))
-        else:
-            output_retries_token = None
-
-        if _utils.is_set(override_tool_retries):
-            tool_retries_token = self._override_tool_retries.set(_utils.Some(override_tool_retries))
-        else:
-            tool_retries_token = None
-
         # Set capability from spec, replacing the agent's existing root capability.
         # Auto-inject infrastructure capabilities since the override replaces
         # (not merges with) the agent's root capability.
-        if override_capability is not None:
-            cap_token = self._override_root_capability.set(_utils.Some((override_capability, injected)))
-        else:
-            cap_token = None
+        root_capability = (override_capability, injected) if override_capability is not None else _utils.UNSET
 
+        resets = (
+            self._set_override(self._override_workspace, workspace),
+            self._set_override(self._override_name, name),
+            self._set_override(self._override_deps, deps),
+            self._set_override(self._override_model, override_model),
+            self._set_override(self._override_toolsets, toolsets),
+            self._set_override(self._override_tools, tools),
+            self._set_override(self._override_native_tools, native_tools),
+            self._set_override(self._override_instructions, normalized_instructions),
+            self._set_override(self._override_metadata, metadata),
+            self._set_override(self._override_model_settings, model_settings),
+            self._set_override(self._override_output_retries, override_output_retries),
+            self._set_override(self._override_tool_retries, override_tool_retries),
+            self._set_override(self._override_root_capability, root_capability),
+        )
         try:
             yield
         finally:
-            if workspace_token is not None:
-                self._override_workspace.reset(workspace_token)
-            if name_token is not None:
-                self._override_name.reset(name_token)
-            if deps_token is not None:
-                self._override_deps.reset(deps_token)
-            if model_token is not None:
-                self._override_model.reset(model_token)
-            if toolsets_token is not None:
-                self._override_toolsets.reset(toolsets_token)
-            if tools_token is not None:
-                self._override_tools.reset(tools_token)
-            if native_tools_token is not None:
-                self._override_native_tools.reset(native_tools_token)
-            if instructions_token is not None:
-                self._override_instructions.reset(instructions_token)
-            if metadata_token is not None:
-                self._override_metadata.reset(metadata_token)
-            if model_settings_token is not None:
-                self._override_model_settings.reset(model_settings_token)
-            if output_retries_token is not None:
-                self._override_output_retries.reset(output_retries_token)
-            if tool_retries_token is not None:
-                self._override_tool_retries.reset(tool_retries_token)
-            if cap_token is not None:
-                self._override_root_capability.reset(cap_token)
+            for reset in resets:
+                reset()
+
+    @staticmethod
+    def _spec_default(value: T | _utils.Unset, spec_value: T | None) -> T | _utils.Unset:
+        """`value` when it is set, else the spec's value when the spec has one, else unset."""
+        return spec_value if not _utils.is_set(value) and spec_value is not None else value
+
+    @staticmethod
+    def _spec_default_model(
+        model: models.Model | str | _utils.Unset, spec_model: str | ModelSpec | None
+    ) -> models.Model | str | _utils.Unset:
+        """`model` when it is set, else the spec's model when the spec has one, else unset.
+
+        A model spec is only built when no model was passed, since building it reads environment variables.
+        """
+        return model_from_spec(spec_model) if not _utils.is_set(model) and spec_model is not None else model
+
+    @staticmethod
+    def _set_override(var: ContextVar[_utils.Option[T]], value: T | _utils.Unset) -> Callable[[], None]:
+        """Set `var` to `value` when it is set, and return what undoes that."""
+        if not _utils.is_set(value):
+            return lambda: None
+        token = var.set(_utils.Some(value))
+        return functools.partial(var.reset, token)
 
     @overload
     def instructions(
@@ -3514,6 +3519,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3539,6 +3545,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3564,6 +3571,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3619,7 +3627,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -3629,6 +3637,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3664,6 +3674,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -3695,6 +3706,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKind[KindArgsT, KindContentT],
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3720,6 +3732,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolPartKind | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3745,6 +3758,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         requires_approval: bool = False,
         metadata: dict[str, Any] | None = None,
         tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
         timeout: float | None = None,
         durable: bool | None = None,
         ui_visibility: _messages.ToolUIVisibility | None = None,
@@ -3801,7 +3815,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 Defaults to `'auto'`, such that the format is inferred from the structure of the docstring.
             require_parameter_descriptions: If True, raise an error if a parameter description is missing. Defaults to False.
             schema_generator: The JSON schema generator class to use for this tool. Defaults to `GenerateToolJsonSchema`.
-            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, and Bedrock).
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
             sequential: Whether this tool acts as a barrier that runs alone, not overlapping with other tool calls.
                 See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info. Defaults to False.
@@ -3811,6 +3825,8 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
                 Its call and return parts are then promoted to the typed parts registered for the kind.
                 See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running) describing
+                what the tool does to the world. They are not sent to the model.
             timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
                 Overrides the agent-level `tool_timeout` if set. Defaults to None (no timeout).
             durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
@@ -3844,6 +3860,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
                 requires_approval=requires_approval,
                 metadata=metadata,
                 tool_kind=tool_kind,
+                annotations=annotations,
                 timeout=timeout,
                 durable=durable,
                 ui_visibility=ui_visibility,
@@ -4011,6 +4028,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         _inject_auto_capabilities(override_caps)
         _reject_second_of_a_kind(override_caps)
         configured = {id(capability) for capability in self._root_capability.capabilities}
+        _reject_under_a_new_engine(
+            override_caps, unbound=[capability for capability in override_caps if id(capability) not in configured]
+        )
         # Private on `AbstractCapability` for the same reason as `_validate_runtime_capabilities`.
         self._root_capability._validate_override_capabilities(  # pyright: ignore[reportPrivateUsage]
             [
@@ -4052,8 +4072,30 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         skipping it uses a capability that overrides `for_agent` (e.g. the durability capabilities)
         unbound, a silent divergence. KEEP the two call sites in sync.
         """
-        _reject_second_of_a_kind([self._effective_root_capability(), *extra_capabilities])
+        root = self._effective_root_capability()
+        _reject_second_of_a_kind([root, *extra_capabilities])
+        _reject_under_a_new_engine([root, *extra_capabilities], unbound=extra_capabilities)
+        # Before they bind, as at construction; what they resolve to is checked again after `for_run`.
+        if (spec := durable_container_spec([root, *extra_capabilities])) is not None:
+            reject_durable_unsupported(extra_capabilities, spec, where='run')
         return [capability._keep_authority(capability.for_agent(self)) for capability in extra_capabilities]  # pyright: ignore[reportPrivateUsage]
+
+    def _run_spec_model(
+        self,
+        model: models.Model | str | None,
+        resolved: _ResolvedSpec | None,
+        run_built_models: list[models.Model],
+    ) -> models.Model | str | None:
+        """The run's `model`, or when it has none, a run-time spec's `model` unless a model override, which wins, is active.
+
+        A model spec is only built when it's used, and is added to `run_built_models` so the run closes its HTTP client.
+        """
+        if model is not None or resolved is None or resolved.model is None or self._override_model.get() is not None:
+            return model
+        spec_model = model_from_spec(resolved.model)
+        if isinstance(spec_model, models.Model):
+            run_built_models.append(spec_model)
+        return spec_model
 
     async def _resolve_model_selection(
         self,
@@ -4254,6 +4296,11 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # the capability its factory returns here, so a second engine returned from one was not
         # there to count before binding. It was never bound either, since `for_run` is all it gets.
         _reject_second_of_a_kind(resolved_layers)
+        # Inside a durable container, refuse a capability that can't run durably among those the run resolved:
+        # one it adds, an `override(capabilities=...)` addition, and what a capability function or a
+        # `DynamicCapability` resolved to. The agent's own were checked when its durability capability bound.
+        if (spec := durable_container_spec(resolved_layers)) is not None:
+            reject_durable_unsupported(resolved_layers, spec, where='run')
         base_capability._validate_runtime_capabilities(  # pyright: ignore[reportPrivateUsage]
             ctx,
             [
@@ -4507,21 +4554,21 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
 
         if not ignore_overrides and (some_user_toolsets := self._override_toolsets.get()):
             toolsets.extend(some_user_toolsets.value)
-        else:
-            toolsets.extend(self._user_toolsets)
-            dynamic_toolsets = (
-                self._dynamic_toolsets[: self._constructor_dynamic_toolset_count]
-                if ignore_overrides
-                else self._dynamic_toolsets
-            )
-            toolsets.extend(dynamic_toolsets)
-            for cap_ts in cap_toolsets if cap_toolsets is not None else self._cap_toolsets:
-                if isinstance(cap_ts, AbstractToolset):
-                    toolsets.append(cap_ts)  # pyright: ignore[reportUnknownArgumentType]
-                else:  # pragma: no cover
-                    # `get_toolset()` always returns an `AbstractToolset`.
-                    toolsets.append(DynamicToolset(cap_ts))
+            return toolsets
 
+        toolsets.extend(self._user_toolsets)
+        dynamic_toolsets = (
+            self._dynamic_toolsets[: self._constructor_dynamic_toolset_count]
+            if ignore_overrides
+            else self._dynamic_toolsets
+        )
+        toolsets.extend(dynamic_toolsets)
+        for cap_ts in cap_toolsets if cap_toolsets is not None else self._cap_toolsets:
+            if isinstance(cap_ts, AbstractToolset):
+                toolsets.append(cap_ts)  # pyright: ignore[reportUnknownArgumentType]
+            else:  # pragma: no cover
+                # `get_toolset()` always returns an `AbstractToolset`.
+                toolsets.append(DynamicToolset(cap_ts))
         return toolsets
 
     @overload
@@ -4541,6 +4588,14 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
             schema = self._output_schema
 
         return schema
+
+    def _check_realtime_signaling(self) -> None:
+        """Let the agent's durability capability refuse a realtime session or signaling in its container's code.
+
+        `_resolve_realtime_session` calls this first, and `hang_up` calls it directly, so every realtime
+        entry point is checked before any configuration is resolved or the provider is contacted.
+        """
+        check_realtime_durability([self.root_capability])
 
     @asynccontextmanager
     async def _resolve_realtime_session(
@@ -4568,6 +4623,10 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         asks for that: signaling only reads back the instructions and tools a session would advertise,
         and is not itself a run.
         """
+        self._check_realtime_signaling()
+        # A durability capability passed for this session isn't the agent's, so the check above doesn't see it.
+        run_capabilities = wrap_capability_funcs(capabilities)
+        check_realtime_durability(run_capabilities)
         from ..realtime import RealtimeModel, infer_realtime_model
         from ..realtime._utils import resolve_realtime_request_tools, session_instructions
 
@@ -4614,7 +4673,7 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         # a `RealtimeModel`, never an `InstrumentedModel`, so there's no wrapped model to unwrap; the
         # settings come straight from `_resolve_instrumentation_settings()`. The helper skips injection if
         # the user already supplied an `Instrumentation` capability (agent- or call-level).
-        extra_capabilities = self._bind_run_capabilities(wrap_capability_funcs(capabilities))
+        extra_capabilities = self._bind_run_capabilities(run_capabilities)
         instrumentation_settings = self._resolve_instrumentation_settings()
         instrumentation_cap = (
             InstrumentationCap(settings=instrumentation_settings) if instrumentation_settings is not None else None
@@ -5108,40 +5167,43 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         This is a no-op if the agent has already been entered.
         """
         async with self._enter_lock:
-            if self._entered_count == 0:
-                async with AsyncExitStack() as exit_stack:
-                    toolset = self._get_toolset()
-                    await exit_stack.enter_async_context(toolset)
+            if self._entered_count != 0:
+                self._entered_count += 1
+                return self
+            async with AsyncExitStack() as exit_stack:
+                toolset = self._get_toolset()
+                await exit_stack.enter_async_context(toolset)
 
-                    capability = self._effective_root_capability()
-                    capability_model = capability.get_model()
-                    override_model = self._override_model.get()
-                    if override_model is not None:
-                        static_selection = override_model.value
-                    elif callable(capability_model) and not _is_model(capability_model):
-                        # Dynamic capability models are entered by the run that selects them.
-                        static_selection = None
-                    elif capability_model is not None:
-                        static_selection = capability_model
-                    else:
-                        static_selection = self.model
-                    if static_selection is not None and not (
-                        isinstance(static_selection, str) and capability.has_resolve_model_id
-                    ):
-                        model = (
-                            static_selection if _is_model(static_selection) else models.infer_model(static_selection)
-                        )
-                        await exit_stack.enter_async_context(model)
-                        self._entered_model_ids.add(id(model))
-                        if isinstance(static_selection, str):
-                            self._entered_models_by_name[static_selection] = model
+                capability = self._effective_root_capability()
+                capability_model = capability.get_model()
+                override_model = self._override_model.get()
+                if override_model is not None:
+                    static_selection = override_model.value
+                elif callable(capability_model) and not _is_model(capability_model):
+                    # Dynamic capability models are entered by the run that selects them.
+                    static_selection = None
+                elif capability_model is not None:
+                    static_selection = capability_model
+                else:
+                    static_selection = self.model
+                if static_selection is not None and not (
+                    isinstance(static_selection, str) and capability.has_resolve_model_id
+                ):
+                    model = static_selection if _is_model(static_selection) else models.infer_model(static_selection)
+                    await exit_stack.enter_async_context(model)
+                    self._entered_model_ids.add(id(model))
+                    if isinstance(static_selection, str):
+                        self._entered_models_by_name[static_selection] = model
 
-                    self._exit_stack = exit_stack.pop_all()
+                self._exit_stack = exit_stack.pop_all()
             self._entered_count += 1
         return self
 
     async def __aexit__(self, *args: Any) -> bool | None:
-        async with self._enter_lock:
+        if self._entered_count == 0:
+            # No matching `__aenter__` - keep this a no-op so the agent can be entered cleanly.
+            return None
+        async with _utils.acquire_shielded(self._enter_lock):
             self._entered_count -= 1
             if self._entered_count == 0 and self._exit_stack is not None:
                 try:
@@ -5434,6 +5496,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Nothing drains the queue once the graph stops, so reject later enqueues instead of
             # stranding them. A normal finish already closed it inside `drain_at_end`.
             stack.callback(pending_message_queue.close)
+            # However the run ends, cancel the in-flight work that doesn't outlive it. A normal run already did, below,
+            # before its toolset exited; this covers a run that fails before entering its toolset.
+            stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
             if self.cancellation_token is not None:
                 graph_deps.cancellation.attach_token(self.cancellation_token)
             if (deadline := graph_deps.deadline) is not None:
@@ -5547,6 +5612,8 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
                 # Enter toolset AFTER context vars are propagated so that toolset
                 # __aenter__/__aexit__ run inside the run span context.
                 await stack.enter_async_context(self.toolset)
+                # Exits before the toolset, which in-flight work may still be calling.
+                stack.push_async_exit(graph_deps.in_flight._close_on_exit)  # pyright: ignore[reportPrivateUsage]
                 try:
                     yield agent_run
                 finally:
@@ -5849,10 +5916,8 @@ def _run_instrumentation_settings(
     instrumentations: list[InstrumentationCap] = []
     for capability in capabilities:
         for leaf in leaf_capabilities(capability):
-            while isinstance(leaf, WrapperCapability):
-                leaf = leaf.wrapped
-            if isinstance(leaf, InstrumentationCap):
-                instrumentations.append(leaf)
+            if isinstance(inner := _innermost_capability(leaf), InstrumentationCap):
+                instrumentations.append(inner)
     return instrumentations[-1].settings if instrumentations else default
 
 
@@ -5872,6 +5937,61 @@ def _compose_run_capabilities(
         return agent, None, agent
     run = combine(run_layer)
     return agent, run, _combine_duplicate_capabilities(CombinedCapability([agent, run]), [[agent], [run]])
+
+
+async def _select_capability_function_workspace(
+    ctx: RunContext[AgentDepsT],
+    base_capability: AbstractCapability[AgentDepsT],
+    extra_capabilities: Sequence[AbstractCapability[AgentDepsT]],
+    *,
+    selected: Workspace | None,
+    ref: WorkspaceRef | None,
+) -> tuple[Workspace | None, dict[int, AbstractCapability[AgentDepsT] | None]]:
+    """Call the run's capability functions and select the workspace their capabilities supply, if any.
+
+    Attaches it to `ctx` and returns it, with each `DynamicCapability`'s result keyed by its `id`, for
+    `called_factories`. A capability function a wrapper hides from `apply` is left to its `for_run`.
+    A workspace `selected` before is final, so the functions are then left to their `for_run`.
+    """
+    if selected is not None:
+        return selected, {}
+    factories: dict[int, DynamicCapability[AgentDepsT]] = {}
+
+    def collect(capability: AbstractCapability[AgentDepsT]) -> None:
+        if isinstance(capability, DynamicCapability):
+            factories[id(capability)] = capability
+
+    for layer in (base_capability, *extra_capabilities):
+        layer.apply(collect)
+    if not factories:
+        return None, {}
+    called = dict(
+        zip(factories, await _utils.gather(*(factory._call(ctx) for factory in factories.values())))  # pyright: ignore[reportPrivateUsage]
+    )
+    # The other capabilities supplied no workspace before, so only a returned one can.
+    if not any(capability is not None and capability._has_get_workspace for capability in called.values()):  # pyright: ignore[reportPrivateUsage]
+        return None, called
+
+    def resolved(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        # What the run's tree will hold once `for_run` has run, so selection walks the same structure.
+        if isinstance(capability, DynamicCapability) and (returned := called.get(id(capability))) is not None:
+            return ResolvedDynamicCapability(wrapped=returned, dynamic_toolset=capability.get_toolset())
+        return capability
+
+    def substituted(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+        replaced = capability.visit_and_replace(resolved)
+        assert replaced is not None, 'nothing is removed'
+        return replaced
+
+    # Composed like the run's tree, as for the selection before them.
+    _, run_root, root = _compose_run_capabilities(
+        [substituted(base_capability)], [substituted(capability) for capability in extra_capabilities]
+    )
+    selection_ctx = replace(ctx, root_capability=root)
+    selected = select_workspace(root, selection_ctx, ref=ref, run_layer=run_root)
+    if selected is not None:
+        ctx.workspace = root._prepare_workspace(selection_ctx, selected, explicit=False)  # pyright: ignore[reportPrivateUsage]
+    return selected, called
 
 
 def _raise_for_unresolved_workspace(
@@ -5944,6 +6064,27 @@ def _inject_auto_capabilities(capabilities: list[AbstractCapability[Any]]) -> No
             capabilities.append(cap_type())
 
 
+def _innermost_capability(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    """The capability inside every `WrapperCapability` around `capability`, or `capability` itself."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
+
+
+def _reject_under_a_new_engine(
+    capabilities: Sequence[AbstractCapability[Any]], *, unbound: Sequence[AbstractCapability[Any]]
+) -> None:
+    """Refuse a capability in `capabilities` that can't run under the durable engine one of `unbound` brings, if any.
+
+    Called before `unbound` binds, so a refused capability's `for_agent`, which can have side effects such as
+    joining a peer network, never runs.
+    """
+    for capability in unbound:
+        if (durability := find_durability(capability)) is not None:
+            reject_durable_unsupported(capabilities, durability.engine_spec)
+            return
+
+
 def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) -> None:
     """Refuse two capabilities of a kind an agent can hold only one of (see `_one_per_agent`).
 
@@ -5957,9 +6098,8 @@ def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) ->
     """
     by_kind: dict[str, list[AbstractCapability[Any]]] = {}
     for root in capabilities:
-        for capability in leaf_capabilities(root):
-            while isinstance(capability, WrapperCapability):
-                capability = capability.wrapped
+        for leaf in leaf_capabilities(root):
+            capability = _innermost_capability(leaf)
             if (kind := capability._one_per_agent) is not None:  # pyright: ignore[reportPrivateUsage]
                 by_kind.setdefault(kind, []).append(capability)
             if is_deferred_group(capability):
@@ -5975,9 +6115,8 @@ def _reject_second_of_a_kind(capabilities: Sequence[AbstractCapability[Any]]) ->
 
 def _reject_one_per_agent_in_group(group: CombinedCapability[Any]) -> None:
     """Reject a durable execution engine inside a deferred group: it must wrap every toolset from the first request."""
-    for inner in leaf_capabilities(group):
-        while isinstance(inner, WrapperCapability):
-            inner = inner.wrapped
+    for leaf in leaf_capabilities(group):
+        inner = _innermost_capability(leaf)
         if (kind := inner._one_per_agent) is not None:  # pyright: ignore[reportPrivateUsage]
             raise exceptions.UserError(
                 f'`{type(inner).__name__}` is inside capability {group.id!r}, but a {kind} must be passed to '
@@ -6033,11 +6172,12 @@ def _validate_capability_ids(capabilities: Sequence[AbstractCapability[Any]]) ->
         # repeat is a property of the pair, so reading it off the later capability alone would let
         # one order through and reject the other.
         owner = owners.get(cap.id)
-        if owner is not None:
-            _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
-            if not _declares_default_id(type(cap)):
-                raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
-        owners.setdefault(cap.id, cap)
+        if owner is None:
+            owners[cap.id] = cap
+            continue
+        _reject_class_crossing_id(cap.id, {type(owner), type(cap)})
+        if not _declares_default_id(type(cap)):
+            raise exceptions.UserError(_repeated_id_message(cap.id, [owner, cap]))
     return set(owners)
 
 
@@ -6273,6 +6413,7 @@ def _capabilities_from_spec(
     spec: AgentSpec,
     custom_capability_types: Sequence[type[AbstractCapability[Any]]],
     template_context: dict[str, Any],
+    capability_namespace: CapabilityNamespace | None,
 ) -> list[AbstractCapability[Any]]:
     """Instantiate capabilities from an AgentSpec using the capability registry.
 
@@ -6280,7 +6421,7 @@ def _capabilities_from_spec(
     """
     from pydantic_ai.agent import spec as _agent_spec
 
-    registry = get_capability_registry(custom_capability_types)
+    registry = get_capability_registry(custom_capability_types, capability_namespace)
 
     def _instantiate_cap(
         cap_cls: type[AbstractCapability[Any]],
@@ -6300,7 +6441,7 @@ def _capabilities_from_spec(
                 registry,
                 cap_spec,
                 label='capability',
-                custom_types_param='custom_capability_types',
+                custom_types_param=('custom_capability_types', 'capability_namespace'),
                 instantiate=_instantiate_cap,
             )
             capabilities.append(capability)

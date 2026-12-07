@@ -13,7 +13,7 @@ from typing import Any, get_args
 import pytest
 import yaml
 from category_classify_opencode import TOOL_GUIDANCE, Classification
-from douwebot_opencode_run import OPENCODE_GO, ZAI, ZAI_BACKUP
+from douwebot_opencode_run import OPENCODE_GO, ZAI
 from publish_douwebot_review import (
     EARLIER_REVIEW_ATTRIBUTIONS,
     REVIEW_ENGINES,
@@ -384,7 +384,7 @@ def test_workflow_only_publishes_the_successful_review() -> None:
     assert '--model claude-opus-5-5[1m]' in claude['with']['claude_args']
     assert 'claude-opus-5-5' in REVIEW_ENGINES['claude']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP):
+    for provider in (OPENCODE_GO, ZAI):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
         assert REVIEW_ENGINES[provider.review_engine] == f'Reviewer: OpenCode ({provider.model})'
 
@@ -418,7 +418,7 @@ def test_category_classify_falls_back_to_opencode_only_on_a_usage_limit() -> Non
     assert opencode['env']['CLASSIFY_PROMPT'] == steps['classify']['with']['prompt']
     assert 'GH_TOKEN' not in opencode['env']
     assert 'DEEPINFRA_API_KEY' not in opencode['env']
-    for provider in (OPENCODE_GO, ZAI, ZAI_BACKUP):
+    for provider in (OPENCODE_GO, ZAI):
         assert opencode['env'][provider.secret_variable] == f'${{{{ secrets.{provider.secret_variable} }}}}'
 
     assert apply['needs'] == ['category-classify', 'category-classify-opencode']
