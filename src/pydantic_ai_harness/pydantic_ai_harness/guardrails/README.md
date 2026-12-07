@@ -535,6 +535,7 @@ Adding `StreamGuardrail` makes `run()` and `run_sync()` stream every model reque
 In a durable workflow or flow (Temporal, DBOS, Prefect), each guard chain is a durable operation, checkpointed as `<agent>__capability__<id>.guard` (and `.result_guard` for a `ToolGuardrail` result guard). Replay reuses the recorded verdict, so a classifier is paid for once and cannot decide differently on recovery.
 
 - The guarded value and the verdict cross the engine's serializer, so keep them serializable.
+- On DBOS, AWS Lambda, Absurd and pgtask, which identify each recorded step by the order it starts in, an `InputGuardrail(parallel=True)` runs its guard before the model call, as in sequential mode, so recovery can't hand one step's recorded result to the other.
 - On a JSON transport such as Temporal, a structured output or tool result (including a `ToolReturn`) reaches the guard as plain JSON data, so serialize it with `pydantic_core.to_json(value)`, not a model method. A replacement of the original value's type is rebuilt as that type.
 - Under Temporal the guard's `RunContext` carries only its serialized fields, without `messages` or `prompt`.
 - `GuardrailError`, `InputBlocked`, `OutputBlocked`, `ToolBlocked`, `ApprovalRequired` and `ModelRetry` raised by a guard reach the run on every engine; only these exact types are carried, not subclasses. Under Temporal any other exception type, including a subclass, fails the activity, which is retried under its retry policy (unbounded by default).

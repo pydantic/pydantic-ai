@@ -237,6 +237,10 @@ run them concurrently; plain `'parallel'` is not supported. Stay sequential if a
 such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
 reorder concurrent calls of the same tool on replay.
 
+Inside a task, tool calls still run one at a time when the run has a workspace, as concurrent tools'
+workspace calls could read each other's saved results after a crash, and `BackgroundTools` runs
+background tools in the foreground, each alone.
+
 ## Code Mode
 
 `AbsurdDurability` composes with the harness `CodeMode` capability: each tool call made from

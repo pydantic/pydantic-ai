@@ -240,6 +240,10 @@ Keep the default if another capability's `before_tool_execute` or `wrap_tool_exe
 something before the tool runs. With tools running at the same time, that wait can change which
 call of a tool gets which number, so after a crash a call could get another call's saved result.
 
+Inside a task, tool calls still run one at a time when the run has a workspace, as concurrent tools'
+workspace calls could read each other's saved results after a crash, and `BackgroundTools` runs
+background tools in the foreground, each alone.
+
 ## Code Mode
 
 With the harness `CodeMode` capability, each tool call made from `run_code` is saved as its own step. After a

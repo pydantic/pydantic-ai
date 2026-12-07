@@ -233,8 +233,9 @@ run them concurrently; plain `'parallel'` is not supported. Stay sequential if a
 such as `before_tool_execute` or `wrap_tool_execute` awaits before the tool runs, as that can
 reorder concurrent calls of the same tool on replay.
 
-Inside a task, [`BackgroundTools`](background-tools.md) refuses this mode with a `UserError`: a
-suspension ends the run, which would cancel background tasks and lose their results.
+Inside a task, tool calls still run one at a time when the run has a [workspace](../workspace.md), as
+concurrent tools' workspace calls could read each other's saved results after a crash, and
+[`BackgroundTools`](background-tools.md) runs background tools in the foreground, each alone.
 
 ## Code Mode
 

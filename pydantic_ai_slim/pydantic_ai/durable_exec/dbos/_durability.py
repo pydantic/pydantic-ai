@@ -465,6 +465,10 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
 
     # --- Capability hooks ---
 
+    def _runs_tools_sequentially(self, ctx: RunContext[AgentDepsT]) -> bool:
+        # With child-workflow tools, `prepare_tools` runs every other tool alone instead.
+        return super()._runs_tools_sequentially(ctx) and not self._child_workflow_toolsets
+
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """With a workspace and child-workflow tools, run each tool outside a child workflow alone.
 
@@ -515,12 +519,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         agent = self._agent
         if agent is None:  # pragma: no cover
             return await handler()
-        # DBOS numbers steps as they start; parallel tools making several workspace steps each could
-        # replay recorded results into the wrong calls on recovery. With child-workflow tools,
-        # `prepare_tools` runs every other tool alone instead.
         mode = self._parallel_execution_mode
-        if self.in_durable_context and ctx.workspace.attached and not self._child_workflow_toolsets:
-            mode = 'sequential'
         key = (DBOS.workflow_id, ctx.run_id)
         reserve_events = (
             self.in_durable_context and self._event_stream_handler is not None and not self._in_legacy_workflow.get()

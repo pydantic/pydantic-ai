@@ -48,6 +48,7 @@ from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserContent, UserPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._background_completion import get_background_completion
+from pydantic_ai_harness._durable import start_order_engine_spec
 from pydantic_ai_harness._peer_message import is_peer_message
 from pydantic_ai_harness._task_report import is_task_report
 from pydantic_ai_harness._warn import positional_args_deprecated
@@ -446,7 +447,8 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         """Check the prompt before the first model call.
 
         Sequential mode runs the guard then the model. `parallel=True` races
-        the guard against the model call and cancels it on a violation.
+        the guard against the model call and cancels it on a violation, except in a durable run on an engine
+        that identifies recorded units by start order, where the guard runs first.
         """
         if ctx.run_step > 1:
             return await handler(request_context)
@@ -460,7 +462,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if content is None:
             return await handler(request_context)
         prompt = _prompt_text(content)
-        if not self.parallel:
+        if not self.parallel or start_order_engine_spec(ctx) is not None:
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 

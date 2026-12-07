@@ -91,7 +91,7 @@ reports = await asyncio.gather(
 await summarizer(task='Summarize these review findings:\n' + '\n\n'.join(reports))
 ```
 
-Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently (except in a DBOS workflow where a sub-agent [carries `DBOSDurability`](#running-under-other-durable-engines)); the last expression supplies the tool result.
+Call sub-agents with `await` and a keyword-only `task`. `asyncio.gather` runs calls concurrently (except in a DBOS workflow or an Absurd or pgtask task where a sub-agent [carries that engine's durability](#running-under-other-durable-engines)); the last expression supplies the tool result.
 
 Each call is an isolated `Agent.run` with its own model loop, history, tools, and output. Include all required context in `task`: calls do not remember earlier runs. Each run costs tokens; use the [budgets below](#keeping-it-safe-budgets) to limit usage.
 
@@ -236,8 +236,8 @@ The script runs in Monty, a subset of Python. Knowing the edges matters:
   a script may sleep for at most that long in total.
 - `asyncio.gather(...)` takes positional awaitables but no keyword arguments, including
   `return_exceptions=True`. It runs sub-agents and `asyncio.sleep` calls concurrently, except in a
-  DBOS workflow where a sub-agent [carries `DBOSDurability`](#running-under-other-durable-engines),
-  where sub-agent calls and sleeps run one at a time. Other task creation and wait APIs are
+  DBOS workflow or an Absurd or pgtask task where a sub-agent [carries that engine's
+  durability](#running-under-other-durable-engines), where sub-agent calls and sleeps run one at a time. Other task creation and wait APIs are
   unavailable.
 
 Before a script runs it is statically type-checked against the sub-agent signatures. An ordinary, statically provable mistake such as a misspelled function, a positional `task`, or a wrong-typed argument costs one retry but no sub-agent budget or sandbox execution. Values typed as `Any` can reach runtime validation; they are still rejected before a sub-agent runs.
@@ -292,7 +292,9 @@ rather than the longest. A sub-agent that carries `DBOSDurability` checkpoints i
 MCP tool calls, and tools decorated with `@DBOS.step`, DBOS checks the roles those `@DBOS.step`
 tools require, and recovery runs on from its last checkpoint. Its other function tools run again on
 recovery, so put side effects in `@DBOS.step` tools. A sub-agent without `DBOSDurability` keeps no
-checkpoints, so recovery runs its model requests again.
+checkpoints, so recovery runs its model requests again. `AbsurdDurability` and `PGTaskDurability`
+identify steps by the order they start in too, so sub-agents that carry them run one at a time in a task
+the same way.
 
 When sub-agents carry `AWSLambdaDurability`, the calls a script makes before it next waits run as
 branches of one Lambda `parallel` operation, so they still run concurrently and each keeps its own
@@ -346,8 +348,8 @@ has to release them in `flush`. Under `AWSLambdaDurability`, the calls that have
 `flush` returns run as one `parallel` operation, so a released call has to await `call.start()`
 without suspending first: one that waits on something else first, such as a concurrency limit,
 misses the operation and the script waits on it indefinitely. An exception that `run` raises
-itself reaches the script as a `RuntimeError` naming only its type. Under `DBOSDurability` the
-calls already start one at a time in dispatch order, and the `call_scheduler` factory is not called.
+itself reaches the script as a `RuntimeError` naming only its type. Under `DBOSDurability`, `AbsurdDurability` or
+`PGTaskDurability` the calls already start one at a time in dispatch order, and the `call_scheduler` factory is not called.
 
 ## Observability
 

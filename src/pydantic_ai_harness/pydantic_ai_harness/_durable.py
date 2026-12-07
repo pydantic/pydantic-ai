@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar, runtime_checkable
 
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import ToolReturn
@@ -89,3 +89,22 @@ def durable_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
         ),
         None,
     )
+
+
+def runs_units_by_start_order(capability: object) -> TypeGuard[_DurabilityEngine]:
+    """Whether `capability` runs this code durably on an engine that identifies each recorded unit by the order units start in.
+
+    Concurrent units could start in a different order on recovery there and read each other's recorded results, so
+    features that would run units concurrently run them one at a time instead
+    (https://github.com/pydantic/pydantic-ai/issues/14500).
+    """
+    return (
+        isinstance(capability, _DurabilityEngine)
+        and _is_durable_container(capability)
+        and capability.engine_spec._steps_identified_by_start_order  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def start_order_engine_spec(ctx: RunContext[Any]) -> DurabilityEngineSpec | None:
+    """The engine spec of the durable container this run executes in, if `runs_units_by_start_order` holds for it."""
+    return next((c.engine_spec for c in ctx.capabilities.values() if runs_units_by_start_order(c)), None)

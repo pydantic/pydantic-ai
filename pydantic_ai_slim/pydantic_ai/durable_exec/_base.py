@@ -1568,10 +1568,21 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
         )
         with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
-            if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
+            if not self._runs_tools_sequentially(ctx) or agent is None:
                 return await handler()
             with agent.parallel_tool_call_execution_mode('sequential'):
                 return await handler()
+
+    def _runs_tools_sequentially(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether the run's tool calls run one at a time in the durable container.
+
+        On an engine that identifies recorded units by start order, they do with a workspace: concurrent tools'
+        workspace calls could otherwise read each other's recorded results on recovery (#14500).
+        """
+        spec = self.engine_spec
+        return spec.sequential_tools_in_durable_context or (
+            spec._steps_identified_by_start_order and ctx.workspace.attached  # pyright: ignore[reportPrivateUsage]
+        )
 
     async def durable_sleep(self, seconds: float) -> None:
         """Wait `seconds` in the durable container, for a delay the agent graph makes during a run.

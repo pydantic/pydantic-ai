@@ -1567,8 +1567,8 @@ class RunContext(Generic[RunContextAgentDepsT]):
             UserError: If this `RunContext` isn't backed by a running agent in this process (e.g. the synthetic
                 context from `Agent.system_prompt_parts`, or a realtime session), it runs inside a durable
                 execution unit, where work it starts would be lost on replay, or the run is durable on an engine
-                that identifies each recorded unit by the order it starts in: DBOS, AWS Lambda, Absurd and pgtask,
-                until https://github.com/pydantic/pydantic-ai/issues/14500 lands.
+                that identifies each recorded unit by the order it starts in: DBOS, AWS Lambda, Absurd and pgtask
+                (https://github.com/pydantic/pydantic-ai/issues/14500).
         """
         queue = self.pending_messages
         if isinstance(queue, EnqueueGuard):

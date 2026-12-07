@@ -51,6 +51,7 @@ except ImportError as _import_error:  # pragma: no cover
         'Install it with: uv add "pydantic-ai-harness[dynamic-workflow]"'
     ) from _import_error
 
+from pydantic_ai_harness._durable import runs_units_by_start_order
 from pydantic_ai_harness._monty_exec import (
     DispatchFn,
     MontyExecutor,
@@ -336,21 +337,6 @@ class _LambdaBranches:
             for branch, result in zip(group, results):
                 if not branch.future.done():  # pragma: no branch - only a cancelled dispatch is done early
                     branch.future.set_result(result)
-
-
-def _runs_under_dbos(agent: AbstractAgent[Any, object]) -> bool:
-    """Whether the agent runs under `DBOSDurability` in a workflow.
-
-    DBOS numbers steps in the order they start, so the steps of concurrent sub-agents would
-    interleave by timing, and recovery could replay one sub-agent's results into another call.
-    """
-    durability = BaseDurabilityCapability.from_agent(agent)
-    # Only an agent with `DBOSDurability` attached has imported it, so other engines import nothing.
-    if durability is None or 'pydantic_ai.durable_exec.dbos' not in sys.modules:
-        return False
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
-
-    return isinstance(durability, DBOSDurability) and durability.in_durable_context
 
 
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
@@ -1071,7 +1057,11 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         in_temporal = in_temporal_workflow()
         bridge = _lambda_bridge()
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
-        sequential = any(_runs_under_dbos(w.agent) for w in self._by_name.values())
+        # Without Lambda's branches, an engine that identifies steps by start order could replay one concurrent
+        # sub-agent's results into another call.
+        sequential = branches is None and any(
+            runs_units_by_start_order(BaseDurabilityCapability.from_agent(w.agent)) for w in self._by_name.values()
+        )
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
         limits = _resolve_resource_limits(self.resource_limits)
         capture = PrintCapture()
