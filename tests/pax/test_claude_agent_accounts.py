@@ -63,6 +63,8 @@ async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(
     monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'sk-ant-oat-from-the-environment')
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-from-the-environment')
     monkeypatch.setenv('ANTHROPIC_PROFILE', 'another-org')
+    # Claude Code would keep the login there instead, in another profile's store.
+    monkeypatch.setenv('CLAUDE_SECURESTORAGE_CONFIG_DIR', str(tmp_path / 'elsewhere'))
     store = SettingsStore(tmp_path / 'config.db')
     message = await login_command(['claude-agent@work'], codex=codex(), store=store)
     directory = config_dir() / 'claude-agent' / 'work'
@@ -71,6 +73,9 @@ async def test_login_runs_claude_codes_own_sign_in_in_the_profile_directory(
     assert (login, login_capture) == ([CLI, 'auth', 'login'], False)
     assert (status, status_capture) == ([CLI, 'auth', 'status', '--json'], True)
     assert login_env['CLAUDE_CONFIG_DIR'] == status_env['CLAUDE_CONFIG_DIR'] == str(directory)
+    assert (
+        login_env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == status_env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == str(directory)
+    )
     assert login_env['PATH'] == os.environ['PATH']
     for env in (login_env, status_env):
         assert (env['CLAUDE_CODE_OAUTH_TOKEN'], env['ANTHROPIC_API_KEY'], env['ANTHROPIC_PROFILE']) == ('', '', '')
@@ -183,9 +188,10 @@ def test_the_logout_command_quotes_the_directory(monkeypatch: pytest.MonkeyPatch
         return Path('/home/me/My Config') / profile
 
     monkeypatch.setattr(claude_agent, 'profile_dir', profile_dir)
-    assert "run `CLAUDE_CONFIG_DIR='/home/me/My Config/work' claude auth logout`." in claude_agent.sign_out_message(
-        'work'
-    )
+    assert (
+        "run `CLAUDE_CONFIG_DIR='/home/me/My Config/work' "
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR='/home/me/My Config/work' claude auth logout`."
+    ) in claude_agent.sign_out_message('work')
 
 
 async def test_signing_out_from_the_menu_says_the_sign_in_stays(tmp_path: Path, claude: FakeClaude) -> None:
@@ -246,7 +252,8 @@ async def test_signing_out_only_forgets_the_account(tmp_path: Path, claude: Fake
     message = sign_out(store, item)
     directory = config_dir() / 'claude-agent' / 'work'
     assert message.startswith('Removed claude-agent@work from the list.')
-    assert f'CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude auth logout' in message
+    quoted = shlex.quote(str(directory))
+    assert f'CLAUDE_CONFIG_DIR={quoted} CLAUDE_SECURESTORAGE_CONFIG_DIR={quoted} claude auth logout' in message
     assert accounts(store) == []
     assert directory.is_dir()
 

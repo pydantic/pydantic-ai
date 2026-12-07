@@ -107,7 +107,7 @@ async def login(*, profile: str, store: SettingsStore | None, execute: Execute |
     target = account(ACCOUNT, profile)
     cli = await to_thread.run_sync(executable)
     directory, fresh = await to_thread.run_sync(_prepare, profile)
-    env = {**os.environ, **_ELSEWHERE_LOGINS, 'CLAUDE_CONFIG_DIR': str(directory)}
+    env = {**os.environ, **_ELSEWHERE_LOGINS, **_profile_env(directory)}
     code, _ = await to_thread.run_sync(run, [cli, 'auth', 'login'], env, False)
     status = await _status(run, cli, env) if code == 0 else None
     if status is None or not status.logged_in:
@@ -119,6 +119,11 @@ async def login(*, profile: str, store: SettingsStore | None, execute: Execute |
         store.add_account(StoredAccount(provider=ACCOUNT, profile=profile, label=status.email, plugin_login=ACCOUNT))
     who = f' as {status.email}' if status.email else ''
     return f'Signed in to {target}{who}. Use {target}:MODEL.'
+
+
+def _profile_env(directory: Path) -> dict[str, str]:
+    """Claude Code keeps its login where `CLAUDE_SECURESTORAGE_CONFIG_DIR` says when it's set, so both name the profile."""
+    return {'CLAUDE_CONFIG_DIR': str(directory), 'CLAUDE_SECURESTORAGE_CONFIG_DIR': str(directory)}
 
 
 def _remove_empty(directory: Path) -> None:
@@ -148,7 +153,8 @@ def sign_out_message(profile: str) -> str:
     directory = profile_dir(profile)
     return (
         f'Removed {account(ACCOUNT, profile)} from the list. Claude Code keeps the sign-in in {directory}; '
-        f'to end it, run `CLAUDE_CONFIG_DIR={shlex.quote(str(directory))} claude auth logout`.'
+        f'to end it, run `{" ".join(f"{name}={shlex.quote(value)}" for name, value in _profile_env(directory).items())} '
+        'claude auth logout`.'
     )
 
 
