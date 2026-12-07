@@ -6227,20 +6227,14 @@ def _sendable_request_parts(
 
 
 def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelRequestPart]:
-    """A request's parts as a model adapter maps them, for a [custom model](../../models/overview.md#custom-models).
+    """A request's parts as the built-in adapters map them, for a [custom model](../../models/overview.md#custom-models).
 
-    After [`prepare_messages`][pydantic_ai.models.Model.prepare_messages], which `Agent` runs before every request, a
-    request holds [`SystemPromptPart`][pydantic_ai.messages.SystemPromptPart]s,
-    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart]s and
-    [`ToolReturnPart`][pydantic_ai.messages.ToolReturnPart]s, plus a
-    [`CompactionPart`][pydantic_ai.messages.CompactionPart] that a local compaction, such as Pydantic AI Harness's
-    `SummarizingCompaction`, stored as its summary. (A built-in model that renders a mid-conversation effort or
-    tool-availability change natively also keeps those parts; a custom model doesn't.) This renders the summary into a
-    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], as the built-in adapters send it: inside the frame that
-    says it's historical context, not new instructions. It also renders the deprecated `RetryPromptPart`, which
-    `prepare_messages` already converts, so that only matters to a caller of `Model.request` that skips it. Every
-    other part comes through unchanged, so an index into the request still lines up. It only renders: run
-    `prepare_messages` first, as `Agent` does, for its protections, such as breaking chat-template special tokens.
+    Renders a request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart]'s summary as a
+    [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], inside the frame that says it's historical context, not new
+    instructions, and the deprecated `RetryPromptPart` a direct `Model.request` call can still carry. Every other part
+    comes through unchanged, so an index into the request still lines up. It only renders: run
+    [`prepare_messages`][pydantic_ai.models.Model.prepare_messages] first, as `Agent` does, for its protections, such as
+    breaking chat-template special tokens.
     """
     return list(_sendable_request_parts(parts))
 
