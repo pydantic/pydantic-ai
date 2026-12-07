@@ -904,10 +904,11 @@ class TestWriteRules:
             ('cp -t', []),
             ('ln -s', []),
             ('cp -- --target-directory=tmp .agents/x', ['.agents/x', '.agents/x/--target-directory=tmp']),
-            ('cp -r a b && ln -s c d && install e f', ['b', 'b/a', 'd', 'd/c', 'f', 'f/e']),
+            ('cp -r a b && ln -s c d && install e f', ['b', 'b/a', 'c', 'd', 'd', 'd/c', 'f', 'f/e']),
             ('cat AGENTS.md', []),
             ('echo $(x) > f', None),
             ('/bin/r[m] f', None),
+            ('printf x >& AGENTS.md 2>&- 3>&1', ['AGENTS.md']),
         ],
     )
     def test_shell_write_targets(self, command: str, targets: list[str] | None) -> None:

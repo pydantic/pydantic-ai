@@ -36,6 +36,8 @@ _GLOB_LIMIT = 4096
 """Longer argument values aren't globbed, which could take quadratic time: ask and deny rules match them."""
 _COMMAND_LIMIT = 65536
 """Longer commands aren't parsed: no rule allows them, and they ask when an ask or deny command rule applies."""
+_DESCRIPTOR = re.compile(r'.*&(\d+|-)')
+"""A redirection to a file descriptor, such as `2>&1` or `>&-`, rather than to a file."""
 _HARMLESS_REDIRECTS = frozenset({('>', '/dev/null'), *(('>&', str(fd)) for fd in range(10))})
 
 
@@ -204,7 +206,7 @@ def _segments(command: str) -> list[_Segment] | None:
         else:
             target = True
             segment.redirected |= (token, following) not in _HARMLESS_REDIRECTS
-            if '>' in token and not token.endswith('&') and following and _is_word(following):
+            if '>' in token and following and _is_word(following) and not _DESCRIPTOR.fullmatch(f'{token}{following}'):
                 segment.targets.append(following)
             if segment.words and segment.words[-1].isdigit():
                 segment.descriptors.add(len(segment.words) - 1)
@@ -413,10 +415,11 @@ def _destinations(options: Sequence[str], operands: Sequence[str]) -> list[str]:
 def shell_write_targets(command: str) -> list[str] | None:
     """Best effort: the files a POSIX command writes, or `None` when it can't tell.
 
-    `None` is for a command too complex or too long to split, or one naming its program with a pattern. Otherwise it is the target of a `>` or `>>` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, and of `sed -i`
-    or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last operand, also
-    joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other commands, such as
-    `git apply` or `python x.py`, are not seen through.
+    `None` is for a command too complex or too long to split, or naming its program with a pattern. Otherwise it is
+    the target of a `>`, `>>` or `>&` redirection, the operands of `tee`, `rm`, `truncate`, `mv`, `ln`, and of
+    `sed -i` or `perl -i`, and the destination of `cp`, `install`, `ln` and `mv`: a `-t` directory, or the last
+    operand, also joined with each source's name, as for a directory. Scripts, `cd`, and commands that run other
+    commands, such as `git apply` or `python x.py`, are not seen through.
     """
     segments = None if len(command) > _COMMAND_LIMIT else _segments(command)
     if segments is None or _globbed_name(segments):
@@ -437,7 +440,8 @@ def shell_write_targets(command: str) -> list[str] | None:
         index, name = found
         options, operands = _split_options(segment.words[index + 1 :])
         if name in _WRITE_DESTINATION:
-            targets += [*(operands if name == 'mv' else ()), *_destinations(options, operands)]
+            # `mv` empties its sources, and a hard link from `ln` lets a later write reach its source.
+            targets += [*(operands if name in ('mv', 'ln') else ()), *_destinations(options, operands)]
         elif name in _WRITE_EVERY_OPERAND or any(_IN_PLACE_OPTION.fullmatch(arg) for arg in options):
             targets += operands
     return targets
