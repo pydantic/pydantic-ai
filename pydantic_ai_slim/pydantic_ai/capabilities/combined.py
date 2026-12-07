@@ -314,6 +314,12 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         )
 
     @property
+    def _can_wrap_toolset(self) -> bool:
+        return type(self).get_wrapper_toolset is not CombinedCapability.get_wrapper_toolset or any(
+            c.defer_loading is not True and c._can_wrap_toolset for c in self._dispatch
+        )
+
+    @property
     def has_wrap_run_event_stream(self) -> bool:
         return any(c.has_wrap_run_event_stream for c in self._dispatch)
 

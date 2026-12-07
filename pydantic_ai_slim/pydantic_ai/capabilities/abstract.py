@@ -538,6 +538,11 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         return type(self).get_wrapper_model is not AbstractCapability.get_wrapper_model
 
     @property
+    def _can_wrap_toolset(self) -> bool:
+        """Whether this capability can wrap the run's toolset: whether it overrides `get_wrapper_toolset`."""
+        return type(self).get_wrapper_toolset is not AbstractCapability.get_wrapper_toolset
+
+    @property
     def _has_prepare_model_request(self) -> bool:
         return type(self).prepare_model_request is not AbstractCapability.prepare_model_request
 

@@ -3038,6 +3038,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
       ]
     },
+    "AbstractCapability._can_wrap_toolset": {
+      "engines": [
+        "durable_exec"
+      ],
+      "kinds": [
+        "attribute_read"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._validate_runtime_capabilities.needs_registration"
+      ]
+    },
     "AbstractCapability._cancellation_error_types": {
       "engines": [
         "durable_exec"
@@ -3407,7 +3418,6 @@
         "override"
       ],
       "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability.get_wrapper_toolset",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_WrapperToolsetLeafRecorder.get_wrapper_toolset",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_added_leaves",
@@ -3785,17 +3795,6 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_transports.py::restore_telemetry_mcp_url_ids"
       ]
-    },
-    "CombinedCapability.get_wrapper_toolset": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
-      ]
     }
   },
   "pydantic_ai_slim/pydantic_ai/capabilities/instrumentation.py": {
@@ -3955,17 +3954,6 @@
       "sites": [
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_utils.py::<module>"
-      ]
-    },
-    "WrapperCapability.get_wrapper_toolset": {
-      "engines": [
-        "durable_exec"
-      ],
-      "kinds": [
-        "attribute_read"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>"
       ]
     },
     "WrapperCapability.wrapped": {

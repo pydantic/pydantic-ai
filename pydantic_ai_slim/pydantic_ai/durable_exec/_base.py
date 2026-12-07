@@ -317,15 +317,6 @@ def _same_attributes(values: dict[str, object], registered: dict[str, object], *
     return names == registered.keys() - exclude and all(values[name] == registered[name] for name in names)
 
 
-_PASSTHROUGH_WRAPPER_TOOLSETS = frozenset(
-    {
-        AbstractCapability.get_wrapper_toolset,
-        WrapperCapability.get_wrapper_toolset,
-        CombinedCapability.get_wrapper_toolset,
-    }
-)
-
-
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
     leaves: list[AbstractToolset[AgentDepsT]] = []
     toolset.apply(leaves.append)
@@ -1202,7 +1193,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         tool_config_key = self.engine_spec.tool_config_key
 
         def is_non_executing(leaf: AbstractToolset[AgentDepsT]) -> bool:
-            # Default-deny: only leaves known not to execute tools in the workflow are allowed.
+            # Only leaves known not to execute tools in the workflow are allowed; like `_reject_runtime_toolsets`,
+            # this trusts wrapper toolsets to delegate to the leaves they wrap.
             if not leaf._executes_tools:  # pyright: ignore[reportPrivateUsage]
                 return True
             return (
@@ -1226,11 +1218,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             # model ID crosses into the model request unit, so a per-run capability that chooses or wraps the
             # model there would be bypassed.
             # A per-run `get_wrapper_toolset` wraps outside this capability's, so `_reject_runtime_toolsets` misses it.
-            leaves = leaf_capabilities(capability)
             return (
                 contributes_executing_toolset(capability)
-                or any(type(leaf).get_wrapper_toolset not in _PASSTHROUGH_WRAPPER_TOOLSETS for leaf in leaves)
-                or any(collect_capability_operations(leaf) for leaf in leaves)
+                or capability._can_wrap_toolset
+                or any(collect_capability_operations(leaf) for leaf in leaf_capabilities(capability))
                 # Units rebuild the workspace from the construction-time capabilities, losing a per-run policy.
                 or capability._has_get_workspace
                 or capability.has_resolve_model_id

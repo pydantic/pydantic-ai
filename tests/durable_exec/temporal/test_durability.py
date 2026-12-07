@@ -4642,6 +4642,25 @@ class _HooksOnlyWrapper(WrapperCapability[None]):
     pass
 
 
+@dataclass
+class _PerRunToolsetWrapper(AbstractCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        return None
+
+
+class _ToolsetWrappingCombined(CombinedCapability[None]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[None]) -> AbstractToolset[None] | None:  # pragma: no cover
+        return None
+
+
+@dataclass
+class _PerRunWorkspace(AbstractCapability[None]):
+    def get_workspace(
+        self, ctx: RunContext[None], *, ref: WorkspaceRef | None
+    ) -> WorkspaceBackend | None:  # pragma: no cover
+        return None
+
+
 class _ModelWrappingCombined(CombinedCapability[None]):
     def get_wrapper_model(self, model: Model) -> Model | None:  # pragma: no cover
         return None
@@ -4669,6 +4688,13 @@ class _ModelWrappingCombined(CombinedCapability[None]):
             False,
             id='wrapper-over-model-wrapping-combined',
         ),
+        pytest.param(_PerRunToolsetWrapper(), False, id='wraps-toolsets'),
+        pytest.param(
+            _HooksOnlyWrapper(wrapped=_ToolsetWrappingCombined([_SkipEveryModelRequest()])),
+            False,
+            id='toolset-wrapping-combined',
+        ),
+        pytest.param(_PerRunWorkspace(), False, id='supplies-workspace'),
     ],
 )
 async def test_per_run_capability_needing_registration_rejected_inside_workflow(
