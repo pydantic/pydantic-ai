@@ -15,7 +15,7 @@ from pydantic_ai.workspaces import (
     WorkspaceBackend,
     WorkspaceRef,
 )
-from pydantic_ai.workspaces._authority_paths import merge_path_authority
+from pydantic_ai.workspaces._authority_paths import lowest_authority, merge_path_authority
 from pydantic_ai.workspaces._host import HostWorkspaceBackend
 
 from .abstract import AbstractCapability
@@ -99,8 +99,14 @@ class LocalWorkspace(AbstractCapability[AgentDepsT]):
         workspace: WorkspaceBackend = backend
         if self.read_only:
             workspace = ReadOnlyWorkspace(Workspace(workspace))
-        if self.authority != 'operator' or self.path_authority:
-            workspace = AuthorityWorkspace(
-                Workspace(workspace), authority=self.authority, path_authority=self.path_authority
-            )
+        # Lowered with the capability, such as by a spec loaded below `'operator'` authority: its files, and any path it
+        # names, carry no more than that ceiling. A `path_authority` above the default `authority` is the operator's
+        # own doing, and stays unless the ceiling is below it.
+        ceiling = self._authority_ceiling or 'operator'
+        authority = lowest_authority((self.authority, ceiling))
+        path_authority = {
+            path: lowest_authority((level, ceiling)) for path, level in (self.path_authority or {}).items()
+        }
+        if authority != 'operator' or path_authority:
+            workspace = AuthorityWorkspace(Workspace(workspace), authority=authority, path_authority=path_authority)
         return workspace

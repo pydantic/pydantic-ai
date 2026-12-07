@@ -333,7 +333,15 @@ class CombinedCapability(AbstractCapability[AgentDepsT]):
         is set on every child as well as on the container.
         """
         lowered = super().with_authority(authority)
-        return lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        rebound = lowered._rebound([child.with_authority(authority) for child in self.capabilities])
+        # A nested container whose subclass overrides `get_instructions` stays among the instruction sources without
+        # being a child, so it is lowered too: what it says is its own, not a child's.
+        owned = {id(child) for child in rebound.capabilities}
+        rebound._instruction_sources = [
+            source if id(source) in owned else _lowered_container(source, authority)
+            for source in rebound._instruction_sources
+        ]
+        return rebound
 
     def for_agent(self, agent: AbstractAgent[AgentDepsT, Any]) -> CombinedCapability[AgentDepsT]:
         new_caps = [capability._keep_authority(capability.for_agent(agent)) for capability in self.capabilities]
@@ -1441,3 +1449,18 @@ def _capability_active(capability: AbstractCapability[AgentDepsT], ctx: RunConte
     # `_build_run_capabilities`), which is also the key they're registered under, so we read
     # it directly rather than resolving the instance back to its run-local registry id.
     return capability.id is not None and ctx._is_deferred_capability_dispatch_active(capability.id)  # pyright: ignore[reportPrivateUsage]
+
+
+def _lowered_container(source: AbstractCapability[AgentDepsT], authority: Authority) -> AbstractCapability[AgentDepsT]:
+    """`source`, a container that no child stands for, with its own ceiling lowered to `authority`.
+
+    Its children were lowered when the container holding it was; this is the container's own instructions.
+    """
+    if not isinstance(source, CombinedCapability):
+        return source
+    lowered = AbstractCapability.with_authority(source, authority)
+    owned = {id(child) for child in lowered.capabilities}
+    lowered._instruction_sources = [
+        inner if id(inner) in owned else _lowered_container(inner, authority) for inner in lowered._instruction_sources
+    ]
+    return lowered

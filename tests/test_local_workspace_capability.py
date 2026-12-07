@@ -283,6 +283,28 @@ async def test_agent_spec_builds_a_read_only_local_workspace_with_user_authority
     assert result.workspace.read_only
 
 
+@pytest.mark.parametrize(('ceiling', 'expected'), [('none', 'none'), ('user', 'user')])
+async def test_a_lowered_local_workspace_lowers_its_files_and_the_paths_it_names(
+    tmp_path: Path, ceiling: Authority, expected: Authority
+) -> None:
+    """`with_authority`, as a spec loaded below `'operator'` applies it, caps the workspace's files, not only the capability."""
+    (tmp_path / 'AGENTS.md').write_text('root')
+    (tmp_path / 'trusted').mkdir()
+    (tmp_path / 'trusted' / 'AGENTS.md').write_text('trusted')
+    seen: list[Authority] = []
+
+    class Probe(AbstractCapability[Any]):
+        async def before_run(self, ctx: RunContext[Any]) -> None:
+            seen.extend(
+                [await ctx.workspace.authority_of('AGENTS.md'), await ctx.workspace.authority_of('trusted/AGENTS.md')]
+            )
+
+    workspace = LocalWorkspace(tmp_path, path_authority={str(tmp_path / 'trusted'): 'operator'}).with_authority(ceiling)
+    await Agent(TestModel(), capabilities=[workspace, Probe()]).run('go')
+
+    assert seen == [expected, expected]
+
+
 async def test_local_workspace_path_authority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / 'repo'
     root.mkdir()
