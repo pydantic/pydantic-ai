@@ -138,7 +138,7 @@ from pydantic_ai_harness.sub_agents import DelegationReports, DelegationTasks
 from pydantic_ai_harness.system_reminders import Reminder
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore
 
-from ..append_only import CLOCK, Fixture, discover_capabilities
+from ..append_only import CLOCK, Fixture, ToolCall, discover_capabilities
 from ..capability_cases import (
     ECHO,
     ECHO_STEPS,
@@ -504,6 +504,11 @@ class _FinishAtNextRequest(AbstractCapability[None]):
         else:
             self.release.release()
         return request_context
+
+
+_BACKGROUND_ECHO: tuple[ToolCall, ...] = (('echo', {'text': 'echoed from the background'}),)
+"""`ECHO` with text found nowhere else in the request: the background result becomes a capability part, which the voice
+check finds on the wire by its text, and `ECHO`'s `'hi'` also turns up inside other words, such as `this`."""
 
 
 def _background_echo(_: Path) -> list[AbstractCapability[None]]:
@@ -925,7 +930,7 @@ CASES: dict[str, CapabilityCase] = {
             lambda: (BackgroundTools[None](tools=['first']), BackgroundTools[None](tools=['second'])),
             _check_background_tools,
         ),
-        calls=Calls(ECHO, _background_echo, durable_steps=ECHO_STEPS, follow_ups=1),
+        calls=Calls(_BACKGROUND_ECHO, _background_echo, durable_steps=ECHO_STEPS, follow_ups=1),
     ),
     'BenchmarkInstructions': CapabilityCase(
         Combines(
