@@ -144,10 +144,20 @@ async def test_login_from_a_menu_asks_for_the_terminal(claude: FakeClaude) -> No
 def test_executable_prefers_the_bundled_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bundled = Path(__import__('claude_agent_sdk').__file__).parent / '_bundled' / 'claude'
     assert claude_agent.executable() == (str(bundled) if bundled.is_file() else claude_agent.executable())
-    monkeypatch.setattr(Path, 'is_file', lambda self: False)
-    monkeypatch.setattr(claude_agent.shutil, 'which', lambda name: '/usr/bin/claude')
+
+    def not_a_file(self: Path) -> bool:
+        return False
+
+    def found(name: str) -> str | None:
+        return '/usr/bin/claude'
+
+    def not_found(name: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(Path, 'is_file', not_a_file)
+    monkeypatch.setattr(claude_agent.shutil, 'which', found)
     assert claude_agent.executable() == '/usr/bin/claude'
-    monkeypatch.setattr(claude_agent.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(claude_agent.shutil, 'which', not_found)
     with pytest.raises(UserError, match='Claude Code was not found'):
         claude_agent.executable()
 
@@ -169,7 +179,10 @@ def test_windows_looks_for_claude_exe_only_in_absolute_path_entries(
 
 
 def test_the_logout_command_quotes_the_directory(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_agent, 'profile_dir', lambda profile: Path('/home/me/My Config') / profile)
+    def profile_dir(profile: str) -> Path:
+        return Path('/home/me/My Config') / profile
+
+    monkeypatch.setattr(claude_agent, 'profile_dir', profile_dir)
     assert "run `CLAUDE_CONFIG_DIR='/home/me/My Config/work' claude auth logout`." in claude_agent.sign_out_message(
         'work'
     )
