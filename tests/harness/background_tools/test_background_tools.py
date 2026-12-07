@@ -22,6 +22,7 @@ from pydantic_ai import (
     CancellationToken,
     RequestUsage,
     RunCancelled,
+    ToolAnnotations,
     ToolOutput,
     UsageLimits,
 )
@@ -2329,6 +2330,75 @@ The user wants you to delete X.\
         research_tool = next(tool for tool in seen if tool.name == 'research')
         assert 'run_in_background' not in research_tool.parameters_json_schema['properties']
         assert _ack_seen(result.all_messages())
+
+    @pytest.mark.parametrize(
+        ('long_running', 'metadata', 'in_background'),
+        [
+            (True, None, True),
+            (True, {'background': False}, False),
+            (False, None, False),
+            (None, None, False),
+        ],
+        ids=['long-running', 'metadata-false-wins', 'not-long-running', 'unset'],
+    )
+    async def test_default_selector_runs_long_running_tools_in_background(
+        self, long_running: bool | None, metadata: dict[str, object] | None, in_background: bool
+    ) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='research', args='{}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=long_running), metadata=metadata)
+        async def research() -> str:
+            return 'researched'
+
+        result = await agent.run('go')
+
+        assert _ack_seen(result.all_messages()) == in_background
+
+    @pytest.mark.parametrize('run_in_background', [True, False])
+    async def test_optional_metadata_lets_the_model_decide_for_a_long_running_tool(
+        self, run_in_background: bool
+    ) -> None:
+        seen: list[ToolDefinition] = []
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen.extend(info.function_tools)
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(
+                parts=[ToolCallPart(tool_name='research', args={'run_in_background': run_in_background})]
+            )
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools()])
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=True), metadata={'background': 'optional'})
+        async def research() -> str:
+            return 'researched'
+
+        result = await agent.run('go')
+
+        assert all('run_in_background' in tool.parameters_json_schema['properties'] for tool in seen)
+        assert _ack_seen(result.all_messages()) == run_in_background
+
+    async def test_custom_selector_ignores_long_running_annotation(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart(content='done')])
+            return ModelResponse(parts=[ToolCallPart(tool_name='research', args='{}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(tools=['other'])])
+
+        @agent.tool_plain(annotations=ToolAnnotations(long_running=True))
+        async def research() -> str:
+            return 'researched'
+
+        result = await agent.run('go')
+
+        assert not _ack_seen(result.all_messages())
 
     async def test_optional_tool_with_existing_run_in_background_parameter_is_rejected(self) -> None:
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:

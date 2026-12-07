@@ -32,6 +32,7 @@ from ._deferred import jsonable_validated_args
 from ._deferred_capabilities import LoadCapabilityCallPart
 from ._enqueue import within_ceiling
 from ._tool_status import (
+    DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
     FINAL_RESULT_PROCESSED,
     OUTPUT_EXECUTION_FAILED,
     OUTPUT_NOT_FINAL_RESULT,
@@ -857,6 +858,29 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Tracked like an output tool's status part, so retry-wins can replace it.
             self.winning_output_part = part
 
+    def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
+        """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
+
+        Re-prompting the model with the same token limit would only cut the arguments off again, so the call isn't
+        retried, as an output tool call isn't. When the response also has a final result, or an output tool call whose
+        arguments are valid, the call is retried as before instead, so a response with a valid output doesn't fail the
+        run. (`'exhaustive'` validates function tool calls before it runs any output tool, so the final result isn't
+        known yet then.) The output tool calls are only validated once the call is known to be cut off, so a response
+        that isn't doesn't run the output type's validators an extra time. Their validity is an approximation: the
+        capabilities' output validate hooks don't run, so an output tool call a hook would have repaired counts as
+        invalid here, and the run raises instead of retrying the cut-off call.
+        """
+        if (
+            not validated.args_valid
+            and self.final_result is None
+            and self.ctx.state.is_incomplete_tool_call(validated.call)
+            and not any(
+                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
+                for i in self.output_indices
+            )
+        ):
+            raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
+
     def _skip_function_call(self, call: _messages.ToolCallPart) -> Iterator[_messages.HandleResponseEvent]:
         """Record a 'not executed' stub for a call skipped because a final result was already processed.
 
@@ -906,6 +930,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+            self._raise_if_cut_off(validated)
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -1324,25 +1349,44 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             async for event in self._collect_deferred_calls():
                 yield event
 
-        if not self.final_result and self.deferred_calls:
-            async with aclosing(self._resolve_deferred_calls()) as events:
-                async for event in events:
-                    yield event
-        elif (
-            self.final_result
-            and isinstance(self.final_result.output, DeferredToolRequests)
-            and any(self.deferred_calls.values())
-        ):
-            # `run_stream()` ends on the calls deferred by their tool's kind before any tool runs. Calls a tool
-            # deferred while running (`CallDeferred`, `ApprovalRequired`) are still pending, so add them too, in
-            # tool-call order as `run()` reports them.
-            _with_deferred_tool_requests(
-                self.final_result.output,
-                _deferred_tool_requests(
-                    self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
-                ),
-                order=self.tool_calls,
+        if not self.final_result:
+            if self.deferred_calls:
+                async with aclosing(self._resolve_deferred_calls()) as events:
+                    async for event in events:
+                        yield event
+        elif isinstance(self.final_result.output, DeferredToolRequests):
+            if any(self.deferred_calls.values()):
+                # `run_stream()` ends on the calls deferred by their tool's kind before any tool runs. Calls a tool
+                # deferred while running (`CallDeferred`, `ApprovalRequired`) are still pending, so add them too, in
+                # tool-call order as `run()` reports them.
+                _with_deferred_tool_requests(
+                    self.final_result.output,
+                    _deferred_tool_requests(
+                        self.deferred_calls, self.deferred_metadata, self.deferred_validated_args, order=self.tool_calls
+                    ),
+                    order=self.tool_calls,
+                )
+        else:
+            for event in self._close_deferred_calls():
+                yield event
+
+    def _close_deferred_calls(self) -> Iterator[_messages.FunctionToolResultEvent]:
+        """Give a result to each call its tool deferred while running, since the run ended on a final result instead.
+
+        Every tool call needs a result in the history. Unlike a call skipped for the final result, these ran
+        and emitted their `FunctionToolCallEvent` then, so only the result event is emitted here.
+        """
+        deferred = [call for bucket in _DEFERRED_BUCKETS for call in self.deferred_calls[bucket]]
+        positions = {call.tool_call_id: index for index, call in enumerate(self.tool_calls)}
+        for call in sorted(deferred, key=lambda call: positions[call.tool_call_id]):
+            part = _messages.ToolReturnPart(
+                tool_name=call.tool_name,
+                content=DEFERRED_CALL_FINAL_ALREADY_PROCESSED,
+                tool_call_id=call.tool_call_id,
+                ui_visibility=call.ui_visibility,
             )
+            self.output_parts.append(part)
+            yield _messages.FunctionToolResultEvent(part)
 
     async def _collect_deferred_calls(self) -> AsyncIterator[_messages.AgentStreamEvent]:
         """Stub deferred calls (a final result was reached) or validate-and-collect them for resolution."""
@@ -1364,6 +1408,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
+            self._raise_if_cut_off(validated)
 
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
