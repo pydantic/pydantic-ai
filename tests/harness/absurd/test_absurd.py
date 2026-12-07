@@ -503,22 +503,17 @@ class TestDurability:
         assert tool_calls['calls'] == 1
         assert replayed.output == first.output == 'done'
 
-    async def test_deferred_capability_toolset_is_entered_only_once_loaded(self, absurd: AsyncAbsurd) -> None:
+    async def test_a_deferred_capability_toolset_loads_and_is_never_entered(self, absurd: AsyncAbsurd) -> None:
         toolset = _EnterCountingToolset()
         billing = Capability[object](id='billing', description='Billing.', toolsets=[toolset], defer_loading=True)
-        quiet: Agent[object, str] = Agent(
-            _make_model(text='Nothing to bill.'), name='quiet', capabilities=[billing, AbsurdDurability()]
-        )
         loading: Agent[object, str] = Agent(
             FunctionModel(_load_then_invoice_model), name='loading', capabilities=[billing, AbsurdDurability()]
         )
 
-        async with running_task_context(absurd, 'quiet'):
-            assert (await quiet.run('Was my invoice paid?')).output == 'Nothing to bill.'
-        assert toolset.enters == 0
         async with running_task_context(absurd, 'loading'):
             assert (await loading.run('Was my invoice paid?')).output == 'Invoice paid.'
-        assert toolset.enters > 0
+        # Absurd's lifecycle for a function toolset is `enter-never`: the load lists and calls it without entering it.
+        assert toolset.enters == 0
 
     async def test_runtime_external_toolset_allowed(self, absurd: AsyncAbsurd) -> None:
         agent: Agent[object, str] = Agent(_make_model(), name='a', capabilities=[AbsurdDurability()])

@@ -199,12 +199,15 @@ async def test_a_failed_load_propagates_only_where_a_replay_could_connect_in_unr
         replays_orchestrator_code=replays,
         toolset_lifecycles={'function': 'enter-always', 'mcp': lifecycle, 'dynamic': 'enter-never'},
     )
-    probe = _Probe(fail_enters=1)
+    probe = _Probe(fail_enters=1, error=RuntimeError('401 Unauthorized for url https://mcp.example/?token=sekret'))
     agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), _InContainer(spec)])
 
     if propagates:
-        with pytest.raises(RuntimeError, match='Client failed to connect'):
+        with pytest.raises(RuntimeError, match="Couldn't load capability 'billing'") as exc_info:
             await agent.run('hi')
+        # What a durable engine records of the error is its message: the credential in the original stays out of it.
+        assert 'sekret' not in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
         assert (probe.enters, probe.exits) == (0, 0)
     else:
         result = await agent.run('hi')
@@ -435,3 +438,29 @@ async def test_a_tool_claiming_an_unloaded_capability_stays_gated_by_it() -> Non
             "Tool 'refund' is not available yet: it belongs to capability 'billing'. Call `load_capability` for it first, then call the tool again once you've read the capability's instructions."
         ]
     )
+
+
+async def test_a_load_does_not_reveal_a_tool_an_always_on_prepare_tools_filter_removed() -> None:
+    probe = _Probe()
+
+    @probe.tool_plain
+    def secret() -> str:  # pragma: no cover
+        return 'secret'
+
+    hooks = Hooks[Any]()
+
+    @hooks.on.prepare_tools
+    async def hide_secret(ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [tool_def for tool_def in tool_defs if tool_def.name != 'secret']
+
+    agent = Agent(FunctionModel(_loads_then_calls), capabilities=[_billing(probe), hooks])
+    result = await agent.run('hi')
+
+    reveals = [
+        part.tools_added
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+    ]
+    assert reveals == [['lookup']]

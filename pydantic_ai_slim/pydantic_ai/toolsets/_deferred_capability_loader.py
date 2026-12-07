@@ -157,46 +157,47 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         # they treat as authoritative over user and tool-output pressure. They're never in both places, which
         # made models treat them as tool output again. A realtime session has no channel for those parts, so
         # the instructions still ride the return there.
-        tool_defs = await self._enter_and_list_tools(capability, capability_id, ctx)
+        await self._enter_toolsets(capability, capability_id, ctx)
         message = LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE.format(capability_id=capability_id)
         result: LoadCapabilityReturn = {'message': message}
         if ctx.realtime:
             parts = await resolve_loaded_capability_instructions(capability_id, self, ctx)
             if (text := InstructionPart.join([part for part in parts if part.content])) is not None:
                 result['instructions'] = text
-        tools = capability_tool_names(tool_defs, capability_id)
+        # Named from what the run's `prepare_tools` filters leave of the loaded capability's tools, not from the
+        # listing above, which they haven't seen: a tool they remove isn't revealed, even by name.
+        loaded_ctx = replace(ctx, loaded_capability_ids={*ctx.loaded_capability_ids, capability_id})
+        prepared = {name: tool.tool_def for name, tool in (await self.wrapped.get_tools(loaded_ctx)).items()}
+        tools = capability_tool_names(prepared, capability_id)
         return ToolReturn(return_value=result, tools=tools or None)
 
-    async def _enter_and_list_tools(
+    async def _enter_toolsets(
         self, capability: AbstractCapability[AgentDepsT], capability_id: str, ctx: RunContext[AgentDepsT]
-    ) -> dict[str, ToolDefinition]:
-        """Enter the toolsets `capability` owns, which waited for the load, and list the tools the load reveals.
+    ) -> None:
+        """Enter the toolsets `capability` owns, which waited for the load, listing their tools so that setup fails here.
 
         If that fails, whatever was entered exits and the capability stays unloaded: the model reads why, and a later
         load tries again. Where the engine replays container code that connects MCP servers outside any recorded unit,
         the error propagates instead, so the invocation fails and retries.
         """
         owned = owned_toolsets(self, capability)
-        tool_defs: dict[str, ToolDefinition] = {}
         try:
             for toolset in owned:
-                tool_defs.update(
-                    {name: tool.tool_def for name, tool in (await toolset.activate_and_list_tools(ctx)).items()}
-                )
+                await toolset.activate_and_list_tools(ctx)
         except Exception as error:
             for toolset in owned:
                 await toolset.deactivate()
+            message = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
+                capability_id=capability_id, error=_describe_error(error)
+            )
             if _connects_in_replayed_container_code(ctx):
                 # Connecting happens in container code no unit records, so on a replay the connect may succeed where
                 # this one failed, and the run would take the success branch against the recorded failure's
-                # response. Failing the invocation retries it, as a connect failure at run start does.
-                raise
-            raise ToolFailed(
-                LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
-                    capability_id=capability_id, error=_describe_error(error)
-                )
-            ) from error
-        return tool_defs
+                # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
+                # records is the message, naming the error's type alone, as for the model: the error's own message can
+                # hold a URL with credentials in its query.
+                raise RuntimeError(message) from error
+            raise ToolFailed(message) from error
 
 
 def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:
