@@ -1680,7 +1680,9 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         [`ToolReturn`][pydantic_ai.messages.ToolReturn] with those values under namespaced keys in
         `metadata` (`'mcp_meta'`, `'mcp_content_meta'`, `'mcp_user_content'`, `'mcp_user_content_meta'`)
         so they stay accessible to application code without reaching the model. Otherwise it returns the
-        mapped return value directly.
+        mapped return value directly. Because `ToolReturnPart.metadata` is untyped (`Any`),
+        [`BinaryContent`][pydantic_ai.messages.BinaryContent] items inside `'mcp_user_content'` come back
+        as plain JSON dicts after `ModelMessagesTypeAdapter` or durable-execution deserialization.
 
         Args:
             name: The name of the tool to call.
@@ -2353,8 +2355,21 @@ def _call_tool_result_to_wire(result: CallToolResult) -> dict[str, Any]:
     return wire
 
 
-_IGNORED_RESULT_META_KEYS = frozenset({'fastmcp', 'io.modelcontextprotocol/serverInfo'})
-"""Protocol and server-SDK `_meta` keys stamped onto every result rather than set by application code."""
+def _is_ignored_result_meta_key(key: str) -> bool:
+    """Whether a top-level `CallToolResult._meta` key is protocol- or SDK-internal rather than application metadata.
+
+    Per the [MCP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/index#meta),
+    `_meta` prefixes whose second dot-separated label is `'modelcontextprotocol'` or `'mcp'` (such as
+    `'io.modelcontextprotocol/serverInfo'` or `'io.modelcontextprotocol/related-task'`) are reserved for the
+    protocol. `'fastmcp'` is the FastMCP SDK's internal result-wrapping namespace.
+    """
+    if key == 'fastmcp':
+        return True
+    prefix, sep, _ = key.partition('/')
+    if not sep:
+        return False
+    labels = prefix.split('.')
+    return len(labels) >= 2 and labels[1] in {'modelcontextprotocol', 'mcp'}
 
 
 def _part_meta(part: mcp_types.ContentBlock) -> dict[str, Any] | None:
@@ -2422,7 +2437,7 @@ def _map_mcp_call_tool_result(result: CallToolResult) -> ToolResult:
     return_value = _select_mcp_return_value(result, assistant_parts)
 
     metadata: dict[str, Any] = {}
-    if result.meta and (cleaned := {k: v for k, v in result.meta.items() if k not in _IGNORED_RESULT_META_KEYS}):
+    if result.meta and (cleaned := {k: v for k, v in result.meta.items() if not _is_ignored_result_meta_key(k)}):
         metadata['mcp_meta'] = cleaned
 
     content_meta = [_part_meta(part) for part in assistant_parts]

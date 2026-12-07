@@ -6,8 +6,10 @@ import base64
 from typing import Any
 
 import pytest
+from pydantic import TypeAdapter
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import Instrumentation
 from pydantic_ai.exceptions import ModelRetry, ToolFailed
 from pydantic_ai.messages import (
     BinaryContent,
@@ -23,6 +25,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.instrumented import InstrumentationSettings
 
 from ._inline_snapshot import snapshot
 from .conftest import iter_message_parts, try_import
@@ -44,11 +47,16 @@ with try_import() as imports_successful:
 
     from pydantic_ai.mcp import MCPToolset
 
+    from .mcp_task_server import TASK_SERVER_UNAVAILABLE, TaskConfig, fastmcp_tasks
+
 with try_import() as ui_imports_successful:
     from ag_ui.core import RunAgentInput
 
     from pydantic_ai.ui.ag_ui import AGUIAdapter
     from pydantic_ai.ui.vercel_ai._utils import iter_metadata_chunks
+
+with try_import() as logfire_imports_successful:
+    from logfire.testing import CaptureLogfire
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='fastmcp or mcp not installed')
 
@@ -58,7 +66,7 @@ def _build_metadata_audience_server() -> FastMCP[None]:
     server: FastMCP[None] = FastMCP('metadata-audience-server')
     _register_meta_tools(server)
     _register_audience_tools(server)
-    _register_ui_safety_tools(server)
+    _register_reserved_and_ui_meta_tools(server)
     return server
 
 
@@ -161,7 +169,30 @@ def _register_meta_tools(server: FastMCP[None]) -> None:
         )
 
 
-def _register_ui_safety_tools(server: FastMCP[None]) -> None:
+def _register_reserved_and_ui_meta_tools(server: FastMCP[None]) -> None:
+    @server.tool()
+    async def reserved_meta_only() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[TextContent(type='text', text='bare')],
+            meta={
+                'io.modelcontextprotocol/related-task': {'taskId': 't1'},
+                'dev.mcp/internal': True,
+                'org.modelcontextprotocol.api/trace': 'x',
+                'com.mcp.tools/hint': 'y',
+            },
+        )
+
+    @server.tool()
+    async def non_reserved_prefixed_meta() -> FastMCPToolResult:
+        return FastMCPToolResult(
+            content=[TextContent(type='text', text='tagged')],
+            meta={
+                'io.modelcontextprotocol/related-task': {'taskId': 't1'},
+                'com.example.mcp/custom': 'kept',
+                'mcp/single-label': 'kept',
+            },
+        )
+
     @server.tool()
     async def meta_shaped_like_ui_event() -> FastMCPToolResult:
         return FastMCPToolResult(
@@ -238,12 +269,36 @@ def meta_server() -> FastMCP[None]:
 
 
 async def test_plain_and_empty_tools_keep_raw_return_shape(meta_server: FastMCP[None]):
-    """SDK/protocol `_meta` (`fastmcp`, `io.modelcontextprotocol/serverInfo`) must not wrap plain tools in `ToolReturn`."""
+    """SDK/protocol `_meta` (`fastmcp` and MCP-reserved prefixes) must not wrap plain tools in `ToolReturn`."""
     toolset = MCPToolset(meta_server)
     async with toolset:
         assert await toolset.direct_call_tool('echo', {'message': 'hi'}) == 'Echo: hi'
         assert await toolset.direct_call_tool('returns_none', {}) is None
         assert await toolset.direct_call_tool('empty_tool_result', {}) == []
+        assert await toolset.direct_call_tool('reserved_meta_only', {}) == 'bare'
+        non_reserved = await toolset.direct_call_tool('non_reserved_prefixed_meta', {})
+    assert non_reserved == snapshot(
+        ToolReturn(
+            return_value='tagged',
+            metadata={'mcp_meta': {'com.example.mcp/custom': 'kept', 'mcp/single-label': 'kept'}},
+        )
+    )
+
+
+@pytest.mark.skipif(imports_successful() and TASK_SERVER_UNAVAILABLE, reason='fastmcp-tasks not installed')
+async def test_plain_task_call_keeps_raw_return_shape():
+    """A plain `use_task=True` call returns the bare value even when protocol/SDK task metadata is stamped."""
+    server: FastMCP[None] = FastMCP('task-meta-server')
+    if fastmcp_tasks is not None:
+        server.add_extension(fastmcp_tasks.TasksExtension())
+
+    @server.tool(task=TaskConfig(mode='required'))
+    async def plain_task() -> str:
+        return 'task-done'
+
+    toolset = MCPToolset(server)
+    async with toolset:
+        assert await toolset.direct_call_tool('plain_task', {}, use_task=True) == 'task-done'
 
 
 async def test_top_level_meta_in_tool_return(meta_server: FastMCP[None]):
@@ -401,6 +456,7 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
             return ModelResponse(
                 parts=[
                     ToolCallPart(tool_name='audience_mixed', args={}, tool_call_id='call-audience'),
+                    ToolCallPart(tool_name='audience_user_rich', args={}, tool_call_id='call-rich'),
                     ToolCallPart(tool_name='multi_part_partial_meta', args={}, tool_call_id='call-meta'),
                     ToolCallPart(tool_name='all_user_audience', args={}, tool_call_id='call-all-user'),
                 ]
@@ -427,6 +483,11 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
                 {'return_value': ['ASSISTANT ONLY CONTENT', 'BOTH CONTENT', 'UNANNOTATED CONTENT']},
             ),
             (
+                'audience_user_rich',
+                'summary for model',
+                {'return_value': 'summary for model'},
+            ),
+            (
                 'multi_part_partial_meta',
                 '["plain","tagged"]',
                 {'return_value': ['plain', 'tagged']},
@@ -447,6 +508,17 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
     assert reloaded_returns['audience_mixed'].metadata == {'mcp_user_content': ['USER ONLY CONTENT']}
     assert 'USER ONLY CONTENT' not in reloaded_returns['audience_mixed'].model_response_str()
 
+    # BinaryContent items inside untyped `ToolReturnPart.metadata` deserialize as plain JSON dicts and can be rehydrated.
+    rich_meta = reloaded_returns['audience_user_rich'].metadata
+    assert isinstance(rich_meta, dict)
+    assert rich_meta['mcp_user_content'][0] == '{"chart": [1, 2]}'
+    assert isinstance(rich_meta['mcp_user_content'][1], dict)
+    assert TypeAdapter(BinaryImage).validate_python(rich_meta['mcp_user_content'][1]) == BinaryImage(
+        data=b'chart_bytes', media_type='image/png'
+    )
+    assert rich_meta['mcp_user_content_meta'] == [{'widget': 'chart-json'}, {'caption': 'Revenue'}]
+    assert reloaded_returns['audience_user_rich'].model_response_str() == 'summary for model'
+
     assert reloaded_returns['multi_part_partial_meta'].metadata == {
         'mcp_meta': {'request_id': 'req-1'},
         'mcp_content_meta': [None, {'part': 1}],
@@ -455,6 +527,33 @@ async def test_agent_run_and_roundtrip_do_not_leak_meta_or_user_audience(meta_se
 
     assert reloaded_returns['all_user_audience'].metadata == {'mcp_user_content': ['user-facing only']}
     assert reloaded_returns['all_user_audience'].model_response_str() == ''
+
+
+@pytest.mark.skipif(not logfire_imports_successful(), reason='logfire not installed')
+async def test_user_content_binary_redacted_when_include_binary_content_false(
+    meta_server: FastMCP[None], capfire: CaptureLogfire
+):
+    """`include_binary_content=False` redacts `BinaryContent` items inside `mcp_user_content` on tool spans."""
+
+    def model_func(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name='audience_user_rich', args={}, tool_call_id='c1')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model_func),
+        toolsets=[MCPToolset(meta_server)],
+        capabilities=[Instrumentation(settings=InstrumentationSettings(include_binary_content=False))],
+    )
+    async with agent:
+        await agent.run('Run')
+
+    spans = capfire.exporter.exported_spans_as_dict(parse_json_attributes=True)
+    tool_result = next(span for span in spans if span['name'] == 'execute_tool audience_user_rich')['attributes'][
+        'gen_ai.tool.call.result'
+    ]
+    user_img = tool_result['metadata']['mcp_user_content'][1]
+    assert user_img == snapshot({'type': 'blob', 'mime_type': 'image/png', 'modality': 'image'})
 
 
 @pytest.mark.skipif(not ui_imports_successful(), reason='ag-ui-protocol or starlette not installed')
