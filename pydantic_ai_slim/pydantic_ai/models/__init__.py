@@ -6239,7 +6239,8 @@ def sendable_request_parts(parts: Sequence[ModelRequestPart]) -> list[ModelReque
     [`UserPromptPart`][pydantic_ai.messages.UserPromptPart], as the built-in adapters send it: inside the frame that
     says it's historical context, not new instructions. It also renders the deprecated `RetryPromptPart`, which
     `prepare_messages` already converts, so that only matters to a caller of `Model.request` that skips it. Every
-    other part comes through unchanged, so an index into the request still lines up.
+    other part comes through unchanged, so an index into the request still lines up. It only renders: run
+    `prepare_messages` first, as `Agent` does, for its protections, such as breaking chat-template special tokens.
     """
     return list(_sendable_request_parts(parts))
 
