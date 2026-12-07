@@ -284,6 +284,8 @@ class TurnRequest:
     resume: TurnResume | None = None
     type_check_stubs: str | None = None
     """Type-check `code` against these stubs; only a fresh session's first snippet is type-checked."""
+    read_only_mounts: bool = False
+    """Downgrade `'read-write'` mounts to `'read-only'` for this turn (e.g. while `PlanMode` is active)."""
 
 
 @dataclass

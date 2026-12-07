@@ -18,7 +18,7 @@ from anyio.lowlevel import checkpoint
 from pydantic import BaseModel, JsonValue, ValidationError
 from rich.console import Console, RenderableType
 
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks, WrapperCapability
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability, Hooks
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai_harness.ask_user import AskUserRequest, AskUserResponse
@@ -60,11 +60,12 @@ from pydantic_ai_pax.plugins import (
     SessionStart,
     SidePanel,
     TaskCatalog,
+    TaskRenderer,
     TurnStart,
     bare_screen,
     collect,
 )
-from pydantic_ai_pax.plugins.compatibility import INCLUDED, Binds, included_by
+from pydantic_ai_pax.plugins.compatibility import AGENT_OWNER, INCLUDED, agent_skip_notice, binds, included_by
 from pydantic_ai_pax.plugins.describe import describe
 from pydantic_ai_pax.plugins.factories import build, scope, settings_capability
 from pydantic_ai_pax.plugins.git import ADD_USAGE, CHECKOUTS_DIR, checkout_dir, install_git_plugin
@@ -185,6 +186,8 @@ class SessionPlugins(Generic[DepsT]):
         enabled: bool = True,
         submit_prompt: Callable[[str], None] | None = None,
         send_input: SendInput | None = None,
+        wake: Callable[[], bool] | None = None,
+        can_wake: Callable[[], bool] | None = None,
         interrupt: Callable[[], bool] = lambda: False,
         sessions: SessionCatalog | None = None,
         setting: Callable[[str], JsonValue] | None = None,
@@ -200,19 +203,21 @@ class SessionPlugins(Generic[DepsT]):
         resolve_model: Callable[[str], Awaitable[Model | str]] | None = None,
         model_settings: Callable[[str], ModelSettings | None] | None = None,
         composer: ComposerAnswerer | None = None,
+        agent_includes: frozenset[str] = frozenset(),
     ) -> None:
         """Join `process`, the plugins every live session of this Pax shares.
 
         Without one, the session gets a process of its own over `store`, with `builtin` as the
         declarations shipped with Pax, as a host with one session does. `project` comes from the
-        session's `.clai/settings.json`; the store overrides it and the built-ins.
+        session's `.pax/settings.json` (or `.clai/settings.json` fallback); the store overrides it and the built-ins.
 
         `enabled=False` lists and loads no plugins at all, without changing anything saved, except those named
         in `kept`, which a host sets after construction, as `pax --web --agent` keeps `web`.
 
         `full_screen` is handed to every host; the shell binds it to the live renderer per prompt.
-        `conversation`, `status`, `submit_prompt`, `send_input`, `interrupt`, `sessions`, `setting`, `tasks`,
-        `workspace`, `default_model`, `default_model_name`, `composer`, and `commands` are handed to every host; see `PluginHost` for the defaults. `running`
+        `conversation`, `status`, `submit_prompt`, `send_input`, `wake`, `can_wake`, `interrupt`, `sessions`,
+        `setting`, `tasks`, `workspace`, `default_model`, `default_model_name`, `composer`, and `commands`
+        are handed to every host; see `PluginHost` for the defaults. `running`
         says whether a turn runs, `inputs` the prompt holding the input that waits for it, `queued` how much waits
         when there is no prompt, `forks` lists its background `/fork` runs, and `live_id` names the session in `host.live`, by default a new ID.
         """
@@ -232,6 +237,8 @@ class SessionPlugins(Generic[DepsT]):
         self._status = status
         self._submit_prompt = submit_prompt
         self._send_input = send_input
+        self._wake = wake
+        self._can_wake = can_wake
         self._interrupt = interrupt
         self._sessions = sessions
         self._setting = setting
@@ -253,8 +260,9 @@ class SessionPlugins(Generic[DepsT]):
         # Plugins unloaded while a turn runs, with their `session_end` reasons; `None` between turns.
         self._retired: list[tuple[str, LoadedPlugin[DepsT], SessionEndReason]] | None = None
         self.enabled = enabled
+        self._agent_includes = agent_includes
         self.kept: frozenset[str] = frozenset()
-        """With `enabled=False`, the plugins still listed, as their declarations say; ignored otherwise."""
+        """Plugins still listed with `enabled=False`, and never taken from an unapproved project declaration."""
         self._base = PluginHost[None](
             name='',
             console=console,
@@ -266,6 +274,8 @@ class SessionPlugins(Generic[DepsT]):
             status=status,
             submit_prompt=submit_prompt,
             send_input=send_input,
+            wake=wake,
+            can_wake=can_wake,
             interrupt=interrupt,
             commands=commands,
             sessions=sessions,
@@ -299,14 +309,16 @@ class SessionPlugins(Generic[DepsT]):
         return self._process.plugins_dir
 
     def _kept_entries(self, declared: Sequence[DeclaredPlugin]) -> list[DeclaredPlugin]:
-        """The `kept` plugins of `declared`, never a declaration only the project makes, which needs approving first.
+        """Apply `kept` to `declared`: drop unkept names when disabled, and never take an unapproved project declaration.
 
-        A repository can declare a kept name with its own factory; the shipped plugin stands in for it, and a
-        name only the project declares is left out.
+        A repository can declare a kept name with its own factory; the shipped plugin stands in for it until
+        `/plugins enable` approves the project's declaration, and a name only the project declares is left out.
         """
         kept: list[DeclaredPlugin] = []
         for item in declared:
             if item.name not in self.kept:
+                if self.enabled:
+                    kept.append(item)
                 continue
             if item.declaration is self._project.get(item.name):
                 if (shipped := self._process.builtin.get(item.name)) is None:
@@ -320,7 +332,7 @@ class SessionPlugins(Generic[DepsT]):
         if not (self.enabled or self.kept):
             return []
         declared = self._process.declared_entries(self._project, console=self._console)
-        if not self.enabled:
+        if not self.enabled or self.kept:
             declared = self._kept_entries(declared)
         refreshed: dict[str, PluginEntry[DepsT]] = {}
         for item in declared:
@@ -345,12 +357,15 @@ class SessionPlugins(Generic[DepsT]):
         return list(refreshed.values())
 
     def _loaded_includes(self) -> dict[str, frozenset[str]]:
-        """Each loaded plugin's name, with the factories it includes, from this session's own entries."""
-        return {
+        """Each loaded plugin's name, and the agent's own capabilities, mapped to the factories they include."""
+        includes = {
             name: _includes(entry.declaration.factory, entry.loaded)
             for name, entry in self._entries.items()
             if entry.loaded is not None
         }
+        if self._agent_includes:
+            includes[AGENT_OWNER] = self._agent_includes
+        return includes
 
     def _registration_order(self) -> list[PluginEntry[DepsT]]:
         """Shipped plugins first, in declaration order, then everything else by name.
@@ -391,7 +406,7 @@ class SessionPlugins(Generic[DepsT]):
 
     def _guarded(self, name: str, capability: AgentCapability[DepsT]) -> AgentCapability[DepsT]:
         built = self._from_settings.get(name)
-        if built is None or capability is not built or _binds(built, Hooks):
+        if built is None or capability is not built or binds(built, Hooks):
             return capability
         if name not in self._guards:
             self._guards[name] = PluginGuard[DepsT](built, plugin=name)
@@ -415,7 +430,11 @@ class SessionPlugins(Generic[DepsT]):
 
     def renderers(self) -> list[Renderer]:
         """Consulted before the default display, in load order."""
-        return [loaded.plugin.render for loaded in self._loaded.values() if loaded.plugin.has_render]
+        return [loaded.plugin.render for loaded in self._loaded.values() if _has_render(loaded.plugin)]
+
+    def task_renderers(self) -> list[TaskRenderer]:
+        """Consulted for each delegated task's non-delta stream events, in load order."""
+        return [loaded.plugin.render_task for loaded in self._loaded.values() if _has_render_task(loaded.plugin)]
 
     def status_segments(self) -> list[StatusSegment]:
         """Appended to the status row, in load order."""
@@ -457,19 +476,7 @@ class SessionPlugins(Generic[DepsT]):
         self._process.join(self)
         failures: list[PluginLoadFailed] = []
         for entry in self._registration_order():
-            if not self._loads_at_start(entry):
-                continue
-            try:
-                await self.load(entry.name, fresh=fresh)
-            except PluginError as exc:
-                if not _module_absent(entry, exc.error):
-                    failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
-                    self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
-            # Settings another build saved are expected in a shared database, not a problem to
-            # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
-            ignored = self._entries[entry.name].ignored
-            if ignored is not None:
-                _LOGGER.debug('%s', ignored)
+            await self._start_entry(entry, fresh=fresh, failures=failures)
         # A process-scoped plugin loaded for this launch alone, as `--web` loads `web`, joins every session.
         for name, loaded in self._process.shared_plugins():
             # After it has started: one that fails to start is not joined.
@@ -490,14 +497,26 @@ class SessionPlugins(Generic[DepsT]):
             entry.name in self._process.launch and entry.declaration is not self._project.get(entry.name)
         )
 
-    def _loads_at_start(self, entry: PluginEntry[DepsT]) -> bool:
-        """Whether `load_all` loads `entry`: enabled or launched, not loaded yet, and not included in a loaded plugin."""
-        # From what is loaded now: a plugin loaded earlier in this loop may include this one.
-        return (
-            self.wanted(entry)
-            and entry.loaded is None
-            and included_by(entry.declaration.factory, self._loaded_includes()) is None
-        )
+    async def _start_entry(self, entry: PluginEntry[DepsT], *, fresh: bool, failures: list[PluginLoadFailed]) -> None:
+        """Load one wanted, unloaded startup entry, or notice once when the agent already provides it."""
+        if not self.wanted(entry) or entry.loaded is not None:
+            return
+        # From what is loaded now: a plugin loaded earlier in `load_all` may include this one.
+        if (owner := included_by(entry.declaration.factory, self._loaded_includes())) is not None:
+            if owner == AGENT_OWNER and self._process.note_agent_skip(entry.name):
+                self._console.print(agent_skip_notice(entry.name), style=theme.color(theme.WARNING), markup=False)
+            return
+        try:
+            await self.load(entry.name, fresh=fresh)
+        except PluginError as exc:
+            if not _module_absent(entry, exc.error):
+                failures.append(PluginLoadFailed(plugin=entry.name, error=exc.error))
+                self._console.print(str(exc), style=theme.color(theme.ERROR), markup=False)
+        # Settings another build saved are expected in a shared database, not a problem to
+        # announce on every start: `/plugins` shows the notice. `load` refreshed the entries.
+        ignored = self._entries[entry.name].ignored
+        if ignored is not None:
+            _LOGGER.debug('%s', ignored)
 
     async def load(self, name: str, *, fresh: bool = False) -> None:
         """Import, build the plugin, collect its contributions, and fire `session_start`.
@@ -574,7 +593,7 @@ class SessionPlugins(Generic[DepsT]):
         ) -> AskUserResponse | None:
             return await here().ask_in_composer(request, approval=approval, preamble=preamble)
 
-        submit_prompt, send_input, setting = self._submit_prompt, self._send_input, self._setting
+        submit_prompt, send_input, wake, setting = self._submit_prompt, self._send_input, self._wake, self._setting
         host = PluginHost[DepsT](
             name=entry.name,
             console=self._console,
@@ -590,6 +609,8 @@ class SessionPlugins(Generic[DepsT]):
             send_input=(lambda text, images: here().send_input(text, images=images))
             if process and send_input
             else send_input,
+            wake=(lambda: here().wake()) if process and wake else wake,
+            can_wake=(lambda: here().can_wake) if process and self._can_wake else self._can_wake,
             interrupt=(lambda: here().interrupt()) if process else self._interrupt,
             commands=self._commands,
             sessions=self._sessions,
@@ -986,7 +1007,7 @@ class SessionPlugins(Generic[DepsT]):
         """Open the plugin's settings menu, then load it again if its saved settings changed."""
         _requested('configure', name)
         async with self._settings_open(name) as loaded:
-            if not loaded.plugin.has_configure:
+            if not _has_configure(loaded.plugin):
                 raise ValueError(f'Plugin {name} has no settings menu; replace its declaration with /plugins add.')
             return await loaded.plugin.configure()
 
@@ -1048,7 +1069,7 @@ class SessionPlugins(Generic[DepsT]):
     def configurable(self, name: str) -> bool:
         """Whether the plugin is loaded and offers a settings menu by overriding `configure`."""
         loaded = self._entry(name).loaded
-        return loaded is not None and loaded.plugin.has_configure
+        return loaded is not None and _has_configure(loaded.plugin)
 
     async def _configure_new(self, name: str, message: str) -> str:
         """After enable or add, open a newly loaded plugin's settings menu, if it has one."""
@@ -1202,18 +1223,6 @@ class _HerePlugins(Generic[DepsT]):
         return await self._here().edit_settings(name, edit)
 
 
-def _binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
-    """Whether any part of `capability` is a `kind`."""
-    if isinstance(capability, kind):
-        return True
-    # `apply` does not descend into a wrapper's lone leaf, so look behind every wrapper too.
-    if isinstance(capability, WrapperCapability) and _binds(capability.wrapped, kind):
-        return True
-    parts: list[AbstractCapability[DepsT]] = []
-    capability.apply(parts.append)
-    return any(part is not capability and _binds(part, kind) for part in parts)
-
-
 def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
     """The factories a loaded plugin includes, given the capabilities it actually binds."""
     bound: list[AbstractCapability[DepsT]] = [
@@ -1222,21 +1231,39 @@ def _includes(factory: str, loaded: LoadedPlugin[DepsT]) -> frozenset[str]:
     return frozenset(
         included
         for included, kind in INCLUDED.get(factory, {}).items()
-        if any(_binds(capability, kind) for capability in bound)
+        if any(binds(capability, kind) for capability in bound)
     )
 
 
 def _check_not_included(entry: PluginEntry[DepsT]) -> None:
-    """Refuse to turn on a plugin that a loaded plugin already includes."""
+    """Refuse to turn on a plugin that the agent or a loaded plugin already includes."""
+    if entry.included_in == AGENT_OWNER:
+        raise ValueError(f'{entry.name} is already provided by the agent.')
     if entry.included_in is not None:
         raise ValueError(f'{entry.name} is included in {entry.included_in}; disable {entry.included_in} to use it.')
+
+
+def _has_configure(plugin: Plugin[BaseModel, DepsT]) -> bool:
+    """Whether `plugin` offers a settings menu, by overriding `settings_menu` or `configure`."""
+    cls = type(plugin)
+    return cls.settings_menu is not Plugin.settings_menu or cls.configure is not Plugin.configure
+
+
+def _has_render(plugin: Plugin[BaseModel, DepsT]) -> bool:
+    """Whether `plugin` overrides `render`."""
+    return type(plugin).render is not Plugin.render
+
+
+def _has_render_task(plugin: Plugin[BaseModel, DepsT]) -> bool:
+    """Whether `plugin` overrides `render_task`."""
+    return type(plugin).render_task is not Plugin.render_task
 
 
 def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
     """A `/plugins` row for `host.plugins`, with the settings model and saved settings of a loaded plugin."""
     loaded = entry.loaded
     model = loaded.plugin.settings_type if loaded is not None else NoSettings
-    settings = loaded.plugin.host.settings(model) if loaded is not None and model is not NoSettings else None
+    settings = loaded.plugin.current_settings() if loaded is not None and model is not NoSettings else None
     return PluginInfo(
         name=entry.name,
         description=describe(entry.declaration.factory, entry.path),
@@ -1247,7 +1274,7 @@ def _info(entry: PluginEntry[DepsT]) -> PluginInfo:
         error=entry.error,
         notice=entry.ignored,
         provides=loaded.summary() if loaded is not None else '',
-        has_menu=loaded is not None and loaded.plugin.has_configure,
+        has_menu=loaded is not None and _has_configure(loaded.plugin),
         settings_menu=loaded is not None and loaded.plugin.settings_menu() is not None,
         settings_model=None if settings is None else model,
         settings=settings,
