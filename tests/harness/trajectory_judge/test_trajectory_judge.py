@@ -1092,7 +1092,7 @@ class TestCadence:
         # Due again, but the first evaluation is still blocked on the gate: skipped.
         await run_cap.after_model_request(ctx, request_context=request_context, response=_text_response())
         gate.set()
-        await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=_WAIT)
+        await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=READINESS_WAIT_TIMEOUT)
         assert calls == 1
 
         # With the evaluation settled, the next tick launches a fresh one.
@@ -1140,7 +1140,7 @@ class TestFailureHandling:
 
         @agent.tool_plain
         async def work() -> str:
-            await asyncio.wait_for(failed.wait(), timeout=_WAIT)
+            await asyncio.wait_for(failed.wait(), timeout=READINESS_WAIT_TIMEOUT)
             await asyncio.sleep(0)
             return 'worked'
 
@@ -1236,7 +1236,7 @@ class TestFailureHandling:
             await run_cap.after_model_request(
                 ctx, request_context=_request_context(ctx, _hi_request()), response=_text_response()
             )
-            await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=_WAIT)
+            await asyncio.wait_for(ctx.in_flight.wait_idle(), timeout=READINESS_WAIT_TIMEOUT)
             return 'run-result'
 
         with pytest.raises(RuntimeError, match='judge exploded'):
