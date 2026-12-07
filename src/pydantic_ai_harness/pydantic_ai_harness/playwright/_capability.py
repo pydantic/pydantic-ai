@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
-from pydantic_ai.durable_exec._base import BaseDurabilityCapability
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
@@ -32,7 +31,7 @@ if TYPE_CHECKING:
 
     from playwright.async_api import StorageState
 
-    from pydantic_ai.agent import AbstractAgent
+    from pydantic_ai.durable_exec import DurabilityEngineSpec
 
 _INSTRUCTIONS = """\
 You have a real web browser powered by Playwright. Use it for pages the lighter tools cannot handle:
@@ -106,9 +105,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     Egress: by default the agent can reach any public host; `allowed_domains`
     bounds that, and `block_private_addresses` (on by default) refuses private,
     loopback, link-local and other reserved addresses even under open egress.
-    Neither is a general security boundary: an unanswered DNS lookup is refused
-    but Chromium resolves the name again before it connects, so rebinding is not
-    closed, and a proxy-based enforcement mode is tracked in
+    Each blocks what the docs say it blocks, and nothing more: an unanswered DNS
+    lookup is refused but Chromium resolves the name again before it connects, so
+    rebinding is not closed, and a proxy-based enforcement mode is tracked in
     https://github.com/pydantic/pydantic-ai/issues/9204. Set
     `allowed_domains` when the agent may act on untrusted input.
 
@@ -129,8 +128,9 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
 
     Durable execution (e.g. `TemporalDurability`) is not supported: durability
     replays tool calls as activities and a live Chromium page cannot survive
-    replay or worker restart, so combining both on one agent raises `UserError`
-    at agent construction.
+    replay or worker restart, so combining both on one agent, or wrapping the
+    agent in a deprecated wrapper agent such as `TemporalAgent`, raises
+    `UserError` at construction.
     """
 
     headless: bool = True
@@ -329,31 +329,12 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         """Two under one `id` are one browser stated twice; two that disagree raise rather than merge."""
         return one_per_id(capabilities)
 
-    def for_agent(self, agent: AbstractAgent[AgentDepsT, object]) -> AbstractCapability[AgentDepsT]:
-        """Refuse to bind to a durable-execution agent.
+    def durable_unsupported_reason(self, spec: DurabilityEngineSpec) -> str | None:
+        """Refuse every durable engine: a live Chromium page cannot be checkpointed across durable units or worker restarts.
 
-        Durable execution (e.g. `TemporalDurability`) wraps the toolsets captured
-        at agent construction and replays tool calls as activities. A live
-        Chromium page cannot be checkpointed across activity boundaries or worker
-        restarts, so the composition cannot work; without this guard it fails
-        deep inside the first browser tool call instead.
-
-        Detection matches `BaseDurabilityCapability`, the shared base of the
-        bundled Temporal/DBOS/Prefect integrations. Pydantic AI exposes no public
-        marker for the durability tier, and the `innermost` ordering position is
-        not one: `InputGuard` also declares `innermost`, so ordering alone would
-        reject the supported guard-plus-browser composition.
+        Without this, the composition fails deep inside the first browser tool call instead.
         """
-        siblings: list[AbstractCapability[AgentDepsT]] = []
-        agent.root_capability.apply(siblings.append)
-        for sibling in siblings:
-            if isinstance(sibling, BaseDurabilityCapability):
-                raise UserError(
-                    'PlaywrightBrowser does not support durable execution (e.g. TemporalDurability): '
-                    'a live Chromium browser cannot survive activity replay or worker restart. '
-                    'Run the browser agent outside the durable agent, or remove the durability capability.'
-                )
-        return self
+        return f'a live Chromium browser cannot survive {spec.durable_unit_noun} replay or worker restart'
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PlaywrightBrowser[AgentDepsT]:
         """Create per-run connection state; a default CDP context may share pages with other runs."""

@@ -1,15 +1,17 @@
-"""Publish size-dependent review statuses from trusted default-branch code."""
+"""Publish the review statuses and the `.github/` change gate from trusted default-branch code."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
+from urllib.parse import urlencode
 
 from pr_gates import ChangedFile, Commit, GateError, GhCli, Label, Verdict
 from publish_douwebot_review import (
@@ -22,14 +24,52 @@ from publish_douwebot_review import (
 from publish_pr_review_checks import MARKER as PR_REVIEW_CHECKS_MARKER
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-ReviewGate = Literal['douwebot']
+ReviewGate = Literal['douwebot', 'github-dir', 'dispositions']
 Size = Literal['size: S', 'size: M', 'size: L', 'size: XL']
 CommitStatus = Literal['pending', 'success', 'failure']
 REVIEW_CONTEXTS: dict[ReviewGate, str] = {
     'douwebot': 'Gate: clean douwebot approval',
+    'github-dir': 'Gate: .github changes by a maintainer',
+    'dispositions': 'Gate: review findings dispositioned',
 }
+# The security policy and the threat model decide what counts as a vulnerability and how one is reported, so the
+# `.github/` gate guards them as well.
+PROTECTED_ROOT_FILES = frozenset({'SECURITY.md', 'THREAT_MODEL.md'})
+PROTECTED_DESCRIPTION = '`.github/`, `SECURITY.md` or `THREAT_MODEL.md`'
+# Dependabot owns the action-pin bumps in `.github/workflows/` and holds no repository permission of its own.
+# Exact logins, not a `*[bot]` glob: `pydanty[bot]` builds branches out of outside text.
+GITHUB_DIR_BOTS = frozenset({'dependabot[bot]'})
+# The `before` of the push that created a branch.
+NO_COMMIT = '0' * 40
 # The douwebot prompt in `bots.yml` asks for this prefix on every optional finding.
 OPTIONAL_FINDING_PREFIX = 'Optional:'
+# Review bots by REST login. `finding_reviewer` tells the `github-actions[bot]` reviewers apart by receipt.
+REVIEWER_LOGINS: dict[str, str] = {
+    'chatgpt-codex-connector[bot]': 'Codex',
+    'claude[bot]': 'Claude',
+    'coderabbitai[bot]': 'CodeRabbit',
+    'Copilot': 'Copilot',
+    'cursor[bot]': 'Cursor',
+    'devin-ai-integration[bot]': 'Devin',
+    'github-advanced-security[bot]': 'CodeQL',
+    'macroscopeapp[bot]': 'Macroscope',
+    'pydanty[bot]': 'pydanty',
+    'veria-ai[bot]': 'Veria',
+}
+# gh-aw reviews share `github-actions[bot]`; each run's receipt names its workflow.
+GH_AW_REVIEWERS: dict[str, str] = {
+    'pydantic/pydantic-ai/pydantic-ai-pr-review': 'CI Review',
+    # Retired, but an open PR's head can still carry its comments.
+    'pydantic/pydantic-ai/pydantic-ai-ui-security-review': 'UI security review',
+}
+# Resolving a thread settled a finding started before this time. GitHub records no resolution time.
+# Delete this baseline once no open PR has a bot thread started before it.
+RESOLVED_THREADS_STARTED_BEFORE = datetime(2026, 11, 27, 2, tzinfo=UTC)
+# A reply's first line in this form answers its finding; the reply can open with an attribution line.
+DISPOSITION = re.compile(
+    r'^(?:Fixed in (?P<sha>[0-9a-f]{7,40})\b|Tracked in #(?P<number>[1-9][0-9]{0,8})\b|(?P<declined>Declined: \S))',
+    re.MULTILINE,
+)
 
 
 class ReviewUser(BaseModel):
@@ -42,9 +82,13 @@ class ReviewUser(BaseModel):
 
 class _Repository(BaseModel):
     id: int = Field(gt=0)
+    full_name: str
 
 
-class _Head(Commit):
+class _Branch(Commit):
+    """A pull request's head or base: its branch, its commit and the repository that holds it."""
+
+    ref: str
     repo: _Repository
 
 
@@ -52,8 +96,11 @@ class ReviewPullRequest(BaseModel):
     """The live head, base, and labels that determine the review bar."""
 
     state: Literal['open', 'closed']
-    head: _Head
-    base: Commit
+    number: int
+    html_url: str
+    user: ReviewUser
+    head: _Branch
+    base: _Branch
     labels: list[Label]
     changed_files: int
 
@@ -74,9 +121,21 @@ class ReviewComment(BaseModel):
 
     id: int
     pull_request_review_id: int
+    # REST omits it on a thread's first comment and points every reply at that comment.
+    in_reply_to_id: int | None = None
     user: ReviewUser
     original_commit_id: str
+    created_at: datetime
     body: str
+
+
+class Push(BaseModel):
+    """One update of a branch in the repository activity log, and the account that made it."""
+
+    before: str
+    after: str
+    # `None` for an account GitHub has since deleted.
+    actor: ReviewUser | None
 
 
 class ReviewRun(BaseModel):
@@ -147,11 +206,19 @@ class ReviewGitHub(Protocol):
     """The metadata needed by the review gates."""
 
     def pull_request(self) -> ReviewPullRequest: ...
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]: ...
+    def changed_files(self) -> list[ChangedFile]: ...
+    def permission(self, login: str) -> str: ...
     def size(self, pull: ReviewPullRequest) -> Size: ...
     def reviews(self) -> list[Review]: ...
     def review_comments(self) -> list[ReviewComment]: ...
     def resolved_comment_ids(self) -> set[int]: ...
     def verified_review_run(self, run_id: int, head: str) -> bool: ...
+    def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]: ...
+    def merge_base(self, base: str, head: str) -> str: ...
+    def head_pushes(self, repo: str, ref: str) -> list[Push]: ...
+    def protected_files(self, sha: str) -> dict[str, str]: ...
+    def issue_created_at(self, number: int) -> datetime | None: ...
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None: ...
 
 
@@ -162,23 +229,120 @@ def review_verdicts(
     comments: list[ReviewComment],
     resolved: set[int],
 ) -> dict[ReviewGate, Verdict]:
-    """Apply the size-dependent review bar to a live metadata snapshot."""
-    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict()}
+    """Apply the `.github/` change gate and the size-dependent review bar to a live metadata snapshot."""
+    verdicts: dict[ReviewGate, Verdict] = {'douwebot': Verdict(), 'github-dir': github_dir_change(github, pull)}
     size = github.size(pull)
     size_labels = {label.name for label in pull.labels if label.name.startswith('size:')}
+    if not size_labels:
+        # The status description keeps only 140 characters, so the next step must fit in them.
+        next_step = (
+            'PR Bots labels a PR whose author has write access, or with `trusted:ci-run`.'
+            if pull.head.repo.id == pull.base.repo.id
+            else 'PR Bots skips fork PRs. A maintainer recreates the change as a same-repository PR.'
+        )
+        verdicts['douwebot'].failures.append(f'No size label (computed `{size}`): {next_step}')
+        return verdicts
     if size_labels != {size}:
-        for verdict in verdicts.values():
-            verdict.failures.append(f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.')
+        verdicts['douwebot'].failures.append(
+            f'Expected exactly the recomputed `{size}` label; found {sorted(size_labels)!r}.'
+        )
         return verdicts
     if size == 'size: S':
-        for verdict in verdicts.values():
-            verdict.summary.append(
-                'Size S: automated review enforcement is skipped; the manual merge bar still applies.'
-            )
+        verdicts['douwebot'].summary.append(
+            'Size S: automated review enforcement is skipped; the manual merge bar still applies.'
+        )
         return verdicts
 
     verdicts['douwebot'] = douwebot_approval(github, pull, reviews, comments, resolved)
     return verdicts
+
+
+def is_protected(path: str) -> bool:
+    """Whether only a maintainer may change `path`."""
+    return path.startswith('.github/') or path in PROTECTED_ROOT_FILES
+
+
+def github_dir_change(github: ReviewGitHub, pull: ReviewPullRequest) -> Verdict:
+    """Files under `.github/` run with the repository's credentials, so only a maintainer may change them.
+
+    The same holds for `PROTECTED_ROOT_FILES`, which define the security boundary. A pull request runs its own copy
+    of `protect-github-dir.yml`, which a fork can edit; this verdict comes from default-branch code. It judges the
+    author, then every account that pushed a change the head still carries. Resolved permission is the trust signal:
+    an app pushes branches into this repository without holding write access, and `author_association` misreports
+    private org members.
+    """
+    protected = sorted(
+        {
+            path
+            for file in github.changed_files()
+            for path in (file.filename, file.previous_filename)
+            if path is not None and is_protected(path)
+        }
+    )
+    if not protected:
+        return Verdict(summary=[f'No file in {PROTECTED_DESCRIPTION} changed.'])
+    author = pull.user
+    if not may_change_github_dir(github, author):
+        return Verdict(
+            failures=[f'Only a maintainer may change {PROTECTED_DESCRIPTION}; this PR changes {", ".join(protected)}.']
+        )
+    if failures := github_dir_push_failures(github, pull, protected):
+        return Verdict(failures=failures)
+    return Verdict(
+        summary=[f'@{author.login} and every account that pushed these changes may change {PROTECTED_DESCRIPTION}.']
+    )
+
+
+def may_change_github_dir(github: ReviewGitHub, user: ReviewUser | None) -> bool:
+    """A person with write access, or an allowlisted bot."""
+    return user is not None and (
+        user.login in GITHUB_DIR_BOTS or (user.type == 'User' and github.permission(user.login) in {'write', 'admin'})
+    )
+
+
+def github_dir_push_failures(github: ReviewGitHub, pull: ReviewPullRequest, protected: list[str]) -> list[str]:
+    """Name each account that may not change `protected` and pushed a change to it that the head still carries.
+
+    The repository activity log names the account behind each update of the branch, by `git push` or through the
+    API, while a commit's author and committer are whatever its creator wrote. The walk follows each update's
+    `before` back from the head to the update that created the branch, or to a commit on the base branch. A push
+    counts for a path only when it changed the file and the head still differs from the file before that push. A
+    merge of the base branch that changes only other files, or a push a later push reverts, does not count; a merge
+    that combines the base branch's change to a file with the pull request's own change to it does.
+    """
+    head = pull.head.sha
+    permitted = {pull.user.login: True}
+    files: dict[str, dict[str, str]] = {}
+    pushed: dict[str, set[str]] = {}
+    expected = head
+    for push in github.head_pushes(pull.head.repo.full_name, pull.head.ref):
+        # Updates after the evaluated head, and those of an earlier branch with the same name, lead elsewhere.
+        if push.after != expected:
+            continue
+        login = push.actor.login if push.actor else 'ghost'
+        if login not in permitted:
+            permitted[login] = may_change_github_dir(github, push.actor)
+        if not permitted[login]:
+            before = github.merge_base(pull.base.sha, push.after) if push.before == NO_COMMIT else push.before
+            for sha in {before, push.after, head} - files.keys():
+                files[sha] = github.protected_files(sha)
+            old, new, now = files[before], files[push.after], files[head]
+            pushed.setdefault(login, set()).update(
+                path for path in protected if old.get(path) != new.get(path) and old.get(path) != now.get(path)
+            )
+        if push.before == NO_COMMIT:
+            break
+        expected = push.before
+    else:
+        if github.merge_base(pull.base.sha, expected) != expected:
+            return [
+                'The repository activity log does not trace this branch back to its base, so its pushers are unknown.'
+            ]
+    return [
+        f'Only a maintainer may change {PROTECTED_DESCRIPTION}; @{login} pushed {", ".join(sorted(paths))}.'
+        for login, paths in sorted(pushed.items())
+        if paths
+    ]
 
 
 def douwebot_approval(
@@ -250,16 +414,130 @@ def other_review_receipt(comment: ReviewComment, parent: Review | None) -> bool:
     """gh-aw and PR Review Checks give their reviews separate receipts despite sharing the account."""
     if parent and PR_REVIEW_CHECKS_MARKER.search(parent.body):
         return True
+    return gh_aw_reviewer(comment, parent) is not None
+
+
+def gh_aw_reviewer(comment: ReviewComment, parent: Review | None) -> str | None:
+    """Name the gh-aw workflow whose receipt the comment or its parent review carries."""
     receipt = f'{parent.body if parent else ""}\n{comment.body}'
-    return any(
-        f'<!-- gh-aw-workflow-call-id: {workflow} -->' in receipt
-        or f'[gh-aw-workflow-call-id]: # "{workflow.replace("/", "%2F")}"' in receipt
-        for workflow in (
-            'pydantic/pydantic-ai/pydantic-ai-pr-review',
-            # Retired, but an open PR's head can still carry its comments.
-            'pydantic/pydantic-ai/pydantic-ai-ui-security-review',
-        )
+    return next(
+        (
+            reviewer
+            for workflow, reviewer in GH_AW_REVIEWERS.items()
+            if f'<!-- gh-aw-workflow-call-id: {workflow} -->' in receipt
+            or f'[gh-aw-workflow-call-id]: # "{workflow.replace("/", "%2F")}"' in receipt
+        ),
+        None,
     )
+
+
+def finding_reviewer(comment: ReviewComment, parent: Review | None) -> str | None:
+    """Name the registered reviewer that started a thread, or `None` for a bot nobody registered."""
+    if comment.user.login != 'github-actions[bot]':
+        return REVIEWER_LOGINS.get(comment.user.login)
+    if parent and DOUWEBOT_MARKER.search(parent.body):
+        return 'douwebot'
+    if parent and PR_REVIEW_CHECKS_MARKER.search(parent.body):
+        return 'PR Review Checks'
+    return gh_aw_reviewer(comment, parent)
+
+
+def _rejection(
+    login: str,
+    line: re.Match[str],
+    finding: ReviewComment,
+    reviewer: str | None,
+    pull: ReviewPullRequest,
+    writers: set[str],
+    own: set[str],
+    opened: dict[str, datetime],
+) -> str | None:
+    """Why a disposition reply does not answer its finding, or `None` when it does."""
+    writer = login in writers
+    if reviewer is None and not writer:
+        return f'only write access answers a thread no registered reviewer started, and `{login}` has none'
+    if not writer and login != pull.user.login:
+        return f'`{login}` is neither the PR author nor a user with write access'
+    if sha := line['sha']:
+        return None if sha in own else f'`{sha}` is not a commit of this PR'
+    if number := line['number']:
+        if (at := opened.get(number)) is None:
+            return f'#{number} is not another issue or PR'
+        return None if writer or at >= finding.created_at else f'#{number} was opened before the finding'
+    optional = reviewer == 'douwebot' and finding.body.startswith(OPTIONAL_FINDING_PREFIX)
+    return None if writer or optional else '`Declined:` needs write access'
+
+
+def finding_dispositions(
+    github: ReviewGitHub,
+    pull: ReviewPullRequest,
+    reviews: list[Review],
+    comments: list[ReviewComment],
+    resolved: set[int],
+) -> Verdict:
+    """Every inline thread a review bot started, on any head, needs a person's recorded answer.
+
+    A reply counts from the PR author or from write access. A reply line `Fixed in <sha>` names a commit of this PR,
+    and `Tracked in #N` another issue or PR, opened at or after the finding unless the replier has write access.
+    `Declined: <reason>` counts from write access, and from the author on a douwebot `Optional:` finding.
+    On a thread no registered reviewer started, only a reply from write access counts.
+    A resolved thread started before `RESOLVED_THREADS_STARTED_BEFORE` is settled, whatever bot started it.
+    """
+    parents = {review.id: review for review in reviews}
+    findings = [comment for comment in comments if comment.in_reply_to_id is None and comment.user.type == 'Bot']
+    answers: dict[int, list[tuple[str, re.Match[str]]]] = {}
+    finding_ids = {finding.id for finding in findings}
+    for comment in comments:
+        if (
+            comment.in_reply_to_id in finding_ids
+            and comment.user.type == 'User'
+            and (line := DISPOSITION.search(comment.body))
+        ):
+            answers.setdefault(comment.in_reply_to_id, []).append((comment.user.login, line))
+    lines = [line for replies in answers.values() for _, line in replies]
+    own = github.own_commits(pull.base.sha, pull.head.sha, {line['sha'] for line in lines if line['sha']})
+    tracked = {number for line in lines if (number := line['number']) and int(number) != pull.number}
+    opened = {number: at for number in tracked if (at := github.issue_created_at(int(number)))}
+    repliers = {login for replies in answers.values() for login, _ in replies}
+    writers = {login for login in repliers if github.permission(login) in {'write', 'admin'}}
+    unanswered: list[str] = []
+    unregistered: list[str] = []
+    for finding in findings:
+        if finding.created_at < RESOLVED_THREADS_STARTED_BEFORE and finding.id in resolved:
+            continue
+        url = f'{pull.html_url}#discussion_r{finding.id}'
+        reviewer = finding_reviewer(finding, parents.get(finding.pull_request_review_id))
+        name = f'the {reviewer} finding' if reviewer else f'the `{finding.user.login}` thread'
+        if reviewer is None:
+            unregistered.append(f'{url}: no registered reviewer started this `{finding.user.login}` thread.')
+        rejections = [
+            _rejection(login, line, finding, reviewer, pull, writers, own, opened)
+            for login, line in answers.get(finding.id, [])
+        ]
+        if None in rejections:
+            continue
+        reasons = '; '.join(reason for reason in rejections if reason)
+        unanswered.append(
+            f'{url}: {name} has no accepted disposition reply: {reasons}.'
+            if reasons
+            else f'{url}: {name} has no disposition reply.'
+        )
+    summary = [f'{len(findings)} review bot findings.']
+    if unregistered:
+        summary += [
+            f'{len(unregistered)} review bot threads have no registered reviewer, so only a reply from write access '
+            'answers them. Register the bot in `REVIEWER_LOGINS`, or see #14014 for a `github-actions[bot]` thread '
+            'without a receipt.',
+            *unregistered,
+        ]
+    failures: list[str] = []
+    if unanswered:
+        failures += [
+            f'{len(unanswered)} of {len(findings)} review bot findings need a reply: '
+            '`Fixed in <sha>`, `Tracked in #N` or `Declined: <reason>`.',
+            *unanswered,
+        ]
+    return Verdict(summary=summary, failures=failures)
 
 
 def settled_optional_finding(comment: ReviewComment, parent: Review | None, resolved: set[int]) -> bool:
@@ -275,6 +553,20 @@ def settled_optional_finding(comment: ReviewComment, parent: Review | None, reso
 def review_order(review: Review) -> tuple[float, int]:
     """Order submitted decisions chronologically, including reviews created as drafts."""
     return (review.submitted_at.timestamp() if review.submitted_at else 0, review.id)
+
+
+def _disposition_verdict(
+    github: ReviewGitHub,
+    pull: ReviewPullRequest,
+    reviews: list[Review],
+    comments: list[ReviewComment],
+    resolved: set[int],
+) -> tuple[Verdict, bool]:
+    """A failed disposition lookup fails only its own status and the job; the douwebot verdict stands."""
+    try:
+        return finding_dispositions(github, pull, reviews, comments, resolved), False
+    except (GateError, ValidationError, OSError) as error:
+        return Verdict(failures=[f'{type(error).__name__}: {error}']), True
 
 
 def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
@@ -296,16 +588,25 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
                 print('Observed PR head is no longer open/current; no new statuses written.')
                 return 0
             head = pull.head.sha
+            # Commit statuses belong to the head commit, so open PRs at one head share every `Gate:` status.
+            if shared := github.pulls_sharing_head(pull):
+                others = ', '.join(f'#{number}' for number in shared)
+                failure = f'Several open PRs share this head commit. Close all but one and rerun PR Review Gates, or push a new commit. Others: {others}'
+                verdicts = {gate: Verdict(failures=[failure]) for gate in REVIEW_CONTEXTS}
+                break
             reviews = github.reviews()
             comments = github.review_comments()
             resolved = github.resolved_comment_ids()
             verdicts = review_verdicts(github, pull, reviews, comments, resolved)
-            # A push, relabel or thread resolution during the API reads must not publish an old snapshot.
+            verdicts['dispositions'], failed = _disposition_verdict(github, pull, reviews, comments, resolved)
+            # A push, relabel, thread resolution or new PR at the head during the API reads must not
+            # publish an old snapshot.
             if (
                 github.pull_request() == pull
                 and github.reviews() == reviews
                 and github.review_comments() == comments
                 and github.resolved_comment_ids() == resolved
+                and not github.pulls_sharing_head(pull)
             ):
                 break
         else:
@@ -330,10 +631,43 @@ def reconcile_reviews(github: ReviewGitHub, env: Mapping[str, str]) -> int:
     return int(failed)
 
 
+class _Permission(BaseModel):
+    permission: str
+
+
+class _CommitComparison(BaseModel):
+    status: str
+
+
+class _Issue(BaseModel):
+    created_at: datetime
+
+
+class _TreeEntry(BaseModel):
+    path: str
+    mode: str
+    type: str
+    sha: str
+
+
+class _Tree(BaseModel):
+    tree: list[_TreeEntry]
+    truncated: bool
+
+
+class _PullHead(BaseModel):
+    state: Literal['open', 'closed']
+    head: Commit
+
+
+_PERMISSION = TypeAdapter(_Permission)
+_ISSUE = TypeAdapter(_Issue)
+_COMMIT_PAGES = TypeAdapter(list[list[Commit]])
 _SIZED_FILE_PAGES = TypeAdapter(list[list[_SizedFile]])
 _SIZED_FILES = TypeAdapter(list[_SizedFile])
 _REVIEW_PAGES = TypeAdapter(list[list[Review]])
 _COMMENT_PAGES = TypeAdapter(list[list[ReviewComment]])
+_PUSH_PAGES = TypeAdapter(list[list[Push]])
 _JOB_PAGES = TypeAdapter(list[_Jobs])
 _THREAD_PAGES = TypeAdapter(list[_ThreadsPage])
 # A douwebot finding always starts its own thread, so the first comment identifies it.
@@ -352,16 +686,49 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 
 
 class ReviewGhCli(GhCli):
-    """Review metadata and commit statuses through the shared GitHub client."""
+    """Review metadata through `GH_TOKEN`, and commit statuses through `status_token`."""
 
-    def __init__(self, repo: str, number: int) -> None:
+    def __init__(self, repo: str, number: int, status_token: str) -> None:
         super().__init__(repo, number)
         self._owner, self._name = repo.split('/')
         self._number = number
+        self._status_token = status_token
 
     def pull_request(self) -> ReviewPullRequest:
         """Read current PR metadata, never an event's stale labels/head."""
         return ReviewPullRequest.model_validate_json(self._api(self._pull))
+
+    def pulls_sharing_head(self, pull: ReviewPullRequest) -> list[int]:
+        """The other open PRs whose head is this PR's head.
+
+        GitHub keeps every PR's head at `refs/pull/<n>/head`, a closed PR's included. The commit-to-PR
+        endpoints list no fork PR, and listing every open PR takes a request per 100 of them.
+        """
+        listed = subprocess.run(
+            ['git', 'ls-remote', 'origin', 'refs/pull/*/head'], capture_output=True, text=True, check=False
+        )
+        if listed.returncode:
+            raise GateError(f'Cannot list pull request heads: {listed.stderr.strip()}')
+        candidates = sorted(
+            int(ref.split('/')[2])
+            for sha, ref in (line.split('\t') for line in listed.stdout.splitlines())
+            if sha == pull.head.sha and ref != f'refs/pull/{pull.number}/head'
+        )
+        return [
+            number
+            for number in candidates
+            if (other := _PullHead.model_validate_json(self._api(f'{self._repo}/pulls/{number}'))).state == 'open'
+            and other.head.sha == pull.head.sha
+        ]
+
+    def permission(self, login: str) -> str:
+        """Fail closed: an account the endpoint cannot resolve has no write access."""
+        try:
+            permission = _PERMISSION.validate_json(self._api(f'{self._repo}/collaborators/{login}/permission'))
+        except GateError as error:
+            print(f'No repository permission for @{login}: {error}')
+            return 'none'
+        return permission.permission
 
     def size(self, pull: ReviewPullRequest) -> Size:
         """Use the same Git-attribute-aware calculation as PR Bots."""
@@ -425,7 +792,9 @@ class ReviewGhCli(GhCli):
         run = ReviewRun.model_validate_json(self._api(f'{self._repo}/actions/runs/{run_id}'))
         if not (
             run.path == '.github/workflows/bots.yml'
-            and run.event == 'pull_request_target'
+            # Receipts on heads reviewed before `bots.yml` moved to `pull_request` come from `main`'s copy
+            # on `pull_request_target`. `main` no longer has that trigger, so no new run can carry it.
+            and run.event in {'pull_request', 'pull_request_target'}
             and run.name == 'PR Bots'
             and run.head_sha == head
             and run.conclusion == 'success'
@@ -437,6 +806,66 @@ class ReviewGhCli(GhCli):
         jobs: dict[str, str | None] = {job.name: job.conclusion for page in pages for job in page.jobs}
         return jobs.get('douwebot') == 'success' and jobs.get('Publish douwebot review') == 'success'
 
+    def own_commits(self, base: str, head: str, shas: set[str]) -> set[str]:
+        """Return the given SHAs, full or abbreviated, that name a commit this PR adds to its base."""
+        if not shas:
+            return set()
+        pages = _COMMIT_PAGES.validate_json(self._api('--paginate', '--slurp', f'{self._pull}/commits?per_page=100'))
+        listed = [commit.sha for page in pages for commit in page]
+        own = {sha for sha in shas if any(commit.startswith(sha) for commit in listed)}
+        # The endpoint lists at most 250 commits; past that, compare each unmatched SHA with both ends.
+        if len(listed) < 250:
+            return own
+        for sha in shas - own:
+            try:
+                # The compare endpoint finds a fork's commit only by its full SHA.
+                full = Commit.model_validate_json(self._api(f'{self._repo}/commits/{sha}')).sha
+                after_base = self._api(f'{self._repo}/compare/{base}...{full}?per_page=1')
+                in_head = self._api(f'{self._repo}/compare/{full}...{head}?per_page=1')
+            except GateError as error:
+                if 'HTTP 404' in str(error) or 'HTTP 422' in str(error):
+                    continue
+                raise
+            if _CommitComparison.model_validate_json(after_base).status in {'ahead', 'diverged'} and (
+                _CommitComparison.model_validate_json(in_head).status in {'ahead', 'identical'}
+            ):
+                own.add(sha)
+        return own
+
+    def head_pushes(self, repo: str, ref: str) -> list[Push]:
+        """Every recorded update of branch `ref`, newest first, from `repo`, the repository that holds the branch."""
+        query = urlencode({'ref': f'refs/heads/{ref}', 'per_page': 100})
+        pages = _PUSH_PAGES.validate_json(self._api('--paginate', '--slurp', f'repos/{repo}/activity?{query}'))
+        return [push for page in pages for push in page]
+
+    def protected_files(self, sha: str) -> dict[str, str]:
+        """The mode and blob of each protected file at a commit; a fork's commits resolve here too."""
+        root = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{sha}'))
+        files = {
+            entry.path: f'{entry.mode} {entry.sha}'
+            for entry in root.tree
+            if entry.path in PROTECTED_ROOT_FILES and entry.type != 'tree'
+        }
+        directory = next((entry.sha for entry in root.tree if entry.path == '.github' and entry.type == 'tree'), None)
+        if directory is None:
+            return files
+        tree = _Tree.model_validate_json(self._api(f'{self._repo}/git/trees/{directory}?recursive=1'))
+        if tree.truncated:
+            raise GateError(f'GitHub truncated the `.github/` tree at {sha}.')
+        return files | {
+            f'.github/{entry.path}': f'{entry.mode} {entry.sha}' for entry in tree.tree if entry.type != 'tree'
+        }
+
+    def issue_created_at(self, number: int) -> datetime | None:
+        """The issues endpoint also serves pull requests; `None` when the number names neither."""
+        try:
+            issue = _ISSUE.validate_json(self._api(f'{self._repo}/issues/{number}'))
+        except GateError as error:
+            if 'HTTP 404' in str(error) or 'HTTP 410' in str(error):
+                return None
+            raise
+        return issue.created_at
+
     def status(self, head: str, gate: ReviewGate, state: CommitStatus, description: str, url: str) -> None:
         """Latest-per-context commit statuses replace a previous failing verdict."""
         payload: dict[str, str] = {
@@ -445,13 +874,22 @@ class ReviewGhCli(GhCli):
             'description': description,
             'target_url': url,
         }
-        self._api('--method', 'POST', '--input', '-', f'{self._repo}/statuses/{head}', input=json.dumps(payload))
+        self._api(
+            '--method',
+            'POST',
+            '--input',
+            '-',
+            f'{self._repo}/statuses/{head}',
+            input=json.dumps(payload),
+            token=self._status_token,
+        )
 
 
 def main() -> int:
     """Evaluate the verified PR or merge group pinned by the workflow."""
     env = os.environ
-    return reconcile_reviews(ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0')), env)
+    github = ReviewGhCli(env['GITHUB_REPOSITORY'], int(env.get('PR_NUMBER') or '0'), env['GATE_STATUS_TOKEN'])
+    return reconcile_reviews(github, env)
 
 
 if __name__ == '__main__':

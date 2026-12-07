@@ -285,8 +285,14 @@ def _identity(leg: Leg) -> str:
 
 def _lane_values(job_name: str, leg: Leg, route: str) -> dict[str, str]:
     env = _mapping(_job(job_name).get('env', {}))
-    context = {**_context('merge_group', route), 'matrix': leg}
-    return {name: _text(_render(env[name], context)) for name in LANE_VARS if name in env}
+    values: dict[str, str] = {}
+    # A check either event enforces needs a leg the pull request keeps.
+    for event_name in ('pull_request', 'merge_group'):
+        context = {**_context(event_name, route), 'matrix': leg}
+        for name in LANE_VARS:
+            if name in env and (value := _text(_render(env[name], context))) not in ('', 'false'):
+                values[name] = value
+    return values
 
 
 # --- Tests ------------------------------------------------------------------------------------------------------------
@@ -300,6 +306,17 @@ def test_ci_runs_on_the_merge_queue_without_cancelling_it():
     cancel_in_progress = _mapping(workflow['concurrency'])['cancel-in-progress']
     for event_name, cancels in (('pull_request', True), ('merge_group', False), ('push', False)):
         assert _render(cancel_in_progress, {'github': {'event_name': event_name}}) is cancels
+
+
+def test_merge_groups_stop_a_matrix_at_its_first_failed_leg():
+    """A merge group's `cancel-after-` job acts once the whole matrix has finished, so its legs must fail fast."""
+    jobs = _mapping(_workflow()['jobs'])
+    matrix_jobs = [name for name in jobs if 'strategy' in _mapping(jobs[name])]
+    assert matrix_jobs
+    for name in matrix_jobs:
+        fail_fast = _mapping(_mapping(jobs[name])['strategy'])['fail-fast']
+        for event_name, stops in (('merge_group', True), ('pull_request', False), ('push', False)):
+            assert _render(fail_fast, {'github': {'event_name': event_name}}) is stops, (name, event_name)
 
 
 @pytest.mark.parametrize('route', ROUTES)
@@ -317,10 +334,7 @@ def test_pull_requests_run_a_subset_of_the_full_matrix(job_name: str, route: str
 def test_pull_requests_keep_every_leg_that_carries_a_check(job_name: str, route: str):
     reduced = {_identity(leg) for leg in _expand(job_name, 'pull_request', route)}
     for leg in _expand(job_name, 'merge_group', route):
-        lanes = {
-            name: value for name, value in _lane_values(job_name, leg, route).items() if value not in ('', 'false')
-        }
-        if lanes:
+        if lanes := _lane_values(job_name, leg, route):
             assert _identity(leg) in reduced, f'{job_name} {leg} sets {lanes} but a pull request skips it'
 
 
@@ -335,6 +349,13 @@ def test_pull_requests_test_the_oldest_and_newest_python(job_name: str):
     assert {versions[0], versions[-1]} <= reduced
 
 
+def _all_extras_splits(version: str, route: str) -> int:
+    """The shards `test-all-extras` splits a Python version's tests into on a route."""
+    if version == '3.11':
+        return 3 if route == 'harness_only' else 4
+    return 1 if route == 'harness_only' else 2
+
+
 @pytest.mark.parametrize('event_name', ('pull_request', 'push', 'merge_group'))
 @pytest.mark.parametrize('route', ('full', 'harness_only'))
 def test_all_extras_shards_match_the_partition(event_name: str, route: str):
@@ -344,17 +365,15 @@ def test_all_extras_shards_match_the_partition(event_name: str, route: str):
     if event_name != 'pull_request':
         versions.add('3.12')
     expected: set[tuple[str, int]] = {
-        (version, shard)
-        for version in versions
-        for shard in range(1, (3 if version == '3.11' else 1 if route == 'harness_only' else 2) + 1)
+        (version, shard) for version in versions for shard in range(1, _all_extras_splits(version, route) + 1)
     }
     legs = _expand('test-all-extras', event_name, route)
     assert len(legs) == len(expected)
     assert {(leg['python-version'], leg['shard']) for leg in legs} == expected
     assert job['timeout-minutes'] == 20
     for leg in legs:
-        version = leg['python-version']
-        splits = 3 if version == '3.11' else 1 if route == 'harness_only' else 2
+        version = _text(leg['python-version'])
+        splits = _all_extras_splits(version, route)
         context = {**_context(event_name, route), 'matrix': leg}
         assert _render(env['SPLITS'], context) == splits
         assert _render(env['SHARD'], context) == leg['shard']
@@ -371,6 +390,35 @@ def test_every_dependency_resolution_runs_on_a_pull_request():
     resolutions = {_text(leg['resolution']) for leg in _expand('test-durable-exec', 'pull_request')}
     assert resolutions == {'locked', 'lowest'}
     assert _expand('test-lowest-versions', 'pull_request')
+
+
+@pytest.mark.parametrize('event_name', ('pull_request', 'merge_group'))
+def test_durable_exec_runs_each_suite_in_its_own_leg(event_name: str):
+    def suites(route: str) -> dict[tuple[str, str], set[str]]:
+        legs: dict[tuple[str, str], set[str]] = {}
+        for leg in _expand('test-durable-exec', event_name, route):
+            legs.setdefault((_text(leg['python-version']), _text(leg['resolution'])), set()).add(_text(leg['suite']))
+        return legs
+
+    full = suites('full')
+    assert all(legs == {'durable-exec', 'harness-temporal'} for legs in full.values())
+    # A `pydantic-ai-harness`-only change keeps every harness leg, and of `tests/durable_exec` only the
+    # 3.15 leg that runs the contract manifest freshness test.
+    assert suites('harness_only') == {
+        key: {'durable-exec', 'harness-temporal'} if key == ('3.15', 'locked') else {'harness-temporal'} for key in full
+    }
+
+
+def test_durable_exec_suite_selects_its_tests():
+    """Each `suite` leg runs its own pytest selection, so neither leg passes without running its tests."""
+    (step,) = [
+        step for step in map(_mapping, _list(_job('test-durable-exec')['steps'])) if step.get('name') == 'run tests'
+    ]
+    assert _mapping(step['env'])['SUITE'] == '${{ matrix.suite }}'
+    script = '\n'.join(line for line in str(step['run']).splitlines() if not line.lstrip().startswith('#'))
+    harness, durable = script.split('if [[ "$SUITE" == "harness-temporal" ]]; then\n', 1)[1].split('\nelif ', 1)
+    assert '-m temporal' in harness and 'tests/durable_exec' not in harness
+    assert 'tests/durable_exec' in durable and '-m temporal' not in durable
 
 
 # Steps that add coverage, or report to the author of the pull request.

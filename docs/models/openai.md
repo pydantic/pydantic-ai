@@ -4,6 +4,8 @@ description: "Use OpenAI GPT models with Pydantic AI via the Responses, Chat Com
 
 # OpenAI
 
+To choose between OpenAI's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=openai). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 To use OpenAI models or OpenAI-compatible APIs, you need to either install `pydantic-ai`, or install `pydantic-ai-slim` with the `openai` optional group:
@@ -40,7 +42,7 @@ agent = Agent('{{ openai:medium }}')
     For voice agents, use a GPT-Live or `gpt-realtime` model with a [realtime session](../realtime/openai.md) instead.
 
 To pin to the legacy [Chat Completions API](https://platform.openai.com/docs/api-reference/chat) instead, use the `'openai-chat:'` prefix, which resolves to [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel].
-GPT-6 models reject tools, output tools included, on Chat Completions while reasoning is on, so `OpenAIChatModel` raises a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before it sends such a request, which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on as it would on the API's 400. Use Responses whenever you need reasoning and tools together. `gpt-6-sol`, `gpt-6-luna` and `gpt-6.1-terra` also take tools on Chat Completions with reasoning off: `thinking=False` sends `reasoning_effort='none'`, although [OpenAI documents tool calling for `gpt-6.1-terra` through Responses only](https://developers.openai.com/api/docs/models/gpt-6.1-terra). `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol` and `gpt-6-astra` don't accept `'none'`, so use the Responses API for tool calling with them. [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sets [`openai_chat_function_tools_require_reasoning_off`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_function_tools_require_reasoning_off] for these models, including through a custom `base_url`, as a proxy to OpenAI needs. Another server that serves these model names and accepts tools with reasoning turns it off with `openai_chat_function_tools_require_reasoning_off=False` in the model's [profile](overview.md#models-and-providers).
+GPT-5.4, GPT-5.6 and GPT-6 models reject tools, output tools included, on Chat Completions while reasoning is on, so `OpenAIChatModel` raises a [`ModelRequestRejectedError`][pydantic_ai.exceptions.ModelRequestRejectedError] before it sends such a request, which [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] falls back on as it would on the API's 400. GPT-5.4 reasons only when you turn reasoning on, so it takes tools by default. Use Responses whenever you need reasoning and tools together. GPT-5.4, GPT-5.6, `gpt-6-sol`, `gpt-6-luna` and `gpt-6.1-terra` also take tools on Chat Completions with reasoning off: `thinking=False` sends `reasoning_effort='none'`, although [OpenAI documents tool calling for `gpt-6.1-terra` through Responses only](https://developers.openai.com/api/docs/models/gpt-6.1-terra). `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol` and `gpt-6-astra` don't accept `'none'`, so use the Responses API for tool calling with them. [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sets [`openai_chat_function_tools_require_reasoning_off`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_chat_function_tools_require_reasoning_off] for these models, including through a custom `base_url`, as a proxy to OpenAI needs. Another server that serves these model names and accepts tools with reasoning turns it off with `openai_chat_function_tools_require_reasoning_off=False` in the model's [profile](overview.md#models-and-providers).
 
 Or initialise the model directly with just the model name:
 
@@ -275,12 +277,12 @@ On the Responses API the top-level `instructions` field cannot carry a breakpoin
 - Don't continue a response created with `openai_cache_instructions` (which `cache=True` turns on), or on `gpt-6.2-sol` or `gpt-6.2-astra` (see below), through a concrete `openai_previous_response_id` without its `message_history`, since its stored input includes the instructions it was created with ([ways to avoid it](#referencing-earlier-responses)). With the `message_history`, the request [sends the full history](#referencing-earlier-responses) instead, because such a response has no digest, or one that records instructions this request keeps in the top-level field. It keeps the instructions in the top-level field, so on `gpt-6.2-sol` and `gpt-6.2-astra` neither it nor the requests that continue from it read them from the cache.
 - Requests that use server-side state still get OpenAI's implicit breakpoint with the default `mode='implicit'`. What they give up is a breakpoint at the end of the instructions, which lets separate conversations share the cached instructions. Agent runs send the full message history by default, so this only affects runs that opt into server-side state.
 
-On `gpt-6.2-sol` and `gpt-6.2-astra`, OpenAI [puts the top-level `instructions` after `input` and bills them at the uncached rate](https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works) on every request. So with no setting, the static instructions and the [`on_change='append'`](../agent.md#appending-instruction-changes) instructions go out as leading input messages, where they're cached along with the conversation, and the model reads an appended change after them. Dynamic instructions that rewrite the prefix stay in the top-level field, with `openai_cache_instructions` too: the model reads them after the conversation, and a change to them leaves the cached conversation intact. To keep all instructions in the top-level field, pass `profile=OpenAIModelProfile(openai_responses_stable_instructions_as_input=False)` to the model (see [`openai_responses_stable_instructions_as_input`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_stable_instructions_as_input]).
+On `gpt-6.2-sol` and `gpt-6.2-astra`, OpenAI [puts the top-level `instructions` after `input` and bills them at the uncached rate](https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works) on every request. So with no setting, the static instructions and the [`on_change='append'`](../agent.md#appending-instruction-changes) instructions go out as leading input messages, where they're cached along with the conversation, and the model reads an appended change after them. This applies on OpenAI's own API, where it was measured: other providers that serve these models, such as Azure, keep the instructions in the top-level field. Dynamic instructions that rewrite the prefix stay in the top-level field, with `openai_cache_instructions` too: the model reads them after the conversation, and a change to them leaves the cached conversation intact. That holds after an `on_change='append'` instruction has changed too, because the request keeps the leading messages and the recorded change. To keep all instructions in the top-level field, pass `profile=OpenAIModelProfile(openai_responses_stable_instructions_as_input=False)` to the model (see [`openai_responses_stable_instructions_as_input`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_stable_instructions_as_input]).
 
 The limits above apply the same way, except with `openai_previous_response_id='auto'`, which [`openai_transport='websocket'`](#responses-websockets) also uses by default. There the request that starts the chain or resends the history sends these instructions as leading input messages, with `openai_cache_instructions` adding its breakpoint after the static ones, and a request that continues the chain leaves them out, since the stored response already holds them. Each response's [history digest](#referencing-earlier-responses) records them, so a request with different ones, such as after a handoff to another agent, resends the history with its own.
 
 !!! note
-    In a conversation where an `on_change='append'` instruction has already changed, the next change to an instruction that rewrites the prefix moves the latest appended values into the leading messages, and on the default settings that request misses the cache.
+    A change to an instruction that rewrites the prefix, after an `on_change='append'` instruction has changed, moves the latest appended values into the leading messages on two kinds of request: one sent through a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel], and one whose instructions a [`before_model_request`](../capabilities/custom.md#model-request-hooks) hook changed. On the default settings, such a request misses the cache.
 
 Caching requires a prefix of at least 1024 tokens; shorter prefixes are not cached even when explicitly marked. With `mode='implicit'` (the default), OpenAI may write one implicit and up to three explicit breakpoints. With `mode='explicit'`, it may write up to four explicit breakpoints and no implicit breakpoint. If a request sets more breakpoints than that, OpenAI writes only the last four, and the instruction breakpoint is the earliest one in a request, so it is the first to be dropped. The TTL is request-wide, configured through [`openai_prompt_cache_options`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_prompt_cache_options]: `'30m'` (the default) or, on the Responses API only, `'12h'`. Chat Completions rejects `'12h'` with a 400. Pydantic AI ignores the generic per-marker [`CachePoint.ttl`][pydantic_ai.messages.CachePoint.ttl] value on OpenAI.
 
@@ -369,6 +371,7 @@ What happened to earlier reasoning in testing:
 - **History edits:** [history processors](../message-history.md#processing-message-history) and [Pydantic AI Harness compaction](../harness/compaction.md) strategies that edit or drop earlier messages, such as clearing old tool results or dropping the oldest messages, dropped the reasoning after the edit. [OpenAI's own compaction](#message-compaction) [keeps it](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged). To shorten a large tool result, shorten it before it's first sent.
 - **Tool changes:** removing a tool between requests, or changing [`tool_choice`][pydantic_ai.settings.ModelSettings.tool_choice] between requests, including narrowing it to a subset of the tools, dropped the reasoning after the change. Tools added partway through a run kept it.
 - **Model switches:** switching from `gpt-6.2-astra` to `gpt-6.2-sol`, or from `gpt-6.2-sol` to `gpt-6.1-sol`, dropped every earlier reasoning item, with `'reason': 'model_mismatch'`. Switching from `gpt-6.2-sol` to `gpt-6.2-astra` kept it. A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] or a run-level `model=` that makes such a switch continues without that reasoning.
+- **Cut-off streams:** OpenAI answered a request with a 404 when it sent back an unfinished reasoning item. Even with storage on (the default), OpenAI doesn't store a response whose HTTP stream drops, is cancelled, or ends without OpenAI reporting that the response finished, while the model is reasoning. Pydantic AI sends the part of the reasoning summary it received as text in the model's thinking tags instead. [`OpenAIProvider`][pydantic_ai.providers.openai.OpenAIProvider] sets [`openai_responses_rejects_cut_off_reasoning`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_rejects_cut_off_reasoning] for this, including through a custom `base_url`, as a proxy to OpenAI needs, but not for an Azure OpenAI client. Another server that accepts the unfinished item turns it off with `openai_responses_rejects_cut_off_reasoning=False` in the model's [profile](overview.md#models-and-providers).
 
 ### Native tools
 
@@ -490,7 +493,12 @@ print(result.output)
 
 When a response belongs to a conversation, Pydantic AI stores the returned ID in `ModelResponse.provider_details['conversation_id']`. Setting `openai_conversation_id='auto'` uses the most recent same-provider conversation ID from the message history and sends only the new input items after that response. OpenAI keeps the conversation itself, so it can't be rewritten from the client: changes to the messages before that response, by a [history processor](../message-history.md#processing-message-history) or [compaction](../capabilities/compaction.md) for instance, don't reach the model. Unlike [`openai_previous_response_id`](#referencing-earlier-responses), which falls back to sending the full history, there is no conversation to fall back to without duplicating its items.
 
-OpenAI adds a response to its conversation only once the response completes. If a response's stream drops or is cancelled before then, the next request first lists the conversation's items to check whether OpenAI completed that response anyway, provided the response has output items to look for. If it did, only the input after it is sent. If it didn't, or the response has no output items, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
+OpenAI adds a response to its conversation only once the response completes. If a response's stream drops, is cancelled, or ends before OpenAI reports that the response finished, the next request first lists the conversation's newest 100 items and looks for the response's output items there, to check whether OpenAI completed that response anyway. If they're found, only the input after that response is sent. If the listed items are the whole conversation and none of them is the response's, the response is sent again, with the messages since the last response the conversation holds, so a tool call it made reaches the conversation together with its result.
+
+The check can't tell when the response has no output items to look up, or when the conversation has more than 100 items and the newest 100 include none of the response's. Then:
+
+- A response whose stream dropped or was cancelled is sent again.
+- A response whose stream ended before OpenAI reported that it finished is taken as held, and only the input after it is sent.
 
 When message-level [`conversation_id`][pydantic_ai.messages.ModelResponse.conversation_id] values are available, `auto` only reuses an OpenAI conversation from the current Pydantic AI conversation; pass a concrete OpenAI conversation ID to reuse one explicitly:
 
@@ -547,7 +555,7 @@ agent = Agent(
 )
 ```
 
-As an alternative, `OpenAICompaction` supports a **stateless mode** (`stateless=True`) that calls the stateless `/responses/compact` endpoint via a `before_model_request` hook. Use this in [ZDR](https://openai.com/enterprise-privacy/) environments where OpenAI must not retain conversation data, when using [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], when you need explicit out-of-band control over when compaction runs, or when the per-request cost of stateful mode matters. Stateful mode sends `context_management` on every `/responses` request, not only once the conversation nears the threshold; in our measurements, that added roughly 50 ms of server processing time per request, and setting `token_threshold` didn't reduce it. Stateless mode sends no `context_management`, and instead makes a separate `/responses/compact` request before the model request whenever its trigger fires. Stateless mode requires you to specify either a [`message_count_threshold`][pydantic_ai.models.openai.OpenAICompaction] or a custom `trigger` callable:
+As an alternative, `OpenAICompaction` supports a **stateless mode** (`stateless=True`) that calls the stateless `/responses/compact` endpoint when your trigger condition is met. Use this in [ZDR](https://openai.com/enterprise-privacy/) environments where OpenAI must not retain conversation data, when using [`openai_store=False`][pydantic_ai.models.openai.OpenAIResponsesModelSettings.openai_store], when you need explicit out-of-band control over when compaction runs, or when the per-request cost of stateful mode matters. Stateful mode sends `context_management` on every `/responses` request, not only once the conversation nears the threshold; in our measurements, that added roughly 50 ms of server processing time per request, and setting `token_threshold` didn't reduce it. Stateless mode sends no `context_management`, and instead makes a separate `/responses/compact` request before the model request whenever its trigger fires. Stateless mode requires you to specify either a [`message_count_threshold`][pydantic_ai.models.openai.OpenAICompaction] or a custom `trigger` callable:
 
 ```python {title="openai_compaction_stateless.py" test="skip"}
 from pydantic_ai import Agent
@@ -561,10 +569,12 @@ agent = Agent(
 
 The mode is inferred from which parameters you pass: supplying `message_count_threshold` or `trigger` implies stateless mode, otherwise stateful mode is used. You can also pass `stateless=True` or `stateless=False` explicitly. Mixing parameters from different modes raises [`UserError`][pydantic_ai.exceptions.UserError].
 
+Stateless mode [requests compaction](../capabilities/compaction.md#the-compaction-hook) when the trigger is met, and serves it like [`NativeCompaction`][pydantic_ai.capabilities.NativeCompaction], on any `OpenAIResponsesModel` whatever its [`supports_compaction_on_demand`][pydantic_ai.profiles.ModelProfile.supports_compaction_on_demand] profile flag says, so it also serves compaction other capabilities request, emits the [compaction events](../capabilities/compaction.md#compaction-events), and under [`ModelFallback`](../capabilities/model-fallback.md) is redone for the model that serves the request. To compact on demand with any model that supports it, Anthropic's included, use [`NativeCompaction`](../capabilities/compaction.md#compacting-on-demand) with [`CompactionThreshold`](../capabilities/compaction.md#compacting-past-a-size-threshold) or a trigger of your own, or `compact=` on the run method to [compact before a run's first request](../capabilities/compaction.md#requesting-compaction). On OpenAI, `NativeCompaction` leaves a request with a focus to the next capability by default, as the compaction request's `instructions` replace the agent's and lose the cached prefix.
+
 !!! tip
     Stateful compaction pairs especially well with [`openai_previous_response_id='auto'`](#referencing-earlier-responses) or [`openai_conversation_id`](#using-durable-conversations). Both rely on OpenAI's server-side conversation state, so OpenAI can use a previously compacted context as the starting point for the next turn without you having to resend it.
 
-For lower-level use cases, you can call [`compact_messages`][pydantic_ai.models.openai.OpenAIResponsesModel.compact_messages] directly on the model.
+For lower-level use cases, you can call [`compact_messages`][pydantic_ai.models.openai.OpenAIResponsesModel.compact_messages] directly on the model. Its `instructions` replace the agent's instructions for the compaction request.
 
 ### Text phases
 
@@ -814,3 +824,37 @@ The model can decline a question, such as one asking it to infer a customer's ra
 ## OpenAI-compatible Models
 
 Many other services serve OpenAI-compatible APIs. See [Other compatible APIs](compatible-apis.md) for the ones Pydantic AI has a provider for, and for connecting to any other OpenAI-compatible endpoint.
+
+### Repairing non-conforming responses {#repairing-responses}
+
+An OpenAI-compatible server sometimes sends a response that doesn't match the OpenAI schema. [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] already tolerates the deviations that are common, like an unknown `finish_reason` or a `content` that is a list of parts, by validating the response as a [`LenientChatCompletion`][pydantic_ai.models.openai.LenientChatCompletion]. For one it doesn't tolerate, the run fails with a [`ModelInvalidResponseError`][pydantic_ai.exceptions.ModelInvalidResponseError].
+
+To repair such a response, subclass `OpenAIChatModel` and override [`validate_completion()`][pydantic_ai.models.openai.OpenAIChatModel.validate_completion]: edit the payload, then validate it as a `LenientChatCompletion`. This example fixes a server that sends a tool call's `arguments` as a JSON object instead of a string:
+
+```python {title="repair_completion.py"}
+import json
+
+from openai.types import chat
+
+from pydantic_ai.models.openai import LenientChatCompletion, OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+
+class RepairingChatModel(OpenAIChatModel):
+    def validate_completion(self, response: chat.ChatCompletion) -> LenientChatCompletion:
+        payload = response.model_dump(warnings=False)
+        for choice in payload['choices']:
+            for tool_call in choice['message'].get('tool_calls') or []:
+                arguments = tool_call['function']['arguments']
+                if isinstance(arguments, dict):
+                    tool_call['function']['arguments'] = json.dumps(arguments)
+        return LenientChatCompletion.model_validate(payload)
+
+
+model = RepairingChatModel(
+    'my-model',
+    provider=OpenAICompatibleProvider('my-service', base_url='https://my-service.example/v1', api_key='...'),
+)
+```
+
+For a streamed response, subclass [`OpenAIStreamedResponse`][pydantic_ai.models.openai.OpenAIStreamedResponse], override [`validate_chunks()`][pydantic_ai.models.openai.OpenAIStreamedResponse.validate_chunks] to repair each chunk as it arrives, and return your subclass from [`streamed_response_cls`][pydantic_ai.models.openai.OpenAIChatModel.streamed_response_cls] on your model.

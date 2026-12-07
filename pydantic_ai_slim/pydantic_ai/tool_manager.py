@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from . import _usage_attribution, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._output import (
+    ObjectOutputProcessor,
     OutputSchema,
     OutputToolset,
     build_retried_tool_return,
@@ -22,6 +23,7 @@ from ._output import (
     run_output_process_hooks,
     run_output_validate_hooks,
 )
+from ._parts_manager import tool_def_ui_visibility
 from ._run_context import AgentDepsT, RunContext
 from .exceptions import (
     ApprovalRequired,
@@ -35,6 +37,7 @@ from .exceptions import (
     UnexpectedModelBehavior,
     UserError,
 )
+from .in_flight import external_waits_apply_on_end
 from .messages import (
     _TOOL_KINDS,  # pyright: ignore[reportPrivateUsage]
     ToolCallPart,
@@ -607,7 +610,12 @@ class ToolManager(Generic[AgentDepsT]):
         return _record_attempt(
             ToolRetryError(
                 build_retried_tool_return(
-                    error, tool_name=name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind, cause=cause
+                    error,
+                    tool_name=name,
+                    tool_call_id=call.tool_call_id,
+                    tool_kind=call.tool_kind,
+                    ui_visibility=call.ui_visibility,
+                    cause=cause,
                 )
             ),
             attempt=attempt,
@@ -622,6 +630,7 @@ class ToolManager(Generic[AgentDepsT]):
             content=error.message,
             tool_call_id=call.tool_call_id,
             tool_kind=call.tool_kind,
+            ui_visibility=call.ui_visibility,
             outcome='failed',
         )
         return ToolFailedError(m)
@@ -868,21 +877,26 @@ class ToolManager(Generic[AgentDepsT]):
 
         return await cap.after_tool_execute(ctx, call=call, tool_def=tool_def, args=args, result=tool_result)
 
-    def _with_tool_kind(self, call: ToolCallPart) -> ToolCallPart:
-        """Give a call its tool's `tool_kind` when it lacks one, promoted to the typed part registered for it.
+    def _with_tool_kind_and_visibility(self, call: ToolCallPart, *, approved: bool) -> ToolCallPart:
+        """Give a call its tool's `tool_kind` and `ui_visibility` when it lacks them, promoted to the typed part registered for it.
 
-        Calls the model issues are promoted from the same `ToolDefinition.tool_kind` before they get here;
-        this covers calls a dispatcher builds itself, like code mode's sandboxed calls, so hooks and
-        deferred-call handlers see the same typed part however the tool was called.
+        Calls the model issues are promoted and stamped from the same `ToolDefinition` before they get here;
+        this covers calls a dispatcher builds itself, like code mode's sandboxed calls, and calls rebuilt from
+        history that lost their stamp, like a UI client's, so hooks, deferred-call handlers and the call's return
+        see the same part however the tool was called. An approved call was shown to the user to approve, so a
+        `'private'` one is `'redacted'`, as it was from the moment it deferred.
         """
-        if (
-            call.tool_kind is not None
-            or self.tools is None
-            or (tool := self.tools.get(call.tool_name)) is None
-            or (kind := tool.tool_def.tool_kind) is None
-        ):
+        if self.tools is None or (tool := self.tools.get(call.tool_name)) is None:
             return call
-        return ToolCallPart.narrow_type(call, tool_kind=kind)
+        tool_def = tool.tool_def
+        if (
+            call.ui_visibility is None
+            and (visibility := tool_def_ui_visibility(tool_def, approved=approved)) is not None
+        ):
+            call = replace(call, ui_visibility=visibility)
+        if call.tool_kind is None and (kind := tool_def.tool_kind) is not None:
+            call = ToolCallPart.narrow_type(call, tool_kind=kind)
+        return call
 
     def _resolve_tool(self, call: ToolCallPart) -> tuple[str, ToolsetTool[AgentDepsT]]:
         """Resolve tool name to ResolvedTool, raising ModelRetry for unknown or unavailable tools."""
@@ -1051,7 +1065,7 @@ class ToolManager(Generic[AgentDepsT]):
         assert self.ctx is not None
         ctx = self.ctx
         tool: ToolsetTool[AgentDepsT] | None = None
-        call = self._with_tool_kind(call)
+        call = self._with_tool_kind_and_visibility(call, approved=approved)
 
         try:
             _name, tool = self._resolve_tool(call)
@@ -1181,6 +1195,32 @@ class ToolManager(Generic[AgentDepsT]):
 
     # --- Output tool methods (output hooks, no tool hooks) ---
 
+    def _resolve_output_tool(
+        self, call: ToolCallPart, *, allow_partial: bool
+    ) -> tuple[str, ToolsetTool[AgentDepsT], RunContext[AgentDepsT], ObjectOutputProcessor[Any]]:
+        """Resolve the name, tool, run context and output processor that an output tool call is validated with."""
+        # Output tool names are pre-classified by _classify_tool_calls, so _resolve_tool
+        # should never fail here. The assert documents this invariant.
+        name, tool = self._resolve_tool(call)
+        assert isinstance(tool.toolset, OutputToolset), f'Expected output tool, got {type(tool.toolset).__name__}'
+        ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
+        return name, tool, ctx, tool.toolset.processors[name]
+
+    def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
+        """Whether an output tool call's arguments pass the output processor's own validation.
+
+        Only the processor's `hook_validate` runs. The capabilities' output validate hooks (`before_output_validate`,
+        `wrap_output_validate`, `after_output_validate`) that `validate_output_tool_call` wraps around it are skipped,
+        so a hook that repairs or rejects the arguments isn't taken into account. No output function or output
+        validator runs either, and no retry is counted or failed tool recorded.
+        """
+        try:
+            _name, _tool, ctx, processor = self._resolve_output_tool(call, allow_partial=False)
+            processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+        except (ValidationError, ModelRetry):
+            return False
+        return True
+
     async def validate_output_tool_call(
         self,
         call: ToolCallPart,
@@ -1202,14 +1242,7 @@ class ToolManager(Generic[AgentDepsT]):
             UnexpectedModelBehavior: If max retries exceeded.
         """
         assert self.ctx is not None
-        # Output tool names are pre-classified by _classify_tool_calls, so _resolve_tool
-        # should never fail here. The assert documents this invariant.
-        name, tool = self._resolve_tool(call)
-        assert isinstance(tool.toolset, OutputToolset), f'Expected output tool, got {type(tool.toolset).__name__}'
-        ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
-
-        toolset = tool.toolset
-        processor = toolset.processors[name]
+        name, tool, ctx, processor = self._resolve_output_tool(call, allow_partial=allow_partial)
         output_context = processor.get_output_context(schema, mode='tool', tool_call=call, tool_def=tool.tool_def)
 
         # Output hooks see the semantic value (what the model was asked to produce), not the
@@ -1534,7 +1567,7 @@ class ToolManager(Generic[AgentDepsT]):
             CallDeferred / ApprovalRequired: No handler resolved the call, or the
                 approved tool re-raised a deferral.
         """
-        call = self._with_tool_kind(call)
+        call = self._with_tool_kind_and_visibility(call, approved=approved)
         try:
             validated = await self.validate_tool_call(
                 call,
@@ -1600,7 +1633,11 @@ class ToolManager(Generic[AgentDepsT]):
         """
         if self.root_capability is None or self.ctx is None:
             return None
-        results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
+
+        # A handler that waits for an external event in a durable run applies the run's in-flight work's `on_end`.
+        # Read via `__dict__`, like `RunContext.in_flight`: the registry never crosses a durable boundary.
+        with external_waits_apply_on_end(self.ctx.__dict__.get('_in_flight')):
+            results = await self.root_capability.handle_deferred_tool_calls(self.ctx, requests=requests)
         return filter_deferred_results(requests, results) if results is not None else None
 
     async def _resolve_single_deferred(
@@ -1702,14 +1739,22 @@ class ToolManager(Generic[AgentDepsT]):
         if isinstance(tool_call_result, ModelRetry):
             raise ToolRetryError(
                 build_retried_tool_return(
-                    tool_call_result, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
+                    tool_call_result,
+                    tool_name=call.tool_name,
+                    tool_call_id=call.tool_call_id,
+                    tool_kind=call.tool_kind,
+                    ui_visibility=call.ui_visibility,
                 )
             )
         # TODO(v3): remove `RetryPromptPart`
         if isinstance(tool_call_result, _messages.RetryPromptPart):  # pyright: ignore[reportDeprecated]
             raise ToolRetryError(
                 retried_return_from_legacy(
-                    tool_call_result, tool_name=call.tool_name, tool_call_id=call.tool_call_id, tool_kind=call.tool_kind
+                    tool_call_result,
+                    tool_name=call.tool_name,
+                    tool_call_id=call.tool_call_id,
+                    tool_kind=call.tool_kind,
+                    ui_visibility=call.ui_visibility,
                 )
             )
         # Must be a ToolReturn (the only remaining DeferredToolResult variant). Return

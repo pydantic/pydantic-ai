@@ -7,6 +7,8 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 if TYPE_CHECKING:
     from .absurd import AbsurdDurability
     from .advisor import Advisor
+    from .announce_current_time import AnnounceCurrentTime
+    from .announce_working_directory import AnnounceWorkingDirectory
     from .approval_reviewer import ApprovalReviewer
     from .artifact_scanning import ArtifactScanner
     from .ask_user import AskUser
@@ -17,7 +19,7 @@ if TYPE_CHECKING:
     from .browser_use import BrowserUse
     from .bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
     from .capability_creation import CapabilityCreation
-    from .cdp_browser import CDPBrowser
+    from .cdp_browser import CDPBrowser, CDPDriver
     from .code_mode import CodeMode
     from .coder import BenchmarkInstructions, Coder
     from .compaction import (
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
         PruneToolResults,
         RelevanceCompaction,
         ReportContextUsage,
+        ResetCompaction,
         SlidingWindowCompaction,
         SummarizingCompaction,
         TieredCompaction,
@@ -36,15 +39,18 @@ if TYPE_CHECKING:
     )
     from .computer_use import ComputerUse
     from .conversation_search import ConversationSearch
-    from .current_time import CurrentTime
+    from .convert_files import ConvertFiles
+
+    # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
+    from .current_time import CurrentTime as CurrentTime  # pyright: ignore[reportDeprecated]
     from .day_ai import DayAI
     from .daytona_sandbox import DaytonaSandbox, DaytonaSandboxBackend
+    from .dbos import DBOSDurability
     from .deny_unanswered import DenyUnanswered
     from .detect_loops import DetectLoops
     from .docker_container import DockerContainer, DockerContainerBackend
-
-    # Deprecated names: the redundant aliases type them for users; at runtime they resolve lazily, with a warning.
     from .docker_sandbox import DockerSandbox as DockerSandbox, DockerSandboxBackend as DockerSandboxBackend  # pyright: ignore[reportDeprecated]
+    from .dynamic_output import DynamicOutput
     from .dynamic_workflow import DynamicWorkflow
     from .e2b_sandbox import E2BSandbox, E2BSandboxBackend
     from .exa import ExaAgent, ExaSearch
@@ -80,8 +86,10 @@ if TYPE_CHECKING:
     from .permissions import Permissions
     from .pgtask import PGTaskDurability
     from .pixeltable import Pixeltable
+    from .plan_mode import DEFAULT_PLAN_MODE_INSTRUCTIONS, PlanMode
     from .planning import Planning
     from .posthog import PostHog
+    from .prefect import PrefectDurability
     from .prompt_injection_defender import PromptInjectionDefender
     from .pydantic_ai_docs import PydanticAIDocs
     from .pylon import Pylon
@@ -105,18 +113,23 @@ if TYPE_CHECKING:
     from .step_persistence import StepPersistence
     from .sub_agents import SubAgent, SubAgents
     from .system_reminders import SystemReminders
+    from .temporal import TemporalDurability
+    from .timers import Timers
     from .tool_bridge import ToolBridge
     from .tool_budgets import ToolBudgets
     from .tool_call_judge import ToolCallJudge
     from .tool_output_limits import ToolOutputLimits
     from .trajectory_judge import TrajectoryJudge
     from .warn_on_cache_busts import WarnOnCacheBusts
+    from .work_log import WorkLog
     from .wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpAtLimits, wrapped_up_by
     from .youdotcom import YouResearch, YouSearch
 
 __all__ = [
     'AbsurdDurability',
     'Advisor',
+    'AnnounceCurrentTime',
+    'AnnounceWorkingDirectory',
     'ApprovalReviewer',
     'ArtifactScanner',
     'AskUser',
@@ -132,6 +145,7 @@ __all__ = [
     'BubblewrapWorkspace',
     'CapabilityCreation',
     'CDPBrowser',
+    'CDPDriver',
     'ClampOversizedMessages',
     'ClearToolResults',
     'CodeMode',
@@ -139,8 +153,9 @@ __all__ = [
     'CompactOnRequest',
     'ComputerUse',
     'ConversationSearch',
-    'CurrentTime',
+    'ConvertFiles',
     'DEFAULT_CROSS_MODEL_NOTICE',
+    'DEFAULT_PLAN_MODE_INSTRUCTIONS',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS',
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS',
     'DEFAULT_RESEARCHER_INSTRUCTIONS',
@@ -148,11 +163,13 @@ __all__ = [
     'DayAI',
     'DaytonaSandbox',
     'DaytonaSandboxBackend',
+    'DBOSDurability',
     'DeduplicateFileReads',
     'DenyUnanswered',
     'DetectLoops',
     'DockerContainer',
     'DockerContainerBackend',
+    'DynamicOutput',
     'DynamicWorkflow',
     'E2BSandbox',
     'E2BSandboxBackend',
@@ -194,8 +211,10 @@ __all__ = [
     'Peers',
     'Permissions',
     'Pixeltable',
+    'PlanMode',
     'Planning',
     'PostHog',
+    'PrefectDurability',
     'PromptInjectionDefender',
     'PruneToolResults',
     'PydanticAIDocs',
@@ -213,6 +232,8 @@ __all__ = [
     'RepoContext',
     'RequireVerification',
     'Researcher',
+    'ResetCompaction',
+    'Timers',
     'SSHWorkspace',
     'SSHWorkspaceBackend',
     'Shell',
@@ -232,6 +253,7 @@ __all__ = [
     'SubAgents',
     'SummarizingCompaction',
     'SystemReminders',
+    'TemporalDurability',
     'TieredCompaction',
     'ToolBridge',
     'ToolBudgets',
@@ -241,6 +263,7 @@ __all__ = [
     'TrajectoryJudge',
     'WarnNearLimits',
     'WarnOnCacheBusts',
+    'WorkLog',
     'WrapUpAtLimits',
     'wrapped_up_by',
     'YouResearch',
@@ -250,6 +273,8 @@ __all__ = [
 _LAZY_EXPORTS = {
     'AbsurdDurability': 'absurd',
     'Advisor': 'advisor',
+    'AnnounceCurrentTime': 'announce_current_time',
+    'AnnounceWorkingDirectory': 'announce_working_directory',
     'ApprovalReviewer': 'approval_reviewer',
     'ArtifactScanner': 'artifact_scanning',
     'AskUser': 'ask_user',
@@ -265,6 +290,7 @@ _LAZY_EXPORTS = {
     'BubblewrapWorkspace': 'bubblewrap_sandbox',
     'CapabilityCreation': 'capability_creation',
     'CDPBrowser': 'cdp_browser',
+    'CDPDriver': 'cdp_browser',
     'ClampOversizedMessages': 'compaction',
     'ClearToolResults': 'compaction',
     'CodeMode': 'code_mode',
@@ -272,12 +298,14 @@ _LAZY_EXPORTS = {
     'CompactOnRequest': 'compaction',
     'ComputerUse': 'computer_use',
     'ConversationSearch': 'conversation_search',
-    'CurrentTime': 'current_time',
+    'ConvertFiles': 'convert_files',
     'DayAI': 'day_ai',
     'DaytonaSandbox': 'daytona_sandbox',
     'DaytonaSandboxBackend': 'daytona_sandbox',
+    'DBOSDurability': 'dbos',
     'DeduplicateFileReads': 'compaction',
     'DEFAULT_CROSS_MODEL_NOTICE': 'label_cross_model_history',
+    'DEFAULT_PLAN_MODE_INSTRUCTIONS': 'plan_mode',
     'DEFAULT_REFINE_OUTPUT_INSTRUCTIONS': 'refine_output',
     'DEFAULT_REQUIRE_VERIFICATION_INSTRUCTIONS': 'require_verification',
     'DEFAULT_RESEARCHER_INSTRUCTIONS': 'researcher',
@@ -286,6 +314,7 @@ _LAZY_EXPORTS = {
     'DetectLoops': 'detect_loops',
     'DockerContainer': 'docker_container',
     'DockerContainerBackend': 'docker_container',
+    'DynamicOutput': 'dynamic_output',
     'DynamicWorkflow': 'dynamic_workflow',
     'E2BSandbox': 'e2b_sandbox',
     'E2BSandboxBackend': 'e2b_sandbox',
@@ -325,8 +354,10 @@ _LAZY_EXPORTS = {
     'Peers': 'peers',
     'Permissions': 'permissions',
     'Pixeltable': 'pixeltable',
+    'PlanMode': 'plan_mode',
     'Planning': 'planning',
     'PostHog': 'posthog',
+    'PrefectDurability': 'prefect',
     'PromptInjectionDefender': 'prompt_injection_defender',
     'PruneToolResults': 'compaction',
     'PydanticAIDocs': 'pydantic_ai_docs',
@@ -344,6 +375,8 @@ _LAZY_EXPORTS = {
     'ReportToolErrors': 'report_tool_errors',
     'RequireVerification': 'require_verification',
     'Researcher': 'researcher',
+    'ResetCompaction': 'compaction',
+    'Timers': 'timers',
     'Shell': 'shell',
     'Skills': 'skills',
     'SlidingWindowCompaction': 'compaction',
@@ -363,6 +396,7 @@ _LAZY_EXPORTS = {
     'SubAgents': 'sub_agents',
     'SummarizingCompaction': 'compaction',
     'SystemReminders': 'system_reminders',
+    'TemporalDurability': 'temporal',
     'TieredCompaction': 'compaction',
     'ToolBridge': 'tool_bridge',
     'ToolBudgets': 'tool_budgets',
@@ -372,6 +406,7 @@ _LAZY_EXPORTS = {
     'TrajectoryJudge': 'trajectory_judge',
     'WarnNearLimits': 'compaction',
     'WarnOnCacheBusts': 'warn_on_cache_busts',
+    'WorkLog': 'work_log',
     'WrapUpAtLimits': 'wrap_up_at_limits',
     'wrapped_up_by': 'wrap_up_at_limits',
     'YouResearch': 'youdotcom',
@@ -386,6 +421,8 @@ _LAZY_EXPORTS = {
     'OutputGuardFunc': 'guardrails',
     # Pre-rename names; importing the `pydantic_ai_harness.docker_sandbox` shim emits
     # the deprecation warning.
+    # Pre-rename name; importing the `pydantic_ai_harness.current_time` shim emits the deprecation warning.
+    'CurrentTime': 'current_time',
     'DockerSandbox': 'docker_sandbox',
     'DockerSandboxBackend': 'docker_sandbox',
 }

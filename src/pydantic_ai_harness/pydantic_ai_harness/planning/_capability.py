@@ -22,7 +22,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import AgentToolset
-from pydantic_ai_harness._warn import warn_argument_ignored
+from pydantic_ai_harness._typeguards import is_object_dict, is_object_list_or_tuple
+from pydantic_ai_harness._warn import positional_args_deprecated, warn_argument_ignored
 from pydantic_ai_harness.planning._store import InMemoryPlanStore, PlanStore
 from pydantic_ai_harness.planning._toolset import (
     PLAN_ORIGIN,
@@ -75,6 +76,9 @@ class PlanReminderPart(DataCapabilityPart[str], namespace='planning', name='plan
     """
 
 
+@positional_args_deprecated(
+    'guidance', 'cache_ttl', 'store', 'store_resolver', 'enable_subtasks', 'inject', 'tools', 'descriptions'
+)
 @dataclass
 class Planning(AbstractCapability[AgentDepsT]):
     """Structured task planning, with the current plan kept in front of the model.
@@ -103,6 +107,7 @@ class Planning(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    _: KW_ONLY
     guidance: str | None = None
     """Static planning guidance for the system prompt. Cache-stable.
 
@@ -149,7 +154,6 @@ class Planning(AbstractCapability[AgentDepsT]):
     """Optional per-tool description overrides, keyed by tool name. Unknown names raise `ValueError`."""
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'planning'
 
     _resolved_store: PlanStore | None = field(default=None, init=False, repr=False, compare=False)
@@ -251,7 +255,9 @@ class Planning(AbstractCapability[AgentDepsT]):
         conversation and nothing is added. The plan is recorded on the user channel, in a `<plan_reminder>`
         tag, only when the latest plan visible differs from the store's: after compaction took it, in a run
         that starts without it in its history, or after something outside the plan tools changed the store.
-        Enqueued from `before_model_request`, the record goes into this request and into the run's history.
+        Enqueued from `before_model_request`, the record goes into this request and into the run's history:
+        before the user's prompt when the request holds one, as at the start of a run, so the question comes
+        last, and at its end otherwise, after the tool results in a tool loop.
         """
         if not self.inject:
             return request_context
@@ -268,7 +274,7 @@ class Planning(AbstractCapability[AgentDepsT]):
         # A plan emptied outside the plan tools after the model was shown one is recorded too, so it doesn't read as current.
         plan = framed_plan(items)
         if plan != latest:
-            ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE))
+            ctx.enqueue(PlanReminderPart(content=render_plan(items), source=_PLAN_SOURCE), placement='before_prompt')
         return request_context
 
     # Each plan store call is a durable operation, so recovering a durable run reuses the recorded
@@ -363,32 +369,65 @@ def _latest_plan(messages: Sequence[ModelMessage]) -> str | None:
         if not isinstance(message, ModelRequest):
             continue
         for part in reversed(message.parts):
-            if isinstance(part, ToolReturnPart):
-                plan = _returned_plan(part)
-            elif isinstance(part, PlanReminderPart):
-                plan = frame_plan_text(part.content)
-            elif isinstance(part, UserPromptPart) and not isinstance(part.content, str):
-                plan = _recorded_plan(part.content)
-            else:
-                continue
+            match part:
+                case ToolReturnPart():
+                    plan = _plan_from_metadata(part.metadata, part.content) or _nested_plan(part)
+                case PlanReminderPart():
+                    plan = frame_plan_text(part.content)
+                case UserPromptPart() if not isinstance(part.content, str):
+                    plan = _recorded_plan(part.content)
+                case _:
+                    continue
             if plan is not None:
                 return plan
     return None
 
 
-def _returned_plan(part: ToolReturnPart) -> str | None:
-    """The plan a plan tool's return holds, by its metadata."""
-    metadata = part.metadata
+def _plan_from_metadata(metadata: object, content: object) -> str | None:
+    """The plan named by `metadata`, while `content` still shows it to the model."""
     # A result compaction cleared keeps its metadata, so the plan only counts while its content shows it.
     if (
         is_str_dict(metadata)
         and metadata.get('origin') == PLAN_ORIGIN
         and isinstance(plan := metadata.get('plan'), str)
-        and isinstance(part.content, str)
-        and plan in part.content
+        and isinstance(content, str)
+        and plan in content
     ):
         return plan
     return None
+
+
+def _nested_plan(part: ToolReturnPart) -> str | None:
+    """The latest plan a plan tool returned inside another tool, such as Code Mode's `run_code`.
+
+    The carrier keeps its nested returns in `metadata['tool_returns']` (as `ToolReturnPart`s in memory, or dicts after
+    JSON round-trip). A plan there counts only while the carrier's own content shows it to the model, as a direct plan
+    tool return's does.
+    """
+    metadata = part.metadata
+    if not is_str_dict(metadata) or not is_object_dict(returns := metadata.get('tool_returns')):
+        return None
+    for nested in reversed(list(returns.values())):
+        if isinstance(nested, ToolReturnPart):
+            plan = _plan_from_metadata(nested.metadata, nested.content)
+        elif is_str_dict(nested):
+            plan = _plan_from_metadata(nested.get('metadata'), nested.get('content'))
+        else:
+            continue
+        if plan is not None and _content_contains(part.content, plan):
+            return plan
+    return None
+
+
+def _content_contains(content: object, plan: str) -> bool:
+    """Whether `plan` appears in `content`, directly or inside a carrier's structured return."""
+    if isinstance(content, str):
+        return plan in content
+    if is_object_dict(content):
+        return any(_content_contains(value, plan) for value in content.values())
+    if is_object_list_or_tuple(content):
+        return any(_content_contains(item, plan) for item in content)
+    return False
 
 
 def _recorded_plan(content: Sequence[UserContent]) -> str | None:

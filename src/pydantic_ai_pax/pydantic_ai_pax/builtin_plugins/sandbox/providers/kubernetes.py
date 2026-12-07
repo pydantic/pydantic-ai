@@ -23,45 +23,57 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     saved_key,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
+from pydantic_ai_pax.cli.install import install_hint
 
 if TYPE_CHECKING:
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
-WARM_POOL_NAME = 'CLAI_KUBERNETES_WARM_POOL'
-NAMESPACE_NAME = 'CLAI_KUBERNETES_NAMESPACE'
+WARM_POOL_NAME = 'PAX_KUBERNETES_WARM_POOL'
+_LEGACY_WARM_POOL_NAME = 'CLAI_KUBERNETES_WARM_POOL'
+NAMESPACE_NAME = 'PAX_KUBERNETES_NAMESPACE'
+_LEGACY_NAMESPACE_NAME = 'CLAI_KUBERNETES_NAMESPACE'
+
+
+def _saved_key(name: str, legacy: str) -> str | None:
+    return saved_key(name) or saved_key(legacy)
 
 
 @dataclass(frozen=True)
 class KubernetesProvider:
-    """Pods from an [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, named by `CLAI_KUBERNETES_WARM_POOL`."""
+    """Pods from an [agent-sandbox](https://agent-sandbox.sigs.k8s.io) warm pool, named by `PAX_KUBERNETES_WARM_POOL`."""
 
     name: str = 'kubernetes'
     title: str = 'Kubernetes'
     working_dir: str = '/workspace/checkout'
     """Below sandboxd's default root, which the docs' templates also make the home, so the token is not in the checkout."""
     token_in_sandbox: bool = True
+    desktop_at_create: bool = False
 
-    def missing(self) -> str | None:
+    def missing(self, *, desktop: bool = False) -> str | None:
+        del desktop
         if find_spec('k8s_agent_sandbox') is None or find_spec('grpc') is None:
-            return "Kubernetes support is not installed. Install Pax with it: uv tool install 'pydantic-ai-pax[kubernetes]'."
+            return f'Kubernetes support is not installed. Install Pax with it: {install_hint("kubernetes")}.'
         if shutil.which('kubectl') is None:
             return 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
-        if saved_key(WARM_POOL_NAME) is None:
+        if _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME) is None:
             return (
                 f'Add the agent-sandbox warm pool to claim sandboxes from in /keys as {WARM_POOL_NAME}, '
                 f"and its namespace as {NAMESPACE_NAME} if it is not 'default'. kubectl's current context names the cluster."
             )
         return None
 
-    async def create(self, *, github: GitHubCredential | None) -> tuple[WorkspaceRef, SandboxBackend]:
+    async def create(
+        self, *, github: GitHubCredential | None, desktop: bool = False
+    ) -> tuple[WorkspaceRef, SandboxBackend]:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
         backend = KubernetesSandboxBackend(
-            warm_pool=saved_key(WARM_POOL_NAME),
-            namespace=saved_key(NAMESPACE_NAME) or 'default',
+            warm_pool=_saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME),
+            namespace=_saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default',
             sandbox_timeout=None,
             working_dir=self.working_dir,
             env=SANDBOX_ENV,
+            desktop=desktop,
         )
         try:
             # A claim that fails is rolled back by the backend, so only its `kubectl port-forward` is left to stop.
@@ -73,10 +85,10 @@ class KubernetesProvider:
         assert backend.ref is not None
         return backend.ref, backend
 
-    def reopen(self, ref: WorkspaceRef) -> SandboxBackend:
+    def reopen(self, ref: WorkspaceRef, *, desktop: bool = False) -> SandboxBackend:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
-        return KubernetesSandboxBackend(ref=ref, working_dir=self.working_dir, env=SANDBOX_ENV)
+        return KubernetesSandboxBackend(ref=ref, working_dir=self.working_dir, env=SANDBOX_ENV, desktop=desktop)
 
     async def close(self, backend: SandboxBackend) -> None:
         # Stops the `kubectl port-forward` the backend started.

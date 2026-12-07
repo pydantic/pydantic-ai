@@ -7,10 +7,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import anyio
 
-from pydantic_ai._agent_graph import (
-    _agent_graph_sleep,  # pyright: ignore[reportPrivateUsage]
-    _unwrap_model,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai._agent_graph import _agent_graph_sleep  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._fallback import (
     FallbackOn,
     FallbackPredicates,
@@ -22,6 +19,7 @@ from pydantic_ai._utils import replace_no_init
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
+    ModelEmptyResponseError,
     ModelHTTPError,
     ModelRateLimitError,
     ModelServerError,
@@ -32,6 +30,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.models import Model
+from pydantic_ai.models._unwrap import unwrap_model
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
 
@@ -48,16 +47,19 @@ TRANSIENT_MODEL_ERRORS: tuple[type[ModelAPIError], ...] = (
     ModelUnavailableError,
     ModelServerError,
     ModelConnectionError,
+    ModelEmptyResponseError,
 )
 """The model errors that waiting may fix, which [`RetryOnModelErrors`][pydantic_ai.capabilities.RetryOnModelErrors]
 retries by default.
 
 [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError],
 [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] (including an overloaded model),
-[`ModelServerError`][pydantic_ai.exceptions.ModelServerError] and
+[`ModelServerError`][pydantic_ai.exceptions.ModelServerError],
 [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an HTTP
-408). Extend it to retry another error too, as in `retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error
-against it with `isinstance(error, TRANSIENT_MODEL_ERRORS)`.
+408) and [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError], which in `retry_on` also stands
+for an empty response the provider ended with `finish_reason='error'`. Extend it to retry another error too, as in
+`retry_on=(*TRANSIENT_MODEL_ERRORS, MyError)`, or check an error against it with
+`isinstance(error, TRANSIENT_MODEL_ERRORS)`.
 """
 # `TRANSIENT_MODEL_ERRORS` by name, for the spec schema.
 _DEFAULT_SPEC_RETRY_ON: tuple[SpecModelError, ...] = (
@@ -65,6 +67,7 @@ _DEFAULT_SPEC_RETRY_ON: tuple[SpecModelError, ...] = (
     'ModelUnavailableError',
     'ModelServerError',
     'ModelConnectionError',
+    'ModelEmptyResponseError',
 )
 
 
@@ -75,9 +78,10 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
     By default, a request is retried when it fails with an error that waiting may fix: a
     [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError], a
     [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError] (including an overloaded model), a
-    [`ModelServerError`][pydantic_ai.exceptions.ModelServerError], or a
+    [`ModelServerError`][pydantic_ai.exceptions.ModelServerError], a
     [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError] (including a transport timeout or an
-    HTTP 408):
+    HTTP 408), or a [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError], including an empty
+    response the provider ended with `finish_reason='error'`:
 
     ```python
     from pydantic_ai import Agent
@@ -148,8 +152,11 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
                 - A sequence mixing all of the above: `[ModelRateLimitError, exc_handler, response_handler]`
 
                 Defaults to [`TRANSIENT_MODEL_ERRORS`][pydantic_ai.capabilities.TRANSIENT_MODEL_ERRORS], the
-                transient errors listed above, which leave a refusal, a response with
-                `finish_reason='content_filter'`, to a `ModelFallback`: the same model usually refuses again. Naming
+                transient errors listed above. `ModelEmptyResponseError` there also stands for an empty response
+                the provider ended with `finish_reason='error'`, which the agent would otherwise send the retry
+                prompt, or, when the output type allows `None`, accept as `None`. The default leaves a refusal, a
+                response with `finish_reason='content_filter'`, to a `ModelFallback`: the same model usually refuses
+                again. Naming
                 [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError] retries a refusal, empty or with
                 partial text, as it falls back from one in `fallback_on`, and naming
                 [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded] likewise retries a
@@ -210,7 +217,7 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         deadline covers the retries and the waits between them.
         """
         # The model may be wrapped by now, e.g. by a durable-execution capability, and wasn't on the previous attempt.
-        model = _unwrap_model(request_context.model)
+        model = unwrap_model(request_context.model)
         settings: ModelSettings = merge_model_settings(model.settings, request_context.model_settings) or {}
         updates: ModelSettings = {}
         if self._step == ctx.run_step and model is self._model:
@@ -258,7 +265,12 @@ class RetryOnModelErrors(AbstractCapability[AgentDepsT]):
         response: ModelResponse,
     ) -> ModelResponse:
         predicates = self._predicates
-        if not predicates.response_handlers and not predicates.content_filter and not predicates.output_token_limit:
+        if not (
+            predicates.response_handlers
+            or predicates.content_filter
+            or predicates.output_token_limit
+            or predicates.empty_error_response
+        ):
             return response
         if request_context.streaming:
             # A streamed response has already reached the consumer, so it's accepted without consulting the

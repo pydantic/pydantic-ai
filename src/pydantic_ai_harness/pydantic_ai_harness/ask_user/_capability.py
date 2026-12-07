@@ -7,13 +7,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, ClassVar, overload
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 from pydantic_ai._run_context import set_current_run_context
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, HandleDeferredToolCalls, durable_operation
 from pydantic_ai.exceptions import ModelRetry, UserError
 from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
 from pydantic_ai.messages import ToolCallPart
@@ -21,6 +21,7 @@ from pydantic_ai.tools import AgentDepsT, DeferredToolRequests, DeferredToolResu
 from pydantic_ai.toolsets import AgentToolset
 from pydantic_ai_harness._callable import takes_context
 from pydantic_ai_harness._combine import one_per_id
+from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness.ask_user._events import AskUserAnsweredEvent
 from pydantic_ai_harness.ask_user._toolset import (
     OWNER_METADATA_KEY,
@@ -67,7 +68,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
     `handle_deferred_tool_calls` through `wait_for_external_event`, as `HandleDeferredToolCalls` calls a
     handler that takes a resume token.
     So the wait is in process in a plain run, and recorded by the engine in a durable run on an
-    engine that supports it, such as AWS Lambda durable functions; other durable engines refuse it.
+    engine that supports it, such as AWS Lambda durable functions or Absurd; other durable engines refuse it.
 
     ```python
     from pydantic_ai import Agent
@@ -83,6 +84,10 @@ class AskUser(AbstractCapability[AgentDepsT]):
     agent = Agent('anthropic:claude-fable-5-2', capabilities=[AskUser(answerer=pick_first)])
     ```
     """
+
+    # An id-less instance binds no operation, and its `ask` runs inside the wait's durable unit as before, so it
+    # stays durable. With an `id`, the answerer runs as this capability's own durable operation instead.
+    _durable_operations_need_id: ClassVar[bool] = False
 
     answerer: AnyAnswerer[AgentDepsT] | None
     """Presents each `AskUserRequest` to the user and returns their `AskUserResponse`.
@@ -149,6 +154,26 @@ class AskUser(AbstractCapability[AgentDepsT]):
             defer_loading: bool = False,
         ) -> None: ...
 
+    # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and generating
+    # the schema fails on `answerer`, whose answerer protocols have no JSON schema. `timeout` bounds the answerer, so
+    # with `answerer=None` it can only be `None` too.
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        answerer: None,
+        timeout: None = None,
+        id: str | None = 'ask_user',
+        description: str | None = None,
+        defer_loading: bool = False,
+    ) -> AskUser[AgentDepsT]:
+        """Build from an agent spec, where `answerer` and `timeout` can only be `None`, which defers every call."""
+        return cls(answerer=answerer, timeout=timeout, id=id, description=description, defer_loading=defer_loading)
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        use_default_from_spec(cls, AskUser)
+
     def __post_init__(self) -> None:
         if self.timeout is not None and self.timeout <= 0:
             raise UserError('`AskUser.timeout` must be positive, or `None` to wait indefinitely.')
@@ -190,10 +215,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
         return requests.build_results(
             calls={
                 call.tool_call_id: await self._answer(
-                    answerer,
-                    ctx,
-                    call,
-                    _request_for(call, requests.metadata[call.tool_call_id]),
+                    ctx, call, _request_for(call, requests.metadata[call.tool_call_id])
                 )
                 for call in questions
             }
@@ -209,11 +231,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
         )
 
     async def _answer(
-        self,
-        answerer: AnyAnswerer[AgentDepsT],
-        run_ctx: RunContext[AgentDepsT],
-        call: ToolCallPart,
-        request: AskUserRequest,
+        self, run_ctx: RunContext[AgentDepsT], call: ToolCallPart, request: AskUserRequest
     ) -> AskUserResult | ModelRetry:
         # The context the tool call had, so the answerer and the events see which call asked.
         ctx = replace(run_ctx, tool_name=call.tool_name, tool_call_id=call.tool_call_id)
@@ -222,7 +240,7 @@ class AskUser(AbstractCapability[AgentDepsT]):
             with set_current_run_context(ctx):
                 payload = await wait_for_external_event(
                     TOOL_NAME,
-                    ask=partial(_ask, answerer, ctx, request),
+                    ask=partial(self._ask_with_token, ctx, request),
                     timeout=None if self.timeout is None else timedelta(seconds=self.timeout),
                 )
             response = _RESPONSE_ADAPTER.validate_python(payload)
@@ -246,6 +264,13 @@ class AskUser(AbstractCapability[AgentDepsT]):
             raise
         await ctx.emit(AskUserAnsweredEvent(request_id=request.id, response=response))
         return ask_user_result(request, response)
+
+    @durable_operation('ask')
+    async def _ask_with_token(self, ctx: RunContext[AgentDepsT], request: AskUserRequest, token: str) -> JsonValue:
+        """Call the answerer with the token: the step a wait journals, which Temporal runs on the worker's copy of this capability."""
+        answerer = self.answerer
+        assert answerer is not None
+        return await _ask(answerer, ctx, request, token)
 
 
 async def _ask(

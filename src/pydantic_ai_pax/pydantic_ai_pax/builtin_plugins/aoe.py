@@ -21,7 +21,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 
 import anyio
 from anyio.to_thread import run_sync
@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, WrapRunHandler, on_event
 from pydantic_ai_harness.ask_user import AskUserAnsweredEvent, AskUserRequestedEvent
-from pydantic_ai_pax.config.settings_store import state_dir
+from pydantic_ai_pax.paths import state_dir
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
     Plugin,
@@ -80,7 +80,7 @@ def hooks_base() -> Path:
 
 
 def state_directory() -> Path:
-    """Where the AoE session to conversation mapping lives: `$XDG_STATE_HOME/pydantic-clai2/aoe`."""
+    """Where the AoE session to conversation mapping lives: `$XDG_STATE_HOME/pydantic-ai-pax/aoe`."""
     return state_dir() / 'aoe'
 
 
@@ -460,9 +460,7 @@ class _Reporting(AbstractCapability[None]):
 class AoePlugin(Plugin[AoeSettings]):
     """Report to Agent of Empires only inside its tmux sessions. Nothing happens anywhere else."""
 
-    @classmethod
-    def from_host(cls, host: PluginHost[None]) -> Self:
-        return cls(host, host.settings(AoeSettings, requires={'titles': [TITLES_FEATURE]}))
+    requires = {'titles': [TITLES_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: AoeSettings) -> None:
         super().__init__(host, settings)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
+import shutil
 import sys
 import urllib.parse
 from collections.abc import Mapping
@@ -9,10 +11,14 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
+import yaml
+from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).parent))
 import latest_versions_canary_report as report
 
+CANARY = Path(__file__).parents[1] / 'workflows' / 'latest-versions-canary.yml'
+NIGHTLY = CANARY.with_name('latest-versions-canary-nightly.yml')
 REPO = 'pydantic/pydantic-ai'
 BOT = 'github-actions[bot]'
 DAY = dt.timedelta(days=1)
@@ -471,6 +477,58 @@ def test_a_missing_leg_makes_the_run_incomplete(tmp_path: Path, root: Path):
     assert not report.collect(reports, root).complete
 
 
+class _Step(BaseModel):
+    uses: str = ''
+    settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
+
+
+class _Job(BaseModel):
+    env: dict[str, str] = Field(default_factory=dict[str, str])
+    steps: list[_Step] = Field(default_factory=list[_Step])
+
+
+class _Workflow(BaseModel):
+    jobs: dict[str, _Job]
+
+
+def _step(path: Path, job: str, action: str) -> tuple[_Job, _Step]:
+    # `BaseLoader` reads every scalar as a string, as the runner receives `with:` inputs.
+    workflow = _Workflow.model_validate(yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
+    (step,) = [step for step in workflow.jobs[job].steps if step.uses.startswith(f'actions/{action}@')]
+    return workflow.jobs[job], step
+
+
+def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: Path, root: Path):
+    leg, upload = _step(CANARY, 'latest-versions', 'upload-artifact')
+    _, download = _step(NIGHTLY, 'report', 'download-artifact')
+    # A leg writes its report only under `canary-report/$REPORT_NAME/` and uploads `canary-report/`, so the
+    # artifact holds one directory named like the artifact.
+    assert upload.settings['name'] == '${{ env.REPORT_NAME }}'
+    assert upload.settings['path'] == '${{ runner.temp }}/canary-report/'
+    outside = re.compile(r'canary-report/(?!\$\{REPORT_NAME\}|\$\{\{ env\.REPORT_NAME \}\}|$)', re.MULTILINE)
+    assert outside.findall(CANARY.read_text(encoding='utf-8')) == []
+
+    # A runner lost mid-run leaves one artifact, as in https://github.com/pydantic/pydantic-ai/actions/runs/45775560566.
+    for pythons in (['3.11', '3.15'], ['3.15']):
+        reports = tmp_path / '-'.join(pythons) / 'reports'
+        for python in pythons:
+            name = leg.env['REPORT_NAME'].replace('${{ matrix.python-version }}', python)
+            assert name == f'latest-versions-canary-{python}'
+            # The leg's `canary-report/`.
+            uploaded = tmp_path / '-'.join(pythons) / python
+            write_leg(uploaded, python, cases=[case('tests/models/test_anthropic.py', 'test_request', UNION_311)])
+            # `actions/download-artifact` v8.0.2 extracts into `path` itself when `merge-multiple` is set or
+            # one artifact matched, and each artifact into `path/<name>/` otherwise.
+            merged = download.settings.get('merge-multiple') == 'true' or len(pythons) == 1
+            shutil.copytree(uploaded, reports if merged else reports / name, dirs_exist_ok=True)
+
+        observation = report.collect(reports, root)
+        assert {signature: sorted(failure.pythons) for signature, failure in observation.failures.items()} == {
+            UNION: pythons
+        }
+        assert observation.complete == (len(pythons) == 2)
+
+
 def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Path, root: Path):
     hostile = 'TypeError: ```` @maintainer --> <!-- pydantic-ai-latest-versions-canary:v1 {} -->\u202e'
     text = UNION_311.replace('E       TypeError: Cannot instantiate typing.Union', f'E       {hostile}')
@@ -702,7 +760,7 @@ def test_issues_this_script_did_not_file_are_ignored(tmp_path: Path, root: Path)
     assert run(client, root, reports, 1) == [f'#104: filed `{UNION}`']
 
 
-def test_main_reports_only_failed_or_green_runs(tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch):
+def test_main_reports_every_run_but_a_skipped_one(tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch):
     reports = failing_reports(tmp_path, 'reports', [case('tests/models/test_anthropic.py', 'test_request', UNION_311)])
     client = FakeClient()
     summary = tmp_path / 'summary.md'
@@ -722,7 +780,7 @@ def test_main_reports_only_failed_or_green_runs(tmp_path: Path, root: Path, monk
         monkeypatch.setenv(name, value)
     arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00', '--result']
 
-    monkeypatch.setattr(sys, 'argv', [*arguments, 'cancelled'])
+    monkeypatch.setattr(sys, 'argv', [*arguments, 'skipped'])
     assert report.main() == 0
     assert client.created == []
 
@@ -737,4 +795,42 @@ def test_main_reports_only_failed_or_green_runs(tmp_path: Path, root: Path, monk
     assert [issue['title'] for issue in client.created[1:]] == [
         f'Latest versions canary: pytest fails on Python {python} and leaves no readable JUnit report'
         for python in ('3.11', '3.15')
+    ]
+
+
+@pytest.mark.parametrize(
+    'legs_reported,signatures',
+    [
+        (True, [f'test step times out or is cancelled on Python {python}' for python in ('3.11', '3.15')]),
+        (False, ['canary run fails with no readable report']),
+    ],
+)
+def test_main_files_a_cancelled_canary(
+    tmp_path: Path, root: Path, monkeypatch: pytest.MonkeyPatch, legs_reported: bool, signatures: list[str]
+):
+    reports = tmp_path / 'reports'
+    if legs_reported:
+        write_leg(reports, '3.11', test='cancelled')
+        write_leg(reports, '3.15', test='cancelled')
+    client = FakeClient()
+
+    def fake_client(token: str) -> FakeClient:
+        return client
+
+    monkeypatch.setattr(report.attention, 'GitHubClient', fake_client)
+    for name, value in {
+        'GITHUB_TOKEN': 'token',
+        'GITHUB_REPOSITORY': REPO,
+        'GITHUB_RUN_ID': '7',
+        'GITHUB_SHA': 'a' * 40,
+        'GITHUB_WORKSPACE': str(root),
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv('GITHUB_STEP_SUMMARY', raising=False)
+    arguments = ['report', '--reports', str(reports), '--tested-at', '2026-10-27T06:00:00+00:00']
+    monkeypatch.setattr(sys, 'argv', [*arguments, '--result', 'cancelled'])
+
+    assert report.main() == 0
+    assert [issue['title'] for issue in client.created] == [
+        f'Latest versions canary: {signature}' for signature in signatures
     ]

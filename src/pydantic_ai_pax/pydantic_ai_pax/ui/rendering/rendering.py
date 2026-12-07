@@ -51,6 +51,7 @@ from pydantic_ai_pax.ui.prompt.prompt_selection import trim_url
 from pydantic_ai_pax.ui.prompt.prompt_surface import PromptSurface
 from pydantic_ai_pax.ui.prompt.prompt_transcript import DROP, PREVIEW, MarkdownBlock
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.explored_group import ExploredGroup
 from pydantic_ai_pax.ui.rendering.grep_output import GrepOutput
 from pydantic_ai_pax.ui.rendering.markdown_table import table_lines
 from pydantic_ai_pax.ui.rendering.tool_group import ToolCallGroup
@@ -67,8 +68,14 @@ PROMPT_MARKER = '> '
 
 
 def prompt_line(text: str) -> Text:
-    """Text the user typed, as the transcript shows it: an accent marker and bold text set it apart from answers."""
-    return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT)), (terminal_text(text), 'bold'))
+    """Text the user typed, as the transcript shows it.
+
+    An accent marker and bold text set it apart from answers, on a tinted background under a palette or
+    under `default` when the terminal reported its background.
+    """
+    background = theme.prompt_background()
+    on = '' if background is None else f' on {background}'
+    return Text.assemble((PROMPT_MARKER, theme.color(theme.ACCENT) + on), (terminal_text(text), 'bold' + on))
 
 
 def print_prompt(console: Console, text: str) -> None:
@@ -97,7 +104,7 @@ def _prompt_ansi(*, source: str, width: int, colors: ColorSystemName | None) -> 
 
 def _print_prompt_rows(console: Console, text: str) -> None:
     marker, body = prompt_line(text).divide([len(PROMPT_MARKER)])
-    indent = Text(' ' * marker.cell_len)
+    indent = Text(' ' * marker.cell_len, style=Style(bgcolor=theme.prompt_background()))
     for index, row in enumerate(body.wrap(console, max(console.width - marker.cell_len, 1))):
         row.rstrip()
         console.print((marker if index == 0 else indent) + row, highlight=False, no_wrap=True)
@@ -450,6 +457,7 @@ class StreamRenderer:
         )
         self._grep_output = GrepOutput(self._tool_output, lines=grep_lines, show_output=show_tool_output)
         self._group = ToolCallGroup(console, colors=color_system(console)) if tool_calls == 'grouped' else None
+        self._explored = ExploredGroup(self._tool_output)
         self._delegations: set[str] = set()
         """Delegation calls in flight, whose outcome the task row already shows."""
         self.smooth_seconds = smooth_seconds
@@ -527,12 +535,12 @@ class StreamRenderer:
     async def _render_capability(self, event: CapabilityEvent) -> bool:
         """Return whether the event was handled. A diff ends the tool-call group."""
         await self._drain()
-        if self._group is not None and self._tool_output.prints_diff(event):
-            self._group.close()
+        if self._tool_output.prints_diff(event):
+            self._close_group()
         return self._tool_output.render(event)
 
     async def _render_sandbox_call(self, event: AgentStreamEvent) -> bool:
-        """Render a call from inside `run_code` like a direct one, under its `run_code` header."""
+        """Render a call from inside `run_code` like a direct one."""
         tool_events = self._sandbox_calls.tool_events(event)
         if tool_events is None:
             return False
@@ -555,9 +563,11 @@ class StreamRenderer:
             self._render_call(event)
 
     def _render_result(self, event: FunctionToolResultEvent) -> None:
-        """A grouped style counts calls only; otherwise a failure gets its row."""
+        """A grouped style counts calls only; otherwise a failure gets its row, after the explored group it ends."""
         delegated = event.part.tool_call_id in self._delegations
         self._delegations.discard(event.part.tool_call_id)
+        if event.part.outcome != 'success':
+            self._explored.close()
         if self._group is None and not delegated and not self._grep_output.render(event):
             self._tool_output.render_result(event)
         self._tool_output.discard_call(event.part.tool_call_id)
@@ -570,6 +580,9 @@ class StreamRenderer:
                 return
             # A count would repeat the header its diff prints under.
             self._group.close()
+        elif self._explored.add(event.part, grep_shown=self._grep_output.show_output, arg_chars=self.tool_arg_chars):
+            return
+        self._explored.close()
         if self._grep_output.render(event):
             return
         if not self._tool_output.render_call(event):
@@ -577,14 +590,18 @@ class StreamRenderer:
             arguments = tool_arguments_text(event.part.args_as_dict(), max_chars=self.tool_arg_chars)
             self._tool_output.header(event.part.tool_call_id, name=name, argument=arguments)
 
+    async def print_renderable(self, renderable: RenderableType) -> None:
+        """Finish open output and print a standalone renderable followed by a blank line."""
+        await self.finish()
+        self.stop_loading()
+        self.console.print(renderable)
+        self.console.print()
+
     async def _render_with_plugins(self, event: AgentStreamEvent) -> bool:
         for renderer in self._renderers:
             renderable = renderer(event)
             if renderable is not None:
-                await self.finish()
-                self.stop_loading()
-                self.console.print(renderable)
-                self.console.print()
+                await self.print_renderable(renderable)
                 return True
         return False
 
@@ -681,8 +698,9 @@ class StreamRenderer:
         self._close_group()
 
     def _close_group(self) -> None:
-        """End what tool output left open: the group's line, or the blank line a header owes."""
+        """End what tool output left open: a group's line, or the blank line a header owes."""
         self._tool_output.separate()
+        self._explored.close()
         if self._group is not None:
             self._group.close()
 

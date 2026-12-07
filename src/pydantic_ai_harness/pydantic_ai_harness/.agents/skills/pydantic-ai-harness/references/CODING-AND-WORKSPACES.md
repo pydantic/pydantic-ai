@@ -100,7 +100,7 @@ the last 16,000 bytes of output after `[... output truncated, N earlier bytes om
 log's path (`.pydantic-ai-harness/shell/<id>/output.log`), and its commands outlive the run;
 `delegate_task` has one delegate, `self`):
 
-- `read_file(path, offset=0, limit=None)`, `write_file(path, content)`,
+- `read_file(path, offset=1, limit=None)`, `write_file(path, content)`,
   `edit_file(path, old_text=None, new_text=None, replacements=None)`
 - `list_files(path='.', glob=None)`,
   `grep(pattern, path='.', glob=None, file_type=None, ignore_case=False, literal=False, context=0)`
@@ -115,21 +115,34 @@ the type is `Autonomy`),
 `unrestricted_filesystem=False` (`True` sets `FileSystem(root_dir='/', read_only_patterns=[])`),
 `repo_context=True` (`RepoContext` walking up to the repository root and surfacing nested instruction
 files as the agent reads, inlining up to 32,000 characters of them per conversation before switching to pointers; pass a
-`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True`,
+`RepoContext` to use it in place of the bundled one, whose settings it replaces entirely), `sub_agents=True` (pass a
+`SubAgents` to use it in place of the bundled one while keeping `Coder`'s delegation guidance and tool settings),
 `agent_folders=None`, `task_control=None` (a `TaskControl`
-is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `caching=True`,
-`strict=False`.
+is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`, and both `agent_folders` and `task_control`
+are passed on the `SubAgents` instance instead when supplying one), `caching=True`,
+`strict=False`, `max_image_side=1024`, `detect_loops=True`, `wrap_up_at_limits=True`.
 
 - **Bind `Coder` on the `Agent`**: passing it to `run(capabilities=...)` raises `UserError` unless
   `sub_agents=False`. Delegates re-run the bound agent (same model, workspace, and neighbouring
   capabilities such as approval gates), up to 3 levels deep.
+- **The rule against unrequested delegation is GPT-only:** `Coder` tells the model not to call
+  `delegate_task` unless the user or `AGENTS.md` asks only when the model's profile sets
+  `delegates_unprompted` (OpenAI's GPT models, not gpt-oss). After a `ModelFallback` fallback or a later
+  run on another model, the new model is sent the instructions it would have had from the start (the
+  block rewrites the prefix; no withdrawal note); a `FallbackModel` gets no rule (and a one-time
+  `UserWarning`: use the `ModelFallback` capability). To make another
+  model hold back, pass `profile={'delegates_unprompted': True}` to its model or say so in `instructions=`.
+- **GPT-only `'max'` guidance:** at `autonomy='max'`, three more blocks follow the same per-model pattern:
+  `misread` (a classify-first refinement of the inline misread check, for `reinterprets_malformed_inputs`), `handoff` (structured notes, for `omits_handoff_evidence`) and `runtime_constraints` (check what a
+  stated runtime allows before writing code, for `ignores_stated_runtime_constraints`). `openai_model_profile` sets
+  all three for GPT models, not gpt-oss or the o-series. Evidence is one SWE81 run each (53.2 vs 51.0, within noise; measured with the classify sentence in place of the shared misread check).
 - **Lazy sandbox creation:** `RepoContext` reads the workspace at run start, which creates a sandbox
   before any tool call. `Coder(repo_context=False)` defers it (the instructions then stop naming the
   working directory). To use your own `RepoContext`, pass it as `repo_context=RepoContext(...)` rather than
   binding it next to `Coder`, which would load the files twice; that also keeps the project note.
 - File tools stay in the working directory with `.git`, `.env*`, keys, and `secrets*` read-only; `shell`
   bypasses all of that. To change a bundled setting (hashes, allowlist, `list_directory`), compose
-  `FileSystem`/`Shell`/`SubAgents` yourself; `RepoContext` is configured through `repo_context=RepoContext(...)`.
+  `FileSystem`/`Shell` yourself; `RepoContext` and `SubAgents` can be replaced through `repo_context=RepoContext(...)` and `sub_agents=SubAgents(...)`.
 - **Prompt caching is on by default** (`cache=True`): a coding run resends the same tools and
   instructions plus a growing conversation on every request, so each request reads back the previous
   one's prefix. What it does per provider and what it costs:
@@ -143,9 +156,23 @@ is passed to `SubAgents(task_control=...)`; it requires `sub_agents=True`), `cac
   `strict=None` leaves it to the provider. Tools bound next to Coder keep their own `strict`, but on
   Gemini a `strict=False` tool keeps the whole request on `AUTO`. See
   <https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#strict-mode>.
+- **`DetectLoops` and `WrapUpAtLimits` are on by default**: `Coder` bundles
+  `DetectLoops(repeated_call_threshold=None)` (`action='nudge'`; `repeated_call_threshold` is off so
+  edit-then-rerun test cycles don't false-positive while `repeated_result` still catches stalled calls)
+  and `WrapUpAtLimits()`, so a stalled call or repeating response gets a nudge to change approach and
+  the last request a usage limit or `timeout=` allows gives a final answer instead of raising
+  `UsageLimitExceeded` (a `delegate_task` child shares the parent's budget, so reaching a limit inside a
+  delegation still raises on the parent). Neither adds anything to a request until it acts.
+  `Coder(detect_loops=False)` / `Coder(wrap_up_at_limits=False)` leave one out; pass an instance
+  (`detect_loops=DetectLoops(action='error')`) to configure it (`DetectLoops` has no default `id`, so a second copy next
+  to `Coder` runs twice; a second `WrapUpAtLimits` combines at the later position, taking the later custom `prompt` and
+  the larger `timeout_margin`). `ReportRemainingBudget` is not bundled, since it adds a status to every request.
 - Your own `ClearToolResults` / `TieredCompaction` / `WarnNearLimits` next to `Coder` run as well (no id
-  clash), each at its own trigger. List your `ToolOutputLimits` **after** `Coder` so it sees raw returns;
-  listed before, it sees Coder's 64,000-char result. For `shell`, bands must sit under ~16,000 chars.
+  clash), each at its own trigger. When binding a capability that spends from the run's usage before a request (such
+  as `SummarizingCompaction`) after `Coder`, list `WrapUpAtLimits()` after it (with `Coder(wrap_up_at_limits=False)` or
+  combined) so it decides after that request is counted. List your
+  `ToolOutputLimits` **after** `Coder` so it sees raw returns; listed before, it sees Coder's 64,000-char
+  result. For `shell`, bands must sit under ~16,000 chars.
 
 `pydantic_ai_harness.coder:coder_agent` is a model-less `Agent(name='coder')` with
 `LocalWorkspace('.')` (cwd at import) and `Coder()`:
@@ -202,21 +229,23 @@ agent = Agent(
 ```
 
 Tool arguments (scripted tests need them; `expected_hash` exists only with `content_hashes=True`, the default):
-`read_file(path, offset=0, limit=None)`, `write_file(path, content, expected_hash=None)`,
+`read_file(path, offset=1, limit=None)`, `write_file(path, content, expected_hash=None)`,
 `edit_file(path, old_text=None, new_text=None, replacements=None, expected_hash=None)`,
 `list_directory(path='.')`, `search_files(pattern, path='.', include_glob=None)`,
 `find_files(pattern, path='.')`, `create_directory(path)`, `file_info(path)`; `list_files` and `grep`
 as under Coder.
 
-`read_file` returns `[header, BinaryContent]` for a PNG, JPEG, GIF, WebP or PDF up to 5 MB (detected
-from its leading bytes, not its extension), and a text description (size, media type, and for other
-binary files the first 64 bytes in hex) for any other binary file; text files come back as a string.
-With `max_image_side` set (`Coder` sets 1024; `FileSystem` defaults to `None`), an image longer than that
-on either side is downscaled first, in its own format; the header adds a
-`Shown downscaled from WxH to wxh pixels.` line and keeps the file's own size and hash; one over 25
-megapixels at its decoding scale is described as too large. It needs Pillow
-(the `coder` extra); setting `max_image_side` without it raises `ImportError`.
-A file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
+`read_file` returns `[header, BinaryContent]` up to `max_media_bytes` (5 MB by default) for an image (PNG, JPEG, GIF, WebP), PDF or
+video (MP4, QuickTime, WebM, FLV, MPEG, WMV, 3GP), detected from its leading bytes, not its extension. A
+model whose profile says it can't take that kind of file gets a note in its place, or a description when
+`FileUnderstanding` is on the agent. Office documents, audio and Matroska stay described, since some
+models whose profile admits the kind reject the format. Any other binary file gets a text description
+(size, media type and the first 64 bytes in hex); text files come back as a string. With `max_image_side`
+set (`Coder` sets 1024; `FileSystem` defaults to `None`), an image longer than that on either side is
+downscaled first, in its own format; the header adds a `Shown downscaled from WxH to wxh pixels.` line
+and keeps the file's own size and hash; one over 25 megapixels at its decoding scale is described as too
+large. It needs Pillow (the `coder` extra); setting `max_image_side` without it raises `ImportError`. A
+file over 64 MiB is described by its size instead of read: find the lines with `search_files` or `grep`.
 
 `read_file` has the tool kind `READ_FILE_KIND` (`file_system.read_file`). `ToolOutputLimits`'
 `read_tool_result` and `grep_tool_result`, `Memory`'s `read_memory` and `RepoContext`'s inventory tool step aside for it when
@@ -228,7 +257,7 @@ of it, so `FileSystem(root_dir='data')` under `LocalWorkspace('.')` raises `User
 `denied_patterns` / `read_only_patterns` (`fnmatch`: `*` spans `/`; a directory pattern covers
 descendants; denied and read-only patterns ignore case), `read_only=False` (`True` registers only read tools), `content_hashes=True`
 (`expected_hash` concurrency check), `max_read_lines=2000` (also caps a model's `limit`), `max_read_chars=50_000`, `max_*_results=1000`,
-`max_image_side=None` (keyword-only).
+`max_image_side=None` and `max_media_bytes=5_000_000` (keyword-only).
 
 - Passing `read_only_patterns` **replaces** the defaults (`**/.git`, `**/.env`, `**/.env.*`, `*.pem`,
   `*.key`, `**/secrets*`, `**/.pydantic-ai-harness/**`).
@@ -323,6 +352,19 @@ model reads with file tools; short values are masked everywhere).
   Clean up with `stop_command` or your own code. They need `mv` and `base64` in the workspace, and
   `setsid` for process-group stops.
 - `persist_cwd` does not apply to `shell`. A read-only workspace gets no Shell tools.
+
+## AnnounceWorkingDirectory
+
+`AnnounceWorkingDirectory()` adds one instruction line naming the workspace's working directory (The working directory is `/repo`.), so the model uses relative paths. `Shell` and `FileSystem` bring it themselves (not when `defer_loading=True`), and copies merge by its fixed `id`, so the line appears once. Add it yourself when your own tools work in `ctx.workspace`. Asking the workspace starts a sandbox that isn't running before the first request; without a workspace, or with one that is gone, the line is left out.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness import AnnounceWorkingDirectory
+
+agent = Agent('test', capabilities=[LocalWorkspace('.'), AnnounceWorkingDirectory()])
+```
 
 ## Sandbox workspaces
 
@@ -688,10 +730,21 @@ trusted instructions, not `/` or all of home; repository links can select readab
 files beneath it. See
 [Repo Context](https://pydantic.dev/docs/ai/harness/repo-context/#shared-instruction-symlinks)
 for resolution, labels, and backend requirements.
+Below `'operator'` workspace authority, each walk-up or extra-source file is read at `authority_of(path)` (an
+ancestor or out-of-workspace extra source: its `path_authority` entry's level, else the workspace's), and only
+`'operator'` files go in the instructions: the working directory's own file is named for the model to read with its
+file tools, and an ancestor's or extra source's lowered file is sent once as a workspace-sourced `ContextFilePart`
+(again when it changes).
+Pass keyword-only `extra_sources=()` with workspace paths or `ContextSource(path, position='before' | 'after', label=None)`
+(from `pydantic_ai_harness.repo_context`) to load extra instruction files before the walk-up (default
+`position='before'`, framed so repository files below override them when trusted) or sub-repository directories after
+it (`position='after'`, not repeated by nested traversal); `AgentContextInventory.loaded_files` reports the autoloaded
+display labels.
 
 `nested_traversal=True` (the default) surfaces the instruction files between the working directory and
 whatever `FileSystem` reads, lists, writes or edits in, shallowest first, each directory once while its note is in the
-conversation (`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
+conversation, and again on a run's first traversal after the file a note inlined changed
+(`nested_inject='contents'` by default, or `'pointer'`), in the message tail so the cached
 prefix stays stable. Notes are workspace-sourced `DataCapabilityPart`s, `ContextFilePathPart`
 (`<context_file_path>`) or `ContextFilePart` (`<context_file path="...">`), from
 `pydantic_ai_harness.repo_context`; find them by type, and their `directory` field. With it on, the

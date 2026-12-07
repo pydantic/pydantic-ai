@@ -29,7 +29,9 @@ Falling back is not retrying: the next model usually can't use the prompt cache 
 
 ## When to fall back
 
-By default, `ModelFallback` moves on when a request raises [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], the error a model raises when the provider's API fails, such as a 4xx or 5xx response, or sends a response the model can't use, such as an empty stream (see [Handling Model API Errors](../models/overview.md#handling-model-api-errors)), when the model [refuses](#refusals), and when the [output is cut off](#token-limit) by the token limit: `fallback_on` defaults to `(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)`.
+By default, `ModelFallback` moves on when a request raises [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], the error a model raises when the provider's API fails, such as a 4xx or 5xx response, or sends a response the model can't use, such as an empty stream (see [Handling Model API Errors](../models/overview.md#handling-model-api-errors)), when the provider [ends an empty response with an error](#empty-error-responses), when the model [refuses](#refusals), and when the [output is cut off](#token-limit) by the token limit: `fallback_on` defaults to `(ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded)`.
+
+That includes a request the model can't serve. When the model's [profile](../models/overview.md#inspecting-a-models-profile) says it doesn't support what the request asks for, like [Native Output](../output.md#native-output) from a model without JSON schema output, [Tool Output](../output.md#tool-output) from one without tool calling, text or image output, or a [`tool_choice`](../tools-advanced.md#tool-choice) that forces tool use from one that can't force it, Pydantic AI raises [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError] without sending the request, and `ModelFallback` moves on to the next model. The skipped model is recorded in the response's [`failed_attempts`](#failed-attempts-and-telemetry) like any other. When no model in the chain can serve the request, the run raises a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] of these errors. Each is also a [`UserError`][pydantic_ai.exceptions.UserError], which is what a model without a fallback raises, as before. Under [durable execution](../durable_execution/overview.md), AWS Lambda, Azure Durable Task and Render Workflows lose the error class, so `ModelFallback` doesn't move on there ([#13318](https://github.com/pydantic/pydantic-ai/issues/13318)); AWS Lambda also retries it first.
 
 The `fallback_on` parameter takes the same forms as [`FallbackModel`'s](../models/overview.md#fallback-model), whose default is `(ModelAPIError,)`:
 
@@ -41,14 +43,14 @@ The `fallback_on` parameter takes the same forms as [`FallbackModel`'s](../model
 Handlers may be sync or async. A handler whose first parameter is annotated as [`ModelResponse`][pydantic_ai.messages.ModelResponse] is a response handler; any other handler is an exception handler. See [Response-Based Fallback](../models/overview.md#response-based-fallback) for examples of handlers, which work the same for both.
 
 !!! warning "A response handler on its own replaces the default"
-    Passing only a response handler as `fallback_on` replaces the default `(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)`, so API errors, refusals and cut-off responses are no longer fallen back from. To keep falling back on them, pass both in a list, as below.
+    Passing only a response handler as `fallback_on` replaces the default `(ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded)`, so API errors, empty error responses, refusals and cut-off responses are no longer fallen back from. To keep falling back on them, pass both in a list, as below.
 
 Here the first model's answer is blank and rejected by a response handler, the second model fails, and the third answers. The answering response lists both attempts it moved on from, and the rejected response's tokens count in the run's usage:
 
 ```python {title="model_fallback_mixed_policy.py"}
 from pydantic_ai import Agent, ModelAPIError, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.capabilities import ModelFallback
-from pydantic_ai.exceptions import ContentFilterError, OutputTokenLimitExceeded
+from pydantic_ai.exceptions import ContentFilterError, ModelEmptyResponseError, OutputTokenLimitExceeded
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
@@ -82,7 +84,7 @@ agent = Agent(
         ModelFallback(
             FunctionModel(unavailable, model_name='second'),
             FunctionModel(complete, model_name='backup'),
-            fallback_on=[ModelAPIError, ContentFilterError, OutputTokenLimitExceeded, is_blank],
+            fallback_on=[ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded, is_blank],
         )
     ],
 )
@@ -103,6 +105,45 @@ When every model has failed or been rejected, `ModelFallback` raises [`FallbackE
     Provider SDKs often retry failed requests themselves before raising, which delays falling back. Set [`ModelSettings['max_retries']`](../retries.md#setting-the-sdk-retry-count-per-request) to `0` on the agent, or on each candidate model but the last. Or add [`RetryOnModelErrors`](retry-on-model-errors.md), which turns the SDK's retries off for you and retries each model in a way you control. As with `FallbackModel`, a candidate's own `settings` apply only to that candidate, and settings on the agent or run apply to every candidate. See [The layers](../retries.md#the-layers) in the retries guide for the full retry map.
 
 A run that reaches its `timeout=` stops with [`RunTimedOut`][pydantic_ai.exceptions.RunTimedOut] wherever it is, including in the middle of a candidate's request: the remaining candidates aren't attempted. Likewise, a request that exceeds the run's [usage limits](../agent.md#usage-limits) raises [`UsageLimitExceeded`][pydantic_ai.exceptions.UsageLimitExceeded] whatever `fallback_on` says, as another model wouldn't change that.
+
+## Falling back when the provider ends an empty response with an error {#empty-error-responses}
+
+A provider can end a response with a [`finish_reason`][pydantic_ai.messages.ModelResponse.finish_reason] of `'error'` instead of raising an error: Gemini's `MALFORMED_FUNCTION_CALL`, Bedrock's `malformed_model_output` and `malformed_tool_use`, and Mistral's and OpenRouter's `'error'`. When such a response has nothing the agent can act on, no text, tool call or file, only thinking at most, the agent would send the model a retry prompt, which the same model often fails again, or, when the output type allows `None`, accept it as a `None` output. `ModelFallback` moves on to the next model instead. Naming [`ModelEmptyResponseError`][pydantic_ai.exceptions.ModelEmptyResponseError] in `fallback_on`, as the default does, is what turns this on, as `ContentFilterError` does for refusals. Naming `ModelAPIError` alone doesn't.
+
+```python {title="model_fallback_on_empty_error_response.py"}
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+def malformed(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[], finish_reason='error')
+
+
+def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Paris.')])
+
+
+agent = Agent(
+    # Deterministic stand-ins: a model whose provider ends its response with an error, and one that answers.
+    FunctionModel(malformed, model_name='failing-stand-in'),
+    capabilities=[ModelFallback(FunctionModel(answer, model_name='backup-stand-in'))],
+)
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> Paris.
+for attempt in result.response.failed_attempts or []:
+    print(attempt.model_name, attempt.outcome)
+    #> failing-stand-in rejected
+```
+
+A few things to know about falling back on empty error responses:
+
+- **A response with text isn't fallen back from.** A `finish_reason='error'` response with text, or a tool call, is handled as it would be without `ModelFallback`: its text can be the run's output.
+- **A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] doesn't fall back on them by default.** Name `ModelEmptyResponseError` in its `fallback_on`, as in `fallback_on=(ModelAPIError, ModelEmptyResponseError)`.
+- **Without a fallback, the agent sends the retry prompt**, which uses up the [output retry budget](../retries.md#output-retries), or, when the output type allows `None`, accepts the response as `None`. To retry the same model with backoff instead, add [`RetryOnModelErrors`](retry-on-model-errors.md), which retries these responses by default.
+- **When every model returns an empty error response, the run raises.** `ModelFallback` raises [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] once the chain runs out, where without it the agent would have sent the retry prompt, which often recovers (Gemini's `MALFORMED_FUNCTION_CALL` especially). To retry instead, add [`RetryOnModelErrors`](retry-on-model-errors.md), which resends the request to each model with backoff before falling back. To keep the retry prompt itself, leave `ModelEmptyResponseError` out of `fallback_on`.
+- **A [streamed](#streaming) empty error response isn't fallen back from.** Its finish reason is only known once it has been streamed, so it's accepted, without a warning, and the agent sends it the retry prompt, or, when the output type allows `None`, accepts it as `None`.
 
 ## Falling back when a model refuses {#refusals}
 
@@ -149,8 +190,60 @@ A few things to know about falling back on refusals:
 - **A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] doesn't fall back on refusals by default.** Pass it `fallback_on=(ModelAPIError, ContentFilterError)`.
 - **It happens per request.** When a model refuses partway through a run, only that request moves to the next model, with the run's message history so far. The responses the first model gave earlier in the run stay in the history. Anthropic recommends staying on the fallback model for the rest of the conversation, which [`sticky=True`](#staying-on-the-model-that-answered) does.
 - **Without a fallback, an empty refusal raises `ContentFilterError`.** It's an [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior], not a `ModelAPIError`, and so is a thinking-only refusal. Its message starts with `Content filter triggered.` and then names the reason: `Refusal: '...'` with the text from `provider_details['refusal']` for an OpenAI refusal, or `Finish reason: 'refusal'` for an Anthropic one, whose refusal text is then only in the error's `body`, the serialized response. [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts] records a refused attempt as `rejected`, without its `provider_details`.
-- **A [streamed](#streaming) refusal isn't fallen back from.** It's only known once it has been streamed, so it's accepted, without a warning, and an empty one then raises `ContentFilterError`. To fall back there, catch it and run again with another model passed as `model=`.
+- **A [streamed](#streaming) refusal isn't fallen back from.** It's only known once it has been streamed, so it's accepted, without a warning, and an empty one then raises `ContentFilterError`. To fall back there, catch it and run again with another model, as [shown below](#catching-a-refusal).
 - **Some refusals are caused by the prompt.** Anthropic's `reasoning_extraction` refusals come from prompts or tool schemas that ask the model to put its reasoning in its output, which Anthropic says to change instead (see [Refusals on repeated prompts](../models/anthropic.md#refusals-on-repeated-prompts)). Falling back to another provider still works for them.
+
+### Catching a refusal yourself {#catching-a-refusal}
+
+Without `ModelFallback`, or on a streamed run, catch `ContentFilterError` and run again with another model. To keep the work the run had done, such as tool calls, wrap it in [`capture_run_messages`][pydantic_ai.capture_run_messages] and pass the captured messages as `message_history`, leaving out the last one, the refused response:
+
+```python {title="catch_content_filter_error.py"}
+from pydantic_ai import (
+    Agent,
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    capture_run_messages,
+)
+from pydantic_ai.exceptions import ContentFilterError
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+def refuse(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(
+        parts=[],
+        finish_reason='content_filter',
+        provider_details={
+            'finish_reason': 'refusal',
+            'refusal_category': 'reasoning_extraction',
+        },
+    )
+
+
+def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Here is the review.')])
+
+
+primary = FunctionModel(refuse, model_name='primary')
+backup = FunctionModel(answer, model_name='backup')
+agent = Agent(primary)
+
+def review(prompt: str) -> str:
+    with capture_run_messages() as messages:
+        try:
+            return agent.run_sync(prompt).output
+        except ContentFilterError:
+            pass
+    return agent.run_sync(message_history=messages[:-1], model=backup).output  # (1)!
+
+
+print(review('Review this transcript.'))
+#> Here is the review.
+```
+
+1. This run starts outside the `capture_run_messages` block, since within one block `messages` holds only the first run's messages. `messages[:-1]` leaves out the refused response.
+
+See [Recovering a failed run's messages](../agent.md#recovering-a-failed-run) for more.
 
 ## Falling back when the output is cut off {#token-limit}
 
@@ -185,12 +278,59 @@ for attempt in result.response.failed_attempts or []:
 
 A few things to know about falling back on cut-off responses:
 
-- **To accept cut-off responses instead, opt out** with `fallback_on=(ModelAPIError, ContentFilterError)`, for instance when `max_tokens` is a deliberate cap on the answer's length, or you check `result.response.finish_reason` yourself. Cut-off text is then the run's output, as without `ModelFallback`.
+- **To accept cut-off responses instead, opt out** with `fallback_on=(ModelAPIError, ModelEmptyResponseError, ContentFilterError)`, for instance when `max_tokens` is a deliberate cap on the answer's length, or you check `result.response.finish_reason` yourself. Cut-off text is then the run's output, as without `ModelFallback`.
 - **Every cut-off response falls back**, whatever it holds: text, which the agent can't tell from a complete answer, structured output or tool call arguments that may fail validation, and the rare one whose output is complete but still reached the limit, such as tool calls that all parse. A response that reached the limit is one the model didn't finish, the way a refusal's partial output is one the provider says to discard.
 - **When every model is cut off, the run raises.** `ModelFallback` raises [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup], where without it the last cut-off text would have been the output. Raise `max_tokens` if that happens often.
 - **A [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] doesn't fall back on cut-off responses by default.** Name `OutputTokenLimitExceeded` in its `fallback_on`.
 - **A [streamed](#streaming) cut-off response isn't fallen back from.** Its finish reason is only known once it has been streamed, so it's accepted, without a warning, and the agent then handles it [as it would](../output.md#truncated-output) without `ModelFallback`.
 - **`IncompleteToolCall` doesn't stand for cut-off responses.** It's the `OutputTokenLimitExceeded` the agent raises for a tool call whose arguments were cut off; name `OutputTokenLimitExceeded` itself.
+
+## Falling back when a model would ignore a setting {#unsupported-settings}
+
+A model that doesn't support a setting the request relies on, such as `stop_sequences` or `parallel_tool_calls=False`, ignores it and emits an [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] (tuning knobs like `temperature` are ignored silently). Settings chosen for one model then go to a fallback model that sends the request without them. To move on from such a model instead, name the warning in `fallback_on`:
+
+```python {title="model_fallback_on_unsupported_setting.py"}
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, UnsupportedSettingWarning
+from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import ContentFilterError, ModelAPIError, OutputTokenLimitExceeded
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+class NoStopSequences(FunctionModel):
+    # Stands in for a model that doesn't support `stop_sequences`.
+    unsupported_settings = frozenset({'stop_sequences'})
+
+
+def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('Paris')])
+
+
+agent = Agent(
+    NoStopSequences(answer, model_name='primary'),
+    capabilities=[
+        ModelFallback(
+            FunctionModel(answer, model_name='backup'),
+            fallback_on=(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded, UnsupportedSettingWarning),
+        )
+    ],
+)
+result = agent.run_sync('What is the capital of France?', model_settings={'stop_sequences': ['\n']})
+print(result.response.model_name)
+#> backup
+for attempt in result.response.failed_attempts or []:
+    print(attempt.model_name, attempt.outcome)
+    #> primary error
+```
+
+A few things to know about falling back on settings a model would ignore:
+
+- **Nothing is sent.** The model raises the warning as the attempt's error instead of emitting it, before the request goes out, so it's recorded in [`failed_attempts`][pydantic_ai.messages.ModelResponse.failed_attempts] as an `error` and costs nothing.
+- **When every model would ignore a setting, the run raises** a [`FallbackExceptionGroup`][pydantic_ai.exceptions.FallbackExceptionGroup] of the warnings.
+- **Put a setting only some candidates honor on their own `settings`.** Settings on the agent or run reach every candidate, so a guarantee setting like `max_retries` with a Bedrock or xAI model in the chain makes every request skip that model. Put it on the `settings` of the candidates that honor it, so it only goes where it's honored.
+- **A nested `FallbackModel` is moved on from as a whole** when its own `fallback_on` doesn't name the warning, even if a later model in it honors the setting.
+- **Only `UnsupportedSettingWarning` itself turns this on.** A supertype like `Exception` doesn't, and a subclass raises a `UserError`. [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] takes it the same way.
+- **Under [durable execution](#durable-execution)**, the warning is raised inside the model's durable unit. On [Temporal](../durable_execution/temporal.md) it crosses the activity boundary as itself, and the activity isn't retried, since the same model would raise it again. On [DBOS](../durable_execution/dbos.md), [Prefect](../durable_execution/prefect.md), [Absurd](../harness/absurd.md), [pgtask](../harness/pgtask.md) and [AWS Lambda](../harness/aws-lambda.md), the step runs in the same process and the warning reaches `ModelFallback` directly. On [Azure Durable Task](../harness/azure-durable-task.md) it arrives as `durabletask.task.TaskFailedError`, and on [Render Workflows](../harness/render-workflows.md) as `render.client.errors.TaskRunError` with only the message, so `ModelFallback` can't match it there, as with a `ModelAPIError` today.
+- **Outside Temporal, a step or task retry policy retries the attempt first**, like one you've configured or Lambda's default one, before the warning reaches `ModelFallback`. That costs time but sends nothing.
 
 ## In agent specs {#agent-specs}
 
@@ -204,7 +344,7 @@ capabilities:
 
 As in Python, the spec's `model:` is attempted first, and a spec without one uses the first of `ModelFallback`'s models for the first attempt.
 
-To choose when to fall back, give the models and `fallback_on` as keyword arguments. In a spec, `fallback_on` takes the names of [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] and its subclasses in [`pydantic_ai.exceptions`][pydantic_ai.exceptions], such as [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] and [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError], [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError] and [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded]. Exception and response handlers can only be passed in Python:
+To choose when to fall back, give the models and `fallback_on` as keyword arguments. In a spec, `fallback_on` takes the names of [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] and its subclasses in [`pydantic_ai.exceptions`][pydantic_ai.exceptions], such as [`ModelRateLimitError`][pydantic_ai.exceptions.ModelRateLimitError] and [`ModelUnavailableError`][pydantic_ai.exceptions.ModelUnavailableError], [`ContentFilterError`][pydantic_ai.exceptions.ContentFilterError], [`OutputTokenLimitExceeded`][pydantic_ai.exceptions.OutputTokenLimitExceeded] and [`UnsupportedSettingWarning`][pydantic_ai.exceptions.UnsupportedSettingWarning] (see [Falling back when a model would ignore a setting](#unsupported-settings)). Exception and response handlers can only be passed in Python:
 
 ```yaml {title="fallback_on_agent.yaml" test="skip"}
 model: {{ openai:medium }}
@@ -223,7 +363,7 @@ Model names are resolved when they're attempted, like those passed to `ModelFall
 Each model attempted is an *attempt* within the same request step, not a new step:
 
 - `before_model_request` and `wrap_model_request` run once per step, and the model never sees a retry prompt.
-- [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] runs again for every attempt, with `request_context.model` set to the model about to serve it. [`RunContext.model`][pydantic_ai.tools.RunContext.model] stays the model selected for the step, so a hook that depends on the serving model, its [profile](../models/overview.md#inspecting-a-models-profile) or its context window reads `request_context.model`. The model's own message preparation and token counting are redone for each candidate, and so is any preparation a capability does in `prepare_model_request`, rather than inherited from the previous one. The built-in compaction capabilities, including the Harness ones, still run in `before_model_request` for now, so they decide once per step for the step's model, and every candidate inherits that decision. See [Retrying and falling back](custom.md#model-request-attempts).
+- [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] runs again for every attempt, with `request_context.model` set to the model about to serve it. [`RunContext.model`][pydantic_ai.tools.RunContext.model] stays the model selected for the step, so a hook that depends on the serving model, its [profile](../models/overview.md#inspecting-a-models-profile) or its context window reads `request_context.model`. The model's own message preparation and token counting are redone for each candidate, and so is any preparation a capability does in `prepare_model_request`, rather than inherited from the previous one. The built-in compaction capabilities, including the Harness ones, still run in `before_model_request` for now, so they decide once per step for the step's model, and every candidate inherits that decision. A capability's [`compact_history`](compaction.md#the-compaction-hook) hook runs per attempt instead, for the candidate serving it. See [Retrying and falling back](custom.md#model-request-attempts).
 - Instructions and model settings are resolved again for each model after the first, with that model as `ctx.model`: the agent's and capabilities' [instructions](../agent.md#instructions), including [`get_instructions`][pydantic_ai.capabilities.AbstractCapability.get_instructions] functions, and [`model_settings`](../agent.md#model-run-settings) and [`get_model_settings`][pydantic_ai.capabilities.AbstractCapability.get_model_settings] callables. So each model is sent the instructions and settings it would be sent on its own, and the request recorded in message history has the instructions and settings of the model that answered. Settings a `before_model_request` hook changed still apply on top. Instruction parts a `before_model_request` hook changed are sent to every model as the hook left them. Other hooks, and the run's tools, see the step's model as `ctx.model`. See [Instructions for each model](#instructions-for-each-model).
 - A [native tool factory](../native-tools.md#dynamic-configuration) is called again for each model after the first, with that model as `ctx.model`, so each model is sent the native tools it would be sent on its own, and a [provider-adaptive tool](overview.md#provider-adaptive-tools)'s local fallback is offered to a model its native tool doesn't apply to. A native tool a `before_model_request` hook removed stays removed.
 - `after_model_request` hooks of capabilities outside `ModelFallback` only ever see the response that was accepted. `ModelFallback` is positioned innermost, so it judges a response before them.
@@ -285,7 +425,7 @@ print(request.instructions)
 #> Answer in one word.
 ```
 
-Text that depends on the model is best left with the default [`on_change='rewrite'`][pydantic_ai.messages.InstructionPart.on_change]: switching models starts a new prompt cache anyway, so rewriting the instructions costs nothing extra.
+A line that only some models need goes in its own block, empty for the other models, with the default [`on_change='rewrite'`][pydantic_ai.messages.InstructionPart.on_change]: after a switch, the new model gets exactly the instructions a fresh run on it would, with or without the line. Text that differs between models is best appended with `on_change='append'` instead, so the new model sees the earlier model's text and then its own. [`ModelInstructions`](model-instructions.md#when-the-conversation-moves-to-another-model) does both: it appends a change, and drops the block for a model it has no text for. See [Instructions for specific models](../agent.md#model-specific-instructions).
 
 Only the instructions and model settings are resolved again: a toolset from [`get_toolset`][pydantic_ai.capabilities.AbstractCapability.get_toolset], `before_model_request` and `wrap_model_request` hooks, and the tools the model calls see the model selected for the step as `ctx.model`. Toolsets' instructions, like an MCP server's, are resolved once per step too, so an attempt doesn't ask a toolset for them again under durable execution. The instructions of [deferred capabilities][pydantic_ai.capabilities.AbstractCapability.defer_loading] the model has loaded, which are delivered through message history, are also resolved once per step. An agent or capability instruction function that makes a [durable call](../durable_execution/overview.md) runs again for each model after the first, and so makes that call again. A suspended response that's [continued](#continuing-suspended-responses) keeps the instructions it was sent.
 
@@ -299,7 +439,7 @@ When the agent is [instrumented](../logfire.md), the model request (`chat`) span
 
 A streamed request falls back if it fails before any output reaches you: `ModelFallback` waits for each candidate's stream to produce its first event before handing it over, so a connection error, an error status, or an error the provider reports right after accepting the request (like an overload) can still be handled. The first event is then replayed, so you see the same stream. Once output has been streamed, a failure is raised to you rather than retried. `FallbackModel` streams the same way.
 
-Response handlers aren't consulted for a streamed response, which is accepted as is with a `UserWarning`: it has already been streamed by the time it could be judged. A streamed [refusal](#refusals) or [cut-off response](#token-limit) is accepted for the same reason, without a warning, as it would be without `ModelFallback`. A request is streamed whenever something consumes the run's events: [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream], [`agent.run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] (which the [UI adapters](../ui/overview.md) use), [`agent.iter()`][pydantic_ai.agent.Agent.iter] with `node.stream()`, and [`agent.run()`][pydantic_ai.agent.AbstractAgent.run] or [`agent.run_sync()`][pydantic_ai.agent.AbstractAgent.run_sync] with an `event_stream_handler`, an [`agent.on_event`][pydantic_ai.agent.Agent.on_event] listener, or a capability that reacts to events. A capability of your own that raises [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] from `after_model_request` on a streamed request gets a [`UserError`][pydantic_ai.exceptions.UserError].
+Response handlers aren't consulted for a streamed response, which is accepted as is with a `UserWarning`: it has already been streamed by the time it could be judged. A streamed [refusal](#refusals), [cut-off response](#token-limit) or [empty error response](#empty-error-responses) is accepted for the same reason, without a warning, as it would be without `ModelFallback`. A request is streamed whenever something consumes the run's events: [`agent.run_stream()`][pydantic_ai.agent.AbstractAgent.run_stream], [`agent.run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events] (which the [UI adapters](../ui/overview.md) use), [`agent.iter()`][pydantic_ai.agent.Agent.iter] with `node.stream()`, and [`agent.run()`][pydantic_ai.agent.AbstractAgent.run] or [`agent.run_sync()`][pydantic_ai.agent.AbstractAgent.run_sync] with an `event_stream_handler`, an [`agent.on_event`][pydantic_ai.agent.Agent.on_event] listener, or a capability that reacts to events. A capability of your own that raises [`RetryModelRequest`][pydantic_ai.exceptions.RetryModelRequest] from `after_model_request` on a streamed request gets a [`UserError`][pydantic_ai.exceptions.UserError].
 
 ## Staying on the model that answered
 
@@ -338,6 +478,8 @@ The second run goes straight to the backup model. Every response records the mod
 
 `sticky` only replaces the agent's default model: a model passed to `agent.run(model=...)` or [`Agent.override`][pydantic_ai.agent.Agent.override], or selected by a capability such as [`SelectModel`](select-model.md), is still attempted first. A recorded candidate that's no longer among `ModelFallback`'s models is ignored.
 
+`sticky` keeps one conversation off a failing model. To keep every conversation off it until it has had time to recover, write a capability like the [circuit breaker](custom.md#circuit-breaker) example.
+
 ## Continuing suspended responses
 
 Some providers suspend a response and continue it on a later request, like Anthropic's `pause_turn` or OpenAI's background mode. Every response records the model that served it as [`model_id`][pydantic_ai.messages.ModelResponse.model_id], so when a later run resumes a suspended response one of `ModelFallback`'s models started, the continuation goes to that model rather than to the first model in the chain. A suspended response started by a model outside the chain is continued by the step's model, as without `ModelFallback`. Response handlers judge the continued response like any other. If that continuation fails or is rejected, the suspended response is dropped and the turn is generated again by the next model in the chain after the one it was pinned to, as it would have been had the response failed in the run that started it. The chain doesn't start over: with [batching](../batch.md), the first model would only accept a new batch, and the request would never reach the models after it. A rejected response the provider is still working on, like a batch request that hasn't finished, has its job cancelled.
@@ -357,6 +499,8 @@ With [`BatchModelRequests`](../batch.md), every attempt is batched with the mode
 Under a [durability capability](../durable_execution/overview.md), each attempt is a durable model operation of its own: on [Temporal](../durable_execution/temporal.md), an activity per model tried. The activity's retry policy retries a failed request before the error reaches `ModelFallback`'s `fallback_on`, and Temporal's default retry policy retries without limit: set `maximum_attempts` in the retry policy of `TemporalDurability`'s [`model_activity_config`](../durable_execution/temporal.md#activity-configuration) so that a failing model doesn't hold up the fallback. Each model's `request_timeout` deadline runs as a durable timer around its own activity. Its `first_event_timeout` deadline runs inside the activity, which is what sees the stream's events, so the `ModelRequestTimeout` it raises fails the activity there. `ModelRequestTimeout` is in [`non_retryable_model_errors`](../durable_execution/temporal.md#activity-retries) by default, so the activity isn't retried and `ModelFallback` moves on to the next model straight away. So are a rejected request and an exhausted quota.
 
 A streamed request is consumed inside its durable unit, where its events reach a durability capability's `event_stream_handler`, so a stream that fails after producing output there is raised rather than fallen back from, as outside durable execution, and what it produced counts towards the run's usage.
+
+The exception and response handlers in `fallback_on` run in workflow code, not in the model's durable operation, as they decide which model is tried next. When Temporal replays a workflow, they run again over the recorded errors and responses, so keep them deterministic and free of I/O. To log from one on Temporal, use `workflow.logger`, which skips records while the workflow is replaying; move other I/O into a [durable capability operation](custom.md#durable-capability-operations).
 
 A model `ModelFallback` moves to is rebuilt for its activity like any model a run uses: a model name string is built on the worker, and a model instance must be registered with the durability capability's `models`, then given to `ModelFallback` by that name:
 
@@ -416,7 +560,7 @@ Everything a `FallbackModel` does carries over:
 
 Behavior differences:
 
-- **Refusals and cut-off responses fall back by default.** `ModelFallback`'s default `fallback_on` is `(ModelAPIError, ContentFilterError, OutputTokenLimitExceeded)`, so it moves on when a model [refuses](#refusals) or its [output is cut off](#token-limit); `FallbackModel`'s is `(ModelAPIError,)`. Pass `fallback_on=(ModelAPIError,)` to keep `FallbackModel`'s behavior.
+- **Empty error responses, refusals and cut-off responses fall back by default.** `ModelFallback`'s default `fallback_on` is `(ModelAPIError, ModelEmptyResponseError, ContentFilterError, OutputTokenLimitExceeded)`, so it moves on when the provider [ends an empty response with an error](#empty-error-responses), a model [refuses](#refusals) or its [output is cut off](#token-limit); `FallbackModel`'s is `(ModelAPIError,)`. Pass `fallback_on=(ModelAPIError,)` to keep `FallbackModel`'s behavior.
 
 And a few things only the capability can do:
 

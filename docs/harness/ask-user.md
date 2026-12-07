@@ -203,14 +203,15 @@ makes the wait durable on an engine that supports it:
 - On [AWS Lambda durable functions](aws-lambda.md#approvals), the answerer runs in a step that records its response, so
   a replay doesn't ask again. Since it runs in a step, it must return quickly: a person who may take a
   while should answer through a resume token, below.
-- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in a
-  local activity that records its response, so a replay doesn't ask again, and the workflow waits for
-  an answer sent through a resume token without holding a worker. The same rule applies: return quickly.
-  The tool runs in an activity, which can't emit events yet
-  ([#7971](https://github.com/pydantic/pydantic-ai/issues/7971)), so `AskUserRequestedEvent` isn't emitted;
-  `AskUserAnsweredEvent` is. Import the module that defines the agent under
-  `workflow.unsafe.imports_passed_through()`, or the answerer is the workflow sandbox's copy, with its
-  own copies of the clients it uses ([details](../durable_execution/temporal.md#waiting-for-approvals-and-answers)).
+- On [Temporal](../durable_execution/temporal.md#waiting-for-approvals-and-answers), the answerer runs in an
+  activity of the capability, `agent__<name>__capability__ask_user__ask`, on the worker's own agent, and its
+  response is recorded, so a replay doesn't ask again, and the workflow waits for an answer sent through a
+  resume token without holding a worker. The same rule applies: return quickly. The answerer gets the
+  worker-side context a tool gets, so `ctx.deps` is serialized for it, and `ctx.messages` and `ctx.prompt` aren't
+  on it. Keep the capability's `id` stable, since the history records it. The tool runs in an activity, whose
+  result can carry events back to the workflow but not one dispatched immediately, like `AskUserRequestedEvent`,
+  so that isn't emitted; `AskUserAnsweredEvent` is.
+- On [Absurd](absurd.md#waiting-for-approvals-and-answers), the answerer runs in a step that records its response, so a replay doesn't ask again, and the task is suspended on an Absurd event while it waits for an answer sent through a resume token. The same rule applies: return quickly.
 - On DBOS, Prefect and other durable engines without support for waiting, the engine refuses
   the wait with a `UserError`. A wait in process would not be recorded: a replay would ask the user
   again, could get a different answer than the one the run already acted on and diverge from the
@@ -391,8 +392,9 @@ attachments included, appear in the following model request's tool result and us
 
 ## Specs
 
-`Agent.from_spec` cannot construct `AskUser`: the answerer is a live object a spec has no way
-to name.
+A spec can set `answerer`, and with it `timeout`, only to `null`, which pauses the run as
+[Pausing the run until the user answers](#pausing-the-run-until-the-user-answers) describes: an answerer is a live object
+a spec has no way to name, and `timeout` bounds the answerer.
 
 ## API reference
 

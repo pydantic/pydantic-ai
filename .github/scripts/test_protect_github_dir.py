@@ -1,10 +1,8 @@
 """Regression tests for the `.github/` protection guard.
 
 `.github/workflows/protect-github-dir.yml` decides whether a pull request may change
-`.github/`. It triggers on `pull_request_target`, and GitHub runs such a workflow from the
-**default branch of the base repository**, so the guard can never be exercised by the PR
-that edits it — these tests are the only place its logic is checked before `main`. That
-matters more than for an ordinary workflow: a bug in one direction blocks every
+`.github/`. It triggers on `pull_request`, so a PR runs its own copy of the guard; these tests
+check its logic before any PR depends on it. That matters more than for an ordinary workflow: a bug in one direction blocks every
 contributor, and in the other it lets fork-authored changes into a directory that
 executes with repository credentials.
 
@@ -97,7 +95,7 @@ class Case:
     author: str = 'outside-contributor'
     permission: str = 'read'
     state: str = 'open'
-    event: str = 'pull_request_target'
+    event: str = 'pull_request'
     existing_comments: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     # Defaults to len(files); set higher to model the PR-files API truncating.
     total_files: int | None = None
@@ -106,6 +104,8 @@ class Case:
 UNRELATED = [{'filename': 'docs/agents.md'}, {'filename': 'pydantic_ai_slim/pydantic_ai/agent.py'}]
 PROTECTED = [{'filename': 'docs/agents.md'}, {'filename': '.github/workflows/ci.yml'}]
 RENAMED_OUT = [{'filename': 'tools/ci.yml', 'previous_filename': '.github/workflows/ci.yml'}]
+SECURITY_DOCS = [{'filename': 'THREAT_MODEL.md'}, {'filename': 'SECURITY.md'}]
+NESTED_NAMESAKE = [{'filename': 'docs/THREAT_MODEL.md'}]
 
 CASES: list[Case] = [
     Case(id='external-pr-touching-nothing-protected', files=UNRELATED, blocked=False, comments=False),
@@ -113,6 +113,16 @@ CASES: list[Case] = [
     # A rename *out of* `.github/` changes the directory as surely as an edit in place, and
     # the file only appears under its new path unless `previous_filename` is read.
     Case(id='external-pr-renaming-a-file-out-of-dot-github', files=RENAMED_OUT, blocked=True, comments=True),
+    # The security policy and threat model define the security boundary; only the root files count.
+    Case(id='external-pr-touching-the-security-docs', files=SECURITY_DOCS, blocked=True, comments=True),
+    Case(
+        id='maintainer-touching-the-security-docs',
+        files=SECURITY_DOCS,
+        blocked=False,
+        comments=False,
+        permission='write',
+    ),
+    Case(id='external-pr-touching-a-nested-namesake', files=NESTED_NAMESAKE, blocked=False, comments=False),
     # Dependabot owns the action-pin bumps in `.github/workflows/`; blocking it would freeze
     # them. It holds no repo permission, so the allowlist is what lets it through.
     Case(
@@ -273,14 +283,14 @@ def test_a_jq_failure_fails_the_guard(jq: str, tmp_path: Path):
     result, comment = _run_guard(case, tmp_path, jq=jq)
 
     assert result.returncode != 0, f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
-    assert 'No files under .github/ changed.' not in result.stdout
+    assert 'No protected file' not in result.stdout
     assert not comment.exists()
 
 
 def test_the_guard_never_checks_out_pull_request_code():
-    """`pull_request_target` hands the job a write token in base-repository context.
+    """A same-repository PR's run holds a write token.
 
-    Checking out or running the PR's own code under that trigger is precisely the
+    Checking out or running the PR's own code with that token is precisely the
     supply-chain hole this workflow exists to close, so the guard reads PR metadata over
     the API and runs no action at all.
     """
@@ -316,12 +326,12 @@ def test_the_guard_does_not_trust_a_base_repo_head_branch():
 def test_the_trigger_has_no_paths_filter():
     """A `paths:` filter here would deadlock the repository.
 
-    A `pull_request_target` filtered to `.github/**` does not run at all on the PRs that
+    A `pull_request` filtered to `.github/**` does not run at all on the PRs that
     don't match it, and a *required* check that never runs stays pending forever. The job
     runs on every PR and exits 0 when nothing protected changed.
     """
     # YAML 1.1 resolves the bare `on:` key to the boolean True.
-    trigger = _workflow()[True]['pull_request_target']
+    trigger = _workflow()[True]['pull_request']
     assert 'paths' not in trigger
     assert 'paths-ignore' not in trigger
     # `edited` is the only event fired when a PR's base branch changes, and the verdict is a

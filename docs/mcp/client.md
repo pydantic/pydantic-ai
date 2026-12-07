@@ -53,7 +53,9 @@ An [`MCPToolset`][pydantic_ai.mcp.MCPToolset] accepts any of the following as it
 
 Each `MCPToolset` instance is a [toolset](../toolsets.md) and can be registered with an [`Agent`][pydantic_ai.Agent] via the `toolsets` argument.
 
-You can use [`async with agent`][pydantic_ai.agent.Agent.__aenter__] to open and close connections to all registered MCP toolsets (and in the case of stdio servers, start and stop the subprocesses) around the context where they'll be used in agent runs. You can also use `async with toolset` to manage the lifecycle of a specific toolset directly, for example if you'd like to share it across multiple agents. If you don't explicitly enter one of these context managers, the toolset will be opened and closed automatically as needed.
+You can use [`async with agent`][pydantic_ai.agent.Agent.__aenter__] to open and close connections to all registered MCP toolsets around the context where they'll be used in agent runs. You can also use `async with toolset` to manage the lifecycle of a specific toolset directly, for example if you'd like to share it across multiple agents. If you don't explicitly enter one of these context managers, the toolset will be opened and closed automatically as needed.
+
+A stdio server's subprocess starts with the toolset's first connection. FastMCP's [`StdioTransport`](https://gofastmcp.com/clients/transports) keeps it running between connections by default, so later runs reuse it. It stops when the transport is closed or garbage-collected, for example once the agent and its toolsets go out of scope, whether or not you entered the agent with `async with agent:`. Before Python 3.13, an agent without `name=` can stay alive until the function that ran it returns, because Pydantic AI infers the agent's name from that function's local variables; passing `name=` avoids this. With `StdioTransport(..., keep_alive=False)`, the subprocess stops whenever its connection closes instead.
 
 Note that a shared `MCPToolset` instance connects to the server as a single identity; if your users have their own credentials for the MCP server, see [per-user authentication](#per-user-authentication).
 
@@ -369,6 +371,60 @@ agent = Agent('{{ openai:medium }}', toolsets=[weather, calculator])
 
 The [`MCP` capability](../capabilities/mcp.md#tool-names) does the same with `tool_prefix='weather'`, or with `tool_prefix=True` to use its explicit `id=` as the prefix.
 
+## Skipping the connection with a kept tool list
+
+By default an `MCPToolset` connects to its server when an agent run starts, and lists its tools, once per run. With many servers, or slow ones, that costs a connection and a listing per server on every run, even when the model uses none of them, as with [deferred](../tools-advanced.md#tool-search) tools that are never loaded.
+
+If you already know the server's tools, pass them as `tools=` to build the agent's tools from that list without connecting. The session then opens lazily, at the first request that needs it, such as a tool call, and stays open until the toolset is exited, so a run that never calls the server never connects to it.
+
+Get the list from [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools], once and ahead of time, for example when you deploy, and keep it wherever suits your app. The tools are Pydantic models, so a [`TypeAdapter`][pydantic.TypeAdapter] can store them as JSON and load them back:
+
+```python {title="mcp_kept_tools.py" test="skip"}
+from pydantic_ai import Agent
+from pydantic_ai.mcp import MCPToolset
+
+
+async def main():
+    # Once, ahead of time:
+    tools = await MCPToolset('http://localhost:8000/mcp').list_tools()
+
+    # On every run, which now connects only when the model calls one of the server's tools:
+    toolset = MCPToolset('http://localhost:8000/mcp', tools=tools)
+    agent = Agent('{{ openai:medium }}', toolsets=[toolset])
+    result = await agent.run('What is the weather in Mexico City?')
+    print(result.output)
+```
+
+```python {title="mcp_kept_tools_storage.py" test="skip"}
+from pathlib import Path
+
+from mcp import types as mcp_types
+from pydantic import TypeAdapter
+
+from pydantic_ai.mcp import MCPToolset
+
+tools_adapter = TypeAdapter(list[mcp_types.Tool])
+tools_path = Path('weather_tools.json')
+
+
+async def store_tools():
+    tools = await MCPToolset('http://localhost:8000/mcp').list_tools()
+    tools_path.write_bytes(tools_adapter.dump_json(tools))
+
+
+def load_toolset() -> MCPToolset:
+    tools = tools_adapter.validate_json(tools_path.read_bytes())
+    return MCPToolset('http://localhost:8000/mcp', tools=tools)
+```
+
+The stored shape is that of the installed MCP SDK's `Tool` type, so it can change when you upgrade the SDK; store the list again if loading it starts to fail. With the [`MCP` capability](../capabilities/mcp.md), pass the toolset as `local=MCPToolset(url, tools=tools)`. The capability's `include_instructions` doesn't apply to a pre-built `local` toolset, which keeps its own.
+
+The tools are built from the list exactly as from a live listing, and work with [prefixes](#tool-prefixes-to-avoid-naming-conflicts), filtering and deferred loading, with [per-user `auth`](#per-user-authentication) (each run opens its own session at its first call). Keep these in mind:
+
+- The list is used as given: the toolset doesn't check it against the server, so keeping it up to date when the server's tools change is up to your app. A tool that's gone from the server fails when the model calls it, like any tool error.
+- [`list_tools()`][pydantic_ai.mcp.MCPToolset.list_tools] still asks the server, and [`is_running`][pydantic_ai.mcp.MCPToolset.is_running] is `True` as soon as the toolset is entered, before the session is open, and [`server_info`][pydantic_ai.mcp.MCPToolset.server_info] and [`capabilities`][pydantic_ai.mcp.MCPToolset.capabilities] raise `AttributeError` until it opens.
+- The server's [instructions](#server-instructions) are read as the session opens, so `tools=` can't be combined with `include_instructions=True`.
+
 ## Server instructions
 
 MCP servers can provide instructions during initialization that give context about how to best interact with the server's tools. These are accessible via [`MCPToolset.instructions`][pydantic_ai.mcp.MCPToolset.instructions] after the connection is established, and can be added to the agent's instructions by setting `include_instructions=True`:
@@ -381,7 +437,7 @@ toolset = MCPToolset('http://localhost:8000/mcp', id='docs', include_instruction
 agent = Agent('{{ openai:medium }}', toolsets=[toolset])
 ```
 
-On `MCPToolset` this is off by default because the server writes this text, and the model receives it with the same authority as the instructions you write yourself. Only enable it for servers you trust. The [`MCP`](../capabilities/mcp.md) capability turns it on for the local toolset it builds, so for a server you don't trust, pass [`include_instructions=False`](../capabilities/mcp.md#server-instructions) to the capability.
+On `MCPToolset` this is off by default because the server writes this text, and the model receives it with the same authority as the instructions you write yourself. Only enable it for servers you trust. The [`MCP`](../capabilities/mcp.md) capability turns it on for the local toolset it builds, so for a server you don't trust, [lower the capability](../capabilities/mcp.md#lowering-an-untrusted-server) with `with_authority('none')` to send its instructions as data, or pass [`include_instructions=False`](../capabilities/mcp.md#server-instructions) to the capability to leave them out.
 
 The instructions are read each time the toolset connects, which by default is once per agent run, and on a toolset with an [`id`][pydantic_ai.mcp.MCPToolset.id] they [append their changes](../agent.md#appending-instruction-changes). If the server sends different instructions on a later connection, as when it's redeployed between turns of a conversation, the new text is appended to the conversation rather than rewriting the instruction prefix that the provider has cached. The model receives them in a `<pyai:context id="toolset:<id>">` element, so it can tell which server they came from.
 
@@ -784,6 +840,8 @@ agent.set_mcp_sampling_model()
 ```
 
 `MCPToolset` doesn't accept `sampling_model=` or `elicitation_handler=` together with a client you built, so set the sampling model with `set_mcp_sampling_model()` as above, and pass an elicitation handler to the `Client` itself.
+
+A sampling request sent in the middle of a tool call runs in the agent run that called the tool, so the sampling model sees that run's context. A [stdio connection that stays alive between runs](#stdio) is the exception when code outside any run sends it requests, or when more than one caller does at once: stdio doesn't say which request a sampling request belongs to, so it runs in the run that opened the connection, or outside any run if the connection was opened outside one. `MCPToolset` warns the first time requests from more than one caller overlap. To avoid this, give each concurrent run, and any code outside a run, its own stdio `MCPToolset`, or connect over Streamable HTTP.
 
 ## Elicitation
 

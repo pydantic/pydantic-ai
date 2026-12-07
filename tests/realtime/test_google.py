@@ -15,6 +15,7 @@ from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import patch
 
 import anyio
 import httpx
@@ -90,6 +91,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
+from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
 
 with try_import() as imports_successful:
@@ -1585,7 +1587,7 @@ async def test_send_tool_result_media_goes_in_function_response_parts(monkeypatc
         assert (item.url, data_format) == ('https://example.com/chart.webp', 'bytes')
         return {'data': b'webp', 'data_type': 'image/webp'}
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -1679,13 +1681,52 @@ async def test_send_tool_result_image_url_is_not_downloaded_where_images_are_uns
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError('downloaded an image the model cannot carry')  # pragma: no cover
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     conn = _conn(_RecordingSession())
     _register_call(conn)
     with pytest.raises(UserError, match='carry only text, so `ImageUrl` content attached'):
         await conn.send(
             ToolResult(tool_call_id='c1', output='done', content=[ImageUrl(url='https://example.com/a.png')])
         )
+
+
+async def test_send_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result share one download total.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    images = serve_images(monkeypatch)
+    session = _RecordingSession()
+    conn = _conn_with_tool_result_media(session)
+    _register_call(conn)
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await conn.send(ToolResult(tool_call_id='c1', output='done', content=images))
+    assert session._ws.sent == []  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images seeded from `message_history` share one download total for the whole seed, across turns.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    first, second, third = serve_images(monkeypatch)
+    # Each turn stays under the total on its own; only a total shared by the whole seed is exceeded.
+    history = [
+        ModelRequest(parts=[UserPromptPart(content=[first, second, 'describe these'])]),
+        ModelResponse(parts=[TextPart('two charts')]),
+        ModelRequest(parts=[UserPromptPart(content=[third, 'and this one'])]),
+    ]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        async with _connect(_model(_RecordingSession()), 'x', messages=history):
+            pass  # pragma: no cover
 
 
 async def test_send_tool_result_returned_file_goes_in_parts_without_provenance_tags() -> None:
@@ -1713,7 +1754,7 @@ async def test_send_tool_result_media_download_failure_forgets_the_call(monkeypa
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise httpx.ConnectError('unreachable')
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -2473,7 +2514,7 @@ async def test_connect_seeds_message_history(monkeypatch: pytest.MonkeyPatch) ->
         ),
         ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='spoken answer')]),
     ]
-    monkeypatch.setattr('pydantic_ai.realtime._utils.download_item', download_image)
+    monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     model = _model(session)
     async with _connect(model, 'x', messages=history) as conn:
         _ = [e async for e in conn]
@@ -4411,11 +4452,13 @@ async def test_proactive_audio_dials_its_own_v1alpha_client(
     assert sum(key.lower() == 'user-agent' for key in captured['headers']) == 1
     assert client._api_client._http_options.api_version == 'v1beta'  # pyright: ignore[reportPrivateUsage]
     assert client._api_client._http_options.headers == headers  # pyright: ignore[reportPrivateUsage]
-    assert not client._api_client._async_httpx_client.is_closed  # pyright: ignore[reportPrivateUsage]
+    http_client = client._api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
+    assert http_client is not None and not http_client.is_closed
     if settings:
         [session_client] = built
         assert session_client is not client
-        assert session_client._api_client._async_httpx_client.is_closed  # pyright: ignore[reportPrivateUsage]
+        session_http_client = session_client._api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
+        assert session_http_client is not None and session_http_client.is_closed
     else:
         assert built == []
 
@@ -4429,7 +4472,8 @@ async def test_proactive_audio_uses_a_caller_client_already_on_v1alpha(monkeypat
             pass  # pragma: no cover
 
     assert captured['uri'] == _live_uri('v1alpha')
-    assert not client._api_client._async_httpx_client.is_closed  # pyright: ignore[reportPrivateUsage]
+    http_client = client._api_client._async_httpx_client  # pyright: ignore[reportPrivateUsage]
+    assert http_client is not None and not http_client.is_closed
 
 
 async def test_proactive_audio_on_a_caller_client_says_how_to_fix_it(monkeypatch: pytest.MonkeyPatch) -> None:

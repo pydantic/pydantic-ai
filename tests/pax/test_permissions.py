@@ -13,7 +13,7 @@ from pydantic_ai import Agent, DeferredToolRequests, RunContext, Tool, ToolDenie
 from pydantic_ai.capabilities import AgentCapability, LocalWorkspace
 from pydantic_ai.exceptions import SkipToolExecution
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RunUsage
@@ -31,7 +31,8 @@ from pydantic_ai_pax.builtin_plugins.ask_user_menu import QuestionMenu, Terminal
 from pydantic_ai_pax.builtin_plugins.web import WebPlugin
 from pydantic_ai_pax.builtin_plugins.web.live import BrowserAnswerer
 from pydantic_ai_pax.builtin_plugins.web.protocol import QuestionAsked, QuestionClosed
-from pydantic_ai_pax.config import PermissionMode, Settings
+from pydantic_ai_pax.cli.headless import run_headless
+from pydantic_ai_pax.config import PERMISSIONS_SETTING, PermissionMode, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginHost, bare_screen
@@ -44,8 +45,11 @@ from pydantic_ai_pax.runtime.permissions import (
     UNANSWERED,
     approval_handler,
     approval_question,
+    ask_call_approvals,
+    call_approval_question,
     decision,
     proposed_diff,
+    require_tool_approval,
     session_permissions,
 )
 from pydantic_ai_pax.runtime.process import ClaiProcess
@@ -170,18 +174,51 @@ async def test_only_a_session_no_one_can_be_asked_in_denies_other_approvals(
 
 async def test_permissions_command_shows_and_sets_the_mode(tmp_path: Path) -> None:
     shell, output = runtime(tmp_path, removing_agent(tmp_path, []))
+    assert 'auto mode' in shell.status.text()
     shell.send_input('/permissions')
     shell.send_input('/permissions read-only')
     shell.send_input('/permissions sometimes')
     shell.send_input('/exit')
     await shell.run()
     text = output.getvalue()
-    assert 'Permissions: Full access: everything runs without asking.' in text
+    assert (
+        'Permissions: Auto: file edits and commands run; commands that delete, push, install, or reach the network ask first.'
+        in text
+    )
     assert '/permissions auto' in text
     assert 'Permissions: Read only: every file write and command asks first.' in text
     assert 'Usage: /permissions [full|auto|read-only]' in text
     assert shell.context.settings.permissions == 'read-only'
+    assert 'read-only' in shell.status.text()
     assert shell.commands.get('permissions').complete([]) == ('full', 'auto', 'read-only')  # pyright: ignore[reportOptionalMemberAccess]
+
+
+def test_default_permission_mode_is_auto_and_explicit_saved_mode_is_preserved(tmp_path: Path) -> None:
+    """New sessions start in `auto`, while an explicitly saved `run.permissions` override is kept."""
+    assert Settings().permissions == 'auto'
+    store = SettingsStore(tmp_path / 'config.db')
+    assert store.load().permissions == 'auto'
+    for saved in ('full', 'auto', 'read-only'):
+        store.set(PERMISSIONS_SETTING, saved)
+        assert SettingsStore(tmp_path / 'config.db').load().permissions == saved
+
+
+async def test_headless_denies_held_command_under_default_auto_without_hanging(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`pax -p` with default settings starts in `auto` and denies held commands immediately instead of hanging."""
+    ran: list[str] = []
+    store = SettingsStore(tmp_path / 'config.db')
+    code = await run_headless(
+        text='clean up',
+        settings=Settings(model=None, code_mode=False),
+        store=store,
+        project=ProjectSettings(),
+        agent=removing_agent(tmp_path, ran),
+    )
+    assert code == 0
+    assert ran == []
+    assert f'Tool said: {UNANSWERED}' in capsys.readouterr().out
 
 
 def test_approval_question_offers_the_three_choices() -> None:
@@ -195,6 +232,16 @@ def test_approval_question_offers_the_three_choices() -> None:
     assert approval_question(request('write', 'a.py')).questions[0].question == 'Asks. Write a.py?'
     long = approval_question(request(subject='x' * 600)).questions[0].question
     assert len(long) == 500 and long.endswith('…')
+
+
+def test_call_approval_question_offers_approve_or_deny() -> None:
+    """A call `Permissions` does not hold has no subject to remember, so the question offers no session choice."""
+    question = call_approval_question(ToolCallPart('delete', {'path': 'a\tb.txt'}, tool_call_id='call1'))
+    [asked] = question.questions
+    assert (question.id, asked.header, asked.question) == ('call1', HEADER, 'Run delete({"path":"a\\tb.txt"})?')
+    assert [option.label for option in asked.options] == [APPROVE, DENY]
+    long = call_approval_question(ToolCallPart('delete', {'path': 'x' * 600})).questions[0].question
+    assert len(long) == 500 and long.endswith('…?')
 
 
 @pytest.mark.parametrize(
@@ -447,3 +494,129 @@ async def test_delegates_that_carry_the_sessions_permissions_are_not_refused(
 def test_settings_copy_the_harness_permission_mode() -> None:
     """Pax spells `PermissionMode` out so reading settings imports no harness code; the copy must match."""
     assert get_args(PermissionMode) == get_args(HarnessPermissionMode)
+
+
+@pytest.mark.parametrize(
+    ('approved', 'denial_reason'),
+    [(True, None), (False, 'not now'), (False, None)],
+)
+async def test_approval_handler_answers_require_tool_approval_calls(approved: bool, denial_reason: str | None) -> None:
+    """`approval_handler` prompts for `require_tool_approval` calls with full arguments and tool-call wording."""
+    seen: list[PermissionRequest] = []
+
+    async def approver(request: PermissionRequest) -> PermissionDecision:
+        seen.append(request)
+        return PermissionDecision(approved=approved, reason=denial_reason)
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'document.title'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        capabilities=[approval_handler(approver)],
+    )
+
+    @agent.tool(name='inspect_page')
+    def inspect_page(ctx: RunContext[None], expression: str) -> str:
+        if not ctx.tool_call_approved:
+            raise require_tool_approval('External network access.')
+        return f'ran {expression}'
+
+    result = await agent.run('go')
+    assert result.output == 'done'
+    assert len(seen) == 1
+    assert 'inspect_page' in seen[0].subject
+    assert 'document.title' in seen[0].subject
+    question = approval_question(seen[0])
+    assert 'Allow this tool call?' in question.questions[0].question
+    assert 'command' not in question.questions[0].question.lower()
+    assert [option.label for option in question.questions[0].options] == [APPROVE, DENY]
+    [returned] = [
+        part
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'inspect_page'
+    ]
+    if approved:
+        assert returned.outcome == 'success'
+        assert returned.content == 'ran document.title'
+    else:
+        assert returned.outcome == 'denied'
+        assert 'denied this tool call' in str(returned.content)
+        if denial_reason is not None:
+            assert denial_reason in str(returned.content)
+
+
+async def test_web_browser_answerer_sends_tool_action_and_two_options() -> None:
+    """`BrowserAnswerer` sends `action='tool'` and `[Approve, Deny]` for a held `require_tool_approval` call."""
+    asked: list[QuestionAsked] = []
+    opened = anyio.Event()
+
+    def publish(message: QuestionAsked | QuestionClosed, _session: str | None) -> None:
+        if isinstance(message, QuestionAsked):
+            asked.append(message)
+            opened.set()
+
+    answerer = BrowserAnswerer(publish=publish, session=lambda: 'sess-1', terminal=None)
+
+    agent: Agent[None, str] = Agent(
+        FunctionModel(
+            lambda messages, _info: (
+                ModelResponse(parts=[ToolCallPart('inspect_page', {'expression': 'document.title'})])
+                if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts)
+                else ModelResponse(parts=[TextPart('done')])
+            )
+        ),
+        deps_type=type(None),
+        capabilities=[approval_handler(answerer.approve)],
+    )
+
+    @agent.tool(name='inspect_page')
+    def inspect_page(ctx: RunContext[None], expression: str) -> str:
+        if not ctx.tool_call_approved:
+            raise require_tool_approval('External network access.')
+        return f'ran {expression}'
+
+    async def answer_when_open() -> None:
+        await opened.wait()
+        request = asked[0].questions
+        assert request.approval is not None
+        assert request.approval.action == 'tool'
+        assert [option.label for option in request.questions[0].options] == [APPROVE, DENY]
+        answerer.answer(request.id, AskUserResponse(answers=(AskUserAnswer(header=HEADER, selected=(APPROVE,)),)))
+
+    output = ''
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(answer_when_open)
+        output = (await agent.run('go')).output
+    assert output == 'done'
+
+
+async def test_ask_call_approvals_leaves_the_calls_permissions_holds_to_it() -> None:
+    """`web` asks about an agent's own approvals, leaving calls `Permissions` or `require_tool_approval` holds."""
+    asked: list[str] = []
+
+    async def approve(call: ToolCallPart) -> PermissionDecision:
+        asked.append(call.tool_call_id)
+        return PermissionDecision(approved=call.tool_call_id == 'plain')
+
+    held = ToolCallPart('run_shell', {'command': 'rm a.txt'}, tool_call_id='held')
+    requests = DeferredToolRequests(
+        approvals=[
+            held,
+            ToolCallPart('delete', {'path': 'a.txt'}, tool_call_id='plain'),
+            ToolCallPart('browser_cdp', {'method': 'Page.reload'}, tool_call_id='tool'),
+        ],
+        metadata={
+            'held': {'permissions': {'action': 'command', 'subject': 'rm a.txt', 'reason': 'It deletes.'}},
+            'tool': require_tool_approval('Browser access.').metadata or {},
+        },
+    )
+    results = await ask_call_approvals(requests, approve)
+    assert results is not None and asked == ['plain']
+    assert list(results.approvals) == ['plain']
+    assert await ask_call_approvals(DeferredToolRequests(approvals=[held], metadata=requests.metadata), approve) is None

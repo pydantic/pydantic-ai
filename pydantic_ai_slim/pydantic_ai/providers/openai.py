@@ -4,6 +4,8 @@ import os
 from datetime import timedelta
 from typing import TYPE_CHECKING, overload
 
+from pydantic import SecretStr
+
 from pydantic_ai import ModelProfile
 from pydantic_ai._file_input import KNOWN_IMAGE_MEDIA_TYPES
 from pydantic_ai.native_tools import SUPPORTED_NATIVE_TOOLS, ComputerTool
@@ -172,6 +174,11 @@ class OpenAIProvider(_OpenAISDKProvider):
                 openai_responses_supports_max_reasoning_effort=bool(
                     profile.get('openai_supports_prompt_cache_breakpoints')
                 ),
+                # GPT-5.1 through GPT-5.5 reject `reasoning_effort='minimal'` on every OpenAI API that serves them
+                # (verified live, 2026-11). Set here rather than in `openai_model_profile` because OpenRouter accepts
+                # it for these models.
+                openai_supports_minimal_reasoning_effort=profile.get('openai_supports_minimal_reasoning_effort', True)
+                and not model_name.startswith(('gpt-5.1', 'gpt-5.2', 'gpt-5.3', 'gpt-5.4', 'gpt-5.5')),
                 supported_native_tools=supported_native_tools,
                 # Set here rather than in `openai_model_profile` because OpenAI-compatible Chat Completions APIs
                 # don't all honor it: OpenRouter and xAI silently ignore it, and OpenRouter rejects it for Claude.
@@ -183,12 +190,18 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # OpenAI-compatible Responses endpoints that share it don't necessarily implement the item.
                 # https://developers.openai.com/api/docs/guides/reasoning
                 supports_mid_conversation_effort=model_name.startswith(_GPT_6_MODEL_PREFIXES),
-                # GPT-6 rejects function tools on Chat Completions while reasoning is on, asking for
-                # `/v1/responses` or `reasoning_effort='none'` (verified live on gpt-6-luna, gpt-6-sol,
-                # gpt-6.1-terra, gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol and gpt-6.2-astra, 2026-11). `OpenAIChatModel` raises a
-                # `ModelRequestRejectedError` before sending. Set here rather than in `openai_model_profile` because the
-                # restriction is unverified on the OpenAI-compatible endpoints that share it.
-                openai_chat_function_tools_require_reasoning_off=model_name.startswith(_GPT_6_MODEL_PREFIXES),
+                # GPT-5.4, GPT-5.6 and GPT-6 reject function tools on Chat Completions while reasoning is on, asking
+                # for `/v1/responses` or `reasoning_effort='none'` (verified live on gpt-5.4, gpt-5.4-mini,
+                # gpt-5.4-nano, gpt-5.6, gpt-5.6-sol, gpt-5.6-luna, gpt-5.6-terra and the GPT-6 families, 2026-11).
+                # `OpenAIChatModel` raises a `ModelRequestRejectedError` before sending. Set here rather than in
+                # `openai_model_profile` because the restriction is unverified on the OpenAI-compatible endpoints
+                # that share it.
+                # gpt-5.5 stays off: its default tool request succeeds live, and only an explicit effort gets the 400.
+                # gpt-5.4-pro stays off: Chat Completions doesn't serve it (404).
+                openai_chat_function_tools_require_reasoning_off=(
+                    (model_name.startswith('gpt-5.4') and not model_name.startswith('gpt-5.4-pro'))
+                    or model_name.startswith(('gpt-5.6', *_GPT_6_MODEL_PREFIXES))
+                ),
                 # Gemini's OpenAI-compatible endpoint repeats the running usage across streamed chunks: see
                 # `test_gemini_stream_usage_replaces_running_totals` and the live check across Gemini model families
                 # on https://github.com/pydantic/pydantic-ai/pull/14285. Set here rather than in
@@ -199,10 +212,23 @@ class OpenAIProvider(_OpenAISDKProvider):
                 # the live probe on https://github.com/pydantic/pydantic-ai/issues/14291. Set here rather than in
                 # `openai_model_profile` for the same reason as the key above.
                 openai_chat_completion_tokens_omit_reasoning=model_name.startswith('gemini'),
+                # OpenAI doesn't store a response whose stream is cut off, and answers a 404 to a request that sends back
+                # its unfinished reasoning item (verified live on gpt-5-mini, gpt-5.6-luna and gpt-6.2-sol, 2026-12).
+                # Set here rather than in `openai_model_profile` because the behavior is unverified on the
+                # OpenAI-compatible endpoints that share it. `OpenAIResponsesModel` turns it off for an Azure OpenAI
+                # client.
+                openai_responses_rejects_cut_off_reasoning=True,
                 # The Batch API is OpenAI's own: set here rather than in `openai_model_profile`, which OpenAI-compatible
                 # providers share without necessarily serving `/v1/batches`. `OpenAIResponsesModel` turns it off for an
                 # Azure OpenAI client.
                 openai_supports_batch_api=True,
+                # The Responses API's `/responses/compact` endpoint, set here rather than in `openai_model_profile`
+                # because OpenAI-compatible Responses endpoints don't all serve it: OpenRouter answers it with a 404.
+                # `OpenAIChatModel` turns it off, as Chat Completions has no such endpoint. Its `instructions` are the
+                # system prompt of the compaction request.
+                # https://developers.openai.com/api/docs/guides/compaction
+                supports_compaction_on_demand=True,
+                compaction_instructions='system_prompt',
                 # Measured live on Chat Completions and Responses: a tool call with no result, or a result naming no
                 # call, fails the request with a 400 (https://github.com/pydantic/pydantic-ai/issues/13404). Set here
                 # rather than in `openai_model_profile`, which OpenAI-compatible endpoints share without being
@@ -210,6 +236,14 @@ class OpenAIProvider(_OpenAISDKProvider):
                 rejects_unpaired_tool_calls=True,
             ),
             special_token_route_profile('openai', model_name),
+            # `gpt-5-search-api` matches the shared `'gpt-5'` reasoning row, but OpenAI's API rejects any
+            # `reasoning_effort` on it with a 400, so unified `thinking` sends none; sampling parameters stay dropped,
+            # as it rejects `temperature` too (verified live, 2026-11). Set here rather than in `openai_model_profile`
+            # because the restriction is unverified on the OpenAI-compatible endpoints that share it.
+            # `OpenAIProvider(base_url=...)` keeps it, as a proxy to OpenAI should.
+            OpenAIModelProfile(openai_reasoning_efforts=frozenset())
+            if model_name.startswith('gpt-5-search-api')
+            else OpenAIModelProfile(),
             # The OpenAI models drop it for an Azure OpenAI client, as Azure retires models on its own schedule.
             OpenAIModelProfile()
             if (deprecation := OPENAI_MODEL_DEPRECATIONS.get(model_name)) is None
@@ -227,7 +261,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     def __init__(
         self,
         base_url: str | None = None,
-        api_key: OpenAIAPIKey | None = None,
+        api_key: OpenAIAPIKey | SecretStr | None = None,
         openai_client: None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None: ...
@@ -235,7 +269,7 @@ class OpenAIProvider(_OpenAISDKProvider):
     def __init__(
         self,
         base_url: str | None = None,
-        api_key: OpenAIAPIKey | None = None,
+        api_key: OpenAIAPIKey | SecretStr | None = None,
         openai_client: AsyncOpenAI | None = None,
         http_client: _OpenAIHTTPClient | None = None,
     ) -> None:
@@ -252,6 +286,8 @@ class OpenAIProvider(_OpenAISDKProvider):
                 client to use. If provided, `base_url`, `api_key`, and `http_client` must be `None`.
             http_client: An existing `httpx2.AsyncClient` or legacy `httpx.AsyncClient` to use for making HTTP requests.
         """
+        if isinstance(api_key, SecretStr):
+            api_key = api_key.get_secret_value()
         if api_key is None and 'OPENAI_API_KEY' not in os.environ and openai_client is None:
             if base_url is None and 'OPENAI_BASE_URL' not in os.environ:
                 # When talking to OpenAI directly, a missing key would otherwise surface as a raw

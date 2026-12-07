@@ -1,0 +1,5 @@
+{
+  "against": "v2.77.0",
+  "reason": "Pre-V1 Pax migration (#15752): prefers .pax/settings.json with runtime fallback to .clai/settings.json.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/15761"
+}

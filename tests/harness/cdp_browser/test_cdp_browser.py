@@ -53,6 +53,13 @@ from pydantic_ai_harness.cdp_browser import (
 from tests._ports import reserve_loopback_port
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import no_leaked_tasks
+from tests.function_model_prefix import TOOLS_CHANGE_MID_RUN
+from tests.harness._legacy_durable_wrappers import (
+    LEGACY_DURABLE_WRAPPERS,
+    LEGACY_WRAPPER_NOUNS,
+    LegacyDurableWrapper,
+    wrap_in_legacy_durable_agent,
+)
 
 from ._fake_chrome import PAGE_SESSION, FakeChrome, pause_expression
 
@@ -971,7 +978,9 @@ class TestWebSocketGuard:
             writer.close()
             delivered.set()
 
-        server = await asyncio.start_server(read_after_close, sock=stalling_listener())
+        # A `StreamReader` keeps reading its socket until it holds twice its `limit`, whether or not its owner reads.
+        # At the default it could take in the whole payload, leaving the proxy nothing unsent when it closes.
+        server = await asyncio.start_server(read_after_close, sock=stalling_listener(), limit=1)
         async with CDPBrowserToolset[None](policy=EgressPolicy(block_private_addresses=False)):
             destination = ipv4('127.0.0.1', server.sockets[0].getsockname()[1])
             _, writer, reply = await socks_connect(proxy_port(chrome), destination)
@@ -1051,9 +1060,99 @@ class TestDurabilityRejection:
 
         Agent(TestModel(), capabilities=[CDPBrowser(), _Innermost()])
 
-    def test_rejects_temporal_durability_at_construction(self):
-        pytest.importorskip('temporalio')
-        from pydantic_ai.durable_exec.temporal import TemporalDurability
+    @pytest.mark.parametrize('wrapper', LEGACY_DURABLE_WRAPPERS)
+    def test_rejects_legacy_durable_wrapper_at_construction(self, wrapper: LegacyDurableWrapper):
+        agent = Agent(TestModel(), name='cdp_legacy', capabilities=[CDPBrowser()])
+        engine, unit, container = LEGACY_WRAPPER_NOUNS[wrapper]
+        with pytest.raises(
+            UserError,
+            match=(
+                f'`CDPBrowser` does not support durable execution with {engine}, so the deprecated `{wrapper}` cannot '
+                f'wrap an agent that uses it: a live Chrome cannot survive {unit} replay or worker restart. Use it on '
+                f'an agent that runs outside the {container}.'
+            ),
+        ):
+            wrap_in_legacy_durable_agent(wrapper, agent)
 
-        with pytest.raises(UserError, match='CDPBrowser does not support durable execution'):
-            Agent(TestModel(), capabilities=[CDPBrowser(), TemporalDurability()])
+
+class TestDeferredLoading:
+    async def test_deferred_capability_does_not_launch_chrome_until_used(self, chrome: FakeChrome):
+        seen_tools: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_tools.append(sorted(tool.name for tool in info.function_tools))
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('hi')
+        assert result.output == 'done'
+        assert seen_tools == [['load_capability']]
+        assert chrome.launches == []
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_deferred_capability_launches_chrome_on_first_tool_call_and_cleans_up(self, chrome: FakeChrome):
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                assert chrome.launches == []
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            if not any(
+                isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+                for message in messages
+                for part in message.parts
+            ):
+                assert chrome.launches == []
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('browser_cdp', evaluate('document.title')),
+                        ToolCallPart('browser_cdp', evaluate('document.title')),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('title?')
+        assert result.output == 'done'
+        assert len(chrome.launches) == 1
+        assert not profile_of(chrome).exists()
+
+    @pytest.mark.moves_cache_prefix(reason=TOOLS_CHANGE_MID_RUN)
+    async def test_lazy_toolset_launch_failure_returns_model_retry(self, monkeypatch: pytest.MonkeyPatch):
+        def missing() -> str:
+            raise FileNotFoundError('Chrome not found, set `CHROME_PATH`')
+
+        monkeypatch.setattr(client_module, 'find_chrome', missing)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            tools = sorted(tool.name for tool in info.function_tools)
+            if 'browser_cdp' not in tools:
+                return ModelResponse(parts=[ToolCallPart('load_capability', {'id': 'cdp_browser'})])
+            cdp_returns = [
+                part
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+            ]
+            if not cdp_returns:
+                return ModelResponse(parts=[ToolCallPart('browser_cdp', evaluate('document.title'))])
+            return ModelResponse(parts=[TextPart('failed gracefully')])
+
+        result = await Agent(FunctionModel(respond), capabilities=[CDPBrowser(defer_loading=True)]).run('title?')
+        assert result.output == 'failed gracefully'
+        cdp_returns = [
+            part
+            for message in result.all_messages()
+            for part in message.parts
+            if isinstance(part, ToolReturnPart) and part.tool_name == 'browser_cdp'
+        ]
+        assert len(cdp_returns) == 1
+        assert cdp_returns[0].outcome == 'retried'
+        assert 'Chrome not found' in str(cdp_returns[0].content)
+
+    async def test_lazy_toolset_must_be_entered_before_tool_call(self):
+        """Calling `browser_cdp` on an un-entered lazy toolset raises `RuntimeError`.
+
+        Unit test rather than a VCR test: `Agent.run` always enters its toolsets, so this guard can only be
+        exercised by calling the toolset directly without an agent run (and no model API is involved).
+        """
+        toolset = CDPBrowser[None](defer_loading=True).get_toolset()
+        with pytest.raises(RuntimeError, match='must be entered'):
+            await toolset.browser_cdp('Runtime.evaluate', {'expression': '1'})
