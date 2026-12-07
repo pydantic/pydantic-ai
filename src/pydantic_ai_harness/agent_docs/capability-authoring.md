@@ -382,19 +382,24 @@ When a capability needs machinery of that weight:
 
 - Keep its runtime dependency behind the capability's own extra, so importing the
   root package never pulls it in (see "Capability Submodules And Exports").
-- Scope its expensive CI job to the capability. A `changes` job
-  compares the event's base and head commits against the capability's paths,
-  and the heavy job runs only when a PR or branch push touched them. Run the
-  heavy job unconditionally on tags so releases still exercise the live path:
-  `if: always() && (github.ref_type == 'tag' || needs.changes.outputs.<name> == 'true')`.
+- Scope its expensive CI job to the capability. The `detect` step of the
+  `harness-integration-changes` job runs `git diff` over each heavy job's paths,
+  between the commit a change was built on and the commit CI runs (for a PR, its
+  merge commit's first parent and the merge commit), and the heavy job runs only
+  when a PR, merge group or branch push touched them. Run the heavy job
+  unconditionally on tags so releases still exercise the live path:
+  `if: always() && (github.ref_type == 'tag' || needs.harness-integration-changes.outputs.<name> == 'true')`.
+- List on the job's `detect` line every path whose change can change what the
+  suite tests: each harness package and `tests/` helper the suite imports, and
+  each harness module that the suite's store or backend imports, such as
+  `_history.py` for the step stores.
+  `.github/scripts/test_harness_integration_paths.py` fails when the suite
+  imports a harness package or `tests/` helper that the line misses. It does not
+  read the store's or backend's own imports, so add those by hand.
 - Keep the aggregate `check` job green when the heavy job is skipped but red when
   it runs and fails. `re-actors/alls-green` with
-  `allowed-skips: changes, <heavy-job>` does both: a skip does not block, a real
-  failure still votes.
-- Grant the `changes` job `pull-requests: read`. Without a checkout, paths-filter
-  lists PR files through the GitHub API, which needs that scope. A public repo
-  allows it under `contents: read`, but it fails on a private repo or under
-  tightened default token scopes.
+  `allowed-skips: harness-integration-changes, <heavy-job>` does both: a skip does
+  not block, a real failure still votes.
 - Scope any secret to the step that needs it (not the job `env`) and bind the job
   to a CI `environment` that holds the secret, so checkout and setup steps never
   see it.

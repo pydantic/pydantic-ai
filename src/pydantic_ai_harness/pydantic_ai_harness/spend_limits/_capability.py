@@ -24,7 +24,7 @@ from pydantic_ai.models._continuation import (
     resumed_response,
 )
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
+from pydantic_ai_harness._warn import HarnessDeprecationWarning, positional_args_deprecated
 from pydantic_ai_harness.spend_limits._budget import (
     Budget,
     BudgetSpec,
@@ -65,6 +65,7 @@ _UNPRICED_POLICIES = frozenset({'zero', 'raise'})
 _ATTEMPTS_ADAPTER = TypeAdapter(list[ModelRequestAttempt])
 
 
+@positional_args_deprecated('budgets', 'store', 'price', 'on_spend', 'on_unpriced', 'expose_tools', 'clock')
 @dataclass
 class SpendLimits(AbstractCapability[AgentDepsT]):
     """Accumulate spend per window and refuse a request once a window is exhausted.
@@ -105,6 +106,7 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     budgets: Sequence[Budget[AgentDepsT]] = ()
     """Windows to accumulate against, and which of them can refuse a request."""
 
+    _: KW_ONLY
     store: SpendStore | BatchSpendStore = field(default_factory=InMemorySpendStore)
     """Where counters live. The default holds them for the lifetime of the process.
 
@@ -162,7 +164,6 @@ class SpendLimits(AbstractCapability[AgentDepsT]):
     """
 
     # Override the inherited default ID because durable-operation recovery needs a stable identity.
-    _: KW_ONLY
     id: str | None = 'spend_limits'
 
     _warned_unpriced: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
