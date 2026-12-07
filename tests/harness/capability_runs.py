@@ -103,6 +103,11 @@ def moves_cache_prefix_reason(name: str) -> str | None:
     return CASES[name].moves_cache_prefix
 
 
+def launches_python_reason(name: str) -> str | None:
+    """Why running the calls of the case named `name` launches a Python process, if they do: no probe does."""
+    return None if name in PROBES else CASES[name].launches_python
+
+
 @dataclass(frozen=True)
 class Seen:
     """What the model sees of one part the calls put in the history, besides what a call returned."""
