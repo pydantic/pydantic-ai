@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import gc
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator
-from typing import Literal, Self
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -41,7 +41,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability
@@ -929,34 +929,57 @@ class TestCapabilityOperation:
         assert ('cap__capability__recorder.record', 0) in await checkpoints(pgtask_db, task_id)
 
 
+class _StartSecondCallFirst(AbstractCapability[Any]):
+    """Starts call `r1` once `r2` returned while `delay` is set, so their steps start in the other order."""
+
+    def __init__(self) -> None:
+        self.delay = True
+        self.second_returned = anyio.Event()
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+        handler: Callable[[dict[str, Any]], Awaitable[Any]],
+    ) -> Any:
+        if self.delay and call.tool_call_id == 'r1':
+            await self.second_returned.wait()
+        result = await handler(args)
+        if call.tool_call_id == 'r2':
+            self.second_returned.set()
+        return result
+
+
 class TestParallelExecutionMode:
-    async def test_occurrences_follow_scheduling_order_not_completion(self, pgtask_db: PGTaskDatabase) -> None:
-        # Two concurrent calls of the same tool, where the first-scheduled call completes last. The
-        # occurrence is taken when the step starts, before the tool body runs, so occurrences follow
-        # the model's tool-call order and a replay serves each call its own result.
+    async def test_concurrent_calls_keep_their_own_steps_whatever_order_they_start_in(
+        self, pgtask_db: PGTaskDatabase
+    ) -> None:
+        # The occurrences of a step name are numbered as they start. Here `r2` starts its step first, and on the
+        # retry `r1` does; each call's steps are named after it, so each still gets its own result
+        # (https://github.com/pydantic/pydantic-ai/issues/14500).
         toolset = FunctionToolset[object](id='tools')
-        second_done = anyio.Event()
 
         @toolset.tool_plain
         async def record(marker: str) -> str:
-            if marker == 'first':
-                await second_done.wait()
-            else:
-                second_done.set()
             return marker
 
+        order = _StartSecondCallFirst()
         agent = Agent(
             _tool_calling_model(
                 ToolCallPart('record', {'marker': 'first'}, 'r1'), ToolCallPart('record', {'marker': 'second'}, 'r2')
             ),
             name='par',
             toolsets=[toolset],
-            capabilities=[PGTaskDurability(parallel_execution_mode='parallel_ordered_events')],
+            capabilities=[order, PGTaskDurability(parallel_execution_mode='parallel_ordered_events')],
         )
         returned: list[list[tuple[str, object]]] = []
 
         async def body(attempt: int) -> None:
             messages = (await agent.run('go')).all_messages()
+            order.delay = False
             returned.append(
                 [(p.tool_call_id, p.content) for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
             )
@@ -966,10 +989,10 @@ class TestParallelExecutionMode:
         assert returned == [[('r1', 'first'), ('r2', 'second')]] * 2
         step = 'par__function_toolset__tools.call_tool:record'
         stored = await checkpoints(pgtask_db, task_id)
-        assert (stored[(step, 0)], stored[(step, 1)]) == (
-            {'result': 'first', 'kind': 'tool_return'},
-            {'result': 'second', 'kind': 'tool_return'},
-        )
+        assert {name.rsplit('-', 1)[1]: state for (name, _), state in stored.items() if name.startswith(step)} == {
+            'r1': {'result': 'first', 'kind': 'tool_return'},
+            'r2': {'result': 'second', 'kind': 'tool_return'},
+        }
 
     async def test_background_tools_are_refused_when_tools_run_concurrently(self, pgtask_db: PGTaskDatabase) -> None:
         # Suspending ends the run, which would cancel a background task and lose its result
