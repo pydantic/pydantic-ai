@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import KW_ONLY, dataclass
-from typing import Any, TypeVar
+from typing import Annotated, Any, TypeVar
+
+from pydantic import GetPydanticSchema
+from pydantic_core import core_schema
 
 from pydantic_ai.agent.abstract import AgentInstructions
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
@@ -14,8 +17,6 @@ from pydantic_ai_harness._combine import one_per_id
 from pydantic_ai_harness._warn import warn_default_changed
 from pydantic_ai_harness.conversation_search._source import HistorySource, SearchableHistorySource
 from pydantic_ai_harness.conversation_search._toolset import (
-    DEFAULT_BM25_B,
-    DEFAULT_BM25_K1,
     DEFAULT_MAX_SCANNED_MESSAGES,
     SCOPE_DEFAULT_CHANGE_IMPACT,
     ConversationSearchToolset,
@@ -37,6 +38,14 @@ model out of the cross-conversation recall that opting into `all` exists to enab
 
 
 ToolsetT = TypeVar('ToolsetT', bound=ConversationSearchToolset[Any])
+
+
+_Source = Annotated[
+    HistorySource | SearchableHistorySource,
+    # A spec cannot write a source object. Pydantic renders a union of two such types as `anyOf: []`, so
+    # `AgentSpec`'s schema would publish forms nothing satisfies; one instance check publishes none.
+    GetPydanticSchema(lambda _, __: core_schema.is_instance_schema((HistorySource, SearchableHistorySource))),
+]
 
 
 class _OperationToolset(ConversationSearchToolset[AgentDepsT]):
@@ -93,7 +102,7 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     The capabilities can be listed in any order: the tool reads the store when called.
     """
 
-    source: HistorySource | SearchableHistorySource
+    source: _Source
     """Where search results come from. Use `SnapshotHistorySource` over the store a
     `StepPersistence` capability writes to, or a `SearchableHistorySource` that searches its own
     index. `max_scanned_messages`, `bm25_k1` and `bm25_b` apply only to a `HistorySource`;
@@ -124,11 +133,11 @@ class ConversationSearch(AbstractCapability[AgentDepsT]):
     context_lines: int = 5
     """Number of surrounding messages shown around each search match, within the match's run. Must be non-negative."""
 
-    bm25_k1: float = DEFAULT_BM25_K1
+    bm25_k1: float = 1.5
     """BM25 term-frequency saturation, non-negative. This capability's default; Lucene's
     `BM25Similarity` uses `1.2`. Applies to a `HistorySource` only."""
 
-    bm25_b: float = DEFAULT_BM25_B
+    bm25_b: float = 0.75
     """BM25 length-normalization, between `0.0` and `1.0` (Lucene/Elasticsearch default).
     Applies to a `HistorySource` only."""
 
