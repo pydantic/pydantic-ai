@@ -1834,7 +1834,7 @@ class MCPToolset(AbstractToolset[AgentDepsT]):
         # A copy, as the history owns the original.
         try:
             history = ctx.messages
-        except exceptions.UserError:  # A Temporal activity's context carries no history.
+        except exceptions.UserError:  # A durable unit's context may carry no history.
             history = []
         model_args = next(
             (

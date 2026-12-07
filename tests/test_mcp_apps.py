@@ -251,11 +251,10 @@ async def test_app_tool_returns_carry_app_data(weather: MCPToolset[Any]):
     }
 
 
-def forecast_run_context(*cities: str) -> RunContext[None]:
-    """The context of a `get_forecast` call, with one response per city in the history, all under the same call ID."""
+def forecast_run_context(*cities: str, history_id: str = 'forecast-1') -> RunContext[None]:
+    """The context of the `get_forecast` call `forecast-1`, with one response per city in the history."""
     history: list[ModelMessage] = [
-        ModelResponse(parts=[ToolCallPart('get_forecast', {'city': city}, tool_call_id='forecast-1')])
-        for city in cities
+        ModelResponse(parts=[ToolCallPart('get_forecast', {'city': city}, tool_call_id=history_id)]) for city in cities
     ]
     return RunContext(deps=None, model=TestModel(), usage=RunUsage(), messages=history, tool_call_id='forecast-1')
 
@@ -268,12 +267,16 @@ async def app_tool_input(toolset: MCPToolset[Any], run_context: RunContext[Any])
     return returned.metadata['mcp_app']['tool_input']
 
 
+async def test_app_tool_input_ignores_other_calls_in_history(weather: MCPToolset[Any]):
+    assert await app_tool_input(weather, forecast_run_context('a', history_id='other-1')) == {}
+
+
 @pytest.mark.parametrize(
     ('cities', 'expected'),
     [
         pytest.param(['a'], {'city': 'a'}, id='matching-call'),
         pytest.param(['a', 'b'], {'city': 'b'}, id='latest-matching-call'),
-        pytest.param([], {}, id='no-matching-call'),
+        pytest.param([], {}, id='empty-history'),
     ],
 )
 async def test_app_tool_input_comes_from_the_call_in_history(
