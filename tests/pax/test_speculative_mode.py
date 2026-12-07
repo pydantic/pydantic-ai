@@ -833,7 +833,8 @@ class TestWorkspaceMount:
             return ModelResponse(parts=[next(calls, TextPart('done'))])
 
         file_system = FileSystem[object](read_only_patterns=[])
-        permissions = Permissions[object]('full', managed_rules=[rule])
+        # Wrapped, as a plugin's capability is, the managed rule still limits the mount.
+        permissions = WrapperCapability[object](Permissions[object]('full', managed_rules=[rule]))
         sandbox = speculative_capabilities(SpeculationCounters(), (file_system, permissions))
         await Agent(streamed(respond), capabilities=[file_system, permissions, *sandbox, LocalWorkspace(tmp_path)]).run(
             'go'

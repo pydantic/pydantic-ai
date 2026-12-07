@@ -41,6 +41,7 @@ from pydantic_ai.capabilities import (
     DynamicCapability,
     Hooks,
     ValidatedToolArgs,
+    WrapperCapability,
     WrapToolExecuteHandler,
 )
 from pydantic_ai.messages import AgentStreamEvent, ToolCallPart, ToolReturnPart
@@ -271,6 +272,13 @@ def _leaves(granted: Sequence[AgentCapability[AgentDepsT]] | None) -> list[Abstr
             return None
         capability.apply(leaves.append)
     return leaves
+
+
+def _unwrapped(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT]:
+    """The capability a chain of `WrapperCapability`s holds, which still enforces its policy."""
+    while isinstance(capability, WrapperCapability):
+        capability = capability.wrapped
+    return capability
 
 
 def _mount_mode(leaves: Sequence[AbstractCapability[AgentDepsT]] | None) -> _MountMode | None:
@@ -720,7 +728,7 @@ def speculative_capabilities(
     """
     leaves = _leaves(granted)
     mode = _mount_mode(leaves)
-    permissions = tuple(leaf for leaf in leaves or () if isinstance(leaf, Permissions)) or None
+    permissions = tuple(leaf for leaf in map(_unwrapped, leaves or ()) if isinstance(leaf, Permissions)) or None
     eager = not any(_holds(permission.managed_rules, _RUN_CODE) for permission in permissions or ())
     speculate = speculate and eager
     return [
