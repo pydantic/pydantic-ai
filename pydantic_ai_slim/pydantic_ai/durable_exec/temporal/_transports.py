@@ -35,7 +35,6 @@ from pydantic_ai.durable_exec._toolset import (
     CallToolResult,
     DynamicToolsResult,
     Instructions,
-    dump_json_function_args,
     revalidate_function_call,
 )
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams, WorkspaceCallResult
@@ -96,8 +95,7 @@ class _FunctionCallTransport(TemporalParameterTransport[ToolsetCallToolParams, t
         return (
             CallToolParams(
                 name=params.name,
-                # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
-                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=True),
+                tool_args=params.tool_args,
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.ctx),
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
@@ -555,6 +553,9 @@ class _WorkspaceCallTransport(TemporalParameterTransport[WorkspaceCallParams, tu
 
 class TemporalParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Temporal activity."""
+
+    # `PydanticAIPayloadConverter` dumps with `to_json`, which dumps by alias by default.
+    _function_args_by_alias = True
 
     def __init__(self, durability: TemporalDurability[Any]) -> None:
         self._durability = durability

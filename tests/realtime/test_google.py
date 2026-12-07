@@ -15,6 +15,7 @@ from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import patch
 
 import anyio
 import httpx
@@ -90,6 +91,7 @@ from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
 from ..conftest import IsDatetime, IsSameStr, IsStr, legacy_retry_prompt_part, try_import
+from ..models.conftest import serve_images
 from .test_session import FakeRealtimeModel, make_tool_manager
 
 with try_import() as imports_successful:
@@ -993,6 +995,8 @@ def test_profile() -> None:
         ('gemini-3.1-flash-live-preview', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
         ('gemini-3.8-live', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
         ('models/gemini-3.8-live-extended-thinking', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
+        ('gemini-4-live', ('image/png', 'image/jpeg', 'image/webp', 'text/plain')),
+        ('gemini-4-live-translate', ()),  # a separate product, not probed
         ('gemini-live-2.5-flash', ()),  # not probed
     ],
 )
@@ -1009,6 +1013,7 @@ def test_profile_supported_mime_types_in_tool_returns(model_name: str, mime_type
         ('gemini-3.1-flash-live-preview', False),  # loses them on a resumption re-dial
         ('gemini-3.8-live', True),
         ('models/gemini-3.8-live-extended-thinking', True),
+        ('gemini-4-live', True),
         ('gemini-live-2.5-flash', False),  # not probed
     ],
 )
@@ -1026,6 +1031,7 @@ def test_profile_supports_seeding_function_parts(model_name: str, seeds_function
         ('gemini-3.8-live', True),
         ('models/gemini-3.8-live', True),
         ('gemini-3.8-live-extended-thinking', False),  # accepts it, but recalled it 1 time in 4
+        ('gemini-4-live', False),  # accepts it, but never recalled it (0 in 3)
         ('gemini-live-2.5-flash', False),  # not probed
     ],
 )
@@ -1039,6 +1045,7 @@ def test_profile_supports_seeding_audio(model_name: str, seeds_audio: bool) -> N
     [
         ('gemini-2.5-flash-native-audio-latest', False, True),
         ('gemini-3.8-live', False, True),
+        ('gemini-4-live', False, True),
         ('gemini-live-2.5-flash', True, True),
         ('gemini-robotics-er-2-streaming-preview', True, False),
         ('models/gemini-robotics-er-2-streaming-preview', True, False),
@@ -1075,10 +1082,11 @@ def test_output_transcription_is_the_answer_in_a_text_session(text_output: bool)
         ('gemini-live-2.5-flash', False),
         ('gemini-live-2.5-flash-native-audio', False),
         ('gemini-robotics-er-2-streaming-preview', False),
+        ('gemini-4-live', False),  # sees a frame sent 1.5 seconds before, but not one sent right before
     ],
 )
 def test_profile_text_turns_see_video_frames(model_name: str, sees_video_frames: bool) -> None:
-    # Verified live: a typed question right after `send(image)` doesn't see the image on these models.
+    # Verified live: a typed question right after `send(image)` doesn't see the image on most models.
     assert GoogleRealtimeModel(model_name).profile.get('google_text_turns_see_video_frames') is sees_video_frames
 
 
@@ -1088,6 +1096,8 @@ def test_profile_text_turns_see_video_frames(model_name: str, sees_video_frames:
         ('gemini-2.5-flash-native-audio-preview-09-2025', False),
         ('gemini-3.1-flash-live-preview', True),
         ('gemini-3.8-live', True),
+        ('gemini-4-live', True),
+        ('gemini-4-live-translate', False),  # a separate product, not probed
         ('models/gemini-3.8-live-extended-thinking', False),  # not probed
         ('gemini-live-2.5-flash', False),  # cuts a reply off, but doesn't say when speech did
     ],
@@ -1585,7 +1595,7 @@ async def test_send_tool_result_media_goes_in_function_response_parts(monkeypatc
         assert (item.url, data_format) == ('https://example.com/chart.webp', 'bytes')
         return {'data': b'webp', 'data_type': 'image/webp'}
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -1679,13 +1689,52 @@ async def test_send_tool_result_image_url_is_not_downloaded_where_images_are_uns
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError('downloaded an image the model cannot carry')  # pragma: no cover
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     conn = _conn(_RecordingSession())
     _register_call(conn)
     with pytest.raises(UserError, match='carry only text, so `ImageUrl` content attached'):
         await conn.send(
             ToolResult(tool_call_id='c1', output='done', content=[ImageUrl(url='https://example.com/a.png')])
         )
+
+
+async def test_send_tool_result_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images of one tool result share one download total.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    images = serve_images(monkeypatch)
+    session = _RecordingSession()
+    conn = _conn_with_tool_result_media(session)
+    _register_call(conn)
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        await conn.send(ToolResult(tool_call_id='c1', output='done', content=images))
+    assert session._ws.sent == []  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_connect_seed_downloads_share_one_total(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The images seeded from `message_history` share one download total for the whole seed, across turns.
+
+    Not a VCR test: the images are served locally at sizes set against the total, and the model plays no part.
+    """
+    first, second, third = serve_images(monkeypatch)
+    # Each turn stays under the total on its own; only a total shared by the whole seed is exceeded.
+    history = [
+        ModelRequest(parts=[UserPromptPart(content=[first, second, 'describe these'])]),
+        ModelResponse(parts=[TextPart('two charts')]),
+        ModelRequest(parts=[UserPromptPart(content=[third, 'and this one'])]),
+    ]
+
+    with (
+        patch('pydantic_ai.models._MAX_REQUEST_FILE_URL_DOWNLOAD_BYTES', 2560),
+        pytest.raises(ValueError, match='exceed the total of 2560 bytes'),
+    ):
+        async with _connect(_model(_RecordingSession()), 'x', messages=history):
+            pass  # pragma: no cover
 
 
 async def test_send_tool_result_returned_file_goes_in_parts_without_provenance_tags() -> None:
@@ -1713,7 +1762,7 @@ async def test_send_tool_result_media_download_failure_forgets_the_call(monkeypa
     async def download_image(*args: Any, **kwargs: Any) -> Any:
         raise httpx.ConnectError('unreachable')
 
-    monkeypatch.setattr(rt_google, 'download_item', download_image)
+    monkeypatch.setattr(rt_google, '_download_item', download_image)
     session = _RecordingSession()
     conn = _conn_with_tool_result_media(session)
     _register_call(conn)
@@ -2473,7 +2522,7 @@ async def test_connect_seeds_message_history(monkeypatch: pytest.MonkeyPatch) ->
         ),
         ModelResponse(parts=[SpeechPart(speaker='assistant', transcript='spoken answer')]),
     ]
-    monkeypatch.setattr('pydantic_ai.realtime._utils.download_item', download_image)
+    monkeypatch.setattr('pydantic_ai.realtime._utils._download_item', download_image)
     model = _model(session)
     async with _connect(model, 'x', messages=history) as conn:
         _ = [e async for e in conn]
@@ -3996,6 +4045,13 @@ async def test_connect_reconnect_retries_a_redial_that_exceeds_handshake_timeout
         # A model that takes no thinking config at all gets none, whatever the session asked for.
         ('gemini-3.8-live', None, None),
         ('gemini-3.8-live', {'thinking': 'high'}, None),
+        # `gemini-4-live` takes a level but rejects every budget, so there's no "off": `thinking=False` is `MINIMAL`.
+        ('gemini-4-live', None, 'MINIMAL'),
+        ('gemini-4-live', {'thinking': False}, 'MINIMAL'),
+        # `LOW` and above need background reasoning, which its profile doesn't describe, so they snap to `MINIMAL`.
+        ('gemini-4-live', {'thinking': 'low'}, 'MINIMAL'),
+        ('gemini-4-live', {'thinking': 'high'}, 'MINIMAL'),
+        ('gemini-4-live-translate', None, None),
         # A model that requires one gets it even when the session said nothing, snapped to the cheapest
         # level it accepts — `MINIMAL` is rejected, so `LOW`.
         ('gemini-3.8-live-extended-thinking', None, 'LOW'),
@@ -4040,6 +4096,9 @@ def test_thinking_false_still_disables_where_it_can() -> None:
         ('gemini-3.8-live', 'optional'),
         # Verified live: a `BLOCKING` declaration closes the session.
         ('gemini-3.8-live-extended-thinking', 'always'),
+        # Verified live: at its default thinking level, which a session can't leave through `thinking`.
+        ('gemini-4-live', 'optional'),
+        ('gemini-4-live-translate', 'never'),
         # Verified live: these accept `NON_BLOCKING` and wait for the result anyway.
         ('gemini-3.1-flash-live-preview', 'never'),
         ('gemini-live-2.5-flash', 'never'),
@@ -4627,6 +4686,41 @@ def test_profile_recognizes_snapshot_variants_of_3_8_live(model_name: str, is_ex
 
 
 @pytest.mark.parametrize(
+    ('model_name', 'is_4_live'),
+    [
+        ('gemini-4-live', True),
+        ('models/gemini-4-live', True),
+        ('gemini-4-live-preview-12-2026', True),
+        ('gemini-4-live@20261202', True),
+        # Live Translate is a separate product, and keeps the fallback profile.
+        ('gemini-4-live-translate', False),
+        ('gemini-4-live-translate-preview', False),
+    ],
+)
+def test_profile_recognizes_snapshot_variants_of_4_live(model_name: str, is_4_live: bool) -> None:
+    """A dated or `-preview` snapshot of `gemini-4-live` gets its flags, but `gemini-4-live-translate` doesn't."""
+    profile = cast(
+        'GoogleRealtimeModelProfile',
+        GoogleRealtimeModel(model_name, provider=GoogleProvider(client=_fake_client(_RecordingSession()))).profile,
+    )
+    assert (
+        profile.get('google_thinking_always_enabled'),
+        profile.get('google_thinking_levels'),
+        profile.get('async_tool_call_mode'),
+        profile.get('google_async_tool_calls_by_default'),
+        profile.get('google_supports_async_tool_call_scheduling'),
+        profile.get('google_input_cuts_off_reply'),
+    ) == (
+        is_4_live,
+        frozenset({'MINIMAL'}) if is_4_live else None,
+        'optional' if is_4_live else 'never',
+        is_4_live,
+        is_4_live,
+        is_4_live,
+    )
+
+
+@pytest.mark.parametrize(
     ('model_name', 'supported'),
     [
         ('gemini-2.5-flash-native-audio-latest', True),
@@ -4635,6 +4729,10 @@ def test_profile_recognizes_snapshot_variants_of_3_8_live(model_name: str, is_ex
         ('gemini-3.8-live', False),
         ('gemini-3.8-live-extended-thinking', False),
         ('gemini-3.8-live-preview-09-2026', False),
+        ('gemini-4-live', False),
+        ('gemini-4-live-preview-12-2026', False),
+        # Live Translate is a separate product that keeps the fallback profile.
+        ('gemini-4-live-translate', True),
         ('gemini-3.1-flash-live-preview-09-2026', False),
         # A Gemini 3.x Live family nobody has checked isn't refused ahead of its profile being updated.
         ('gemini-3.9-flash-live-preview', True),

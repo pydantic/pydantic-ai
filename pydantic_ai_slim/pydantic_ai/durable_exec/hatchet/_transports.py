@@ -28,7 +28,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
-from pydantic_ai.durable_exec._toolset import dump_json_function_args, revalidate_function_call
+from pydantic_ai.durable_exec._toolset import revalidate_function_call
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -187,8 +187,7 @@ class _FunctionCallTransport(_JSONTransport[ToolsetCallToolParams, _CallToolWire
         return (
             _CallToolWire(
                 name=params.name,
-                # `_JSONTransport.dump` dumps the wire with `TypeAdapter.dump_python`'s defaults.
-                tool_args=dump_json_function_args(self._toolset, tool, params.tool_args, by_alias=None),
+                tool_args=params.tool_args,
                 serialized_run_context=self._serialize(params.ctx),
                 tool_def=tool.tool_def,
                 original_name=tool.original_name if isinstance(tool, FunctionToolsetTool) else None,
@@ -475,6 +474,9 @@ class _WorkspaceCallTransport(_JSONTransport[WorkspaceCallParams, _WorkspaceCall
 
 class HatchetParameterTransports(ParameterTransports):
     """Carry every operation's parameters into a Hatchet task as JSON."""
+
+    # `_JSONTransport.dump` dumps the wire with `TypeAdapter.dump_python`'s defaults.
+    _function_args_by_alias = None
 
     def __init__(self, runtime: TransportRuntime) -> None:
         self._runtime = runtime
