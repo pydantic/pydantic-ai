@@ -1,0 +1,302 @@
+version: 1
+interactions:
+- kind: message
+  direction: sent
+  at: 0.0
+  data:
+    setup:
+      model: models/gemini-4-live
+      generationConfig:
+        responseModalities:
+        - AUDIO
+        thinkingConfig:
+          thinking_level: MINIMAL
+      systemInstruction:
+        parts:
+        - text: Answer in one short sentence.
+        role: user
+      inputAudioTranscription: {}
+      outputAudioTranscription: {}
+- kind: message
+  direction: received
+  at: 0.104
+  data:
+    setupComplete: {}
+- kind: message
+  direction: received
+  at: 0.109
+  data:
+    sessionResumptionUpdate:
+      newHandle: a44e789f-5ab5-4642-b820-5cc953ae2e4b
+      resumable: true
+- kind: message
+  direction: sent
+  at: 0.112
+  data:
+    realtime_input:
+      video:
+        data: _9j_4AAQSkZJRgABAQAAAQABAAD_2wBDAAMCAgICAgMC
+        mime_type: image/jpeg
+- kind: message
+  direction: sent
+  at: 0.114
+  data:
+    client_content:
+      turns:
+      - parts:
+        - inlineData:
+            data: _9j_4AAQSkZJRgABAQAAAQABAAD_2wBDAAMCAgICAgMC
+            mime_type: image/jpeg
+        - text: What fruit is in the image?
+        role: user
+      turnComplete: true
+- kind: message
+  direction: received
+  at: 1.012
+  data: {}
+- kind: message
+  direction: received
+  at: 1.017
+  data: {}
+- kind: message
+  direction: received
+  at: 1.017
+  data: {}
+- kind: message
+  direction: received
+  at: 1.017
+  data: {}
+- kind: message
+  direction: received
+  at: 1.017
+  data:
+    serverContent: {}
+- kind: message
+  direction: received
+  at: 1.021
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: AAA=
+        role: model
+      outputTranscription:
+        text: 'The image shows '
+- kind: message
+  direction: received
+  at: 1.022
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: DgACAAkADgAJABAACQAEABQA/P8dAAAADQDv/yUACAAQ
+        role: model
+- kind: message
+  direction: received
+  at: 1.038
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: FPBy7pPtXOs96K3nROQ/5r/mc+lZ6r3rWOqL6K/nuOa2
+        role: model
+- kind: message
+  direction: received
+  at: 1.038
+  data: {}
+- kind: message
+  direction: received
+  at: 1.047
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: kf8I/4v+B/6K/Q79oPw0/NH7ePso++b6qvp9+lX6Qfo5
+        role: model
+- kind: message
+  direction: received
+  at: 1.047
+  data: {}
+- kind: message
+  direction: received
+  at: 1.05
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: RQdCCJ8INwo1B+sFsQAQ/v36yvl++cb2IPe+8cfvUeo8
+        role: model
+- kind: message
+  direction: received
+  at: 1.121
+  data: {}
+- kind: message
+  direction: received
+  at: 1.121
+  data: {}
+- kind: message
+  direction: received
+  at: 1.121
+  data: {}
+- kind: message
+  direction: received
+  at: 1.124
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: eROiEUcQBA8lDTMLBgnyB3gGxQTHAQ/+lvpi9zL1AfTQ
+        role: model
+      outputTranscription:
+        text: a sliced
+- kind: message
+  direction: received
+  at: 1.129
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: s/1J/T78N/rh+M32lvUe8pDxne017dvoBemD54/ooehz
+        role: model
+- kind: message
+  direction: received
+  at: 1.135
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: Ggb/+IkJuveCCnv48AYI+ykBnv5A/zIBHf3wAMn/WQAp
+        role: model
+- kind: message
+  direction: received
+  at: 1.277
+  data: {}
+- kind: message
+  direction: received
+  at: 1.283
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 9gP//pX9Mv8TAQ0BrP0N/pX/IgBYArUDtAGOAGb/e/31
+        role: model
+- kind: message
+  direction: received
+  at: 1.481
+  data: {}
+- kind: message
+  direction: received
+  at: 1.482
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 6AEpA+z/ufwQ/TkBmAGyAZH/ef+7/7X9mv3aAAIEegHO
+        role: model
+- kind: message
+  direction: received
+  at: 1.598
+  data: {}
+- kind: message
+  direction: received
+  at: 1.601
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: OgAOAPP/0/+x/77/y//j//j/BAAgACYALQAaAAEA8v/f
+        role: model
+- kind: message
+  direction: received
+  at: 1.799
+  data: {}
+- kind: message
+  direction: received
+  at: 1.804
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: vwBq/jn9mP1h/1sCHgY2ChgOmRGSEwoUKxM+EbIO1Asq
+        role: model
+      outputTranscription:
+        text: ' kiwifruit.'
+- kind: message
+  direction: received
+  at: 2.039
+  data: {}
+- kind: message
+  direction: received
+  at: 2.041
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: 7//l/+z/7////wEABwARABcADgAHAPn/8f/t/+n/+f/9
+        role: model
+- kind: message
+  direction: received
+  at: 2.157
+  data: {}
+- kind: message
+  direction: received
+  at: 2.16
+  data:
+    serverContent:
+      modelTurn:
+        parts:
+        - inlineData:
+            mimeType: audio/pcm;rate=24000
+            data: AwAEAAIABAABAPz////9/wQABgD///v/AAD8//T//f8A
+        role: model
+- kind: message
+  direction: received
+  at: 3.319
+  data:
+    serverContent:
+      generationComplete: true
+- kind: message
+  direction: received
+  at: 3.319
+  data:
+    serverContent:
+      turnComplete: true
+    usageMetadata:
+      promptTokenCount: 1163
+      responseTokenCount: 64
+      totalTokenCount: 1227
+      promptTokensDetails:
+      - modality: TEXT
+        tokenCount: 48
+      - modality: IMAGE
+        tokenCount: 1088
+      responseTokensDetails:
+      - modality: AUDIO
+        tokenCount: 64
+      thoughtsTokenCount: 35
