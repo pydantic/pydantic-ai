@@ -451,9 +451,11 @@ class SpecPolicy:
         `LocalWorkspace` and `WindowsWorkspace`, which run commands here; `Instrumentation`, which decides
         where traces go; `WebSearch`, whose local fallback searches from this machine; `SetToolMetadata`, which
         can change metadata an approval check reads; `BatchModelRequests`, which uploads requests to a
-        provider's files API; `Caching`, which could override the application's cache opt-out; and
-        `ReinjectSystemPrompt`, which could strip or replace trusted system prompts. A built-in added later isn't
-        allowed until it's added here.
+        provider's files API; `Caching`, which could override the application's cache opt-out;
+        `ReinjectSystemPrompt`, which could strip or replace trusted system prompts; `Citations` and `Thinking`,
+        whose settings take precedence over the application's own and could turn on what reaches the client
+        (document excerpts, readable reasoning); and `RaiseContentFilterError`, whose error carries the model's raw
+        response. A built-in added later isn't allowed until it's added here.
 
         Args:
             allow: More patterns to allow on top of these built-ins, for example `'pydantic_ai.capabilities:MCP'`
@@ -531,13 +533,10 @@ def _checked_arguments(
 
 
 _STRICT_BUILT_INS = (
-    'Citations',
     'IncludeToolReturnSchemas',
     'NativeCompaction',
     'PrefixTools',
-    'RaiseContentFilterError',
     'RetryOnModelErrors',
-    'Thinking',
     'ToolSearch',
 )
 """The built-in capabilities `SpecPolicy.strict()` allows."""

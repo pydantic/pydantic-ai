@@ -23,7 +23,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pydantic_ai import Agent, CapabilityNamespace, SpecPolicy
 from pydantic_ai.agent.spec import AgentSpec, get_capability_registry
-from pydantic_ai.capabilities import MCP, AbstractCapability, PrefixTools, SetToolMetadata, Thinking
+from pydantic_ai.capabilities import (
+    MCP,
+    AbstractCapability,
+    IncludeToolReturnSchemas,
+    PrefixTools,
+    SetToolMetadata,
+    Thinking,
+)
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.template import TemplateStr
 
@@ -690,11 +697,8 @@ def test_a_policy_refuses_templates_in_checked_arguments():
 
 
 def test_the_strict_policy_allows_only_built_ins():
-    agent = Agent.from_spec(_spec('Thinking'), spec_policy=SpecPolicy.strict())
-    assert [type(c) for c in _loaded(agent)] == [Thinking]
-
-    with pytest.raises(UserError, match='which the spec policy does not allow'):
-        Agent.from_spec(_spec('Greeting'), custom_capability_types=[Greeting], spec_policy=SpecPolicy.strict())
+    agent = Agent.from_spec(_spec('IncludeToolReturnSchemas'), spec_policy=SpecPolicy.strict())
+    assert [type(c) for c in _loaded(agent)] == [IncludeToolReturnSchemas]
 
 
 @pytest.mark.parametrize(
@@ -715,6 +719,9 @@ def test_the_strict_policy_allows_only_built_ins():
         'BatchModelRequests',
         'Caching',
         'ReinjectSystemPrompt',
+        'Citations',
+        'Thinking',
+        'RaiseContentFilterError',
     ],
 )
 def test_the_strict_policy_refuses_built_ins_that_reach_past_the_model(name: str):
@@ -846,13 +853,10 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
     allow = SpecPolicy.strict().allow
     assert allow == snapshot(
         [
-            'pydantic_ai.capabilities:Citations',
             'pydantic_ai.capabilities:IncludeToolReturnSchemas',
             'pydantic_ai.capabilities:NativeCompaction',
             'pydantic_ai.capabilities:PrefixTools',
-            'pydantic_ai.capabilities:RaiseContentFilterError',
             'pydantic_ai.capabilities:RetryOnModelErrors',
-            'pydantic_ai.capabilities:Thinking',
             'pydantic_ai.capabilities:ToolSearch',
         ]
     )
@@ -862,7 +866,7 @@ def test_the_strict_policy_allows_exactly_its_listed_built_ins():
 
 def test_the_strict_policy_allows_a_nested_built_in():
     agent = Agent.from_spec(
-        _spec({'PrefixTools': {'prefix': 'deep', 'capability': 'Thinking'}}),
+        _spec({'PrefixTools': {'prefix': 'deep', 'capability': 'IncludeToolReturnSchemas'}}),
         spec_policy=SpecPolicy.strict(),
     )
     assert [type(c) for c in _loaded(agent)] == [PrefixTools]
@@ -881,7 +885,9 @@ def test_the_strict_policy_takes_more_patterns_and_checks():
 
     agent = Agent.from_spec(_spec({'MCP': {'url': 'https://mcp.corp.example/search'}}), spec_policy=policy)
     assert [type(c) for c in _loaded(agent)] == [MCP]
-    assert isinstance(_loaded(Agent.from_spec(_spec('Thinking'), spec_policy=policy))[0], Thinking)
+    assert isinstance(
+        _loaded(Agent.from_spec(_spec('IncludeToolReturnSchemas'), spec_policy=policy))[0], IncludeToolReturnSchemas
+    )
     with pytest.raises(UserError, match='only the corporate MCP servers are allowed'):
         Agent.from_spec(_spec({'MCP': {'url': 'https://elsewhere.example/mcp'}}), spec_policy=policy)
     with pytest.raises(UserError, match='only a server URL may be set'):
