@@ -22,7 +22,13 @@ from pydantic_ai import (
     UnexpectedModelBehavior,
     UserError,
 )
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
@@ -106,7 +112,11 @@ def test_partially_described_choices_describe_only_what_was_described():
 
 
 def test_whole_number_keys_are_an_integer_schema():
-    """Whole numbers keep their type on the wire, so the model picks the number itself, described or not."""
+    """Whole numbers keep their type on the wire, so the model picks the number itself, described or not.
+
+    Not a VCR test, like the whole-number tests below: the schema and the validation of a pick are built locally, and a
+    `FunctionModel` stands in for the provider, so there is no exchange a cassette could capture.
+    """
     urgency = Choices({0: 'It can wait.', 1: 'Handle it today.', 2: 'Money is at risk.'}, description='How urgent?')
     assert output_tool(urgency)['parameters']['properties']['response'] == snapshot(
         {
@@ -411,7 +421,7 @@ def test_whole_number_choices_work_as_an_annotated_model_field():
 
 def test_whole_number_choices_work_as_an_annotated_tool_parameter():
     captured: dict[str, Any] = {}
-    returns: list[str] = []
+    recorded: list[int] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if not captured:
@@ -419,16 +429,31 @@ def test_whole_number_choices_work_as_an_annotated_tool_parameter():
             return ModelResponse(parts=[ToolCallPart('record', {'status': 500}, tool_call_id='off-list')])
         if len(messages) == 3:
             return ModelResponse(parts=[ToolCallPart('record', {'status': 404}, tool_call_id='on-list')])
-        returns.extend(part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart))
         return ModelResponse(parts=[TextPart('done')])
 
     agent = Agent(FunctionModel(respond), output_type=str)
 
     @agent.tool_plain
     def record(status: Annotated[int, OUTCOME]) -> str:
+        recorded.append(status)
         return f'recorded {status}'
 
-    agent.run_sync('x')
+    result = agent.run_sync('x')
+    returns = {
+        part.tool_call_id: part.content
+        for message in result.all_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    }
+    assert returns == snapshot(
+        {
+            'off-list': [
+                {'type': 'literal_error', 'loc': ['status'], 'msg': 'Input should be 200 or 404', 'input': 500}
+            ],
+            'on-list': 'recorded 404',
+        }
+    )
+    assert recorded == [404]
     assert captured['properties']['status'] == snapshot(
         {
             'anyOf': [
@@ -439,7 +464,6 @@ def test_whole_number_choices_work_as_an_annotated_tool_parameter():
             'type': 'integer',
         }
     )
-    assert returns == ['recorded 404']
 
 
 def test_name_and_description_name_the_picked_field_not_the_tool():
