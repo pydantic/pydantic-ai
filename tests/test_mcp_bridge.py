@@ -320,7 +320,9 @@ def tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
     ]
 
 
-def bridged_run(*capabilities: AbstractCapability[None], server: FastMCP | None = None, name: str = 'call_docs_tool'):
+def bridged_run(
+    *capabilities: AbstractCapability[None], server: FastMCP | MCPToolset | None = None, name: str = 'call_docs_tool'
+):
     """An agent that calls `add` through the bridge once, and the received tools."""
     received = Received()
     responses = [
@@ -451,6 +453,23 @@ async def test_a_filter_keyed_on_the_owning_capability_applies_to_the_servers_to
 
     observer = Observer()
     agent, _ = bridged_run(PrepareTools(hide_docs_add), observer)
+    result = await agent.run('hi')
+
+    (bridge_return,) = tool_returns(result.all_messages())
+    assert bridge_return.outcome == 'retried'
+    assert 'add' not in [name for name, _ in observer.seen]
+
+
+async def test_a_filter_keyed_on_the_toolsets_id_applies_to_the_servers_tools():
+    """The server's tools carry the `id` chosen for their toolset, as a native tool does."""
+
+    def hide_docs_toolset(ctx: RunContext[None], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [tool_def for tool_def in tool_defs if tool_def.toolset_id != 'docs-toolset']
+
+    observer = Observer()
+    agent, _ = bridged_run(
+        PrepareTools(hide_docs_toolset), observer, server=MCPToolset(docs_server(), id='docs-toolset')
+    )
     result = await agent.run('hi')
 
     (bridge_return,) = tool_returns(result.all_messages())
