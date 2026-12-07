@@ -4630,7 +4630,7 @@ def test_model_connection_error(allow_model_requests: None) -> None:
 async def test_stream_transport_error_mid_stream(allow_model_requests: None) -> None:
     """A connection that breaks off mid-stream surfaces as `ModelAPIError`, not the raw `httpx2` error.
 
-    `anthropic` >= 2.17 wraps a mid-stream transport failure in `APIConnectionError`, earlier versions let it through.
+    `anthropic` >= 2.17.0 wraps a mid-stream transport failure in `APIConnectionError`, earlier versions let it through.
     A cassette can't replay a broken-off connection, so a mock transport raises it.
     """
     events: list[dict[str, Any]] = [
