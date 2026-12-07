@@ -20,6 +20,20 @@ fake of the protocol, so these are what it cannot show. Re-check them against a 
 - A page target's main frame id is its target id.
 - Chrome's child processes (renderer, GPU, utility) join its process group, and can still be writing to the profile
   after the browser process exits.
+
+A kept profile (`user_data_dir`) relies on more, checked on Chrome for Testing 159:
+
+- `SystemInfo.getProcessInfo` lists one `type: 'browser'` entry, whose `id` is the browser process's PID.
+- A sub-profile's `Preferences`, and on macOS and Windows its `Secure Preferences`, hold the `SITE_STATE` keys:
+  site permissions in `profile.content_settings.exceptions`, their defaults in
+  `profile.default_content_setting_values`, external-app approvals in
+  `protocol_handler.allowed_origin_protocol_pairs`, and startup pages in `session`. Source:
+  <https://chromium.googlesource.com/chromium/src/+/main/chrome/common/pref_names.h>.
+- The `STARTUP_STATE` names are the sub-profile's stores for service workers (with their Background Fetch jobs),
+  the download service, Reporting and NEL (also under `Network/`), and the network action predictor.
+- `Network.setBypassServiceWorker` takes effect only while the target's `Network` domain is enabled, and
+  `Network.disable` lifts it; with it, a navigation a stored service worker would preload is paused by `Fetch`.
+- `--disable-extensions` keeps an installed extension's proxy setting from replacing `--proxy-server`.
 """
 
 from __future__ import annotations
@@ -84,9 +98,15 @@ SITE_STATE = (
 """Preferences reset at each launch on a kept profile: site permissions and their defaults, remembered approvals to open
 desktop apps, and the pages to open at startup."""
 
-STARTUP_STATE = ('Service Worker', 'Download Service', 'Reporting and NEL', 'Network/Reporting and NEL')
+STARTUP_STATE = (
+    'Service Worker',
+    'Download Service',
+    'Reporting and NEL',
+    'Network/Reporting and NEL',
+    'Network Action Predictor',
+)
 """Sub-profile files removed at each launch on a kept profile, since Chrome would send their requests outside the egress
-guard: stored service workers and their Background Fetch jobs, and pending downloads and reports."""
+guard: stored service workers and their Background Fetch jobs, pending downloads and reports, and learned preconnects."""
 
 PROFILE_LOCKS: dict[Path, anyio.Lock] = {}
 """One lock per kept profile, held while a run finds or launches its Chrome."""

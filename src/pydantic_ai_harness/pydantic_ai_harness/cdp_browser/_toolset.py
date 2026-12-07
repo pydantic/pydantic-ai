@@ -82,8 +82,11 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 SETUP_TIMEOUT_SECONDS = 10.0
 """How long Chrome gets to attach its first tab once it is running."""
 
-GUARD_ARGS = ('--disable-features=FedCm', '--disable-extensions')
-"""Chrome flags `CDPBrowser` always launches with: an extension's proxy setting would win over `--proxy-server`."""
+GUARD_ARGS = ('--disable-features=FedCm',)
+"""Chrome flags `CDPBrowser` always launches with."""
+
+KEPT_PROFILE_ARGS = ('--disable-extensions',)
+"""Chrome flags added on a kept profile: an extension installed there could set a proxy that wins over `--proxy-server`."""
 
 RESERVED_FLAGS = frozenset(
     {
@@ -317,7 +320,12 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             proxy_port = await stack.enter_async_context(websocket_proxy(self.policy))
             self._client, attached = await stack.enter_async_context(
                 connect_or_launch_chrome(
-                    extra_args=[*proxy_args(proxy_port), *GUARD_ARGS, *self.extra_args],
+                    extra_args=[
+                        *proxy_args(proxy_port),
+                        *GUARD_ARGS,
+                        *(KEPT_PROFILE_ARGS if self.user_data_dir is not None else ()),
+                        *self.extra_args,
+                    ],
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     sandbox=self.chrome_sandbox,

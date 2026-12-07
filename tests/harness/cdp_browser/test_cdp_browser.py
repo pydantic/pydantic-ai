@@ -163,7 +163,7 @@ class TestCDPBrowser:
 
     async def test_chrome_launches_with_the_guard_flags(self, chrome: FakeChrome):
         await Agent(calls_then_reply(), capabilities=[CDPBrowser()]).run('hi')
-        assert {'--disable-features=FedCm', '--disable-extensions'} <= set(chrome.launches[0])
+        assert '--disable-features=FedCm' in chrome.launches[0] and '--disable-extensions' not in chrome.launches[0]
 
     async def test_devtools_skips_a_proxy_from_the_environment(
         self, chrome: FakeChrome, monkeypatch: pytest.MonkeyPatch
@@ -1206,7 +1206,7 @@ class TestCDPBrowserProfile:
         assert tool_returns(result.all_messages()) == [{'result': {'type': 'string', 'value': 'Example Domain'}}]
         assert chrome.port_file_at_launch == [False]
         args = chrome.launches[0]
-        assert f'--user-data-dir={profile}' in args
+        assert f'--user-data-dir={profile}' in args and '--disable-extensions' in args
         assert args.index('--window-size=1280,900') > args.index('--disable-features=FedCm')
         assert (profile / 'Cookies').read_text() == 'kept'
         assert 'Browser.close' in commands(chrome, None)
@@ -1232,6 +1232,7 @@ class TestCDPBrowserProfile:
         (profile / 'Default' / 'Reporting and NEL-journal').symlink_to(tmp_path / 'elsewhere')
         (profile / 'Default' / 'Network').mkdir()
         (profile / 'Default' / 'Network' / 'Reporting and NEL').write_text('reports')
+        (profile / 'Default' / 'Network Action Predictor').write_text('preconnects')
         (profile / 'Default' / 'Cookies').write_text('kept')
         (profile / 'Default' / 'Sessions').mkdir()
         (profile / 'Default' / 'Secure Preferences').write_text(json.dumps(reset))
