@@ -20,7 +20,7 @@ from pydantic_ai._instructions import resolve_sourced_instructions
 from pydantic_ai._run_context import AgentDepsT, RunContext
 from pydantic_ai._utils import BaseExceptionGroup
 from pydantic_ai.capabilities.abstract import durable_container_spec
-from pydantic_ai.exceptions import ModelRetry, ToolFailed, UserError
+from pydantic_ai.exceptions import AgentRunError, ModelRetry, ToolFailed, UserError
 from pydantic_ai.messages import (
     CapabilityInstructionSource,
     CapabilityLoadDeltaPart,
@@ -60,6 +60,10 @@ LOAD_CAPABILITY_LOADED_MESSAGE_TEMPLATE = 'Capability {capability_id!r} loaded. 
 LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE = (
     "Couldn't load capability {capability_id!r}: setting up its tools failed ({error}). It stays unloaded: "
     f'continue without it, or call `{LOAD_CAPABILITY_TOOL_NAME}` for it again to retry.'
+)
+LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE = (
+    "Couldn't load capability {capability_id!r}: setting up its tools failed ({error}). It stays unloaded and "
+    f'`{LOAD_CAPABILITY_TOOL_NAME}` retries are exhausted: continue without it.'
 )
 LOAD_CAPABILITY_DUPLICATE_CALL_MESSAGE_TEMPLATE = (
     f'Capability {{capability_id!r}} is already being loaded by an earlier `{LOAD_CAPABILITY_TOOL_NAME}` call in this '
@@ -179,8 +183,10 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
 
         Its `on_activate` hooks run once the toolsets are entered, so they can use them. If any of that fails,
         whatever was entered exits and the capability stays unloaded, with no `on_deactivate` for it: the model reads
-        why, and a later load tries again. Where the engine replays container code that connects MCP servers outside
-        any recorded unit, the error propagates instead, so the invocation fails and retries.
+        why. The failure is a `ModelRetry`, charged to the `load_capability` tool's retries like any other, so a later
+        load tries again until they're spent; then it's a `ToolFailed` saying so, which ends neither the run nor the
+        retries. Where the engine replays container code that connects MCP servers outside any recorded unit, the
+        error propagates instead, so the invocation fails and retries.
         """
         owned = owned_toolsets(self, capability)
         try:
@@ -190,17 +196,26 @@ class DeferredCapabilityLoaderToolset(WrapperToolset[AgentDepsT]):
         except Exception as error:
             for toolset in owned:
                 await toolset.deactivate()
-            message = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
-                capability_id=capability_id, error=_describe_error(error)
-            )
             if _connects_in_replayed_container_code(ctx):
                 # Connecting happens in container code no unit records, so on a replay the connect may succeed where
                 # this one failed, and the run would take the success branch against the recorded failure's
                 # response. Failing the invocation retries it, as a connect failure at run start does. What the engine
                 # records is the message, naming the error's type alone, as for the model: the error's own message can
-                # hold a URL with credentials in its query.
-                raise RuntimeError(message) from error
-            raise ToolFailed(message) from error
+                # hold a URL with credentials in its query. Our own errors (a misconfiguration, a limit, a model API
+                # error) are raised as they are, so the engine treats them as it does elsewhere instead of as a failure
+                # worth retrying.
+                if isinstance(error, UserError | AgentRunError):
+                    raise
+                raise RuntimeError(
+                    LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE.format(
+                        capability_id=capability_id, error=_describe_error(error)
+                    )
+                ) from error
+            if ctx.retry < ctx.max_retries:
+                template, exception = LOAD_CAPABILITY_FAILED_MESSAGE_TEMPLATE, ModelRetry
+            else:
+                template, exception = LOAD_CAPABILITY_FAILED_FINAL_MESSAGE_TEMPLATE, ToolFailed
+            raise exception(template.format(capability_id=capability_id, error=_describe_error(error))) from error
 
 
 def _connects_in_replayed_container_code(ctx: RunContext[Any]) -> bool:
