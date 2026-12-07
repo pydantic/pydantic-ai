@@ -449,7 +449,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
 
         Sequential mode runs the guard then the model. `parallel=True` races
         the guard against the model call and cancels it on a violation. In a durable run, the guard runs in a
-        unit of its own (see `BaseDurabilityCapability.run_concurrent_unit`), or first on an engine without them.
+        unit of its own (see `BaseDurabilityCapability.dispatch_concurrent_unit`), or first on an engine without them.
         """
         if ctx.run_step > 1:
             return await handler(request_context)
@@ -467,7 +467,7 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
         if durability is not None and not durability.in_durable_context:
             durability = None
         # An engine that can't scope the guard's recorded steps apart from the model's runs the guard first.
-        if not self.parallel or (durability is not None and not durability.scopes_concurrent_units):
+        if not self.parallel or (durability is not None and not await durability.can_scope_concurrent_units()):
             await self._run_guard(ctx, parts, original, prompt, prompt_parts=prompt_parts)
             return await handler(request_context)
 
@@ -475,11 +475,17 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
             return await handler(request_context)
 
         guard = partial(self._run_guard, ctx, parts, original, prompt, prompt_parts=prompt_parts)
-        guard_task: asyncio.Task[None] = asyncio.create_task(
-            durability.run_concurrent_unit(ctx, f'{ctx.run_id}-input-guard-{self.id}', guard)
+        # Named before the model request starts, so recovery keeps the guard's recorded steps apart from it.
+        run_guard = (
+            await durability.dispatch_concurrent_unit(ctx, f'{ctx.run_id}-input-guard-{self.id}')
             if durability is not None
-            else guard()
+            else None
         )
+
+        async def run_guard_unit() -> None:
+            await (run_guard(guard) if run_guard is not None else guard())
+
+        guard_task: asyncio.Task[None] = asyncio.create_task(run_guard_unit())
         self._parallel_verdict = guard_task
         handler_task: asyncio.Task[ModelResponse] = asyncio.create_task(run_handler())
         try:

@@ -446,7 +446,10 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
         task_id = call.tool_call_id
         tool_name = call.tool_name
         dispatched = (ctx.run_step, _position_in_response(ctx, call))
-        durability = find_durability(ctx.root_capability)
+        if (durability := find_durability(ctx.root_capability)) is not None:
+            # The call runs alongside the run, so in a durable run its units are named now, before it starts, and
+            # keep their recorded results on recovery.
+            await durability.dispatch_tool_call(ctx, call)
 
         def failure(error: _SignalledError, *, retry: Exception | None = None) -> _Completion:
             result = _format_background_failure(tool_name, task_id, error)
@@ -460,12 +463,7 @@ class BackgroundTools(AbstractCapability[AgentDepsT]):
                 # Set inside the task, so only this call's own handler chain sees it.
                 _backgrounded_call.set(call)
                 try:
-                    # In a durable run, the call's units are scoped to it, so they keep their results on recovery.
-                    result = await (
-                        durability.run_tool_call_concurrently(ctx, lambda: handler(args))
-                        if durability is not None
-                        else handler(args)
-                    )
+                    result = await handler(args)
                 except ToolRetryError as exc:
                     # Core charged the tool body's `ModelRetry` to the issuing step, whose count the next step may
                     # already have carried over. `_settle` charges it on delivery instead, so it counts exactly once.

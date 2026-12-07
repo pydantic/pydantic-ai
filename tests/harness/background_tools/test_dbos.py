@@ -259,8 +259,8 @@ async def test_recovery_during_a_wait_in_workflow_code(dbos: DBOS, dbos_config: 
     # call order.
     steps = await DBOS.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
-        'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos__model.request',
+        'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos__concurrent_unit',
         'background_tools_dbos__concurrent_unit',
         'background_tools_dbos__model.request',
@@ -338,8 +338,8 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     # The background call's step was reserved when the tool calls started, before the wait, so the replay finds it
     # there; `investigate` is a step of the call's own workflow.
     assert [step['function_name'] for step in steps] == [
-        'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos_agent__model.request',
+        'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos_agent__concurrent_unit',
         'background_tools_dbos_agent__external_event.deferred_tool_calls',
         'background_tools_dbos_agent__external_event.deferred_tool_calls.ask',

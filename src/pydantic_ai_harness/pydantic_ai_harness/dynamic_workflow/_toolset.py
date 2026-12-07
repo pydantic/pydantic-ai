@@ -338,10 +338,12 @@ class _LambdaBranches:
                     branch.future.set_result(result)
 
 
-def _cannot_run_concurrently(agent: AbstractAgent[Any, object]) -> bool:
+async def _cannot_run_concurrently(agent: AbstractAgent[Any, object]) -> bool:
     """Whether the agent runs durably on an engine where concurrent runs could read each other's recorded results."""
     durability = BaseDurabilityCapability.from_agent(agent)
-    return durability is not None and durability.in_durable_context and not durability.scopes_concurrent_units
+    return (
+        durability is not None and durability.in_durable_context and not await durability.can_scope_concurrent_units()
+    )
 
 
 def _agent_return_schema(agent: AbstractAgent[AgentDepsT, object]) -> dict[str, Any] | None:
@@ -948,9 +950,10 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
                 raise RuntimeError(recorded['error'])
             return recorded['output']
         run = partial(self._run_sub_agent, agent_name, task, ctx)
-        durability = BaseDurabilityCapability.from_agent(agent)
-        # On an engine that identifies steps by start order, concurrent sub-agents' steps are scoped to each call.
-        return await (durability.run_concurrent_unit(ctx, dispatch_key, run) if durability is not None else run())
+        if (durability := BaseDurabilityCapability.from_agent(agent)) is None:
+            return await run()
+        # Dispatched in dispatch order, before the call first waits, so concurrent calls' units keep their results.
+        return await (await durability.dispatch_concurrent_unit(ctx, dispatch_key))(run)
 
     async def _run_recorded(self, agent_name: str, task: str, ctx: RunContext[AgentDepsT]) -> dict[str, Any]:
         """Run one sub-agent with its failure carried as data, so its branch records it rather than failing."""
@@ -1067,7 +1070,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         bridge = _lambda_bridge()
         branches = _LambdaBranches(bridge, self.tool_name) if bridge is not None else None
         # Without Lambda's branches, concurrent sub-agents on an engine that can't scope their steps run one at a time.
-        sequential = branches is None and any(_cannot_run_concurrently(w.agent) for w in self._by_name.values())
+        sequential = branches is None and any([await _cannot_run_concurrently(w.agent) for w in self._by_name.values()])
         scheduled_dispatch, flush = self._schedule(ctx, dispatch, branches, sequential=sequential)
         limits = _resolve_resource_limits(self.resource_limits)
         capture = PrintCapture()

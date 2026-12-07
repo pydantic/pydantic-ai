@@ -165,7 +165,8 @@ async def test_dbos_recovery_does_not_repeat_tool_requests(
     recovered = count_requests()
     breaks = [] if recovered == first_run else [f'recovery made a request again: {first_run} became {recovered}']
     breaks += journal_breaks(
-        [step['function_name'] for step in steps],
+        # A patch marker is what a workflow recorded before the patch skips, not a name it replays by.
+        [step['function_name'] for step in steps if not step['function_name'].startswith('DBOS.patch-')],
         prefix=f'{_AGENTS[name].name}__',
         model_request='model.request',
         calls=len(calls.made),

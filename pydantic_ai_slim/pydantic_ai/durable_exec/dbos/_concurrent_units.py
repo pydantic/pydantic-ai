@@ -12,7 +12,9 @@ run, recovered alongside it, to hand the work over again.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine
+from collections import Counter
+from collections.abc import Awaitable, Callable, Coroutine, Generator
+from contextlib import contextmanager
 from contextvars import Context, copy_context
 from typing import Any, TypeVar
 
@@ -31,18 +33,37 @@ CONCURRENT_UNITS_PATCH = 'pydantic_ai:concurrent_units'
 """Gates concurrent units, so a workflow recorded without them replays as it ran."""
 
 _units_patched: dict[str, asyncio.Future[bool]] = {}
-"""Whether each workflow running here, by ID, runs concurrent work in units, probed by its first agent run."""
+"""Whether each workflow running here, by ID, runs concurrent work in units, probed when it first dispatches some."""
+
+_open_runs: Counter[str] = Counter()
+"""The agent runs open in each workflow running here, by ID, so its probe is forgotten once the last one ends."""
 
 
-async def probe_units_patch() -> str | None:
-    """Probe `CONCURRENT_UNITS_PATCH` once per workflow, returning the workflow ID if this run probed it."""
+@contextmanager
+def workflow_run_scope(workflow_id: str) -> Generator[None]:
+    """Keep the workflow's probe while an agent run is open in it."""
+    _open_runs[workflow_id] += 1
+    try:
+        yield
+    finally:
+        _open_runs[workflow_id] -= 1
+        if not _open_runs[workflow_id]:
+            del _open_runs[workflow_id]
+            _units_patched.pop(workflow_id, None)
+
+
+async def units_patched() -> bool:
+    """Whether the workflow running here runs concurrent work in units, probing `CONCURRENT_UNITS_PATCH` once.
+
+    Probed from the run's own code where it first dispatches concurrent work, so recovery probes at the same position.
+    A unit's own workflow always does.
+    """
     workflow_id = DBOS.workflow_id
     assert workflow_id is not None
     if workflow_id in _running_units:
-        return None
+        return True
     if (probe := _units_patched.get(workflow_id)) is not None:
-        await probe
-        return None
+        return await probe
     probe = _units_patched[workflow_id] = asyncio.get_running_loop().create_future()
     try:
         patched = await DBOS.patch_async(CONCURRENT_UNITS_PATCH)
@@ -51,11 +72,11 @@ async def probe_units_patch() -> str | None:
         # that step at this position, so it takes the same branch.
         patched = False
     probe.set_result(patched)
-    return workflow_id
+    return patched
 
 
 def units_enabled() -> bool:
-    """Whether the workflow running here runs concurrent work in units: a unit's own workflow always does."""
+    """Whether the workflow running here was probed to run concurrent work in units, or is a unit's own workflow."""
     workflow_id = DBOS.workflow_id
     if workflow_id in _running_units:
         return True
@@ -93,17 +114,12 @@ async def _run_unit_workflow(workflow: Callable[[], Coroutine[Any, Any, Any]], u
     return await handle.get_result(polling_interval_sec=0.1)
 
 
-def end_units_probe(workflow_id: str) -> None:
-    """Forget the probe of the workflow whose run probed it, as that run ends."""
-    _units_patched.pop(workflow_id, None)
-
-
 async def run_unit(
     workflow: Callable[[], Coroutine[Any, Any, Any]],
     unit_id: str,
-    body: Callable[[], Awaitable[T]],
     reservation: StepReservation,
     name: str,
+    body: Callable[[], Awaitable[T]],
 ) -> T:
     """Run `body` in the unit workflow `unit_id`, recording its result at `reservation` as the step `name`."""
     run_context = copy_context()

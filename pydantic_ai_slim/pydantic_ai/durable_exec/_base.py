@@ -4,7 +4,7 @@ import asyncio
 import copy
 import uuid
 from abc import abstractmethod
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -196,6 +196,13 @@ from ._workspace import (
 )
 
 _T = TypeVar('_T')
+
+UnitRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
+"""Runs the body of a unit `BaseDurabilityCapability.dispatch_concurrent_unit` dispatched, returning its result."""
+
+
+async def _run_body(body: Callable[[], Awaitable[_T]]) -> _T:
+    return await body()
 
 
 def construction_toolsets(agent: AbstractAgent[AgentDepsT, Any]) -> Sequence[AbstractToolset[AgentDepsT]]:
@@ -670,8 +677,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         self._process_event_stream = ProcessEventStream(event_stream_handler) if event_stream_handler else None
         self._toolsets_by_id: dict[str, WrapperToolset[AgentDepsT]] = {}
         self._tool_call_executions: dict[str | None, Counter[tuple[int, str | None]]] = {}
-        self._concurrent_tool_calls: dict[str | None, bool] = {}
-        """Whether the tool calls of each durable run's current response run alongside each other."""
+        self._dispatched_tool_calls: dict[str | None, dict[str, deque[UnitRunner]]] = {}
+        """The runners of each durable run's dispatched tool call executions, by tool call ID."""
         self._wrapper_toolset_leaf_ids: frozenset[str] = frozenset()
         self._bound_model_operations: _BoundModelOperations | None = None
         self._bound_event_operation: BoundDurableOperation[EventStreamHandlerParams, Any, None] | None = None
@@ -1575,7 +1582,6 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         sleep_scope = (
             set_agent_graph_sleep(partial(self._sleep_in_container, ctx.run_id)) if has_timer else nullcontext()
         )
-        self._tool_call_executions[ctx.run_id] = Counter()
         try:
             with _refuse_unsupported_external_events(self.engine_name), sleep_scope:
                 if not self.engine_spec.sequential_tools_in_durable_context or agent is None:
@@ -1584,46 +1590,71 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                     return await handler()
         finally:
             self._tool_call_executions.pop(ctx.run_id, None)
-            self._concurrent_tool_calls.pop(ctx.run_id, None)
+            self._dispatched_tool_calls.pop(ctx.run_id, None)
 
-    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
-        """Run `body`, work that runs alongside other work of the run, so its durable units are identified by `key`.
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
+        """Name the durable units of work that will run alongside other work of the run, at the point it's dispatched.
 
         On an engine that identifies each recorded unit by the order units start in, concurrent work could start its
         units in another order on recovery and read another unit's recorded result
-        (https://github.com/pydantic/pydantic-ai/issues/14500). Such an engine overrides this to scope the units
-        `body` calls under `key`, which must name the work the same way on every execution of the run. Here, `body`
-        just runs.
+        (https://github.com/pydantic/pydantic-ai/issues/14500). Such an engine scopes the units under `key`, which must
+        name the work the same way on every execution of the run. Call this from the run's own code in the order the
+        work is dispatched, before it starts, and run the work with the runner it returns. Here, the runner just runs it.
         """
-        return await body()
+        return _run_body
 
-    @property
-    def scopes_concurrent_units(self) -> bool:
-        """Whether work run through `run_concurrent_unit` keeps its own recorded results on recovery.
+    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
+        """Dispatch `body` with `dispatch_concurrent_unit` and run it."""
+        return await (await self.dispatch_concurrent_unit(ctx, key))(body)
+
+    async def can_scope_concurrent_units(self) -> bool:
+        """Whether work run through `dispatch_concurrent_unit` keeps its own recorded results on recovery.
 
         Only not on an engine that identifies recorded units by start order and has no way to scope them, such as
         AWS Lambda: work there must not run alongside other work.
         """
         return (
             not self.engine_spec._steps_identified_by_start_order  # pyright: ignore[reportPrivateUsage]
-            or type(self).run_concurrent_unit is not BaseDurabilityCapability.run_concurrent_unit
+            or type(self).dispatch_concurrent_unit is not BaseDurabilityCapability.dispatch_concurrent_unit
         )
 
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
-        """Note whether a response's tool calls run alongside each other, each then as a unit of its own."""
-        if isinstance(node, CallToolsNode) and self.in_durable_context and ctx.run_id in self._tool_call_executions:
-            manager = ctx.tool_manager
-            calls: list[ToolCallPart] = []
-            if manager is not None and manager.get_parallel_execution_mode() != 'sequential':
-                for call in node.model_response.tool_calls:
-                    tool_def = manager.get_tool_def(call.tool_name)
-                    if tool_def is not None and tool_def.kind == 'function' and not self._runs_alone(tool_def):
-                        calls.append(call)
-            self._concurrent_tool_calls[ctx.run_id] = len(calls) > 1
-            self._prepare_tool_call_units(ctx, calls)
+        """Dispatch, in call order, each tool call of a response that runs alongside the response's other calls."""
+        manager = ctx.tool_manager
+        if (
+            not isinstance(node, CallToolsNode)
+            or not self.in_durable_context
+            or manager is None
+            or manager.get_parallel_execution_mode() == 'sequential'
+        ):
+            return node
+        calls = [
+            call
+            for call in node.model_response.tool_calls
+            if (tool_def := manager.get_tool_def(call.tool_name)) is not None
+            and tool_def.kind == 'function'
+            and not self._runs_alone(tool_def)
+        ]
+        if len(calls) > 1:
+            for call in calls:
+                await self.dispatch_tool_call(ctx, call)
         return node
+
+    async def dispatch_tool_call(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> None:
+        """Dispatch `call`'s next execution as a unit running alongside other work, unless it already is.
+
+        Called for the tool calls of a response that run alongside each other, and by a capability that runs a call
+        alongside the run, such as `BackgroundTools`, from the run's own code before the call starts.
+        """
+        dispatched = self._dispatched_tool_calls.setdefault(ctx.run_id, {}).setdefault(call.tool_call_id, deque())
+        if not dispatched:
+            dispatched.append(await self._dispatch_tool_call_unit(ctx, self._tool_call_key(ctx, call)))
+
+    async def _dispatch_tool_call_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
+        """Dispatch a tool call's unit; an engine that records tool results in its own way wraps the runner."""
+        return await self.dispatch_concurrent_unit(ctx, key)
 
     async def wrap_tool_execute(
         self,
@@ -1634,34 +1665,23 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
     ) -> Any:
-        """Run a tool call that runs alongside others of its response through `run_tool_call_concurrently`."""
-        if not self._concurrent_tool_calls.get(ctx.run_id) or self._runs_alone(tool_def):
+        """Run a tool call dispatched with `dispatch_tool_call` with the runner it got."""
+        dispatched = self._dispatched_tool_calls.get(ctx.run_id, {}).get(call.tool_call_id)
+        if not dispatched:
             return await handler(args)
-        return await self.run_tool_call_concurrently(ctx, lambda: handler(args))
-
-    async def run_tool_call_concurrently(self, ctx: RunContext[AgentDepsT], body: Callable[[], Awaitable[Any]]) -> Any:
-        """Run the execution of `ctx`'s tool call, `body`, as a unit of its own, as it runs alongside other work.
-
-        Called for the tool calls of a response that run alongside each other, and by a capability that runs a call
-        alongside the run, such as `BackgroundTools`.
-        """
-        return await self.run_concurrent_unit(ctx, self._tool_call_key(ctx), body)
+        return await dispatched.popleft()(lambda: handler(args))
 
     def _runs_alone(self, tool_def: ToolDefinition) -> bool:
         """Whether a tool call runs by itself, so its units can't interleave with another call's."""
         return tool_def.sequential
 
-    def _prepare_tool_call_units(self, ctx: RunContext[AgentDepsT], calls: list[ToolCallPart]) -> None:
-        """Prepare, in call order, for the tool calls of a response that can run alongside other work."""
-
-    def _tool_call_key(self, ctx: RunContext[AgentDepsT]) -> str:
-        """The key naming this execution of `ctx`'s tool call for `run_concurrent_unit`."""
+    def _tool_call_key(self, ctx: RunContext[AgentDepsT], call: ToolCallPart) -> str:
+        """The key naming the next execution of `call` for `dispatch_concurrent_unit`."""
         # A capability can execute a tool call more than once, and each execution gets its own key.
         executions = self._tool_call_executions.setdefault(ctx.run_id, Counter())
-        call = (ctx.run_step, ctx.tool_call_id)
-        execution = executions[call]
-        executions[call] += 1
-        return f'{ctx.run_id}-{ctx.run_step}-{execution}-{ctx.tool_call_id}'
+        execution = executions[(ctx.run_step, call.tool_call_id)]
+        executions[(ctx.run_step, call.tool_call_id)] += 1
+        return f'{ctx.run_id}-{ctx.run_step}-{execution}-{call.tool_call_id}'
 
     async def durable_sleep(self, seconds: float) -> None:
         """Wait `seconds` in the durable container, for a delay the agent graph makes during a run.

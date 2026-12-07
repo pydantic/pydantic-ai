@@ -10,19 +10,25 @@ except ImportError as _import_error:
         'you can use the `pgtask` optional group -- `pip install "pydantic-ai-harness[pgtask]"`'
     ) from _import_error
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar, Literal
 
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.capabilities import WrapRunHandler
-from pydantic_ai.durable_exec import BaseDurabilityCapability, DurabilityEngineSpec, conversation_id_from_run_id
+from pydantic_ai.durable_exec import (
+    BaseDurabilityCapability,
+    DurabilityEngineSpec,
+    UnitRunner,
+    conversation_id_from_run_id,
+)
 from pydantic_ai.external_events import external_event_scope
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
-from pydantic_ai_harness._durable import T, run_in_unit_scope
+from pydantic_ai_harness._durable import run_in_unit_scope
 
 from ._context import ENGINE_NAME, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
@@ -117,9 +123,13 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         # pgtask rejects a negative delay.
         await steps.sleep_for(f'{self.name}__sleep', max(seconds, 0))
 
-    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[T]]) -> T:
-        """Scope the steps `body` uses under `key`, so they're numbered apart from other concurrent work's."""
-        return await run_in_unit_scope(key, body) if self.in_durable_context else await body()
+    async def dispatch_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str) -> UnitRunner:
+        """Scope the steps the unit uses under `key`, so they're numbered apart from other concurrent work's."""
+        return (
+            partial(run_in_unit_scope, key)
+            if self.in_durable_context
+            else await super().dispatch_concurrent_unit(ctx, key)
+        )
 
     def get_default_run_id(self) -> str | None:
         steps = current_task_steps()
