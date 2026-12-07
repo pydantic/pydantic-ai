@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
@@ -174,7 +174,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
             driver=self._driver,
             id=self.id,
         )
-        toolset._lazy = self.defer_loading  # pyright: ignore[reportPrivateUsage]
+        toolset._lazy = bool(self.defer_loading)  # pyright: ignore[reportPrivateUsage]
         return toolset
 
     @classmethod
@@ -191,7 +191,7 @@ class CDPBrowser(AbstractCapability[AgentDepsT]):
         driver: str | None = None,
         id: str | None = 'cdp_browser',
         description: str | None = None,
-        defer_loading: bool = False,
+        defer_loading: bool | Literal['requires_approval'] = False,
     ) -> CDPBrowser[AgentDepsT]:
         """Construct the capability from serializable spec options; `policy` is left out, as it can carry code."""
         return cls(

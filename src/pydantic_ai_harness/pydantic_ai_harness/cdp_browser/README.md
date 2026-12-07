@@ -219,6 +219,9 @@ never load or use the capability start no browser, and a launch failure is retur
 failing the run. In both modes, when the run ends, Chrome is asked to close, its process group is killed, and its
 profile directory is removed once Chrome's processes release it. Concurrent runs each get their own Chrome.
 
+With `defer_loading='requires_approval'`, it's deferred the same way, and the model's request to load it first needs the
+user's approval (see [Requiring approval to load](https://ai.pydantic.dev/capabilities/on-demand/)), so no browser starts until the user agrees.
+
 An agent with a durability capability (such as
 [Temporal](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/)'s `TemporalDurability`) is rejected
 at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live browser
