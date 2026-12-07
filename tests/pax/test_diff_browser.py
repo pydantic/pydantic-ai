@@ -372,18 +372,24 @@ def test_mark_reviewed_asks_again_when_content_is_not_shown(tmp_path: Path) -> N
     empty.handle_key('ctrl-a')
     assert events == ['mark_reviewed']
 
-    # With a checkpoint, Ctrl+A covers `Since review`: changes committed since then are absent from `Uncommitted`.
-    committed = ReviewedFile(path='c.py', status='M', added=1)
+    # With a checkpoint, Ctrl+A covers `Since review`, so any other view asks again: `Uncommitted` shows only the
+    # uncommitted hunk of a file whose earlier edits were committed since the checkpoint.
+    changed = ReviewedFile(path='c.py', status='M', added=2)
     since = ReviewBundle(
         repo_root=tmp_path,
-        all=DiffSnapshot(scope='all', files=(committed,), base='main'),
-        uncommitted=DiffSnapshot(scope='uncommitted', base='HEAD'),
-        since_review=DiffSnapshot(scope='since_review', files=(committed,), has_checkpoint=True),
+        all=DiffSnapshot(scope='all', files=(changed,), base='main'),
+        uncommitted=DiffSnapshot(scope='uncommitted', files=(replace(changed, added=1),), base='HEAD'),
+        since_review=DiffSnapshot(scope='since_review', files=(changed,), has_checkpoint=True),
     )
-    uncommitted, events = make_browser(tmp_path, bundle=since)
-    uncommitted.scope = 'uncommitted'
-    uncommitted.handle_key('ctrl-a')
-    assert events == [] and 'Press Ctrl+A again' in uncommitted.notice
+    for scope in ('uncommitted', 'all'):
+        other, events = make_browser(tmp_path, bundle=since)
+        other.scope = scope
+        other.handle_key('ctrl-a')
+        assert events == [] and 'Press Ctrl+A again' in other.notice
+    reviewed, events = make_browser(tmp_path, bundle=since)
+    reviewed.scope = 'since_review'
+    reviewed.handle_key('ctrl-a')
+    assert events == ['mark_reviewed']
 
 
 def test_reload_reconciles_shifted_and_outdated_notes(tmp_path: Path) -> None:
@@ -1152,7 +1158,8 @@ async def test_open_diff_browser_and_session_runtime_integration(
         assert browser.notice == 'Marked reviewed (1 new change since load).'
         assert git(repo, 'rev-parse', '--verify', checkpoint_ref('concurrent-conv')).strip() == displayed_oid
         assert [f.path for f in browser.bundle.since_review.files] == ['mid_review.py']
-        # Pressing Ctrl+A again after reviewing the refreshed diff marks `mid_review.py` reviewed too.
+        # Pressing Ctrl+A again from `Since review`, which now shows `mid_review.py`, marks it reviewed too.
+        browser.scope = 'since_review'
         browser.handle_key('ctrl-a')
         assert browser.notice == 'Marked reviewed.'
         assert browser.bundle.since_review.files == ()
@@ -1223,6 +1230,13 @@ async def test_open_diff_browser_and_session_runtime_integration(
         with monkeypatch.context() as patch:
             patch.setattr('pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser', escaping_notes)
             assert '\x1b' not in await diffs([])
+
+        async def marker_notes(*args: object, **kwargs: object) -> tuple[ReviewNote, ...]:
+            return (ReviewNote(anchor=NoteAnchor(path='[image:0123abcd].py', side='file'), text='x'),)
+
+        with monkeypatch.context() as patch:
+            patch.setattr('pydantic_ai_pax.builtin_plugins.diffs.open_diff_browser', marker_notes)
+            assert '(image:0123abcd).py' in await diffs([])
 
         # With LivePrompt: inserts into empty draft and appends to non-empty draft.
         async with editor() as (live, _, _):

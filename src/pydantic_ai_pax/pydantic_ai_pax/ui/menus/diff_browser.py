@@ -939,10 +939,14 @@ class DiffBrowser:
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 
     def _mark_reviewed(self, *, confirmed: bool) -> None:
-        # The checkpoint covers the whole tree: warn unless everything it newly covers is shown in full here.
+        # The checkpoint covers the whole tree: warn unless this view is what it newly covers, shown in full.
         covers = self.bundle.since_review if self.bundle.since_review.has_checkpoint else self.bundle.all
+        shown = self.visible_files
         if not confirmed and (
-            covers.changed_paths - {file.path for file in self.visible_files} or any(map(_hides_content, covers.files))
+            self.snapshot is not covers
+            or covers.omitted
+            or len(shown) < len(covers.files)
+            or any(map(_hides_content, shown))
         ):
             self._confirming_mark = True
             self.notice = 'Some changes are hidden or cut short here. Press Ctrl+A again to mark everything reviewed.'

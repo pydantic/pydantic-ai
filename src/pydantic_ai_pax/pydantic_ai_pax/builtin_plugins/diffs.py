@@ -12,6 +12,7 @@ from pydantic_ai_pax.runtime.diff_review import (
 )
 from pydantic_ai_pax.runtime.session import latest_workspace_ref, local_workspace_provider
 from pydantic_ai_pax.ui.menus.diff_browser import open_diff_browser
+from pydantic_ai_pax.ui.prompt.image_input import MARKER
 from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
 
 _SCOPES: dict[str, DiffScope] = {'all': 'all', 'uncommitted': 'uncommitted', 'since-review': 'since_review'}
@@ -55,7 +56,8 @@ class DiffsPlugin(Plugin[NoSettings, DepsT]):
         )
         if not notes:
             return ''
-        draft = format_notes_for_prompt(notes)
+        # Repository text must not read as an image attachment marker, which would reject the prompt.
+        draft = MARKER.sub(lambda match: f'({match.group(0)[1:-1]})', format_notes_for_prompt(notes))
         if not self.host.append_to_draft(draft):
             return terminal_text(draft)
         return f'Added {len(notes)} review note{"s" if len(notes) != 1 else ""} to the prompt draft.'

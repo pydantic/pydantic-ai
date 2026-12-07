@@ -3665,8 +3665,9 @@ into an immutable Git tree in `.git/objects` via a temporary index (untracked fi
 listed as `Too large to diff.` without hashing their contents), and diffs all three views against
 that snapshot so concurrent edits never sneak into what you reviewed. Pressing **Ctrl+A** records
 that exact reviewed tree as the checkpoint and reloads, so any edits made while `/diffs` was open
-appear immediately under **Since review**. When the view leaves out files or content (cut-short, binary, filtered, or too-large files, or a file filter hides some),
-**Ctrl+A** asks you to press it again. For saved sessions, Pax anchors the tree under
+appear immediately under **Since review**. Outside **Since review** (or **All** before the first checkpoint), or when the view leaves out files
+or content (cut-short, binary, filtered, or too-large files, or a file filter hides some), **Ctrl+A** asks you
+to press it again. For saved sessions, Pax anchors the tree under
 `refs/pax/reviews/<session-id>`, so it survives restarts and `git gc` keeps those blobs reachable
 until the saved session is deleted (or you remove the ref manually with
 `git update-ref -d refs/pax/reviews/<session-id>`). Unignored files up to 2 MB such as a local
