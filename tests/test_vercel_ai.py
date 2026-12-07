@@ -15393,7 +15393,8 @@ def test_approval_responded_is_read_beside_an_output_in_another_message(approval
     """Only an output part in the approval's own message supersedes it.
 
     A provider can reuse a call id across responses (#6531), so an output for the same `toolCallId` in another message
-    can belong to another call.
+    can belong to another call. Unit test rather than a VCR test because the claim is the adapter's inbound message
+    loading and deferred-result extraction from client UI parts, which a provider recording does not exercise.
     """
     agent, _, _ = server_history_agent()
     output = UIMessage(
