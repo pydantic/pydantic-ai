@@ -227,6 +227,28 @@ async def test_the_transport_refuses_web_search_limits_claude_code_cant_apply():
     assert fake.sessions == []
 
 
+@pytest.mark.parametrize(('callers', 'refused'), [(['direct'], False), (['code_execution_20250825'], True)])
+async def test_the_transport_refuses_web_search_only_code_execution_may_call(callers: list[str], refused: bool):
+    """Claude Code's `WebSearch` is only ever called by the model itself."""
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    model = AnthropicModel(
+        'claude-sonnet-5-5',
+        provider=provider,
+        settings={'max_retries': 0, 'anthropic_web_tools_allowed_callers': cast(Any, callers)},
+    )
+    agent = Agent(model, capabilities=[NativeTool(WebSearchTool())])
+
+    if refused:
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('Search.')
+        assert exc_info.value.status_code == 400
+        assert fake.sessions == []
+    else:
+        assert (await agent.run('Search.')).output == 'Ok.'
+
+
 async def test_a_redacted_search_result_starts_a_new_session():
     """A history whose search results were edited, such as by a privacy filter, isn't the session's."""
     model, fake = claude_agent(search_call(), FakeResponse([text('It ships often.')]), FakeResponse([text('Yes.')]))

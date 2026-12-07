@@ -226,6 +226,8 @@ class _WebSearchTool(BaseModel):
     allowed_domains: None = None
     blocked_domains: None = None
     max_uses: None = None
+    # Claude Code's `WebSearch` is called by the model directly, so a request that lets only code execution call it is refused.
+    allowed_callers: list[Literal['direct']] | None = None
 
 
 class _TextBlock(BaseModel):
@@ -416,7 +418,9 @@ class ClaudeCodeOptions:
         if self.config_dir is None:
             return {}
         # A login token in the environment would win over the directory's own login.
-        return {'CLAUDE_CONFIG_DIR': str(Path(self.config_dir).expanduser()), **_ACCOUNT_ENV_BLANKED}
+        directory = str(Path(self.config_dir).expanduser())
+        # Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set.
+        return {'CLAUDE_CONFIG_DIR': directory, 'CLAUDE_SECURESTORAGE_CONFIG_DIR': directory, **_ACCOUNT_ENV_BLANKED}
 
 
 _PROJECTED_FIELDS = frozenset(
@@ -1125,8 +1129,10 @@ class _TurnStream(httpx2.AsyncByteStream):
             yield _stream_error(message.result or f'Claude Code ended with `{message.subtype}`.')
 
     def _event(self, event: dict[str, JsonValue]) -> Iterator[bytes]:
-        # Claude Code's own `StructuredOutput` is told apart from a function tool of that name before the prefix goes.
-        for out in self._events.stream_event(_with_pydantic_ai_tool_name(self._structured.as_text(event))):
+        # Calls are sorted by their full names before the prefix goes, so Claude Code's own `StructuredOutput` and a
+        # function tool named like another server's tool (`mcp__foo__bar`) are each told apart from the agent's tools.
+        for out in self._events.stream_event(self._structured.as_text(event)):
+            out = _with_pydantic_ai_tool_name(out)
             self._turn.record(out)
             if out.get('type') == 'message_stop':
                 self._finish()

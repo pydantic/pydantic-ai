@@ -430,6 +430,25 @@ async def test_a_function_tool_named_structured_output_is_called():
     assert len(fake.sessions) == 1
 
 
+async def test_a_function_tool_named_like_another_servers_tool_is_called():
+    model, _ = claude_agent(
+        FakeResponse([tool_use('toolu_1', 'mcp__foo__bar', {})], stop_reason='tool_use'),
+        FakeResponse([text('Done.')]),
+    )
+    calls: list[str] = []
+    agent = Agent(model)
+
+    @agent.tool_plain(name='mcp__foo__bar')
+    def bar() -> str:
+        calls.append('called')
+        return 'ok'
+
+    result = await agent.run('Go.')
+
+    assert result.output == 'Done.'
+    assert calls == ['called']
+
+
 async def test_native_output_alongside_another_tool_call_continues_the_turn():
     answer = {'name': 'Paris', 'country': 'France'}
     model, _ = claude_agent(
@@ -600,6 +619,19 @@ async def test_claude_code_runs_in_the_providers_working_directory(tmp_path: Pat
 
     [session] = fake.sessions
     assert session.options.cwd == tmp_path
+
+
+async def test_config_dir_also_picks_the_store_claude_code_keeps_the_login_in(monkeypatch: pytest.MonkeyPatch):
+    """Claude Code reads its login from `CLAUDE_SECURESTORAGE_CONFIG_DIR` over `CLAUDE_CONFIG_DIR` when it's set."""
+    monkeypatch.setenv('CLAUDE_SECURESTORAGE_CONFIG_DIR', '/elsewhere')
+    fake = FakeClaudeCode([FakeResponse([text('Ok.')])])
+    provider = ClaudeAgentProvider(config_dir='~/.claude-work')
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+
+    await Agent(ClaudeAgentModel('claude-sonnet-5-5', provider=provider)).run('Hi')
+
+    [session] = fake.sessions
+    assert session.options.env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == str(Path.home() / '.claude-work')
 
 
 async def test_a_failing_session_close_still_exits_the_provider():
