@@ -77,11 +77,11 @@ Gotchas:
   capability, or pass `store=LocalFileOverflowStore()` (`from pydantic_ai_harness.tool_output_limits import
   LocalFileOverflowStore`) to spill on the agent's host. Custom delegates need their own store.
 - `Researcher` has no search-backend parameter. For Exa or You.com, compose the parts yourself:
-  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...], agent_folders=None)`,
+  `Capability(instructions=...)`, the search capability, `SubAgents(agents=[...])`,
   `ToolOutputLimits()`. The search capability goes on the delegate that searches (see the Exa
   example below).
 - `researcher_agent` (`pydantic_ai_harness.researcher`) is a model-less `Agent` for CLIs:
-  `uvx --with 'pydantic-ai-harness[researcher]' clai -a pydantic_ai_harness.researcher:researcher_agent -m <model>`.
+  `uvx --with 'pydantic-ai-harness[researcher]' pydantic-ai-pax --agent pydantic_ai_harness.researcher:researcher_agent -m <model>`.
 - For typed findings, give the agent an `output_type`; for parallel fan-out, add `DynamicWorkflow`.
 
 ## ExaSearch and ExaAgent
@@ -162,7 +162,7 @@ orchestrator = Agent(
     instructions='Split the question, delegate each part, then write a cited answer.',
     capabilities=[
         LocalWorkspace('.'),  # ToolOutputLimits spills oversized results here
-        SubAgents(agents=[SubAgent(researcher)], agent_folders=None),
+        SubAgents(agents=[SubAgent(researcher)]),
     ],
 )
 ```
@@ -435,8 +435,9 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
 `block_private_addresses=True`, `policy=None` (the same `EgressPolicy` as `PlaywrightBrowser`, exported from
 `pydantic_ai_harness.cdp_browser` too), `overlay=False`, `driver=None`.
 
-- Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each run gets
-  its own. A missing Chrome fails the run with `FileNotFoundError`.
+- By default Chrome launches when the run starts, even if the tool is never called, and closes when it ends; each
+  run gets its own. A missing Chrome fails the run with `FileNotFoundError`. With `defer_loading=True`, Chrome
+  launches on the first `browser_cdp` (or `browser_drive`) call instead, and a launch failure is a retry.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every request of the tab, its frames, popups and workers through CDP `Fetch`
