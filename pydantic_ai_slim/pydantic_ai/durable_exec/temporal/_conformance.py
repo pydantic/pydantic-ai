@@ -28,12 +28,6 @@ SUPPORT: Mapping[str, Support] = {
         match='`IPythonCodeMode` does not support durable execution with',
         issue=14494,
     ),
-    'PydanticAIDocs': Support(
-        'broken',
-        'its `for_run` copy builds a new toolset, which Temporal refuses as one added at run time',
-        match='cannot be added at runtime with Temporal',
-        issue=14403,
-    ),
     'Timers': Support(
         'refused',
         'in-process timers cannot survive replay or worker restart',
