@@ -878,9 +878,11 @@ def _as_standing(
     part: ModelRequestPart, latest: Mapping[str, SystemPromptPart], present: set[int]
 ) -> SystemPromptPart | None:
     """*part* as the standing system prompt has it now, given each appended prompt's `latest` statement."""
-    if not isinstance(part, SystemPromptPart) or part.scope == 'request' or is_legacy_summary(part):
+    if not isinstance(part, SystemPromptPart) or part.scope == 'request':
         return None
     if part.context_id is None:
+        if part.dynamic_ref is None and is_legacy_summary(part):
+            return None
         return part
     current = latest[part.context_id]
     if id(current) in present and id(part) not in present:

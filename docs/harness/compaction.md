@@ -451,7 +451,7 @@ agent = Agent(
 )
 ```
 
-`preserve_first_user_message=True` (the default) keeps the first user turn, besides system prompts, even outside the window, so the agent keeps the original task. With `False`, the system prompt the history opens with goes in a request of its own ahead of the window. `keep_messages=0` still keeps the newest message, the request being answered. Pass `keep_tokens` instead of `keep_messages` to retain a minimum amount of original text rather than a message count.
+`preserve_first_user_message=True` (the default) keeps the first user turn, besides system prompts, even outside the window, so the agent keeps the original task. With `False`, the system prompt the history opens with goes first in the history, ahead of the window. `keep_messages=0` still keeps the newest message, the request being answered. Pass `keep_tokens` instead of `keep_messages` to retain a minimum amount of original text rather than a message count.
 
 ### Token retention after automatic compaction
 
@@ -645,7 +645,7 @@ Pass the `WorkLog` that is on the agent: the notice names its log. `Agent(...)` 
 
 The reset keeps, in order:
 
-1. the first user request, as it was, with its system prompt, which the notice's request carries when no user request holds it; harness data merged into it, such as an earlier notice, is left out;
+1. the first user request, as it was, led by the system prompt the history opens with when it didn't already hold it; when there is no user request, the notice's request carries the system prompt instead; harness data merged into it, such as an earlier notice, is left out;
 2. the notice, then the `restate` text when there is any;
 3. pinned parts the reset would otherwise drop;
 4. the records of loaded [on-demand capabilities](#on-demand-capabilities-across-compaction) and [tool search discoveries](#tool-search-discoveries-across-compaction), as the other strategies that drop history keep them; `preserve_loaded_capabilities=False` unloads them instead;

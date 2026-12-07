@@ -178,6 +178,8 @@ async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_isnt_resto
     standing = SystemPromptPart(SYSTEM_PROMPT)
     legacy = SystemPromptPart('Summary of previous conversation:\n\nThe user asked about X.')
     assert await _restored([standing, legacy]) == [standing]
+    dynamic = SystemPromptPart('Summary of previous conversation:\n\nKept up to date.', dynamic_ref='summary')
+    assert await _restored([standing, dynamic]) == [standing, dynamic]
 
 
 async def test_an_appended_prompt_is_restored_as_its_latest_statement():
