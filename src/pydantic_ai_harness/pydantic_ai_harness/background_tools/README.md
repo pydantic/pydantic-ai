@@ -164,10 +164,11 @@ When the tool finishes, the run enqueues a `BackgroundToolResultPart` (from
   the tool or a `before_tool_execute` or `after_tool_execute` hook), plus a `ValidationError` from
   those hooks, are delivered as failed follow-ups. `ModelRetry` and `ValidationError` count toward
   `retries` on delivery, and a result resets the count (the started message does neither, so
-  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions, exhausted
-  retries, and `CancelledError` end the run with the original exception (not wrapped), as for a
-  sequential tool, at its next step after any in-flight model request finishes. A tool can call
-  `ctx.cancel()` to stop the run and its other background tasks.
+  `ctx.retry` and `ctx.last_attempt` match sequential tools). Other tool exceptions and
+  `CancelledError` end the run with the original exception, as for a sequential tool; exhausted
+  retries end it with `UnexpectedModelBehavior`. Either way, the run ends at its next step after
+  any in-flight model request finishes. A tool can call `ctx.cancel()` to stop the run and its
+  other background tasks.
 
 A run waits for its background tools to finish, also when it pauses for deferred tools. A pending call
 counts toward `tool_calls_limit`. At a deferred-tool pause, the results are added to the message history
