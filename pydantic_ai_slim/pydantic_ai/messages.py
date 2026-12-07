@@ -3720,6 +3720,15 @@ class InstructionDeltaPart:
         """The [authority][pydantic_ai.messages.Authority] the block's text carries, derived from its `source`."""
         return self.source.authority
 
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: pydantic.GetCoreSchemaHandler
+    ) -> pydantic_core.core_schema.CoreSchema:
+        """Load a part stored with `authority` in place of `source` as the matching source, whichever way it's validated."""
+        return pydantic_core.core_schema.no_info_before_validator_function(
+            _translate_stored_instruction_delta, handler(source)
+        )
+
     def __setstate__(self, state: dict[str, Any]) -> None:
         # A part pickled before `source` existed, as a durable engine's codec or a stored workflow input holds it, has
         # `authority` in its state instead: it loads as the matching source, as a stored history does.
@@ -3771,13 +3780,21 @@ InstructionDeltaPart.__init__ = _init_instruction_delta
 
 
 def _translate_stored_instruction_delta(part: Any) -> Any:
-    """Load a history stored with `authority` in place of `source`, as the matching source."""
+    """Load a history stored with `authority` in place of `source`, as the matching source.
+
+    A lowered authority becomes a tagged `CapabilitySource` mapping, so validation checks the level against `Authority`
+    as the old field did: a value that isn't one is an error, not a source that renders wrongly.
+    """
     if isinstance(part, Mapping) and 'authority' in part and 'source' not in part:
         stored = dict(cast(Mapping[str, Any], part))
         authority = stored.pop('authority')
         if authority != 'operator':
-            id_value = stored.get('id')
-            stored['source'] = _delta_source_for_authority(id_value, authority)
+            id_text = str(_deserialize_instruction_id(stored.get('id')) or '')
+            stored['source'] = {
+                'source_kind': 'capability',
+                'capability_id': id_text.removeprefix('capability:') if id_text.startswith('capability:') else '',
+                'authority': authority,
+            }
         return stored
     return part
 
@@ -5896,11 +5913,7 @@ ModelRequestPart = Annotated[
     | Annotated[ToolAvailabilityDeltaPart, pydantic.Tag('tool-availability-delta')]
     | Annotated[CapabilityLoadDeltaPart, pydantic.Tag('capability-load-delta')]
     | Annotated[ModelSettingsDeltaPart, pydantic.Tag('model-settings-delta')]
-    | Annotated[
-        InstructionDeltaPart,
-        pydantic.BeforeValidator(_translate_stored_instruction_delta),
-        pydantic.Tag('instruction-delta'),
-    ]
+    | Annotated[InstructionDeltaPart, pydantic.Tag('instruction-delta')]
     | Annotated[InstructionBaselinePart, pydantic.Tag('instruction-baseline')]
     | Annotated[CompactionPart, pydantic.Tag('compaction')]
     | Annotated[CapabilityPart, pydantic.Tag('capability')]

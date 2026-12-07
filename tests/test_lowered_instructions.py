@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
@@ -391,6 +391,28 @@ def test_instruction_delta_authority_and_source_are_one_fact():
         InstructionDeltaPart(id=instruction_id, content='Note.', authority='user', source=OperatorSource())  # pyright: ignore[reportCallIssue]
     with pytest.raises(AttributeError):
         lowered.authority = 'operator'  # pyright: ignore[reportAttributeAccessIssue]
+
+
+@pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
+def test_a_stored_authority_loads_as_the_matching_source_whichever_way_it_is_validated(authority: Authority):
+    stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': authority}
+    source = OperatorSource() if authority == 'operator' else CapabilitySource(capability_id='mcp', authority=authority)
+
+    direct = TypeAdapter(InstructionDeltaPart).validate_python(stored)
+    from_json = TypeAdapter(InstructionDeltaPart).validate_json(json.dumps(stored))
+    in_union = TypeAdapter(ModelRequestPart).validate_python(stored)
+
+    assert direct.source == from_json.source == in_union.source == source  # pyright: ignore[reportAttributeAccessIssue]
+    assert direct.authority == authority
+
+
+def test_a_stored_authority_that_is_not_a_level_is_rejected_as_before():
+    stored = {'part_kind': 'instruction-delta', 'id': 'capability:mcp', 'content': 'Note.', 'authority': 'invalid'}
+
+    for adapter in (TypeAdapter(InstructionDeltaPart), TypeAdapter(ModelRequestPart)):
+        with pytest.raises(ValidationError) as error:
+            adapter.validate_python(stored)
+        assert [detail['type'] for detail in error.value.errors()] == ['literal_error']
 
 
 @pytest.mark.parametrize('authority', ['operator', 'user', 'none'])
