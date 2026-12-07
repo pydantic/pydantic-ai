@@ -670,3 +670,36 @@ async def test_deferred_aclose_resets_flag_so_reused_backend_retains_client(host
     assert not second_client.closed
     await backend.aclose()
     assert second_client.closed
+
+
+async def test_malformed_api_key_rejected_without_leaking_secret(
+    host: FakeInstabox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = 'ibk_super_secret_value\n'
+    monkeypatch.setenv('INSTABOX_API_KEY', secret)
+    backend = InstaboxSandboxBackend()
+    with pytest.raises(WorkspaceUnavailableError, match='API key is malformed') as exc_info:
+        await backend.working_dir()
+    assert 'ibk_super_secret_value' not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+    # Valid env key passes validation cleanly.
+    monkeypatch.setenv('INSTABOX_API_KEY', 'ibk_valid_key')
+    valid_backend = InstaboxSandboxBackend()
+    await valid_backend.working_dir()
+    await valid_backend.aclose()
+
+    # Caller-supplied client carrying a malformed key is rejected before sending requests.
+    bad_client = instabox.Client(api_key=secret)
+    try:
+        with pytest.raises(WorkspaceUnavailableError, match='API key is malformed') as client_exc:
+            await InstaboxSandboxBackend(client=bad_client).working_dir()
+        assert 'ibk_super_secret_value' not in str(client_exc.value)
+        assert client_exc.value.__cause__ is None
+
+        with pytest.raises(WorkspaceUnavailableError, match='API key is malformed') as destroy_exc:
+            await destroy_machine(bad_client, 'm_1')
+        assert 'ibk_super_secret_value' not in str(destroy_exc.value)
+        assert destroy_exc.value.__cause__ is None
+    finally:
+        bad_client.close()

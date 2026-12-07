@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import posixpath
 import shlex
 import uuid
@@ -122,14 +123,30 @@ def _check_int(name: str, value: int | None, *, minimum: int) -> None:
         raise ValueError(f'{name} must be an integer of at least {minimum} or None, got {value!r}.')
 
 
+def _validate_api_key(api_key: str) -> None:
+    """Reject header-illegal credentials before httpx can echo them in a protocol error."""
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in api_key):
+        raise WorkspaceUnavailableError(f'API key is malformed. {_AUTH_MESSAGE}') from None
+
+
+def _validate_client_key(client: Client) -> None:
+    """Reject a caller-supplied client carrying a header-illegal API key before any request."""
+    api_key = getattr(client, '_api_key', None)
+    if isinstance(api_key, str):
+        _validate_api_key(api_key)
+
+
 def _new_client() -> Client:
     """Open an `instabox.Client` from `INSTABOX_API_KEY` / `INSTABOX_API_URL`."""
+    api_key = os.environ.get('INSTABOX_API_KEY')
+    if api_key:
+        _validate_api_key(api_key)
     try:
         return instabox.Client()
     except instabox.AuthenticationError as error:
         if error.code == 'missing_api_key':
             raise WorkspaceUnavailableError(_MISSING_CREDENTIALS_MESSAGE) from error
-        raise WorkspaceUnavailableError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}') from error
+        raise WorkspaceUnavailableError(f'{safe_credential_reason(error)}. {_AUTH_MESSAGE}') from None
 
 
 async def _run_shielded(call: Callable[[], Awaitable[_T]]) -> _T:
@@ -326,6 +343,8 @@ async def destroy_machine(client: Client | None, machine_id: str) -> None:
     owned: Client | None = None
     if client is None:
         client = owned = await anyio.to_thread.run_sync(_new_client)
+    else:
+        _validate_client_key(client)
     try:
         with anyio.fail_after(_LIFECYCLE_TIMEOUT):
             try:
@@ -461,6 +480,7 @@ class InstaboxSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             if self._client is None:
                 self._client = await anyio.to_thread.run_sync(_new_client)
             client = self._client
+            _validate_client_key(client)
             if (ref := self._ref) is None:
                 ref = await _run_shielded(lambda: self._create(client))
             elif not self._ready:

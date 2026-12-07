@@ -586,8 +586,9 @@ class FakeOperations:
 class FakeClient:
     """`instabox.Client`, opened from the environment or passed in."""
 
-    def __init__(self, owner: FakeInstabox) -> None:
+    def __init__(self, owner: FakeInstabox, *, api_key: str | None = None) -> None:
         self._owner = owner
+        self._api_key = api_key
         self.machines = FakeMachines(owner)
         self.operations = FakeOperations(owner)
         self.files = FakeFiles(owner)
@@ -637,10 +638,10 @@ class FakeInstabox:
         self.create_gate: threading.Event | None = None
 
     def client(self, api_key: str | None = None, *, base_url: str | None = None, timeout: float = 30.0) -> FakeClient:
-        del api_key, base_url, timeout
+        del base_url, timeout
         if self.missing_api_key:
             raise AuthenticationError('no API key: pass api_key or set INSTABOX_API_KEY', code='missing_api_key')
-        client = FakeClient(self)
+        client = FakeClient(self, api_key=api_key)
         self.clients.append(client)
         return client
 

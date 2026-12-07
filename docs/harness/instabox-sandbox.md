@@ -156,7 +156,7 @@ You can also pass `delete_after_seconds=` so InstaBox deletes the sandbox automa
 - Each sandbox runs in its own isolated InstaBox virtual machine and receives none of your host environment variables or API keys unless you pass them in `env=`.
 - Anything passed in `env=` is readable by commands the agent runs; omit secrets the agent should not see.
 - A `WorkspaceRef` can name any sandbox visible to your `INSTABOX_API_KEY`, so keep refs server-side and never accept untrusted refs from clients.
-- Use `authority='none'` (or `path_authority`) when the sandbox holds third-party repositories or untrusted files so capabilities do not treat their contents as operator instructions.
+- Use `authority='none'` (or `path_authority`) when the capability supplies a sandbox that holds third-party repositories or untrusted files so capabilities do not treat their contents as operator instructions. If you pass a prepared `InstaboxSandboxBackend` directly via `workspace=backend`, wrap it with `AuthorityWorkspace(Workspace(backend), authority='none')` instead; the capability's settings do not apply to an explicit backend.
 
 ## Configuration
 
@@ -183,7 +183,7 @@ You can also pass `delete_after_seconds=` so InstaBox deletes the sandbox automa
 ## Limits
 
 - Single `machines.exec` calls are capped at 600 seconds and 1 MiB of output. Output past 1 MiB raises `WorkspaceOutputLimitError`; redirect large output to a file and read it with `FileSystem`.
-- A timeout or cancellation stops the command's process in the sandbox, not the sandbox itself.
+- A timeout or cancellation makes a best-effort request to stop the command's process in the sandbox (not the sandbox itself); if cancellation arrives before the command records its PID, the foreground command can continue until the provider timeout.
 - File reads (`read_bytes`) are capped at 10 MiB to keep host memory bounded; files larger than 10 MiB raise `WorkspaceError`. File writes stream directly over the InstaBox file API (up to 5 GiB).
 
 ## Durable execution
