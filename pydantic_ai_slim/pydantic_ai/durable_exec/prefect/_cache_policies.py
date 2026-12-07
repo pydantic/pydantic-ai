@@ -239,6 +239,20 @@ def _normalized_field_value(obj: object, name: str, value: Any, *, is_framework:
     return value
 
 
+def _unset_tool_fields(obj: ToolDefinition | BaseToolCallPart | BaseToolReturnPart) -> frozenset[str]:
+    """The fields of a tool definition, call or return added after keys were first computed, while unset.
+
+    They're left out while unset, so a flow retried across the upgrade hits; set, they stay in the key, since the
+    model task's cached response carries them.
+    """
+    unset: set[str] = set()
+    if obj.ui_visibility is None:
+        unset.add('ui_visibility')
+    if isinstance(obj, ToolReturnPart) and not obj.attachments:
+        unset.add('attachments')
+    return frozenset(unset)
+
+
 def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
     """The fields of dataclass `obj` left out of its key."""
     excluded_fields: frozenset[str] = _CACHE_EXCLUDED_FIELDS if is_framework else frozenset()
@@ -252,12 +266,7 @@ def _excluded_fields(obj: object, *, is_framework: bool) -> frozenset[str]:
         # A lowered authority changes how the block is rendered, so it stays in the key.
         excluded_fields |= _OPERATOR_AUTHORITY_EXCLUDED_FIELDS
     elif isinstance(obj, ToolDefinition | BaseToolCallPart | BaseToolReturnPart):
-        # Fields added after keys were first computed are left out while unset, so a flow retried across the upgrade
-        # hits; set, they stay in the key, since the model task's cached response carries them.
-        if obj.ui_visibility is None:
-            excluded_fields |= {'ui_visibility'}
-        if isinstance(obj, ToolReturnPart) and not obj.attachments:
-            excluded_fields |= {'attachments'}
+        excluded_fields |= _unset_tool_fields(obj)
     if isinstance(obj, ModelResponse) and obj.pricing_provider is None:
         # Left out while unset, for the same reason: keys stay what they were before the field was added.
         excluded_fields |= {'pricing_provider'}
