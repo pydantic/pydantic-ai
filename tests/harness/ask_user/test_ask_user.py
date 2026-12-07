@@ -1667,6 +1667,15 @@ class TestAnswerNotes:
                 )
                 for url_type in (DocumentUrl, ImageUrl, AudioUrl, VideoUrl)
             ],
+            *[
+                ((DocumentUrl(url),), 'provider-uploaded file references')
+                for url in (
+                    'https://generativelanguage.googleapis.com/v1/files/private-upload',
+                    'https://GenerativeLanguage.googleapis.com/v1beta/files/private-upload',
+                    'https://storage.googleapis.com/private-bucket/note.txt',
+                    'https://private-bucket.storage.googleapis.com/note.txt',
+                )
+            ],
         ],
     )
     def test_invalid_note_content(self, note: tuple[UserContent, ...], message: str) -> None:
