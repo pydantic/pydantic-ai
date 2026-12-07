@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from pydantic_ai import Agent, DeferredToolRequests, DeferredToolResults, RunContext
-from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionThreshold, ValidatedToolArgs
 from pydantic_ai.exceptions import ApprovalRequired
 from pydantic_ai.messages import (
     ModelMessage,
@@ -23,7 +23,6 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai_harness import PruneToolResults
-from pydantic_ai_harness.compaction import ClearToolResults
 from tests.conftest import try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
 
@@ -94,19 +93,19 @@ class TestPruneToolResults:
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_automatic_compaction_sees_the_pruned_history(self) -> None:
         @dataclass
-        class Recorder(ClearToolResults[None]):
+        class Recorder(AbstractCapability[None]):
             seen: list[str] = field(default_factory=list[str])
 
-            async def compact(self, messages: list[ModelMessage], ctx: RunContext[None]) -> list[ModelMessage]:
-                self.seen.append(_returns(messages).get('g1', ''))
-                return messages
+            async def compact_history(self, ctx: RunContext[None], request: CompactionRequest) -> None:
+                self.seen.append(_returns(request.messages).get('g1', ''))
 
-        recorder = Recorder(max_messages=1)
+        recorder = Recorder()
         script = Script([GREP, _prune('g1'), DONE])
 
-        await _agent(script, recorder, PruneToolResults()).run('find the TODOs')
+        await _agent(script, CompactionThreshold(tokens=1), recorder, PruneToolResults()).run('find the TODOs')
 
-        assert recorder.seen == [JUNK, PRUNED]
+        # The threshold asks before every request, the first one included.
+        assert recorder.seen == ['', JUNK, PRUNED]
 
     @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
     async def test_survives_a_run_paused_for_approval(self) -> None:

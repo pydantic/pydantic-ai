@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from pydantic_ai import Agent
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CompactionThreshold
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.workspaces import LocalWorkspaceBackend
@@ -48,7 +48,10 @@ async def _run(
             return ModelResponse(parts=[ToolCallPart('read_file', args, tool_call_id=tool_call_id)])
         return ModelResponse(parts=[TextPart('done')])
 
-    agent = Agent(FunctionModel(respond), capabilities=[FileSystem[object](content_hashes=False), capability])
+    agent = Agent(
+        FunctionModel(respond),
+        capabilities=[FileSystem[object](content_hashes=False), CompactionThreshold(tokens=1), capability],
+    )
     await agent.run('Read', workspace=LocalWorkspaceBackend(tmp_path))
     return requests
 
@@ -77,7 +80,7 @@ READS: list[tuple[str, dict[str, Any]]] = [
 
 @pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
 async def test_clear_tool_results_does_not_count_a_retried_return_toward_keep_pairs(tmp_path: Path) -> None:
-    requests = await _run(tmp_path, ClearToolResults[object](max_messages=3, keep_pairs=1), READS)
+    requests = await _run(tmp_path, ClearToolResults[object](keep_pairs=1), READS)
 
     read_b = _returns(requests[2])['read_b'].content
     assert read_b != '[tool result cleared]'
@@ -89,7 +92,7 @@ async def test_clear_tool_results_does_not_count_a_retried_return_toward_keep_pa
 
 
 async def test_clear_tool_results_does_not_clear_a_retried_return(tmp_path: Path) -> None:
-    requests = await _run(tmp_path, ClearToolResults[object](max_messages=1, keep_pairs=0), READS)
+    requests = await _run(tmp_path, ClearToolResults[object](keep_pairs=0), READS)
 
     # Each request clears every result so far, but the model still sees why it has to make the call again.
     returns = _returns(requests[3])
