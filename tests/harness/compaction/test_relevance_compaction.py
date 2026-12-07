@@ -375,6 +375,7 @@ class TestRelevanceCompaction:
                 *,
                 inherited_settings: Mapping[str, object] | None = None,
                 focus: str | None = None,
+                judge_usage: RequestUsage | None = None,
             ) -> str:
                 return 'recorded summary'
 
@@ -589,19 +590,60 @@ Say more.
         )
         assert prompts == []
 
-    async def test_judge_tokens_count_against_the_token_limit(self) -> None:
+    async def test_judge_tokens_over_the_token_limit_stop_the_run_before_its_request(self) -> None:
+        requests: list[str] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append('model')
+            return ModelResponse(parts=[TextPart('ok')])
+
         agent = Agent(
-            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
-            capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(_Judge().model, keep_tokens=10)],
+            FunctionModel(model),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                RelevanceCompaction(_Judge({'aaaaaaa': (0.9, 0.9)}).model, keep_tokens=10),
+            ],
         )
 
-        # The judge kept every step, so nothing was compacted: its tokens count with the response's.
-        with pytest.raises(UsageLimitExceeded, match=r'total_tokens_limit of 5 \(total_tokens=877\)'):
+        # The judge kept every step, so nothing was compacted, but its tokens alone are over the limit.
+        with pytest.raises(UsageLimitExceeded, match=r'total_tokens_limit of 5 \(total_tokens=12\)'):
             await agent.run(
                 'go',
                 message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1],
                 usage_limits=UsageLimits(total_tokens_limit=5),
             )
+        assert requests == []
+
+    async def test_the_summary_is_written_within_what_the_judge_left_of_the_token_limit(self) -> None:
+        requests: list[str] = []
+
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append('model')
+            return ModelResponse(parts=[TextPart('ok')], usage=RequestUsage(input_tokens=1, output_tokens=1))
+
+        def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            requests.append('summary')
+            # Longer than what it summarizes, so the compaction isn't used.
+            return ModelResponse(
+                parts=[TextPart('a long summary ' * 2000)], usage=RequestUsage(input_tokens=50, output_tokens=50)
+            )
+
+        compaction = RelevanceCompaction(
+            _Judge().model,
+            keep_tokens=10,
+            target_tokens=10,
+            summarizer=SummarizingCompaction(model=FunctionModel(summarize)),
+        )
+        agent = Agent(FunctionModel(model), capabilities=[CompactionThreshold(tokens=1), compaction])
+
+        # The judge's 12 tokens and the summary's 100 are over the limit, though the summary's alone are not.
+        with pytest.raises(UsageLimitExceeded, match=r'total_tokens_limit of 105 \(total_tokens=112\)'):
+            await agent.run(
+                'go',
+                message_history=_history('aaaaaaa ', 'bbbbbbb ')[:-1],
+                usage_limits=UsageLimits(total_tokens_limit=105),
+            )
+        assert requests == ['summary']
 
     async def test_judge_input_is_clamped(self) -> None:
         judge = _Judge()

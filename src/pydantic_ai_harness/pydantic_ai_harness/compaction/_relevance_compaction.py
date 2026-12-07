@@ -45,6 +45,7 @@ from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, tool_return_text,
 from pydantic_ai_harness._usage import reserved_usage_limits
 from pydantic_ai_harness.compaction._context_window import DEFAULT_CONTEXT_WINDOW, target_window
 from pydantic_ai_harness.compaction._handler import (
+    check_uncounted_usage,
     context_for_compaction,
     count_failed_nested_usage,
     declines_for_request_limit,
@@ -390,15 +391,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             return None
 
         with ctx.tracer.start_as_current_span('select compaction steps') as span:
-            judged = await self._judge_steps(
-                ctx,
-                _clamp_middle(self._task(messages, request.focus), self.judge_context_tokens),
-                _clamp_end(format_transcript(messages[tail_start:]), self.judge_context_tokens * CHARS_PER_TOKEN),
-                [self._render(messages[step.start : step.end]) for step in steps],
-            )
-            if isinstance(judged, list):
-                # Recorded by a release that counted the judge requests in the run's usage itself.
-                judged = _Judged(judged)
+            judged = await self._judged(ctx, messages, request.focus, steps, tail_start)
             overhead = max(estimate_context_tokens(messages, self.tokenizer) - sum(counts), 0)
             budget = target - overhead - sum(counts[:head_end]) - sum(counts[tail_start:])
             if self.summarizer is not None:
@@ -412,6 +405,29 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
                 ctx.usage.incr(judged.usage)
             return None
         return await self._rebuild(request, ctx, steps, kept, reduced, head_end, tail_start, judged.usage)
+
+    async def _judged(
+        self,
+        ctx: RunContext[AgentDepsT],
+        messages: Sequence[ModelMessage],
+        focus: str | None,
+        steps: Sequence[_Step],
+        tail_start: int,
+    ) -> _Judged:
+        """The judgements of *steps*, with what judging cost checked against the run's limits."""
+        judged = await self._judge_steps(
+            ctx,
+            _clamp_middle(self._task(messages, focus), self.judge_context_tokens),
+            _clamp_end(format_transcript(messages[tail_start:]), self.judge_context_tokens * CHARS_PER_TOKEN),
+            [self._render(messages[step.start : step.end]) for step in steps],
+        )
+        if isinstance(judged, list):
+            # Recorded by a release that counted the judge requests in the run's usage itself.
+            return _Judged(judged)
+        if judged.usage is not None:
+            # Before anything else is spent: a summary, or the request this compaction precedes.
+            check_uncounted_usage(ctx, judged.usage)
+        return judged
 
     def _task(self, messages: Sequence[ModelMessage], focus: str | None) -> str:
         """What the judge is told the agent is doing: the first and latest user prompts, and any focus."""
@@ -536,7 +552,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # the summary carries the user's original request.
             summarized = [*_without_compaction_records(head), *summarized]
             summary_message, summary_usage = await self._summary_request(
-                self.summarizer, messages, ctx, head, summarized, request.focus
+                self.summarizer, messages, ctx, head, summarized, request.focus, judge_usage
             )
             head = []
             if summary_usage is not None:
@@ -611,6 +627,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         head: Sequence[ModelMessage],
         summarized: list[ModelMessage],
         focus: str | None,
+        judge_usage: RequestUsage | None,
     ) -> tuple[ModelRequest, RequestUsage | None]:
         """The request holding the summary of *summarized*, written as an update of the newest earlier one, if any."""
         previous = extract_previous_summary(messages) if summarizer.incremental else None
@@ -618,7 +635,15 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             # Without an anchor the earlier summary is summarized again, as `SummarizingCompaction` does.
             summarized = [ModelRequest(parts=earlier), *summarized]
         inherited_settings = inherit_run_model_settings(ctx.model_settings) if summarizer.model is None else None
-        written = await self._summarize(ctx, summarized, previous, inherited_settings=inherited_settings, focus=focus)
+        try:
+            written = await self._summarize(
+                ctx, summarized, previous, inherited_settings=inherited_settings, focus=focus, judge_usage=judge_usage
+            )
+        except BaseException:
+            if judge_usage is not None:
+                # A failed summary leaves no `CompactionResult` to carry what judging cost.
+                ctx.usage.incr(judge_usage)
+            raise
         record_summary_calls(written)
         # A result recorded before the write time was kept is a bare `str`, and its summary goes without one.
         text, created_at, usage = (
@@ -732,6 +757,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         *,
         inherited_settings: dict[str, object] | None = None,
         focus: str | None = None,
+        judge_usage: RequestUsage | None = None,
     ) -> WrittenSummary | str:
         """The summarizer's summary of the reduced steps, as a durable operation of this capability.
 
@@ -740,7 +766,8 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
         would hand the summary to a registered `SummarizingCompaction` that shares its `id`. The return
         type keeps the `str` an earlier version recorded, so a durable run started before it replays;
         `inherited_settings` is a plain dict so provider-specific keys survive operation validation and
-        defaults to `None` for the same replay compatibility.
+        defaults to `None` for the same replay compatibility. `judge_usage`, which the run's usage doesn't count
+        until the compaction's result does, is checked against the run's limits with the summary's.
         """
         assert self.summarizer is not None
         # The time and request count are recorded with the text, so a replay restores the summary's metadata and span
@@ -752,6 +779,7 @@ class RelevanceCompaction(AbstractCapability[AgentDepsT]):
             previous_summary=previous_summary,
             inherited_settings=inherited_settings,
             focus=focus,
+            uncounted_usage=judge_usage,
         )
 
 

@@ -49,6 +49,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import TextOutput
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.tools import AgentDepsT, RunContext
+from pydantic_ai.usage import RequestUsage
 from pydantic_ai_harness._inherited_settings import (
     inherit_run_model_settings,
     inherited_settings_adapter,
@@ -1135,6 +1136,7 @@ async def write_summary(
     previous_summary: str | None = None,
     inherited_settings: Mapping[str, object] | None = None,
     focus: str | None = None,
+    uncounted_usage: RequestUsage | None = None,
 ) -> WrittenSummary:
     """Write *summarizer*'s summary of *messages* with its model, prompts and settings, inline.
 
@@ -1144,6 +1146,8 @@ async def write_summary(
     When the request doesn't fit the summarizer model's context window, *messages* are summarized in chunks,
     oldest first, each next request updating the summary so far (see `_SummaryRequests`). The number of
     requests comes back with the summary, for the caller to record with `record_summary_calls`.
+    *uncounted_usage* is what the same compaction already spent that the run's usage doesn't count yet: the summary
+    is checked against the run's limits with it, and its returned usage leaves it out.
     """
     from pydantic_ai import Agent
 
@@ -1200,7 +1204,7 @@ async def write_summary(
     summary = previous_summary
     start = 0
     calls = 0
-    usage = nested_usage(ctx)
+    usage = nested_usage(ctx, uncounted=uncounted_usage)
     try:
         while True:
             if requests.needs_more_requests_than(start, summary, max_requests - calls):

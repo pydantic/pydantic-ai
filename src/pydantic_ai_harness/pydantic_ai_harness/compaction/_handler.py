@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from pydantic_ai.capabilities import CompactionRequest, CompactionResult
+from pydantic_ai.exceptions import UsageLimitExceeded
 from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage, ModelRequest, SystemPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -356,12 +357,36 @@ class NestedUsage:
         return self.usage - self.baseline
 
 
-def nested_usage(ctx: RunContext[Any]) -> NestedUsage:
+def nested_usage(ctx: RunContext[Any], *, uncounted: RequestUsage | None = None) -> NestedUsage:
     """Usage for a nested run, such as a summary, to count in, checked against the run's usage limits.
 
+    *uncounted* is what the same compaction already spent that the run's usage doesn't count yet, such as a judge's
+    tokens: the nested run is checked against the limits with it, but doesn't count it as its own.
     Settle it with `settle_nested_usage` once the nested run is done, or `count_failed_nested_usage` when it failed.
     """
-    return NestedUsage(copy.deepcopy(ctx.usage), copy.deepcopy(ctx.usage))
+    usage = copy.deepcopy(ctx.usage)
+    if uncounted is not None:
+        usage.incr(uncounted)
+    return NestedUsage(usage, copy.deepcopy(usage))
+
+
+def check_uncounted_usage(ctx: RunContext[Any], uncounted: RequestUsage) -> None:
+    """Raise `UsageLimitExceeded` when the run's usage with *uncounted* is over its token or cost limits.
+
+    *uncounted* is what a compaction spent that only its `CompactionResult.usage` will count, such as a judge's
+    tokens: checked as soon as it's spent, so the compaction stops before it spends more, or the run makes its
+    request. When it's over, it's counted in the run's usage here, as no result will carry it.
+    """
+    if (limits := ctx.usage_limits) is None:
+        return
+    projected = copy.deepcopy(ctx.usage)
+    projected.incr(uncounted)
+    try:
+        limits.check_tokens(projected)
+        limits.check_cost(projected, warn_if_cost_unavailable=False)
+    except UsageLimitExceeded:
+        ctx.usage.incr(uncounted)
+        raise
 
 
 def settle_nested_usage(ctx: RunContext[Any], nested: NestedUsage) -> RequestUsage:
