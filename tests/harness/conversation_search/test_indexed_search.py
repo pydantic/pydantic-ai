@@ -212,6 +212,29 @@ another tool or a compaction receipt referenced.\
             )
         )
 
+    async def test_a_run_id_drops_matches_from_other_runs(self) -> None:
+        source = _IndexedSource(
+            [
+                HistoryMatch(
+                    messages=[ModelRequest(parts=[UserPromptPart(text)])], conversation_id='chat-1', run_id=run_id
+                )
+                for text, run_id in [('other', 'run-2'), ('asked', 'run-1'), ('unlabeled', None)]
+            ]
+        )
+        capability = ConversationSearch[None](source, scope='conversation')
+
+        assert await _search(capability, {'query': 'q', 'run_id': 'run-1'}) == snapshot("""\
+Found 2 match(es) for 'q':
+
+[run: run-1 | conversation: chat-1]
+User: asked
+
+---
+
+[conversation: chat-1]
+User: unlabeled\
+""")
+
     async def test_a_failing_search_fails_the_run(self) -> None:
         class FailingSource:
             async def search(
