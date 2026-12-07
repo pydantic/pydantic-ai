@@ -169,7 +169,7 @@ def _truncated_last(element: str, max_chars: int) -> str:
     opening, body, closing = element[:open_end], element[open_end:close_start], element[close_start:]
     room = max_chars - len(opening) - len(closing) - len(_TRUNCATION)
     if room <= 0:
-        return (opening + closing)[:max_chars]
+        return ''
     return f'{opening}{_cut_entity_safe(body[-room:])}{_TRUNCATION}{closing}'
 
 
@@ -187,7 +187,7 @@ def _text(items: object) -> str:
     if isinstance(items, StructuredContent):
         return str(items)
     if isinstance(items, Sequence):
-        return '\n'.join(
+        return ' '.join(
             item if isinstance(item, str) else item.content for item in items if isinstance(item, str | TextContent)
         )  # pyright: ignore[reportUnknownVariableType]
     return str(items)
@@ -202,8 +202,8 @@ def _describe(
     plain: dict[str, str | None] = {}
     base: dict[str, str | None] = {'authority': effective_authority(part)}
     match part:
-        case UserPromptPart():
-            return 'user', _text(part.content), base
+        case UserPromptPart() if text := _text(part.content):
+            return 'user', text, base
         case SpeechPart() if part.transcript:
             return part.speaker, part.transcript, base if part.speaker == 'user' else plain
         case ToolReturnPart():
@@ -222,7 +222,11 @@ def _describe(
             return 'retry', part.model_response(), {**plain, 'cause': part.retry.cause}
         # TODO(v3): remove RetryPromptPart
         case RetryPromptPart():  # pyright: ignore[reportDeprecated]
-            return 'retry', part.model_response(), {**plain, 'tool': part.tool_name, 'call_id': part.tool_call_id}
+            return (
+                'retry',
+                part.model_response(),
+                {**plain, 'tool': part.tool_name, 'call_id': part.tool_call_id if part.tool_name else None},
+            )
         case CompactionPart() if part.content:
             return 'summary', part.content, base
         case CapabilityPart():
