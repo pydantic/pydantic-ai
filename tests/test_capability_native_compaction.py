@@ -770,6 +770,52 @@ async def test_a_fallback_to_another_model_starts_at_the_summary_too():
     assert_sent_from(sent, summary)
 
 
+@dataclass
+class KeepEarlierTurnAfterSummary(AbstractCapability[Any]):
+    """Summarizes the history, keeping its first user turn after the summary, ahead of the request being answered."""
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        part = CompactionPart(content='The user greeted us.')
+        first_turn = request.messages[0]
+        return CompactionResult(
+            messages=[ModelRequest(parts=[part]), first_turn, request.messages[-1]],
+            part=part,
+            handler='keep_earlier_turn',
+            kept_from=2,
+        )
+
+
+async def test_a_message_kept_after_the_summary_is_sent():
+    """A message of the given history the handler keeps after its summary reaches the model, after the summary.
+
+    Every model is sent the history from the summary on, so the message's original place, ahead of it, isn't sent.
+    """
+    model = CompactingModel('primary', supports=False)
+    agent = Agent(model, capabilities=[KeepEarlierTurnAfterSummary()])
+    await agent.run('What is my name?', message_history=history(), compact=True)
+
+    [sent] = model.seen
+    assert isinstance(sent[0].parts[0], CompactionPart)
+    assert sent_text(sent) == 'My name is Bob. What is my name?'
+
+
+def test_a_provider_served_responses_evidence_starts_at_a_summary():
+    """Evidence for a provider's response starts at a summary in a request, as every model's history does."""
+    from pydantic_ai.messages import _post_compaction_window_for_response  # pyright: ignore[reportPrivateUsage]
+
+    serving = ModelResponse(parts=[TextPart('answer')], provider_name='openai')
+    summary = ModelRequest(parts=[CompactionPart(content='Earlier, the model found the `lookup` tool.')])
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('find a tool')]),
+        ModelResponse(parts=[TextPart('found lookup')], provider_name='openai'),
+        summary,
+        ModelRequest(parts=[UserPromptPart('use it')]),
+        serving,
+    ]
+
+    assert _post_compaction_window_for_response(messages, serving)[0] == summary
+
+
 async def test_a_summary_is_the_boundary_with_no_record_of_how_it_was_written():
     """A summary in a request is where every model starts, however it got into the history: nothing marks it.
 

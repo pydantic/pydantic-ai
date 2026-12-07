@@ -6559,7 +6559,9 @@ def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunctio
 
     serving_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i] is serving_response), None)
     assert serving_index is not None, '`serving_response` must be present in `messages`'
-    for message_index in range(serving_index - 1, -1, -1):
+    # A summary in a request is where every model's history starts, whichever provider served.
+    summary_index = _latest_request_summary_index(messages, serving_index)
+    for message_index in range(serving_index - 1, summary_index, -1):
         message = messages[message_index]
         if not isinstance(message, ModelResponse):
             continue
@@ -6570,7 +6572,22 @@ def _post_compaction_window_for_response(  # pyright: ignore[reportUnusedFunctio
                     replace(message, parts=list(message.parts[part_index:])),
                     *(messages[i] for i in range(message_index + 1, len(messages))),
                 ]
+    if summary_index >= 0:
+        return [*post_compaction_window(messages[: summary_index + 1]), *messages[summary_index + 1 :]]
     return list(messages)
+
+
+def _latest_request_summary_index(messages: Sequence[ModelMessage], before: int) -> int:
+    """The index of the latest request before `before` that holds a `CompactionPart`, or -1 if there's none."""
+    return next(
+        (
+            index
+            for index in range(before - 1, -1, -1)
+            if isinstance(message := messages[index], ModelRequest)
+            and any(isinstance(part, CompactionPart) for part in message.parts)
+        ),
+        -1,
+    )
 
 
 def _narrow_response_part(part: ModelResponsePart) -> ModelResponsePart:

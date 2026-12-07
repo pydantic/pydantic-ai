@@ -1679,12 +1679,12 @@ def _rebuilt_tail(request: CompactionRequest) -> CompactionResult:
     )
 
 
-@pytest.mark.parametrize(('build', 'kept_from'), [(_explicit_kept_from(2), 3), (_rebuilt_tail, 4)])
+@pytest.mark.parametrize(('build', 'kept_from'), [(_explicit_kept_from(2), 4), (_rebuilt_tail, 4)])
 async def test_kept_from(build: CompactionBuilder, kept_from: int):
     """`kept_from` is the handler's, or the longest tail after the summary kept as it was, in the history with the marker.
 
-    The history keeps the messages the summary stands for ahead of it, and a message the handler rewrote goes in after
-    it, with the summary.
+    The history keeps the messages the summary stands for ahead of it, and a message the handler kept or rewrote ahead
+    of its tail goes in after it, with the summary: every model is sent the history from the summary on.
     """
     agent = Agent(TestModel(custom_output_text='done'), capabilities=[RequestOnce(), Returns(build)])
     history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart('first')]), ModelResponse(parts=[TextPart('x')])]

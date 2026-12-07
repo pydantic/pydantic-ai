@@ -1223,20 +1223,17 @@ def _compaction_marker(
     messages: Sequence[_messages.ModelMessage],
     holder: int,
     kept_from: int,
-    given: Sequence[_messages.ModelMessage],
+    added: _messages.ModelRequest | None,
 ) -> list[_messages.ModelMessage]:
     """The messages a compaction inserts into the history: the ones it wrote, from the one holding its part on.
 
     What the compacted history has ahead of the part is the standing system prompt, which the history already opens
     with. A summary written into the request that opens the compacted history is inserted without it. A message of
-    the `given` history written out after the part is in the history already, so it isn't inserted again.
+    the `given` history the handler kept after the part is inserted too: every model is sent the history from the
+    part on, so the one ahead of it isn't sent. The request a `compact_history` run added to compact with isn't: the
+    run removes it, as no response answers it.
     """
-    given_ids = {id(message) for message in given}
-    marker = [
-        message
-        for index, message in enumerate(messages[holder:kept_from])
-        if index == 0 or id(message) not in given_ids
-    ]
+    marker = [message for index, message in enumerate(messages[holder:kept_from]) if index == 0 or message is not added]
     first = marker[0]
     if isinstance(first, _messages.ModelRequest) and all(
         isinstance(message, _messages.ModelRequest) for message in messages[:holder]
@@ -5170,7 +5167,7 @@ class ModelRequestNode(AgentNode[DepsT, NodeRunEndT]):
         holder = result.messages[holder_index]
         # The history is never shortened: the compaction's part goes in as a marker where the messages it kept start,
         # and each request is sent the history from the latest marker its model can use.
-        marker = _compaction_marker(result.messages, holder_index, kept_from, view.messages)
+        marker = _compaction_marker(result.messages, holder_index, kept_from, ctx.deps.added_compaction_request)
         kept = len(result.messages) - kept_from
         committed, committed_kept_from = _keep_capability_loads(run_context, history, *view.committed(marker, kept))
         sent, _ = _keep_capability_loads(run_context, view.view, *view.sent(marker, kept))
