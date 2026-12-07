@@ -106,6 +106,8 @@ MODEL_DECLARATIONS: dict[str, dict[str, object]] = {
 # OpenCode Zen's free models, with no key: OpenCode 2.2.5 then sends Zen the key `public`. Zen reports a spent free
 # allowance as `FreeUsageLimitError`, which OpenCode 2.2.5 types `provider.free-limit`: `toSessionError` in
 # https://github.com/anomalyco/opencode/blob/v2.2.5/packages/core/src/session/to-session-error.ts
+# Zen also answers 403 `RegionError` for a model it does not serve in the runner's country, which OpenCode types
+# `provider.auth`. The link sends no key of its own, so that refusal is about the model, and the next link serves.
 OPENCODE_ZEN_FREE = Provider(
     'opencode',
     'opencode/hy4-flash-free',
@@ -113,7 +115,7 @@ OPENCODE_ZEN_FREE = Provider(
     None,
     'the OpenCode Zen free tier',
     'opencode',
-    frozenset({'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
+    frozenset({'provider.auth', 'provider.free-limit', 'provider.quota', 'provider.rate-limit'}),
 )
 # Mistral's API through Mistral's own Vibe CLI, with the key the `MISTRAL_API_KEY` secret holds, the Mistral Pro
 # subscription's. Vibe reads the key from `MISTRAL_API_KEY`. Usage through Vibe counts toward the subscription's Vibe

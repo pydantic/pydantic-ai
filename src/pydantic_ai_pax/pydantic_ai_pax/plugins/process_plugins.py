@@ -187,6 +187,7 @@ class LiveRuntime:
         self._forks = forks
         self._changed = changed
         self._watchers = 0
+        self._listeners: list[Callable[[], None]] = []
         self._user_waits = UserWaits(changed=self.changed)
 
     @property
@@ -307,8 +308,24 @@ class LiveRuntime:
         return unwatch
 
     def changed(self) -> None:
-        """Tell the listeners of the process's live sessions that this one's state may have changed."""
+        """Tell this session's listeners, then those of the process's live sessions, that its state may have changed."""
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:
+                # Called inside a run, a sign-in, or a command, which a plugin's listener must not end.
+                _LOGGER.exception('A live session listener failed')
         self._changed()
+
+    def listen(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Call `listener` whenever `changed` is called, until the returned function is called."""
+        self._listeners.append(listener)
+
+        def unlisten() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return unlisten
 
     def send_input(self, text: str, /, *, images: Sequence[BinaryContent] = ()) -> None:
         """Enter `text` at the session's prompt, with `images` attached."""
@@ -325,6 +342,11 @@ class LiveRuntime:
 
 _CURRENT: ContextVar[LiveRuntime | None] = ContextVar('pax_live_session', default=None)
 """The session whose moment, command, or run is being handled, for `LiveSessions.current`."""
+
+
+def handled_session() -> LiveRuntime | None:
+    """The session whose moment, command, or run is being handled now; `None` outside one."""
+    return _CURRENT.get()
 
 
 @contextmanager
@@ -427,6 +449,7 @@ class ProcessPlugins(Generic[DepsT]):
         self._sessions: list[SessionPlugins[DepsT]] = []
         self._loading: dict[str, Lock] = {}
         self._shared: dict[str, LoadedPlugin[DepsT]] = {}
+        self._agent_skips: set[str] = set()
         # A process-scoped plugin unloaded while turns run ends after the last of them: the plugin and its
         # pending turns, by `id`. Holding the plugin keeps its `id` from being reused meanwhile.
         self._ending: dict[int, tuple[LoadedPlugin[DepsT], int]] = {}
@@ -481,6 +504,13 @@ class ProcessPlugins(Generic[DepsT]):
         """Take `name` out of a launch limited to `only`, once `/plugins remove` removes it for good."""
         if self.only is not None:
             self.only.discard(name)
+
+    def note_agent_skip(self, name: str) -> bool:
+        """Record that `name` was skipped because the agent already provides it; `True` only the first time."""
+        if name in self._agent_skips:
+            return False
+        self._agent_skips.add(name)
+        return True
 
     def declared_entries(self, project: Mapping[str, PluginSettings], *, console: Console) -> list[DeclaredPlugin]:
         """Every declaration a session with `project` sees, sorted by name, with its path and origin."""

@@ -72,7 +72,7 @@ def make_loader(tmp_path: Path, *names: str, tuned: tuple[str, ...] = ()) -> Plu
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
     )
 
 
@@ -149,7 +149,7 @@ def test_listing_parses_each_source_once_until_it_changes(tmp_path: Path, monkey
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(PluginSettings(id='tools', factory='clai_listed_stock', enabled=False),),
     )
     parsed: list[str | bytes] = []
@@ -190,7 +190,7 @@ def test_remove_refreshes_the_restored_description(tmp_path: Path, monkeypatch: 
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(PluginSettings(id='tools', factory='clai_description_cache.stock', enabled=False),),
     )
     menu = PluginMenu(loader, apply=run_now)
@@ -510,7 +510,7 @@ def test_rows_name_the_origin_and_status(tmp_path: Path) -> None:
         store=store,
         console=Console(file=io.StringIO()),
         commands=Commands(),
-        session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=store.load()),
+        session_start=lambda: SessionStart(agent=Agent(TestModel())),
         builtin=(PluginSettings(id='shipped', factory='clai_missing.shipped'),),
         project=(PluginSettings(id='filed', factory='clai_missing.filed', enabled=False),),
     )
