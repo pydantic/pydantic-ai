@@ -33,6 +33,8 @@ from pydantic_ai.capabilities import (
     ProcessHistory,
     WrapperCapability,
 )
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     Authority,
@@ -1852,3 +1854,61 @@ def test_a_json_only_serializer_may_change_the_shape_of_a_list():
     content = statement_content({'report': Report(rows=[1, 2, 3])})
     assert isinstance(content, StructuredContent)
     assert content.value == {'report': {'rows': [1]}}
+
+
+async def test_equal_statements_repeated_in_one_history_keep_one_entry_each_in_a_store():
+    """A store keeps a message per position, so equal statements don't collapse into one."""
+    statement = StatePart(key='cart', content='same', source=UserSource())
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('One'), replace(statement)]),
+        ModelResponse(parts=[TextPart('ok')]),
+        ModelRequest(parts=[UserPromptPart('One'), replace(statement)]),
+        ModelResponse(parts=[TextPart('ok')]),
+    ]
+    store = InMemoryConversationStore()
+    await store.save(Conversation(conversation_id='dups', messages=messages))
+
+    loaded = await store.load('dups')
+    assert loaded is not None
+    assert loaded.messages == messages
+    assert len(records(loaded.messages)) == 2
+    assert len(await store.load_entries('dups')) == 4
+
+
+def test_a_state_part_survives_the_history_codec_unchanged():
+    """A statement, with the fields that decide how it's sent, comes back equal from a JSON round trip."""
+    history: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                StatePart(key='cart', content='text', source=UserSource(), on_change='rewrite'),
+                StatePart(key='cart', content=StructuredContent(value=cart(3)), source=UserSource()),
+                StatePart(key='cart', content='', withdrawn=True, source=UserSource()),
+            ]
+        )
+    ]
+    loaded = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(history))
+    assert loaded == history
+    assert all(type(part) is StatePart for part in loaded[0].parts)
+
+
+async def test_saving_a_stated_conversation_after_a_run_creates_no_branch():
+    """Loading a stored history and running on it appends to it: the statements it holds don't read as a rewrite."""
+    received = Received()
+    agent = state_agent(received)
+    deps = Deps(cart())
+    store = InMemoryConversationStore()
+
+    first = await agent.run('One', deps=deps)
+    await store.save(first.conversation)
+    loaded = await store.load(first.conversation.conversation_id)
+    assert loaded is not None
+
+    deps.state = cart(qty=30)
+    second = await agent.run('Two', deps=deps, conversation=loaded)
+    await store.save(second.conversation)
+
+    record = await store.read_record(first.conversation.conversation_id)
+    assert record is not None and record.branches == []
+    stored = await store.load(first.conversation.conversation_id)
+    assert stored is not None
+    assert len(records(stored.messages, 'cart')) == 2
