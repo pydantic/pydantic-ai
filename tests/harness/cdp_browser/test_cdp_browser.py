@@ -1211,7 +1211,9 @@ class TestCDPBrowserProfile:
         exceptions: dict[str, object] = {**kept, 'file_system_write_guard': {}, 'media_stream_mic': {}}
         approvals = {'allowed_origin_protocol_pairs': {'https://a.example': {'zoommtg': True}}}
         preferences = {
-            'Default': json.dumps({'profile': {'content_settings': {'exceptions': exceptions}}}),
+            'Default': json.dumps(
+                {'profile': {'content_settings': {'exceptions': exceptions}}, 'protocol_handler': approvals}
+            ),
             'Profile 1': json.dumps({'protocol_handler': approvals}),
             'Profile 2': json.dumps({'profile': {'content_settings': {'exceptions': kept}}}),
             'Profile 3': '[]',
@@ -1222,7 +1224,8 @@ class TestCDPBrowserProfile:
             (profile / name / 'Preferences').write_text(text)
         await Agent(calls_then_reply(), capabilities=[CDPBrowser(user_data_dir=profile)]).run('hi')
         assert json.loads((profile / 'Default' / 'Preferences').read_text()) == {
-            'profile': {'content_settings': {'exceptions': kept}}
+            'profile': {'content_settings': {'exceptions': kept}},
+            'protocol_handler': {},
         }
         assert json.loads((profile / 'Profile 1' / 'Preferences').read_text()) == {'protocol_handler': {}}
         for name in ('Profile 2', 'Profile 3', 'Profile 4'):

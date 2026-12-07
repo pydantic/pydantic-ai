@@ -314,7 +314,8 @@ def drop_host_grants(profile: Path) -> None:
             prefs: object = json.loads(path.read_text(encoding='utf-8'))
             grants = dict_at(prefs, 'profile', 'content_settings', 'exceptions')
             dropped = [grants.pop(key) for key in [key for key in grants if key.startswith(HOST_GRANTS)]]
-            if dropped or dict_at(prefs, 'protocol_handler').pop('allowed_origin_protocol_pairs', None) is not None:
+            approvals = dict_at(prefs, 'protocol_handler').pop('allowed_origin_protocol_pairs', None)
+            if dropped or approvals is not None:
                 write_replacing(path, json.dumps(prefs))
 
 
