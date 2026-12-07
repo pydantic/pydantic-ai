@@ -358,7 +358,14 @@ def test_mark_reviewed_asks_again_when_content_is_not_shown(tmp_path: Path) -> N
     hidden, events = make_browser(tmp_path, bundle=bundle(ReviewedFile(path='a.py', status='M', note='Binary file.')))
     hidden.handle_key('ctrl-a')
     assert events == [] and 'Press Ctrl+A again' in hidden.notice
-    empty, events = make_browser(tmp_path, bundle=bundle(ReviewedFile(path='e.py', status='A', note='Empty file.')))
+    empty_file = ReviewedFile(path='e.py', status='A', note='Empty file.')
+    filtered, events = make_browser(
+        tmp_path, bundle=bundle(empty_file, ReviewedFile(path='f.py', status='M', note='Mode changed.'))
+    )
+    filtered.file_query = 'e.py'
+    filtered.handle_key('ctrl-a')
+    assert events == [] and 'Press Ctrl+A again' in filtered.notice
+    empty, events = make_browser(tmp_path, bundle=bundle(empty_file))
     empty.handle_key('ctrl-a')
     assert events == ['mark_reviewed']
 

@@ -1004,10 +1004,13 @@ class DiffBrowser:
         self.notice = self._omitted_notice() or f'Viewing {_SCOPE_LABELS[self.scope]}.'
 
     def _mark_reviewed(self, *, confirmed: bool) -> None:
-        if not confirmed and (self.snapshot.omitted or any(map(_hides_content, self.snapshot.files))):
+        shown = self.visible_files
+        if not confirmed and (
+            self.snapshot.omitted or len(shown) < len(self.snapshot.files) or any(map(_hides_content, shown))
+        ):
             # The checkpoint covers the whole tree, so marking a view that left content out would hide it.
             self._confirming_mark = True
-            self.notice = 'This view leaves out files or content. Press Ctrl+A again to mark everything reviewed.'
+            self.notice = 'Some changes are hidden or cut short here. Press Ctrl+A again to mark everything reviewed.'
             return
         try:
             dropped = self.reload(mark_reviewed=True)
