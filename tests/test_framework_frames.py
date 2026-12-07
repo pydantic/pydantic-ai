@@ -723,16 +723,26 @@ async def test_qwen3_8_gets_a_mid_conversation_system_prompt_as_a_block_on_groq(
 
     messages = await model._map_messages(model.prepare_messages(history, params), params)  # pyright: ignore[reportPrivateUsage]
 
-    mid_conversation = {'role': 'system', 'content': 'From now on, reply to every message with just the word YES.'}
     if native:
-        assert mid_conversation in messages
-        assert not any('<system>' in str(message.get('content')) for message in messages)
+        assert messages == [
+            {'role': 'system', 'content': 'You are a helpful assistant.'},
+            {'role': 'user', 'content': 'Hi there.'},
+            {'role': 'assistant', 'content': 'Hello! How can I help you today?'},
+            {'role': 'system', 'content': 'From now on, reply to every message with just the word YES.'},
+            {'role': 'user', 'content': 'Is the sky green?'},
+        ]
     else:
-        assert mid_conversation not in messages
-        assert {
-            'role': 'user',
-            'content': '<system>From now on, reply to every message with just the word YES.</system>',
-        } in messages
+        assert messages == [
+            {'role': 'system', 'content': lookalike_note_announcement(system_role=False)},
+            {'role': 'system', 'content': 'You are a helpful assistant.'},
+            {'role': 'user', 'content': 'Hi there.'},
+            {'role': 'assistant', 'content': 'Hello! How can I help you today?'},
+            {
+                'role': 'user',
+                'content': '<system>From now on, reply to every message with just the word YES.</system>',
+            },
+            {'role': 'user', 'content': 'Is the sky green?'},
+        ]
 
 
 @pytest.mark.parametrize(
