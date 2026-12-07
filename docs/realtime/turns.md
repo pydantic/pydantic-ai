@@ -138,7 +138,7 @@ same meaning as [on a standard model](../message-history.md#framework-frames-and
 
 The history you [seed a session](history.md#seeding-a-session) with is the exception: it goes in as the connection's
 initial items, which have no room for a note, so a capability part's body from a source below operator authority has
-its framing tags neutralized as `&lt;` there, and the stored part keeps the body as written.
+its framing tags neutralized as `&lt;` there, and the stored part keeps the body as written ([#16531](https://github.com/pydantic/pydantic-ai/issues/16531) tracks giving it notes instead).
 
 ## Muting the microphone
 
