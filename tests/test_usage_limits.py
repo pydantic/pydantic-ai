@@ -97,6 +97,9 @@ def test_retry_limit() -> None:
         test_agent.run_sync('Hello', usage_limits=UsageLimits(request_limit=1))
 
 
+# The `RequestLimitApproachingWarning` tests below and `_looping_agent` are not VCR tests: the warning is core's
+# request-count arithmetic, so no provider response observes it and a recording would pin nothing. A `FunctionModel`
+# stands in for the provider to reach the run's 40th request cheaply.
 def _looping_agent(calls_before_output: int) -> Agent[None, str]:
     """An agent whose model calls a tool `calls_before_output` times, then answers: that many requests plus one."""
 
