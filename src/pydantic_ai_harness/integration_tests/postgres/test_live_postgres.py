@@ -1944,7 +1944,7 @@ async def test_conversation_store_writes_in_a_serializable_caller_transaction() 
     async with live_tables() as (pool, prefix), pool.acquire() as connection:
         store = PostgresConversationStore(connection=connection, table=prefix, media_store=None)
         conversation = Conversation(messages=_user_messages('one'))
-        async with connection.transaction(isolation='serializable'):
+        async with connection.transaction(isolation='serializable'):  # pyright: ignore[reportCallIssue]
             await store.save(conversation)
             await store.update(conversation.conversation_id, title='renamed')
             await store.delete(conversation.conversation_id)
