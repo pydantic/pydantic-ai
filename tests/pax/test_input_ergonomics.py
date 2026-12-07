@@ -39,6 +39,7 @@ from pydantic_ai_pax.ui.prompt.input_setup import KeyTest
 from pydantic_ai_pax.ui.prompt.live_prompt import LivePrompt
 from pydantic_ai_pax.ui.prompt.prompt_keys import PromptKeys
 from pydantic_ai_pax.ui.prompt.prompt_questions import PromptQuestions
+from pydantic_ai_pax.ui.prompt.prompt_queue import QueuedPrompt
 from tests.conftest import no_leaked_tasks
 from tests.pax.dialog_script import Back, Pick, ScriptedDialogs
 from tests.pax.menu_script import Script, pick
@@ -260,12 +261,14 @@ async def test_an_agents_draft_never_answers_a_question() -> None:
         async def ask() -> None:
             responses.append(await answerer(question_request()))
 
+        # The agent's message is recalled for editing, which leaves its text in the composer as that agent's draft.
+        live.submit(QueuedPrompt('please run the tests', source='orchestrating agent'))
+        [entry] = live.queued_prompts()
+        live.edit_queue_entry(entry)
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(ask)
             await anyio.wait_all_tasks_blocked()
             assert live.questions.menu is not None
-            live.buffer.insert('please run the tests')
-            live._draft_source = 'orchestrating agent'  # pyright: ignore[reportPrivateUsage]
             live.accept()
             # The agent's text is queued as the agent's own message, not taken as the user's answer.
             assert responses == []

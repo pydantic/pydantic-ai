@@ -69,7 +69,9 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import (
     ConversationChanged,
+    HostEvent,
     LiveSession,
+    TurnStart,
 )
 from pydantic_ai_pax.runtime.agent_voice import AgentMessagesPart
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
@@ -174,6 +176,8 @@ class Parent:
     """The folders the sessions Pax opened beside the launch session were built in."""
     runtimes: list[SessionRuntime[None, str]]
     """Those sessions, in the order they were built."""
+    turn_sources: list[str | None]
+    """The `TurnStart.source` each of those sessions' plugins were handed, one per turn, in order."""
 
     @property
     def service(self) -> WebService:
@@ -225,6 +229,7 @@ async def parent(
     )
     built: list[Path] = []
     runtimes: list[SessionRuntime[None, str]] = []
+    turn_sources: list[str | None] = []
 
     def build(directory: Path | None) -> SessionRuntime[None, str]:
         assert directory is not None, 'every workspace session starts in its checkout'
@@ -246,6 +251,14 @@ async def parent(
                 signals=False,
             )
         )
+        fire = runtime.loader.fire
+
+        async def record_turn_source(event: HostEvent) -> None:
+            if isinstance(event, TurnStart):
+                turn_sources.append(event.source)
+            await fire(event)
+
+        runtime.loader.fire = record_turn_source  # pyright: ignore[reportAttributeAccessIssue]
         # As `pax --web` does: `/workspace DIRECTORY` and `/resume` move it.
         SessionWorkspace(
             session=runtime.session,
@@ -274,7 +287,15 @@ async def parent(
         await serving.wait()
         tools = WorkspaceTools(web.service)
         try:
-            yield Parent(shell=shell, web=web, tools=tools, blocked=blocked, built=built, runtimes=runtimes)
+            yield Parent(
+                shell=shell,
+                web=web,
+                tools=tools,
+                blocked=blocked,
+                built=built,
+                runtimes=runtimes,
+                turn_sources=turn_sources,
+            )
         finally:
             await tools.close()
             shell.send_input('/exit')
@@ -945,6 +966,8 @@ async def test_the_orchestrators_prompts_reach_the_session_as_its_agents_message
         history = made.service.channel(session).session.conversation.messages
 
     assert model_saw(0) == [f'<system>{OPERATOR_TEXT}</system>', AGENT_NOTE, '<agent_message>say hi</agent_message>']
+    # Each plugin is handed who wrote the prompt, for the prompts and the answer alike.
+    assert made.turn_sources[:2] == ['orchestrating agent', 'orchestrating agent']
     # The operator's line is not said again.
     assert model_saw(1) == [AGENT_NOTE, '<agent_message>ask me</agent_message>']
     parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
@@ -984,6 +1007,8 @@ async def test_a_session_the_user_drives_alone_reads_as_before(tmp_path: Path, r
     assert model_saw(2) == ['hello']
     parts = [part for message in history if isinstance(message, ModelRequest) for part in message.parts]
     assert not any(isinstance(part, ParentMessagePart | AgentMessagesPart) for part in parts)
+    # The user wrote every prompt, so no plugin is told an agent did.
+    assert made.turn_sources and set(made.turn_sources) == {None}
 
 
 async def test_an_agent_declining_a_question_is_not_the_users_decline(tmp_path: Path, repository: Path) -> None:
