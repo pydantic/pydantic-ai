@@ -1751,6 +1751,49 @@ async def test_loaded_user_plugin_contributes_acp_surface_end_to_end(tmp_path: P
     assert 'hi from plugin' in client.text()
 
 
+async def test_launch_surface_load_fires_no_session_events(tmp_path: Path) -> None:
+    """Reading `ACPSurface`s at launch fires no `session_start`/`session_end`, even for a plugin failing `prepare`."""
+    log_file = tmp_path / 'events.log'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    for name, prepare in (
+        ('a_ok', ''),
+        ('b_broken', '    async def prepare(self):\n        raise RuntimeError("broken")\n'),
+    ):
+        (store.plugins_dir / f'{name}.py').write_text(
+            'from pathlib import Path\n'
+            'from anyio import to_thread\n'
+            'from pydantic_ai_pax.plugins import ACPSurface, Plugin\n'
+            f'LOG = Path({str(log_file)!r})\n'
+            'def _append(line: str) -> None:\n'
+            '    with LOG.open("a", encoding="utf-8") as f:\n'
+            '        f.write(line + "\\n")\n'
+            f'class P_{name}(Plugin):\n'
+            f'{prepare}'
+            '    def get_acp_surface(self) -> ACPSurface:\n'
+            '        return ACPSurface(models=("openai:gpt-5.2",))\n'
+            '    async def on_session_start(self, event):\n'
+            f'        await to_thread.run_sync(_append, "start:{name}")\n'
+            '    async def on_session_end(self, event):\n'
+            f'        await to_thread.run_sync(_append, f"end:{name}:{{event.reason}}")\n',
+            encoding='utf-8',
+        )
+
+    async with open_acp_agent(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as adapter:
+        async with wire_agent(adapter, ApprovingClient()) as (conn, _client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(tmp_path), mcp_servers=[])
+
+    assert session.config_options is not None
+    [option] = session.config_options
+    assert isinstance(option, schema.SessionConfigOptionSelect)
+    assert [item.value for item in option.options if isinstance(item, schema.SessionConfigSelectOption)] == [
+        'test',
+        'openai:gpt-5.2',
+    ]
+    assert log_file.read_text(encoding='utf-8').splitlines() == ['start:a_ok', 'end:b_broken:error', 'end:a_ok:exit']
+
+
 async def test_slash_command_usage_error_returns_message_chunk(tmp_path: Path) -> None:
     """Usage errors (`ValueError`/`UserError`) from an ACP slash command stream as text instead of an internal error."""
     store = SettingsStore(tmp_path / 'config.db')

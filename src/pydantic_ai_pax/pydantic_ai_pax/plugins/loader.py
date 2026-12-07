@@ -754,7 +754,7 @@ class SessionPlugins(Generic[DepsT]):
     ) -> None:
         """Give a plugin that was built the `session_end` it would get on unload, then drop it."""
         try:
-            if plugin is not None:
+            if plugin is not None and self._session_events:
                 # Its own task keeps the handler's `CancelledError` apart from ours: the former is
                 # reported, the latter propagates. The shield defers scope cancellation until cleanup
                 # finishes; the `checkpoint()` below delivers it.
