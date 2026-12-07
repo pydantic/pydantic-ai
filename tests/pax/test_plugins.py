@@ -42,7 +42,9 @@ from pydantic_ai_pax.plugins import (
     Transcript,
     TurnEnd,
     TurnStart,
+    keys as plugin_keys,
     load_plugin,
+    menus as plugin_menus,
 )
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
@@ -252,6 +254,13 @@ def test_plugins_all_exports_curated_public_surface() -> None:
         plugins_module.Missing
     for removed in ('TaskEvent', 'UpdateProgress'):
         assert not hasattr(plugins_module, removed)
+
+
+def test_authoring_submodules_export_only_what_plugins_re_exports() -> None:
+    for module in (plugin_menus, plugin_keys):
+        assert set(module.__all__) <= set(plugins_module.__all__)
+        for name in module.__all__:
+            assert getattr(plugins_module, name) is getattr(module, name)
 
 
 def test_public_all_exports_are_covered_by_api_compatibility_gate() -> None:
