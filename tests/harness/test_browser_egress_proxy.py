@@ -31,10 +31,10 @@ from pydantic_ai_harness._egress_tunnel import (
     open_via_egress_proxy,
     proxied_chromium_args,
 )
-from pydantic_ai_harness.cdp_browser._websocket_proxy import open_destination
 
 MAX_HEAD_BYTES = 64 * 1024
 PLAYWRIGHT_INSTALLED = importlib.util.find_spec('playwright') is not None
+WEBSOCKETS_INSTALLED = importlib.util.find_spec('websockets') is not None
 
 
 async def _read_head(reader: asyncio.StreamReader) -> bytes:
@@ -512,21 +512,50 @@ class TestOpenViaEgressProxy:
         assert proxy.requests == [(4, '::1', 443)]
 
     @pytest.mark.parametrize(
-        ('host', 'expected'), [('bücher.test', 'not an ASCII name'), ('a' * 300, 'not a valid name')]
+        ('host', 'expected'),
+        [
+            ('bücher.test', 'not a valid hostname'),
+            ('bad host.test', 'not a valid hostname'),
+            ('a' * 300, 'not a valid name'),
+        ],
     )
     async def test_a_name_that_does_not_fit_the_socks5_field_is_refused(self, host: str, expected: str) -> None:
-        # The name is encoded into the `CONNECT` request, so this fails after the greeting rather than at the dial.
         async with scripted_proxy(b'\x05\x00') as proxy:
             with pytest.raises(OSError, match=expected):
                 await open_via_egress_proxy(EgressProxy(f'socks5://127.0.0.1:{proxy.port}'), host, 443)
 
-    async def test_a_proxy_header_that_would_split_the_handshake_is_an_error(self) -> None:
-        # `EgressProxy.validate` refuses this too, so the handshake checks it again for a value built without it.
-        async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as proxy:
-            with pytest.raises(OSError, match='CR, LF or NUL'):
+    async def test_multibyte_utf8_socks5_credentials_use_byte_lengths(self) -> None:
+        """Multi-byte UTF-8 credentials frame SOCKS5 auth by byte length and reject >255 UTF-8 bytes."""
+        async with echo() as origin, socks5_proxy(('127.0.0.1', origin.port), credentials=('üser', 'päss')) as proxy:
+            auth_url = f'socks5://%C3%BCser:p%C3%A4ss@127.0.0.1:{proxy.port}'
+            _, writer = await open_via_egress_proxy(EgressProxy(auth_url), 'origin.internal', 443)
+            writer.close()
+            await writer.wait_closed()
+        assert proxy.requests == [(3, 'origin.internal', 443)]
+
+        # 200 two-byte UTF-8 chars = 400 bytes (> 255 byte SOCKS5 field limit while < 255 codepoints).
+        overlong_user = 'ü' * 200
+        async with scripted_proxy(b'\x05\x02') as scripted:
+            with pytest.raises(OSError, match='255 bytes'):
                 await open_via_egress_proxy(
-                    EgressProxy(proxy.url, headers={'X-Egress-Token': 'a\r\nX-Injected: b'}), 'origin.internal', 443
+                    EgressProxy(f'socks5://{overlong_user}:pw@127.0.0.1:{scripted.port}'), 'a.test', 443
                 )
+
+    @pytest.mark.parametrize(
+        'headers',
+        [
+            {'X-Egress-Token': 'a\r\nX-Injected: b'},
+            {'Bad Name': 'v'},
+            {'X-Non-Latin1': '☃'},
+        ],
+    )
+    async def test_a_proxy_header_that_would_split_or_fail_the_handshake_is_an_error(
+        self, headers: dict[str, str]
+    ) -> None:
+        # `EgressProxy.validate` refuses these too, so the handshake checks them again for a value built without it.
+        async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as proxy:
+            with pytest.raises(OSError, match=r'invalid HTTP/1\.1 header'):
+                await open_via_egress_proxy(EgressProxy(proxy.url, headers=headers), 'origin.internal', 443)
 
     async def test_a_verify_context_is_the_one_the_hop_uses(self, monkeypatch: pytest.MonkeyPatch) -> None:
         context = ssl.create_default_context()
@@ -641,6 +670,7 @@ class TestEgressProxyTunnel:
             '--proxy-server=socks5://127.0.0.1:4321',
             '--proxy-bypass-list=<-loopback>',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            '--disable-quic',
         ]
 
     def test_a_two_tunnel_browser_splits_http_from_sockets(self) -> None:
@@ -648,6 +678,7 @@ class TestEgressProxyTunnel:
             '--proxy-server=http=socks5://127.0.0.1:4321;https=socks5://127.0.0.1:4321;socks=socks5://127.0.0.1:8765',
             '--proxy-bypass-list=<-loopback>',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            '--disable-quic',
         ]
 
 
@@ -753,9 +784,11 @@ class TestPlaywrightBrowserEgressProxy:
         assert len(tunnel_flags) == 1
 
 
-@pytest.mark.skipif(not PLAYWRIGHT_INSTALLED, reason='playwright is not installed')
+@pytest.mark.skipif(not WEBSOCKETS_INSTALLED, reason='websockets is not installed')
 class TestCDPBrowserEgressProxy:
     async def test_a_socket_through_the_proxy_sends_the_name_and_leaves_the_address_rules_to_it(self) -> None:
+        from pydantic_ai_harness.cdp_browser._websocket_proxy import open_destination
+
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
             # A policy that would refuse the address still lets the socket through: the proxy decides.
             policy = EgressPolicy(block_private_addresses=True)
@@ -773,6 +806,8 @@ class TestCDPBrowserEgressProxy:
         assert origin.received == [b'ping']
 
     async def test_a_socket_the_policy_refuses_never_reaches_the_proxy(self) -> None:
+        from pydantic_ai_harness.cdp_browser._websocket_proxy import open_destination
+
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port)) as upstream:
             policy = EgressPolicy(blocked_domains=['blocked.test'])
             connection = await open_destination(policy, 'blocked.test', 443, EgressProxy(upstream.url))
@@ -781,6 +816,8 @@ class TestCDPBrowserEgressProxy:
         assert upstream.requests == []
 
     async def test_a_proxy_that_refuses_the_socket_is_no_connection(self) -> None:
+        from pydantic_ai_harness.cdp_browser._websocket_proxy import open_destination
+
         async with echo() as origin, connect_proxy(('127.0.0.1', origin.port), status=403) as upstream:
             connection = await open_destination(EgressPolicy(), 'origin.internal', 443, EgressProxy(upstream.url))
 
@@ -788,6 +825,8 @@ class TestCDPBrowserEgressProxy:
         assert [target for target, _ in upstream.requests] == ['origin.internal:443']
 
     async def test_an_unreachable_proxy_is_no_connection(self) -> None:
+        from pydantic_ai_harness.cdp_browser._websocket_proxy import open_destination
+
         assert await open_destination(EgressPolicy(), 'origin.internal', 443, EgressProxy('http://127.0.0.1:1')) is None
 
     async def test_the_http_and_socket_tunnels_reach_the_proxy(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -804,6 +843,7 @@ class TestCDPBrowserEgressProxy:
 
             monkeypatch.setattr(cdp_toolset, 'launch_chrome', refuse)
             toolset = cdp_toolset.CDPBrowserToolset[None](proxy=EgressProxy(upstream.url))
+            assert '(private/internal addresses blocked)' not in toolset._describe_tool()  # pyright: ignore[reportPrivateUsage]
             with pytest.raises(OSError, match='stop here'):
                 async with toolset:
                     pass  # pragma: no cover
@@ -813,8 +853,10 @@ class TestCDPBrowserEgressProxy:
         ws_port = proxy_server.split('socks=socks5://127.0.0.1:')[1]
         assert http_port.isdigit() and ws_port.isdigit()
         assert '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' in launched
+        assert '--disable-quic' in launched
 
 
+@pytest.mark.skipif(not WEBSOCKETS_INSTALLED, reason='websockets is not installed')
 class TestBrowserCapabilityProxy:
     def test_a_proxy_url_becomes_an_egress_proxy_where_it_is_written(self) -> None:
         from pydantic_ai_harness.cdp_browser import CDPBrowser
@@ -828,3 +870,24 @@ class TestBrowserCapabilityProxy:
 
         with pytest.raises(UserError, match='scheme'):
             CDPBrowser(proxy='ftp://127.0.0.1:21')
+
+
+@pytest.mark.skipif(not PLAYWRIGHT_INSTALLED, reason='playwright is not installed')
+def test_playwright_instructions_omit_local_address_block_under_proxy_and_custom_policy_is_enforced() -> None:
+    from pydantic_ai import RunContext
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.usage import RunUsage
+    from pydantic_ai_harness.playwright import PlaywrightBrowser
+
+    class CustomPolicy(EgressPolicy):
+        def refuse(self, request: EgressRequest) -> str | None:
+            return 'custom'
+
+    assert CustomPolicy(block_private_addresses=False).enforced() is True
+    browser = PlaywrightBrowser(proxy='http://127.0.0.1:4750')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    instructions = browser.get_instructions()(ctx)
+    assert instructions is not None
+    assert '(private/internal addresses blocked)' not in instructions
+    direct = PlaywrightBrowser().get_instructions()(ctx)
+    assert direct is not None and '(private/internal addresses blocked)' in direct

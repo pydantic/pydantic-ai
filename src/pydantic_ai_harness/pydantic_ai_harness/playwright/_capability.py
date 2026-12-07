@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapRunHandler
-from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
+from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam, resolve_egress_proxy
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai_harness._combine import one_per_id
@@ -177,7 +177,7 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
     """An [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] or proxy URL every connection goes through, `False` to connect
     directly even when the run has one, or `None` to use the run's.
 
-    Ignored with `cdp_url`, which cannot be routed: that combination raises `UserError` unless `proxy=False`.
+    Incompatible with `cdp_url`, which cannot be routed from Python: that combination raises `UserError` unless `proxy=False`.
     """
 
     block_private_addresses: bool = True
@@ -377,9 +377,12 @@ class PlaywrightBrowser(AbstractCapability[AgentDepsT]):
         """When-to-use guidance for the browser."""
 
         def _instructions(ctx: RunContext[AgentDepsT]) -> str | None:
-            return _INSTRUCTIONS.format(
-                max_content_tokens=self.max_content_tokens, allowed_domains=self._policy.describe()
+            policy = (
+                replace(self._policy, block_private_addresses=False)
+                if resolve_egress_proxy(self.proxy) is not None
+                else self._policy
             )
+            return _INSTRUCTIONS.format(max_content_tokens=self.max_content_tokens, allowed_domains=policy.describe())
 
         return _instructions
 

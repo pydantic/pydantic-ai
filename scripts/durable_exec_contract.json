@@ -3731,6 +3731,21 @@
       ]
     }
   },
+  "pydantic_ai_slim/pydantic_ai/capabilities/egress.py": {
+    "restore_run_egress_proxy": {
+      "engines": [
+        "durable_exec",
+        "temporal"
+      ],
+      "kinds": [
+        "import"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::<module>",
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::<module>"
+      ]
+    }
+  },
   "pydantic_ai_slim/pydantic_ai/capabilities/instrumentation.py": {
     "Instrumentation": {
       "engines": [

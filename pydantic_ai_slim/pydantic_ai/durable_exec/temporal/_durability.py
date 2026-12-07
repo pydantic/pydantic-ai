@@ -3,7 +3,7 @@ from __future__ import annotations
 import warnings
 from collections import Counter
 from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal, TypeAlias, cast
@@ -21,6 +21,7 @@ from pydantic_ai._utils import aclose_if_supported, await_maybe
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities.abstract import AbstractCapability, CapabilityOrdering, WrapRunHandler
+from pydantic_ai.capabilities.egress import restore_run_egress_proxy
 from pydantic_ai.durable_exec._base import (
     MODEL_RESPONSE_STREAM_EVENT_TYPES,
     REJECTED_EVENT_DISPATCH_PATCH,
@@ -526,12 +527,12 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def _tool_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT], None, None]:
         # Temporal applies its durable-operation guards while deserializing the run context;
         # wrapping it again would replace activity-specific compatibility state.
-        if ctx.deadline is None:
-            yield ctx
-            return
-        # An activity doesn't share the workflow's context, so an agent a tool runs here inherits the
-        # run's deadline from the serialized context instead.
-        with provide_run_deadline(ctx.deadline):
+        # An activity doesn't share the workflow's context, so nested runs and fetches inherit the
+        # run's deadline and active `Egress` proxy from the deserialized context and worker agent.
+        with (
+            provide_run_deadline(ctx.deadline) if ctx.deadline is not None else nullcontext(),
+            restore_run_egress_proxy(ctx),
+        ):
             yield ctx
 
     def _resolve_temporal_tool_config(

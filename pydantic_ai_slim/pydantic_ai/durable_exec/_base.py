@@ -51,6 +51,7 @@ from pydantic_ai.capabilities.abstract import (
     select_workspace,
 )
 from pydantic_ai.capabilities.combined import CombinedCapability
+from pydantic_ai.capabilities.egress import restore_run_egress_proxy
 from pydantic_ai.capabilities.wrapper import WrapperCapability
 from pydantic_ai.exceptions import (
     UserError,
@@ -1399,9 +1400,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
     @contextmanager
     def _durable_run_context_scope(self, ctx: RunContext[AgentDepsT]) -> Generator[RunContext[AgentDepsT]]:
-        """Guard `ctx.enqueue()` and install the guarded context as the ambient run context."""
+        """Guard `ctx.enqueue()` and install the guarded context and active egress proxy as ambient run state."""
         guarded = self._durable_run_context(ctx)
-        with set_current_run_context(guarded):
+        with set_current_run_context(guarded), restore_run_egress_proxy(guarded):
             yield guarded
 
     @asynccontextmanager

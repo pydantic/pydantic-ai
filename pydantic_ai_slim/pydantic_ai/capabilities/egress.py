@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import ssl
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -17,19 +18,22 @@ from pydantic_ai.exceptions import UserError
 
 from .abstract import (
     AbstractCapability,
-    ValidatedToolArgs,
-    WrapModelRequestHandler,
     WrapRunHandler,
-    WrapToolExecuteHandler,
+    leaf_capabilities,
 )
 
 if TYPE_CHECKING:
-    from pydantic_ai.messages import ModelResponse, ToolCallPart
-    from pydantic_ai.models import ModelRequestContext
     from pydantic_ai.run import AgentRunResult
-    from pydantic_ai.tools import RunContext, ToolDefinition
+    from pydantic_ai.tools import RunContext
 
-__all__ = ('Egress', 'EgressProxy', 'EgressProxyParam', 'current_egress_proxy', 'resolve_egress_proxy')
+__all__ = (
+    'Egress',
+    'EgressProxy',
+    'EgressProxyParam',
+    'current_egress_proxy',
+    'resolve_egress_proxy',
+    'restore_run_egress_proxy',
+)
 
 _PROXY_SCHEMES = ('http', 'https', 'socks5', 'socks5h')
 _SOCKS_SCHEMES = ('socks5', 'socks5h')
@@ -100,9 +104,13 @@ class EgressProxy:
         if scheme != 'https' and self.verify is not True:
             raise UserError('`EgressProxy.verify` is only supported for `https://` proxies.')
         for name, value in (self.headers or {}).items():
-            # A header that would split the proxy handshake cannot be configured at all.
-            if any(character in name or character in value for character in '\r\n\0'):
-                raise UserError(f'`EgressProxy.headers` entry {name!r} contains a CR, LF or NUL character.')
+            # A header that would split the proxy handshake or fail HTTP/1.1 wire encoding cannot be configured.
+            if not name or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c == ':' for c in name):
+                raise UserError(f'`EgressProxy.headers` name {name!r} is not a valid HTTP header name.')
+            if any(c in '\r\n\0' or ord(c) > 0xFF for c in value):
+                raise UserError(
+                    f'`EgressProxy.headers` entry {name!r} contains a CR, LF, NUL or non-latin-1 character.'
+                )
 
     async def prepare_for_async(self) -> EgressProxy:
         """Validate this proxy and load any CA bundle path off the event loop."""
@@ -115,8 +123,10 @@ class EgressProxy:
     def to_httpx2_proxy(self) -> httpx2.Proxy:
         """Build the `httpx2.Proxy` that sends a client's requests through this proxy."""
         self.validate()
-        is_https = _parse_proxy_url(self.url).scheme == 'https'
-        ssl_context = _build_proxy_ssl_context(self.verify) if is_https else None
+        scheme = _parse_proxy_url(self.url).scheme
+        if scheme in _SOCKS_SCHEMES and importlib.util.find_spec('socksio') is None:
+            raise UserError('SOCKS5 egress proxies require `socksio`: install `httpx2[socks]`.')
+        ssl_context = _build_proxy_ssl_context(self.verify) if scheme == 'https' else None
         return httpx2.Proxy(
             self.url,
             headers=dict(self.headers) if self.headers else None,
@@ -245,30 +255,32 @@ class Egress(AbstractCapability[AgentDepsT]):
         with set_current_egress_proxy(self.proxy):
             return await handler()
 
-    async def wrap_model_request(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        request_context: ModelRequestContext,
-        handler: WrapModelRequestHandler,
-    ) -> ModelResponse:
-        """Route a model request's covered work through the proxy.
 
-        A request runs as its own durable activity under Temporal, Prefect and DBOS, outside the workflow task
-        whose context `wrap_run` set, so the proxy is bound here too.
-        """
-        with set_current_egress_proxy(self.proxy):
-            return await handler(request_context)
+def _active_run_egress_proxy(ctx: RunContext[Any]) -> EgressProxy | None:
+    if current_egress_proxy() is not None or ctx.root_capability is None:
+        return None
+    egress_leaves = [cap for cap in leaf_capabilities(ctx.root_capability) if isinstance(cap, Egress)]
+    if not egress_leaves:
+        return None
+    try:
+        has_active_index = 'active_capability_ids' in ctx.__dict__ or bool(ctx.capabilities)
+        active_ids: set[str] | None = (
+            ctx._dispatch_active_capability_ids  # pyright: ignore[reportPrivateUsage]
+            if has_active_index
+            else None
+        )
+    except UserError:
+        active_ids = None
+    active = [cap.proxy for cap in egress_leaves if cap.id is None or active_ids is None or cap.id in active_ids]
+    return active[-1] if active else None
 
-    async def wrap_tool_execute(
-        self,
-        ctx: RunContext[AgentDepsT],
-        *,
-        call: ToolCallPart,
-        tool_def: ToolDefinition,
-        args: ValidatedToolArgs,
-        handler: WrapToolExecuteHandler,
-    ) -> Any:
-        """Route a tool call's covered work through the proxy, for the same reason `wrap_model_request` does."""
-        with set_current_egress_proxy(self.proxy):
-            return await handler(args)
+
+@contextmanager
+def restore_run_egress_proxy(ctx: RunContext[Any]) -> Generator[None]:
+    """Restore the run's active `Egress` proxy inside an out-of-context durable unit (e.g. a Temporal activity)."""
+    proxy = _active_run_egress_proxy(ctx)
+    if proxy is None:
+        yield
+        return
+    with set_current_egress_proxy(proxy):
+        yield

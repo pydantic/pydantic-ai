@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import ssl
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from importlib.machinery import ModuleSpec
 from urllib.parse import urlsplit
 
 import certifi
@@ -23,8 +24,12 @@ import pytest
 
 import pydantic_ai._ssrf
 from pydantic_ai import Agent, EgressProxy
-from pydantic_ai.capabilities import Egress, WebFetch
-from pydantic_ai.capabilities.egress import current_egress_proxy, set_current_egress_proxy
+from pydantic_ai.capabilities import CombinedCapability, Egress, WebFetch
+from pydantic_ai.capabilities.egress import (
+    current_egress_proxy,
+    restore_run_egress_proxy,
+    set_current_egress_proxy,
+)
 from pydantic_ai.common_tools.web_fetch import web_fetch_tool
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
@@ -36,14 +41,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models import (
-    ModelRequestContext,
-    ModelRequestParameters,
     _open_request_download_budget,  # pyright: ignore[reportPrivateUsage]
     download_item,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import RunContext, Tool, ToolDefinition
+from pydantic_ai.tools import RunContext, Tool
 from pydantic_ai.usage import RunUsage
 
 MAX_HEAD_BYTES = 64 * 1024
@@ -390,52 +393,80 @@ class TestEgressOptOut:
         assert current_egress_proxy() is None
 
 
-class TestEgressHooks:
-    async def test_the_model_request_and_tool_execute_hooks_bind_the_proxy_themselves(self) -> None:
-        """Each hook binds the run's proxy, so a unit running outside `wrap_run` still has it.
-
-        Under Temporal, Prefect and DBOS a model request and a tool call each run as their own activity, in a task the
-        workflow's `wrap_run` context never reached. This is a unit test because the claim is about the hook contract,
-        which no provider response exercises.
-        """
-        capability = Egress('http://127.0.0.1:4750')
-        assert current_egress_proxy() is None
-        seen: list[EgressProxy | None] = []
-
-        async def model_handler(request_context: ModelRequestContext) -> ModelResponse:
-            seen.append(current_egress_proxy())
-            return ModelResponse(parts=[TextPart('done')])
-
-        await capability.wrap_model_request(
-            RunContext(deps=None, model=TestModel(), usage=RunUsage()),
-            request_context=ModelRequestContext(
-                model=TestModel(), messages=[], model_settings=None, model_request_parameters=ModelRequestParameters()
-            ),
-            handler=model_handler,
+class TestEgressDurableRestoration:
+    def test_restore_run_egress_proxy_rebuilds_the_active_proxy_in_a_fresh_context(self) -> None:
+        """Out-of-context durable units (e.g. Temporal activities) restore `Egress` from `ctx.root_capability`."""
+        agent = Agent(TestModel(), capabilities=[Egress('http://127.0.0.1:4750')])
+        ctx = RunContext(
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            agent=agent,
+            root_capability=agent.root_capability,
         )
-        assert seen == [capability.proxy]
+        assert current_egress_proxy() is None
+        with restore_run_egress_proxy(ctx):
+            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4750')
+            # Already-bound contexts keep their active proxy untouched.
+            with set_current_egress_proxy(EgressProxy('http://127.0.0.1:4751')):
+                with restore_run_egress_proxy(ctx):
+                    assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4751')
         assert current_egress_proxy() is None
 
-        async def tool_handler(args: dict[str, Any]) -> object:
-            seen.append(current_egress_proxy())
-            return 'ok'
-
-        executed = await capability.wrap_tool_execute(
-            RunContext(deps=None, model=TestModel(), usage=RunUsage()),
-            call=ToolCallPart('echo'),
-            tool_def=ToolDefinition(name='echo'),
-            args={},
-            handler=tool_handler,
+        # An agent without `Egress`, an unloaded deferred bundle, or a custom `RunContext` without active IDs:
+        no_egress_agent = Agent(TestModel())
+        no_egress_ctx = RunContext(
+            deps=None, model=TestModel(), usage=RunUsage(), root_capability=no_egress_agent.root_capability
         )
-        assert executed == 'ok'
-        assert seen == [capability.proxy, capability.proxy]
-        assert current_egress_proxy() is None
+        with restore_run_egress_proxy(no_egress_ctx):
+            assert current_egress_proxy() is None
+
+        inner_egress = Egress('http://127.0.0.1:4750')
+        deferred = CombinedCapability([inner_egress], id='deferred_egress', description='deferred', defer_loading=True)
+        deferred_ctx = RunContext(
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            root_capability=deferred,
+            capabilities={'deferred_egress': deferred, 'egress': inner_egress},
+        )
+        # Hidden behind an unloaded `CombinedCapability(defer_loading=True)`, `egress` is not active yet.
+        assert 'egress' not in deferred_ctx.active_capability_ids
+        with restore_run_egress_proxy(deferred_ctx):
+            assert current_egress_proxy() is None
+
+        loaded_ctx = RunContext(
+            deps=None,
+            model=TestModel(),
+            usage=RunUsage(),
+            root_capability=deferred,
+            capabilities={'deferred_egress': deferred, 'egress': inner_egress},
+            loaded_capability_ids={'deferred_egress'},
+        )
+        with restore_run_egress_proxy(loaded_ctx):
+            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4750')
+
+        idless_agent = Agent(TestModel(), capabilities=[Egress('http://127.0.0.1:4752', id=None)])
+        idless_ctx = RunContext(
+            deps=None, model=TestModel(), usage=RunUsage(), root_capability=idless_agent.root_capability
+        )
+        with restore_run_egress_proxy(idless_ctx):
+            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4752')
+
+        from pydantic_ai.durable_exec._run_context import DurableRunContext
+
+        fallback_ctx = DurableRunContext.deserialize_run_context({}, deps=None)
+        fallback_ctx.__dict__['root_capability'] = agent.root_capability
+        with restore_run_egress_proxy(fallback_ctx):
+            assert current_egress_proxy() == EgressProxy('http://127.0.0.1:4750')
 
 
 class TestEgressConstruction:
     def test_a_bad_proxy_url_fails_where_it_is_written(self) -> None:
         with pytest.raises(UserError, match='scheme'):
             Egress('ftp://proxy.internal:21')
+        with pytest.raises(UserError, match='scheme'):
+            web_fetch_tool(proxy='ftp://proxy.internal:21')
 
     def test_a_proxy_url_that_does_not_parse_fails_where_it_is_written(self) -> None:
         with pytest.raises(UserError, match='not a valid URL'):
@@ -449,18 +480,83 @@ class TestEgressConstruction:
         with pytest.raises(UserError, match='headers'):
             Egress(EgressProxy('socks5://proxy.internal:1080', headers={'X-A': '1'}))
 
+    def test_socks_proxy_requires_socksio_for_httpx2(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_find_spec = importlib.util.find_spec
+
+        def missing_socksio(name: str, package: str | None = None) -> ModuleSpec | None:
+            return None if name == 'socksio' else real_find_spec(name, package)
+
+        monkeypatch.setattr(importlib.util, 'find_spec', missing_socksio)
+        with pytest.raises(UserError, match=r'httpx2\[socks\]'):
+            EgressProxy('socks5h://proxy.internal:1080').to_httpx2_proxy()
+
+    async def test_socks5h_proxy_routes_safe_download_with_remote_hostname(self) -> None:
+        """`safe_download` sends the original hostname over a `socks5h://` `EgressProxy`."""
+        origin = await Origin().start()
+        seen_hosts: list[tuple[int, str, int]] = []
+
+        async def handle_socks(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            upstream_writer: asyncio.StreamWriter | None = None
+            try:
+                _, nmethods = await reader.readexactly(2)
+                await reader.readexactly(nmethods)
+                writer.write(b'\x05\x00')
+                await writer.drain()
+                _, _, _, atyp = await reader.readexactly(4)
+                assert atyp == 3
+                length = (await reader.readexactly(1))[0]
+                host = (await reader.readexactly(length)).decode('ascii')
+                port = int.from_bytes(await reader.readexactly(2), 'big')
+                seen_hosts.append((atyp, host, port))
+                upstream_reader, upstream_writer = await asyncio.open_connection('127.0.0.1', origin.port)
+                writer.write(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
+                await writer.drain()
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(_pipe(reader, upstream_writer))
+                    group.create_task(_pipe(upstream_reader, writer))
+            except (ConnectionResetError, asyncio.IncompleteReadError):  # pragma: no cover
+                pass
+            finally:
+                if upstream_writer is not None:
+                    upstream_writer.close()
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
+
+        socks_server = await asyncio.start_server(handle_socks, '127.0.0.1', 0)
+        socks_port = socks_server.sockets[0].getsockname()[1]
+        try:
+            response = await pydantic_ai._ssrf.safe_download(
+                'http://origin.internal/hello', proxy=f'socks5h://127.0.0.1:{socks_port}'
+            )
+        finally:
+            socks_server.close()
+            await socks_server.wait_closed()
+            await origin.stop()
+
+        assert response.status_code == 200
+        assert b'proxied hello' in response.content
+        assert seen_hosts == [(3, 'origin.internal', 80)]
+        assert origin.hits == ['/hello']
+
     def test_verify_is_refused_below_https(self) -> None:
         with pytest.raises(UserError, match='verify'):
             Egress(EgressProxy('http://proxy.internal:3128', verify=False))
 
     def test_a_header_that_would_split_the_handshake_is_refused(self) -> None:
-        with pytest.raises(UserError, match='CR, LF or NUL'):
+        with pytest.raises(UserError, match='CR, LF, NUL or non-latin-1'):
             Egress(EgressProxy('http://proxy.internal:3128', headers={'X-A': 'bad\r\nX-B: c'}))
+        with pytest.raises(UserError, match='CR, LF, NUL or non-latin-1'):
+            Egress(EgressProxy('http://proxy.internal:3128', headers={'X-A': '☃'}))
+        with pytest.raises(UserError, match='not a valid HTTP header name'):
+            Egress(EgressProxy('http://proxy.internal:3128', headers={'Bad Name': '1'}))
 
     def test_a_native_only_web_fetch_cannot_take_a_proxy(self) -> None:
         """Native fetching runs on the provider's servers, where a local proxy cannot apply."""
         with pytest.raises(UserError, match='local=True'):
             WebFetch(proxy='http://127.0.0.1:4750')
+        with pytest.raises(UserError, match='local=True'):
+            WebFetch(local=False, proxy='http://127.0.0.1:4750')
 
     def test_web_fetch_proxy_rejects_unconfigured_or_mismatched_local_tool(self) -> None:
         """`WebFetch(proxy=...)` rejects a custom local callable or a `web_fetch_tool` with a different `proxy`."""

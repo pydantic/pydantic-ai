@@ -83,6 +83,7 @@ from pydantic_ai.capabilities import (
     BatchModelRequests,
     Capability,
     DynamicCapability,
+    Egress,
     FileUnderstanding,
     Hooks,
     ImageGeneration,
@@ -10480,3 +10481,58 @@ async def test_durability_file_understanding_text_downloads_have_the_per_file_li
 
     assert output == 'ok'
     assert len(in_flight) == 12
+
+
+# --- `Egress` proxy restoration in out-of-context Temporal activities ---
+
+
+_egress_temporal_agent = Agent(
+    FunctionModel(
+        lambda messages, info: (
+            ModelResponse(parts=[TextPart('done')])
+            if any(isinstance(part, ToolReturnPart) for msg in messages for part in msg.parts)
+            else ModelResponse(parts=[ToolCallPart('check_proxy', {})])
+        )
+    ),
+    name='egress_temporal',
+    capabilities=[
+        Egress('http://smokescreen.internal:4750'),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
+@_egress_temporal_agent.tool_plain
+async def check_proxy() -> str:
+    from pydantic_ai.capabilities.egress import current_egress_proxy
+
+    proxy = current_egress_proxy()
+    return proxy.url if proxy is not None else 'none'
+
+
+@workflow.defn
+class EgressTemporalWorkflow:
+    @workflow.run
+    async def run(self) -> list[str]:
+        result = await _egress_temporal_agent.run('check')
+        tool_returns = [
+            str(part.content) for msg in result.all_messages() for part in msg.parts if isinstance(part, ToolReturnPart)
+        ]
+        return tool_returns
+
+
+async def test_durability_egress_proxy_restored_in_activities(client: Client) -> None:
+    """Temporal activities restore the agent's active `Egress` proxy even though `wrap_run` ran on the workflow."""
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[EgressTemporalWorkflow],
+        plugins=[AgentPlugin(_egress_temporal_agent)],
+    ):
+        returns = await client.execute_workflow(
+            EgressTemporalWorkflow.run,
+            id=f'{EgressTemporalWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+    assert returns == ['http://smokescreen.internal:4750']

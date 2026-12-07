@@ -40,7 +40,9 @@ egress = Egress(
 
 [`EgressProxy`][pydantic_ai.capabilities.EgressProxy] fields:
 
-- `url`: `http://`, `https://`, `socks5://` or `socks5h://`. Credentials in the URL are sent as Basic auth.
+- `url`: `http://`, `https://`, `socks5://` or `socks5h://`. Credentials in the URL are sent as Basic auth (or SOCKS5
+  username/password auth). For `httpx2`-backed HTTP fetches and clients, `socks5://` and `socks5h://` require `socksio`
+  (`pip install "httpx2[socks]"`).
 - `headers`: extra headers sent to an `http://` or `https://` proxy, on `CONNECT` and on forwarded requests.
 - `verify`: TLS verification for a `https://` proxy connection, as `True`, `False`, a CA bundle path or an
   `ssl.SSLContext`. It covers the hop to the proxy, not the destination.
@@ -56,13 +58,14 @@ the only place one applies. Passing either elsewhere raises
 | File URL downloads (`ImageUrl`, `DocumentUrl`, `AudioUrl`, `VideoUrl`) | Yes | The hostname goes to the proxy, so `force_download='allow-local'` no longer decides anything. |
 | [`WebFetch`][pydantic_ai.capabilities.WebFetch] with `native=False, local=True`, and [`web_fetch_tool()`][pydantic_ai.common_tools.web_fetch.web_fetch_tool] | Yes | `proxy=` sets one per tool; `None` inherits the run's. |
 | Provider-native [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`WebSearch`][pydantic_ai.capabilities.WebSearch] and [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration] | No | The provider fetches on its own servers, outside your network entirely. |
-| Launched [`PlaywrightBrowser`][pydantic_ai_harness.playwright.PlaywrightBrowser] and [`CDPBrowser`][pydantic_ai_harness.cdp_browser.CDPBrowser] | Yes | `http`, `https`, `ws` and `wss`, with non-proxied WebRTC UDP disabled. |
+| Local search tools (`WebSearch(local=...)`, `duckduckgo_search_tool`, `tavily_search_tool`, `exa_search_tool`) and Harness HTTP API integrations (`ExaSearch`, `YouSearch`, `KeenableSearch`, `PydanticAIDocs`, `S3MediaStore`) | No | Built on third-party search SDKs or dedicated API clients; pass an `http_client` where the integration accepts one, or enforce proxy routing at the container/network boundary. |
+| Launched [`PlaywrightBrowser`][pydantic_ai_harness.playwright.PlaywrightBrowser] and [`CDPBrowser`][pydantic_ai_harness.cdp_browser.CDPBrowser] | Yes | `http`, `https`, `ws` and `wss`, with QUIC and non-proxied WebRTC UDP disabled. |
 | [`PlaywrightBrowser`][pydantic_ai_harness.playwright.PlaywrightBrowser] attached with `cdp_url`, and [`BrowserUse`][pydantic_ai_harness.browser_use.BrowserUse] | No | That browser is already running under its own network configuration, which is where to configure the proxy. |
-| Model providers and HTTP [`MCP`][pydantic_ai.capabilities.MCP] servers | Only explicitly | Pass `proxy=` to [`create_async_httpx2_client`][pydantic_ai.models.create_async_httpx2_client]. |
+| `httpx2`-backed model providers and HTTP [`MCPToolset`][pydantic_ai.mcp.MCPToolset] servers | Only explicitly | Pass `http_client=create_async_httpx2_client(proxy=...)` to the provider or to `MCP(local=MCPToolset(url, http_client=...))`; providers on other SDK transports (Bedrock, Groq, Cohere, GitHub, HuggingFace) configure proxies on their own SDK clients. |
 | [Realtime](realtime/overview.md) WebSockets, local [`Shell`](harness/shell.md), stdio MCP servers, [`IPythonCodeMode`](harness/ipython-code-mode.md), and remote or VM sandboxes | No | They make their own connections; use OS, container or sandbox network policy. |
 
-`Egress` binds the proxy across the run, its model requests and its tool calls, so the covered work keeps it under
-durable execution too, where each of those runs as its own activity.
+`Egress` binds the proxy for the run and restores it inside out-of-process durable execution units (such as Temporal
+activities), so covered downloads and local `WebFetch` tool calls keep the run's proxy under durable execution too.
 
 !!! note
     Native tools run where the model provider runs them, so no local proxy sees their traffic. For a `WebFetch`

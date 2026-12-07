@@ -33,12 +33,20 @@ SOURCE_ROOTS = {
     'pydantic_ai_harness': REPO_ROOT / 'src' / 'pydantic_ai_harness' / 'pydantic_ai_harness',
 }
 
+_HTTPX_CONVENIENCE_CALLS = ('get', 'post', 'put', 'patch', 'delete', 'head', 'options', 'request', 'stream')
+
 GUARDED_HTTP_CLIENTS = frozenset(
     {
         'httpx2.AsyncClient',
         'httpx2.Client',
+        'httpx2.AsyncHTTPTransport',
+        'httpx2.HTTPTransport',
+        *(f'httpx2.{fn}' for fn in _HTTPX_CONVENIENCE_CALLS),
         'httpx.AsyncClient',
         'httpx.Client',
+        'httpx.AsyncHTTPTransport',
+        'httpx.HTTPTransport',
+        *(f'httpx.{fn}' for fn in _HTTPX_CONVENIENCE_CALLS),
         'httpcore2.AsyncConnectionPool',
         'httpcore2.ConnectionPool',
         'httpcore2.AsyncHTTPProxy',
@@ -48,15 +56,20 @@ GUARDED_HTTP_CLIENTS = frozenset(
         'urllib.request.urlopen',
         'urllib.request.urlretrieve',
         'aiohttp.ClientSession',
+        'pydantic_ai._http.create_async_httpx2_client',
+        'pydantic_ai.models.create_async_httpx2_client',
+        'pydantic_ai.models.create_async_http_client',
+        'pydantic_ai.models.cached_async_http_client',
     }
 )
-"""Calls that open an outbound HTTP connection, or a transport that does."""
+"""Calls that open an outbound HTTP connection, build an HTTP client, or construct a transport that does."""
 
 GUARDED_BROWSER_LAUNCHES = ('launch_chrome', '.chromium.launch')
 """Calls that start a browser process, matched on the end of their dotted name."""
 
 REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
     'pydantic_ai/_http.py': '`create_async_httpx2_client` is the factory, and the one place `proxy=` is applied.',
+    'pydantic_ai/_ssrf.py': '`safe_download` resolves `Egress` and passes `proxy=` to `create_async_httpx2_client`.',
     'pydantic_ai/models/__init__.py': (
         '`create_async_http_client` serves SDKs that still take a legacy `httpx.AsyncClient`, which has no proxy '
         "plumbing of ours: it is the caller's client to configure."
@@ -66,8 +79,23 @@ REVIEWED_HTTP_CLIENT_SITES: dict[str, str] = {
         'model or client, and it already uses the injected `http_client` when the provider has one.'
     ),
     'pydantic_ai/providers/_oauth_provider.py': (
-        'An ephemeral client for an OAuth token refresh. It carries a credential grant rather than untrusted input, '
-        'and it already uses the injected `http_client` when the provider has one.'
+        'Provider and OAuth refresh client; model providers opt into proxy routing explicitly via '
+        '`http_client=create_async_httpx2_client(proxy=...)`.'
+    ),
+    'pydantic_ai/providers/_openai_compatible.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/anthropic.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/cloudflare.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/cohere.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
+    'pydantic_ai/providers/elevenlabs.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/github.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
+    'pydantic_ai/providers/google.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/groq.py': 'Legacy `httpx` model provider client; caller configures `http_client=`.',
+    'pydantic_ai/providers/mistral.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/system_one.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/providers/typesafe.py': 'Model provider client; opts in explicitly via `http_client=`.',
+    'pydantic_ai/retries.py': (
+        'Retrying transport wrappers (`AsyncHTTPX2TenacityTransport`, `HTTPX2TenacityTransport`, and legacy `httpx` '
+        'equivalents), configured explicitly by the caller.'
     ),
     'pydantic_ai/ui/_web/app.py': 'The web UI fetches its own static assets from its own base URL, not a model URL.',
     'pydantic_ai_harness/keenable/_toolset.py': (
@@ -89,8 +117,14 @@ with try_import() as web_fetch_imports_successful:
     from pydantic_ai.common_tools.web_fetch import WebFetchLocalTool, web_fetch_tool
 
 
-def _imported_names(tree: ast.Module) -> tuple[dict[str, str], dict[str, str]]:
-    """Map every bound name to the dotted path it stands for, for `import x as y` and `from x import y`."""
+def _resolve_relative_module(package_parts: tuple[str, ...], level: int, module: str | None) -> str:
+    """Resolve a `from ..sub import name` target against `package_parts`."""
+    anchor = package_parts[: len(package_parts) - level + 1]
+    return '.'.join([*anchor, *(module.split('.') if module else [])])
+
+
+def _imported_names(tree: ast.Module, package_parts: tuple[str, ...]) -> tuple[dict[str, str], dict[str, str]]:
+    """Map every bound name to the dotted path it stands for, including relative `from ._http import ...` imports."""
     modules: dict[str, str] = {}
     names: dict[str, str] = {}
     for node in ast.walk(tree):
@@ -99,9 +133,13 @@ def _imported_names(tree: ast.Module) -> tuple[dict[str, str], dict[str, str]]:
                 # `import urllib.request` binds `urllib`, while `import x as y` binds `y` to the whole path.
                 target = alias.name if alias.asname else alias.name.split('.')[0]
                 modules[alias.asname or target] = target
-        elif isinstance(node, ast.ImportFrom) and node.module is not None and not node.level:
-            for alias in node.names:
-                names[alias.asname or alias.name] = f'{node.module}.{alias.name}'
+        elif isinstance(node, ast.ImportFrom):
+            base = (
+                _resolve_relative_module(package_parts, node.level, node.module) if node.level else (node.module or '')
+            )
+            if base:
+                for alias in node.names:
+                    names[alias.asname or alias.name] = f'{base}.{alias.name}'
     return modules, names
 
 
@@ -117,10 +155,10 @@ def _dotted(node: ast.AST, modules: dict[str, str], names: dict[str, str]) -> st
     return '.'.join([root, *reversed(attributes)])
 
 
-def _calls(path: Path) -> set[str]:
+def _calls(path: Path, package_parts: tuple[str, ...]) -> set[str]:
     """Every dotted name this module calls."""
     tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-    modules, names = _imported_names(tree)
+    modules, names = _imported_names(tree, package_parts)
     called: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -135,7 +173,8 @@ def _sites() -> dict[str, set[str]]:
     sites: dict[str, set[str]] = {}
     for package, root in SOURCE_ROOTS.items():
         for path in sorted(root.rglob('*.py')):
-            sites[f'{package}/{path.relative_to(root).as_posix()}'] = _calls(path)
+            rel = path.relative_to(root)
+            sites[f'{package}/{rel.as_posix()}'] = _calls(path, (package, *rel.parent.parts))
     return sites
 
 
@@ -211,3 +250,19 @@ async def test_a_file_url_download_refuses_local_urls_unless_opted_in(
         )
 
     assert allow_local_calls == [False, True]
+
+
+def test_relative_imports_and_module_convenience_calls_are_resolved(tmp_path: Path) -> None:
+    """Relative `from .._http import create_async_httpx2_client` and `httpx2.get` calls are detected."""
+    sample = tmp_path / 'sample.py'
+    sample.write_text(
+        'import httpx2\n'
+        'from .._http import create_async_httpx2_client\n'
+        'from . import _http\n'
+        'create_async_httpx2_client()\n'
+        '_http.create_async_httpx2_client()\n'
+        "httpx2.get('https://example.com')\n",
+        encoding='utf-8',
+    )
+    found = _calls(sample, ('pydantic_ai', 'tools')) & GUARDED_HTTP_CLIENTS
+    assert found == {'pydantic_ai._http.create_async_httpx2_client', 'httpx2.get'}

@@ -559,8 +559,6 @@ CASES: dict[str, CapabilityCase] = {
             _check_egress,
         ),
         build=lambda _: Egress('http://127.0.0.1:4750'),
-        # `wrap_tool_execute` binds the proxy around each tool call, so its calls run a capability's tools.
-        calls=Calls(ECHO, with_echo(lambda: Egress('http://127.0.0.1:4750')), ECHO_STEPS),
     ),
     'LocalWorkspace': CapabilityCase(
         Combines(

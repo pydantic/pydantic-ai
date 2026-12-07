@@ -1238,7 +1238,7 @@ class PlaywrightBrowserSession:
                 'the proxy on that browser and pass `proxy=False` to `PlaywrightBrowser`.'
             )
         self._egress_stack = AsyncExitStack()
-        self._tunnel_port = await self._egress_stack.enter_async_context(egress_proxy_tunnel(egress_proxy))
+        self._tunnel_port = await self._egress_stack.enter_async_context(egress_proxy_tunnel(egress_proxy, self.policy))
         # The proxy resolves and classifies the destination, so the policy keeps only its domain lists: a lookup
         # here would decide on an address the proxy may never use, and could refuse a name that only resolves on
         # its network.
@@ -1422,12 +1422,12 @@ class PlaywrightBrowserSession:
         """
         if self._cdp_context == 'default':
             await self._bounded(context.add_init_script(script=_BLOCK_SERVICE_WORKER_REGISTRATION))
-        if not self._request_policy.enforced():
-            return
-        await self._bounded(context.route('**/*', self._route_guard))
-        # A network route never sees a WebSocket, so sockets get a guard of their own.
-        await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
-        await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
+        if self._request_policy.enforced():
+            await self._bounded(context.route('**/*', self._route_guard))
+            # A network route never sees a WebSocket, so sockets get a guard of their own.
+            await self._bounded(context.route_web_socket('**/*', self._websocket_guard))
+        if self.policy.enforced() or self._tunnel_port is not None:
+            await self._bounded(context.add_init_script(script=_ENFORCED_POLICY_PAGE_SCRIPT))
 
     async def _bounded(self, awaitable: Awaitable[_T]) -> _T:
         """Run a setup step that has no `timeout` parameter under `launch_timeout_ms`.
@@ -1446,7 +1446,9 @@ class PlaywrightBrowserSession:
 
     def _launch_args(self) -> list[str]:
         """The extra flags a launched Chromium gets: the policy's, and the proxy route when one is configured."""
-        args: list[str] = list(_ENFORCED_POLICY_LAUNCH_ARGS) if self.policy.enforced() else []
+        args: list[str] = (
+            list(_ENFORCED_POLICY_LAUNCH_ARGS) if self.policy.enforced() or self._tunnel_port is not None else []
+        )
         if self._tunnel_port is not None:
             args.extend(proxied_chromium_args(self._tunnel_port))
         return args

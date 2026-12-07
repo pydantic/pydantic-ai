@@ -22,7 +22,7 @@ from typing_extensions import TypedDict
 
 from pydantic_ai._ssrf import safe_download
 from pydantic_ai._utils import is_text_like_media_type, run_in_executor
-from pydantic_ai.capabilities.egress import EgressProxyParam
+from pydantic_ai.capabilities.egress import EgressProxy, EgressProxyParam
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.tools import Tool
@@ -145,6 +145,12 @@ class WebFetchLocalTool:
     A proxy that refuses or cannot be reached is a fetch error, not a direct connection, and the destination is
     the proxy's to vet: nothing is resolved here, so this covers names that only resolve on its network.
     """
+
+    def __post_init__(self) -> None:
+        if isinstance(self.proxy, str):
+            self.proxy = EgressProxy(self.proxy)
+        if isinstance(self.proxy, EgressProxy):
+            self.proxy.validate()
 
     async def __call__(self, url: str) -> WebFetchResult | BinaryContent:
         """Fetches the content of a web page at the given URL and returns it as markdown.

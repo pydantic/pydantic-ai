@@ -62,6 +62,7 @@ def proxied_chromium_args(http_socks_port: int, ws_socks_port: int | None = None
         # destinations are relayed too. The proxy's own address is never proxied.
         '--proxy-bypass-list=<-loopback>',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--disable-quic',
     ]
 
 
@@ -93,7 +94,7 @@ async def egress_proxy_tunnel(
             if host_name is None or host_name != host.lower():
                 return None
             if enforce_policy_on_all:
-                checked = policy
+                checked = replace(policy, block_private_addresses=False)
             else:
                 checked = replace(policy, allowed_domains=None, block_private_addresses=False)
             if checked.refuse(request) is not None:
@@ -215,8 +216,8 @@ async def open_via_egress_proxy(egress_proxy: EgressProxy, host: str, port: int)
     The hostname is sent as written, so the proxy resolves it: nothing is looked up here, and a name that only
     resolves on the proxy's network works.
     """
-    if not host or any(character in host for character in '\0\r\n'):
-        # A host that would split the `CONNECT` request line or the SOCKS5 address field.
+    if not host or any(ord(character) <= 0x20 or ord(character) >= 0x7F for character in host):
+        # A host that would split the `CONNECT` request line, fail ASCII/latin-1 encoding, or carry control bytes.
         raise OSError('destination host is not a valid hostname')
     if not 0 < port < 65_536:
         raise OSError(f'destination port {port} is out of range')
@@ -287,8 +288,12 @@ def _proxy_header_lines(headers: dict[str, str], credentials: tuple[str, str] | 
         token = base64.b64encode(f'{user}:{password}'.encode()).decode()
         lines.append(f'Proxy-Authorization: Basic {token}')
     for name, value in headers.items():
-        if any(character in name or character in value for character in '\r\n\0'):
-            raise OSError('proxy header contains a CR, LF or NUL character')
+        if (
+            not name
+            or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c == ':' for c in name)
+            or any(c in '\r\n\0' or ord(c) > 0xFF for c in value)
+        ):
+            raise OSError('proxy header contains an invalid HTTP/1.1 header character')
         lines.append(f'{name}: {value}')
     return lines
 
@@ -357,9 +362,11 @@ async def _socks5_authenticate(
     if credentials is None:
         raise OSError('upstream proxy asked for credentials that were not configured')
     user, password = credentials
-    if len(user) > 255 or len(password) > 255:
+    user_bytes = user.encode()
+    password_bytes = password.encode()
+    if len(user_bytes) > 255 or len(password_bytes) > 255:
         raise OSError('SOCKS5 credentials are longer than 255 bytes')
-    writer.write(bytes((1, len(user))) + user.encode() + bytes((len(password),)) + password.encode())
+    writer.write(bytes((1, len(user_bytes))) + user_bytes + bytes((len(password_bytes),)) + password_bytes)
     await writer.drain()
     _, status = await reader.readexactly(2)
     if status != 0:
@@ -390,10 +397,7 @@ def _socks5_address(host: str) -> bytes:
         return b'\x01' + literal.packed
     if isinstance(literal, ipaddress.IPv6Address):
         return b'\x04' + literal.packed
-    try:
-        name = host.encode('ascii')
-    except UnicodeEncodeError:
-        raise OSError(f'destination host {host!r} is not an ASCII name') from None
-    if not 0 < len(name) < 256:
+    name = host.encode('ascii')
+    if len(name) >= 256:
         raise OSError(f'destination host {host!r} is not a valid name')
     return b'\x03' + bytes((len(name),)) + name

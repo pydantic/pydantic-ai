@@ -202,9 +202,14 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
 
     def _describe_tool(self) -> str:
         """The tool's instructions, read from the policy on each request so they name the hosts the guard allows."""
-        default = self.policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
+        policy = (
+            replace(self.policy, block_private_addresses=False)
+            if resolve_egress_proxy(self.proxy) is not None
+            else self.policy
+        )
+        default = policy.allowlist_reach == DEFAULT_ALLOWLIST_REACH
         reach = DEFAULT_REACH if default else 'Hosts the browser may reach'
-        instructions = INSTRUCTIONS.format(reach=reach, hosts=self.policy.describe())
+        instructions = INSTRUCTIONS.format(reach=reach, hosts=policy.describe())
         return instructions if self.driver is None else instructions + DRIVE_INSTRUCTIONS
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CDPBrowserToolset[AgentDepsT]:
@@ -233,7 +238,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
             else:
                 # Both tunnels dial the proxy, because Chrome's proxy flags cannot carry its credentials,
                 # headers or TLS settings. WebSockets get the full policy, since `Fetch` never sees them.
-                http_port = await stack.enter_async_context(egress_proxy_tunnel(effective_proxy))
+                http_port = await stack.enter_async_context(egress_proxy_tunnel(effective_proxy, self.policy))
                 ws_port = await stack.enter_async_context(websocket_proxy(self.policy, upstream_proxy=effective_proxy))
                 args = [*proxied_chromium_args(http_port, ws_port), *GUARD_ARGS]
                 # The proxy resolves and classifies the destination, so the policy keeps only its domain lists:
@@ -283,6 +288,7 @@ class CDPBrowserToolset(FunctionToolset[AgentDepsT]):
         self._entered -= 1
         if self._entered == 0 and self._exit_stack is not None:
             stack, self._exit_stack, self._client, self._tab = self._exit_stack, None, None, None
+            self._request_policy = self.policy
             self._targets.clear()
             await stack.aclose()
         return None

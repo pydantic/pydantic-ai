@@ -2380,3 +2380,39 @@ class TestDnsRebindingPrevention:
         ]
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
             await validate_and_resolve_url('http://attacker.com/path', allow_local=False)
+
+
+class TestIpv6ZoneIdAndDirectValidationOrder:
+    """Direct-path malformed hosts raise `ValueError`, and RFC 6874 IPv6 zone IDs bracket cleanly."""
+
+    async def test_malformed_host_raises_value_error_not_httpx_invalid_url(self, mock_dns: AsyncMock) -> None:
+        mock_dns.side_effect = ValueError('DNS resolution failed for hostname "999.999.999.999"')
+        with pytest.raises(ValueError, match='DNS resolution failed'):
+            await safe_download('http://999.999.999.999/')
+
+    def test_zone_id_with_trailing_dot_or_encoded_percent_is_preserved_and_bracketed(self) -> None:
+        from pydantic_ai._ssrf import (
+            _build_url,  # pyright: ignore[reportPrivateUsage]
+            _hop_request_headers,  # pyright: ignore[reportPrivateUsage]
+            extract_host_and_port,
+        )
+
+        host_dot, _, _, _ = extract_host_and_port('http://[fe80::1%25eth0.]/')
+        assert host_dot == 'fe80::1%25eth0.'
+
+        host_pct = 'fe80::1%25eth%25250'
+        assert _build_url(host_pct, '/', 80, False) == 'http://[fe80::1%25eth%25250]/'
+        headers = _hop_request_headers({}, host_pct, 80, False, max_bytes=None)
+        assert headers['Host'] == '[fe80::1%25eth%25250]'
+
+    async def test_https_ip_literal_omits_sni_hostname(self) -> None:
+        from pydantic_ai._ssrf import _hop_target  # pyright: ignore[reportPrivateUsage]
+
+        hop = await _hop_target(
+            'https://[2606:4700:4700::1111]/',
+            allow_local=False,
+            proxy=None,
+            allowed_domains=None,
+            blocked_domains=None,
+        )
+        assert hop.extensions == {}

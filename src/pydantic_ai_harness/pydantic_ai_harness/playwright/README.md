@@ -189,7 +189,7 @@ not raised to abort the agent run.
 | `auto_install_chromium` | `False` | Fetch Chromium automatically when the binary is missing. |
 | `storage_state` | `None` | Playwright storage state (cookies + localStorage) loaded at launch; see [Authenticated sites](#authenticated-sites). |
 | `cdp_url` | `None` | Attach to a Chromium already running at this CDP endpoint, or at the one a function of the run context returns, instead of launching one; see [Attaching to a running browser](#attaching-to-a-running-browser). |
-| `proxy` | `None` | An `EgressProxy` or proxy URL every connection goes through; `None` inherits the run's `Egress`, and `False` connects directly (see [Egress](#through-an-egress-proxy)). Ignored with `cdp_url`, which raises unless it is `False`. |
+| `proxy` | `None` | An `EgressProxy` or proxy URL every connection goes through; `None` inherits the run's `Egress`, and `False` connects directly (see [Egress](#through-an-egress-proxy)). Incompatible with `cdp_url` (raises `UserError` unless `proxy=False`). |
 | `cdp_context` | `'new'` | Choose `'new'` for an isolated context or `'default'` for the default context's sign-ins and tabs. Only `'default'` requires a CDP endpoint and excludes `storage_state`. |
 
 ## Two of them

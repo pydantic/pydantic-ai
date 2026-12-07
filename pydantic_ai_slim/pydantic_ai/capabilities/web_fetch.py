@@ -104,7 +104,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         if isinstance(self.proxy, EgressProxy):
             # A malformed proxy fails where it is written, not on the first fetch.
             self.proxy.validate()
-        if self.proxy is not None and self.native is not False and self.local is None:
+        if self.proxy is not None and (self.local is None or self.local is False):
             raise UserError(
                 '`WebFetch(proxy=...)` requires `local=True`: provider-native web fetch runs on the model '
                 "provider's servers, where a local proxy does not apply. Pass `native=False` too to route every "
@@ -130,7 +130,7 @@ class WebFetch(NativeOrLocalTool[AgentDepsT]):
         if self.proxy is None:
             return False
         local = self.local
-        if local is None or isinstance(local, bool):
+        if local is True:
             return False
         if callable(local) or not isinstance(local, Tool):
             return True

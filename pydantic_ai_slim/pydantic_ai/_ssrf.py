@@ -403,13 +403,14 @@ def _normalized_host(host: str) -> str:
     before an exact-match comparison. Leaving the root label in would also bypass the
     allow/blocklists and skip the IP-literal fast path (e.g. `169.254.169.254.`).
 
-    Case is deliberately left alone here. `urlparse` has already lowercased a URL's host, and
-    the one part it leaves cased is an IPv6 zone identifier, which names an interface and *is*
-    case-sensitive (`if_nametoindex('ETH0')` is not `if_nametoindex('eth0')`) — so lowercasing
-    here would change which interface a `fe80::1%25ETH0` request goes out of. Entries are
-    case-folded in `_domain_key` instead, where the result is only ever compared, never dialed.
+    Case and any IPv6 zone identifier after `%` are deliberately left alone here. `urlparse` has
+    already lowercased a URL's host, and the part it leaves cased is an IPv6 zone identifier, which
+    names an interface and *is* case-sensitive (`if_nametoindex('ETH0')` is not `if_nametoindex('eth0')`)
+    and may itself end in `.` — so only the address before `%` is stripped. Entries are case-folded in
+    `_domain_key` instead, where the result is only ever compared, never dialed.
     """
-    return host.rstrip('.')
+    address, separator, zone = host.partition('%')
+    return f'{address.rstrip(".")}{separator}{zone}'
 
 
 def extract_host_and_port(url: str) -> tuple[str, str, int, bool]:
@@ -465,14 +466,10 @@ def _build_url(host: str, path: str, port: int, is_https: bool) -> str:
     scheme = 'https' if is_https else 'http'
     default_port = 443 if is_https else 80
 
-    # IPv6 addresses need brackets in URLs
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        if isinstance(ip_obj, ipaddress.IPv6Address):
-            host_part = f'[{host}]'
-        else:
-            host_part = host
-    except ValueError:
+    # IPv6 addresses (including RFC 6874 `%25zone` literals) need brackets in URLs
+    if _is_ipv6_host(host):
+        host_part = f'[{host}]'
+    else:
         host_part = host
 
     # Only include port if non-default
@@ -480,6 +477,15 @@ def _build_url(host: str, path: str, port: int, is_https: bool) -> str:
         host_part = f'{host_part}:{port}'
 
     return urlunparse((scheme, host_part, path, '', '', ''))
+
+
+def _is_ipv6_host(host: str) -> bool:
+    """Whether `host` (in URL `%25zone` or socket `%zone` form, unbracketed) is an IPv6 literal."""
+    address, _, _ = host.partition('%')
+    try:
+        return isinstance(ipaddress.ip_address(address), ipaddress.IPv6Address)
+    except ValueError:
+        return False
 
 
 def build_url_with_ip(resolved: ResolvedUrl) -> str:
@@ -837,12 +843,20 @@ async def _hop_target(
     hostname, path, port, is_https = extract_host_and_port(current_url)
     _check_domain(hostname, allowed_domains=allowed_domains, blocked_domains=blocked_domains)
     url = _build_url(hostname, path, port, is_https)
-    cookie_scope_request = httpx2.Request('GET', url)
     if proxy is not None:
-        return _HopTarget(hostname, port, is_https, url, {}, cookie_scope_request)
+        return _HopTarget(hostname, port, is_https, url, {}, httpx2.Request('GET', url))
     resolved = await validate_and_resolve_url(current_url, allow_local)
-    extensions = {'sni_hostname': hostname} if is_https else {}
-    return _HopTarget(hostname, port, is_https, build_url_with_ip(resolved), extensions, cookie_scope_request)
+    # RFC 6066 section 3 restricts TLS SNI `HostName` to DNS names; IP literals carry no SNI extension.
+    is_ip_literal = _parse_ip(_decode_zone_id(hostname)) is not None
+    extensions = {'sni_hostname': hostname} if is_https and not is_ip_literal else {}
+    return _HopTarget(
+        hostname,
+        port,
+        is_https,
+        build_url_with_ip(resolved),
+        extensions,
+        httpx2.Request('GET', url),
+    )
 
 
 def _hop_request_headers(
@@ -857,11 +871,8 @@ def _hop_request_headers(
     host = hostname
     # `urlparse` strips an IPv6 literal's brackets. `Host` needs them back (RFC 3986 §3.2.2), with or without a
     # port, on a default port too, matching the connect URL from build_url_with_ip.
-    try:
-        if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
-            host = f'[{host}]'
-    except ValueError:
-        pass
+    if _is_ipv6_host(host):
+        host = f'[{host}]'
     default_port = 443 if is_https else 80
     request_headers['Host'] = host if port == default_port else f'{host}:{port}'
     if max_bytes is not None and not any(k.lower() == 'accept-encoding' for k in request_headers):
