@@ -48,7 +48,7 @@ from typing_extensions import TypeAliasType, TypedDict
 try:
     from livekit import rtc
     from livekit.rtc.participant import PublishDataError, PublishTrackError
-except ImportError as _import_error:  # pragma: no cover
+except ImportError as _import_error:
     raise ImportError(
         'Please install the `livekit` package to use the Fish Audio Agents realtime model, '
         'you can use the `fishaudio-agents-realtime` optional group - '
