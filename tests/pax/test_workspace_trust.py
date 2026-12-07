@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import anyio
@@ -46,6 +47,14 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
+
+
+@pytest.fixture(autouse=True)
+def no_agent_import_directory() -> Iterator[None]:
+    """A launch through the CLI elsewhere in the suite records where it imported an agent; these tests start without one."""
+    record_agent_import_directory(imported=False)
+    yield
+    record_agent_import_directory(imported=False)
 
 
 def git(directory: Path, *args: str) -> str:
