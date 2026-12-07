@@ -115,10 +115,8 @@ async def review_call(ctx: RunContext[Any], call: ToolCallPart) -> bool:
     if not is_request_response_model(ctx.model):
         return False
     reviewer = ApprovalReviewer[Any](ctx.model, question=REVIEW_QUESTION, include_conversation=True)
-    cleared = await reviewer.handle_deferred_tool_calls(
-        replace(ctx, messages=_user_prompts(ctx.messages)), requests=DeferredToolRequests(approvals=[call])
-    )
-    return cleared is not None
+    review = await reviewer.review(replace(ctx, messages=_user_prompts(ctx.messages)), call)
+    return review.decision == 'approve'
 
 
 def _user_prompts(messages: Sequence[ModelMessage]) -> list[ModelMessage]:

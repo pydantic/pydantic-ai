@@ -544,11 +544,11 @@ class _RealtimeLikeModel(AbstractModel):
 
     @property
     def model_name(self) -> str:
-        return 'voice'
+        raise NotImplementedError
 
     @property
     def system(self) -> str:
-        return 'realtime'
+        raise NotImplementedError
 
 
 async def test_without_a_request_response_model_the_review_leaves_the_call_to_the_user() -> None:

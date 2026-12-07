@@ -2589,8 +2589,8 @@ that code mode's sandbox keeps the folder as the turn mounted it until the next 
 The mode is the `run.permissions` setting: `/permissions MODE` saves it as the default for new sessions too,
 and Settings, General edits it. It is harness [`Permissions`](../../../docs/harness/permissions.md), which checks
 the coding tools' file writes and commands, plus the built-in `cdp_browser` plugin holding each `browser_cdp` call
-for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before, except
-that `auto` reviews those annotated as not read-only. In `auto`, a reviewer model (the session's own, through harness
+for approval outside `full` mode and while plan mode is on; other tools, such as MCP servers', run as before. In
+`auto`, a reviewer model (the session's own, through harness
 [`ApprovalReviewer`](../../../docs/harness/approval-reviewer.md)) sees each command no rule decides, with your prompts
 but never tool results: it runs what it clears, and the rest asks you as above. File tools
 only reach files inside the session's folder, so `auto` lets them write. In `full` and `auto`, where code mode's

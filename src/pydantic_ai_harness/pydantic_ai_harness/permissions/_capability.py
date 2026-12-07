@@ -56,7 +56,7 @@ DEFAULT_ASK_COMMANDS: tuple[str, ...] = (
 """Regular expressions for the commands `'auto'` asks about: forced or recursive deletes, `git push` and
 history rewrites, `sudo`, network clients, and package installs. Each is searched for anywhere in the command."""
 
-_REVIEW_REASON = 'Auto mode asks about this call: no rule allows it, and no reviewer cleared it.'
+_REVIEW_REASON = 'Auto mode asks about this command: no rule allows it, and the review did not clear it.'
 
 
 class _Asked(BaseModel):
@@ -191,9 +191,8 @@ class Permissions(AbstractCapability[AgentDepsT]):
     """In `'auto'`, decides the calls no rule or mode decides, which otherwise run: `True` runs the call, and
     `False` holds it for the person like any other ask.
 
-    These are commands no rule allows and no `ask_commands` pattern matches, and calls to tools annotated
-    `read_only=False`. Calls approved or remembered before are not reviewed again, and a call whose arguments
-    validation or a hook changed is held for the person unreviewed.
+    These are the commands no rule allows and no `ask_commands` pattern matches. Calls approved or remembered before
+    are not reviewed again, and a call whose arguments validation or a hook changed is held for the person unreviewed.
     """
 
     remembered: MutableSet[RememberedApproval] = field(
@@ -334,12 +333,9 @@ class Permissions(AbstractCapability[AgentDepsT]):
             return _Decision('ask', 'mode', asked, asked.reason)
         if rule is not None:
             return _Decision('allow', 'rule', reason=rule.reason)
-        if self.review is not None and mode == 'auto':
-            if command is not None:
-                asked = _Asked(action='command', subject=command, reason=_REVIEW_REASON)
-                return _Decision('ask', 'mode', asked, _REVIEW_REASON, review=True)
-            if tool_def.annotations is not None and tool_def.annotations.read_only is False:
-                return _Decision('ask', 'mode', reason=_REVIEW_REASON, review=True)
+        if self.review is not None and mode == 'auto' and command is not None:
+            asked = _Asked(action='command', subject=command, reason=_REVIEW_REASON)
+            return _Decision('ask', 'mode', asked, _REVIEW_REASON, review=True)
         return _Decision('allow', 'mode')
 
     def _mode_asks(
