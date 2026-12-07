@@ -269,7 +269,7 @@ def _widening(current: str, written: str, saved: Settings) -> list[str] | None:
     changed = [
         name
         for name, value in new.items()
-        if old.get(name) != value
+        if (name not in old or old[name] != value)
         and (
             name not in SETTING_KEYS
             or any(widens(SETTING_KEYS[name], value, saved=baseline) for baseline in (saved, before))

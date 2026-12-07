@@ -196,6 +196,7 @@ async def test_the_terminal_prints_the_whole_rule_file_change_first(tmp_path: Pa
         ('.pax/settings.json', '{"permissions": "read-only", "theme": "default"}', '{"theme": "default"}', False),
         ('.pax/settings.json', '{"model": "x"}', '{"model": "x", "thinking": false}', True),
         ('.pax/settings.json', '{}', '{"theme": "no-such-theme"}', False),
+        ('.pax/settings.json', '{}', '{"hooks": null}', False),
         ('.pax/hooks.py', '', 'x', False),
     ],
 )

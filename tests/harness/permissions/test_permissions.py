@@ -918,6 +918,7 @@ class TestWriteRules:
             ('cat AGENTS.md', 'allow'),
             ('echo $(date) > AGENTS.md', 'ask'),
             ('p=AGENTS; printf x > "$p.md"', 'ask'),
+            ('mv docs/agents.md notes.md', 'ask'),
             ('echo $HOME', 'allow'),
         ],
     )
@@ -1025,6 +1026,14 @@ class TestWriteRules:
         assert (tmp_path / 'notes' / 'a.txt').read_text() == 'x'
         assert isinstance(result.output, DeferredToolRequests)
         assert [request.subject for request in permission_requests(result.output)] == ['notes/link']
+
+    @pytest.mark.parametrize(
+        ('command', 'verdict'), [('mv .pax old', 'ask'), ('rm -r a/.agents/skills', 'ask'), ('mv pax old', 'allow')]
+    )
+    async def test_commands_writing_a_protected_folder_ask(self, command: str, verdict: str) -> None:
+        rules = [PermissionRule('ask', writes=['.pax/*', '.agents/skills/*'])]
+
+        assert await _verdict(command, rules, 'full') == verdict
 
     async def test_an_allow_write_rule_allows_only_file_writes(self) -> None:
         rules = [PermissionRule('allow', writes=['notes/*'])]

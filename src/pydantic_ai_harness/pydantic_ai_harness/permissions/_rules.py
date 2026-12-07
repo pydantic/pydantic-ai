@@ -458,7 +458,11 @@ def _written(command: str | None, paths: Sequence[str], *, posix: bool) -> list[
 def _writes_match(
     rule: PermissionRule[Any], *, command: str | None, paths: Sequence[str], written: list[str] | None, posix: bool
 ) -> bool:
-    """Whether the paths a call writes match `rule.writes`: any of them for ask and deny, a file write's for allow."""
+    """Whether the paths a call writes match `rule.writes`: any of them for ask and deny, a file write's for allow.
+
+    Ask and deny ignore case, as a case-insensitive volume would, and also match a command writing a folder a glob
+    names, such as `mv .pax old` for `.pax/*`.
+    """
     if not rule.writes:
         return True
     if rule.verdict == 'allow':
@@ -467,9 +471,18 @@ def _writes_match(
             and bool(paths)
             and all(any(_arg_matches(rule, path, glob, posix=posix) for glob in rule.writes) for path in paths)
         )
-    return written is None or any(
-        _arg_matches(rule, value, glob, posix=posix) for value in written for glob in rule.writes
-    )
+    if written is None:
+        return True
+    globs = [glob.lower() for glob in rule.writes]
+    if command is not None:
+        globs += [folder for glob in globs for folder in _folders(glob)]
+    return any(_arg_matches(rule, value.lower(), glob, posix=posix) for value in written for glob in globs)
+
+
+def _folders(glob: str) -> list[str]:
+    """The folders `glob` names, such as `.agents` and `.agents/skills` for `.agents/skills/*`."""
+    parts = posixpath.normpath(glob).split('/')[:-1]
+    return ['/'.join(parts[: end + 1]) for end in range(len(parts))]
 
 
 def decide(
