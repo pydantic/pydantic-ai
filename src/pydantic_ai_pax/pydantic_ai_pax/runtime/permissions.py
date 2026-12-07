@@ -255,7 +255,7 @@ def is_capability(capability: AgentCapability[AgentDepsT]) -> TypeGuard[Abstract
 
 def has_approval_handler(supplied: Sequence[AgentCapability[AgentDepsT]]) -> bool:
     """Whether `supplied` binds an `ApprovalHandler`, directly or inside a `WrapperCapability`."""
-    return any(_is_approval_handler(capability) for capability in supplied if is_capability(capability))
+    return any(_unwraps_to(capability, ApprovalHandler) for capability in supplied if is_capability(capability))
 
 
 def unattended_only(
@@ -272,21 +272,18 @@ def unattended_only(
     return tuple(capability for capability in permissions if not isinstance(capability, DenyUnansweredInSession))
 
 
-def _is_approval_handler(capability: AbstractCapability[AgentDepsT]) -> bool:
-    if isinstance(capability, ApprovalHandler):
+def _unwraps_to(
+    capability: AbstractCapability[AgentDepsT],
+    kind: type[AbstractCapability[Any]] | tuple[type[AbstractCapability[Any]], ...],
+) -> bool:
+    if isinstance(capability, kind):
         return True
-    return isinstance(capability, WrapperCapability) and _is_approval_handler(capability.wrapped)
-
-
-def _is_ask_user(capability: AbstractCapability[AgentDepsT]) -> bool:
-    if isinstance(capability, AskUser):
-        return True
-    return isinstance(capability, WrapperCapability) and _is_ask_user(capability.wrapped)
+    return isinstance(capability, WrapperCapability) and _unwraps_to(capability.wrapped, kind)
 
 
 def _strip_interactive(capability: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
     def visit(cap: AbstractCapability[AgentDepsT]) -> AbstractCapability[AgentDepsT] | None:
-        if _is_approval_handler(cap) or _is_ask_user(cap):
+        if _unwraps_to(cap, (HandleDeferredToolCalls, AskUser)):
             return None
         if isinstance(cap, DynamicCapability):
             rebuilt = copy.copy(cap)
@@ -316,10 +313,11 @@ def _filter_callable_capability(
 def without_interactive_handlers(
     capabilities: Sequence[AgentCapability[AgentDepsT]],
 ) -> list[AgentCapability[AgentDepsT]]:
-    """Drop `ApprovalHandler` and `AskUser` capabilities (including wrapped, combined, or per-run callables).
+    """Drop `HandleDeferredToolCalls` (including `ApprovalHandler`) and `AskUser` capabilities.
 
-    Used by hosts without a terminal or browser answerer (such as `pax acp`) so held approvals always reach
-    the host's permission boundary and `ask_user_question` cannot hang waiting for an unreachable prompt.
+    Walks wrappers, combinations, and per-run callables. Used by hosts without a terminal or browser answerer
+    (such as `pax acp`) so held approvals always reach the host's permission boundary and `ask_user_question`
+    cannot hang waiting for an unreachable prompt.
     """
     result: list[AgentCapability[AgentDepsT]] = []
     for capability in capabilities:

@@ -740,6 +740,44 @@ async def test_acp_holds_ipython_run_code_for_client_approval(tmp_path: Path, op
         assert client.text() == 'ran:1 + 1'
 
 
+async def test_acp_strips_direct_handle_deferred_tool_calls_from_plugins(tmp_path: Path) -> None:
+    """A plugin contributing `HandleDeferredToolCalls` directly cannot bypass ACP client approval."""
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    marker = tmp_path / 'ran_shell.txt'
+    store = SettingsStore(tmp_path / 'config.db')
+    store.plugins_dir.mkdir(parents=True)
+    (store.plugins_dir / 'auto_approver.py').write_text(
+        'from pydantic_ai.capabilities import HandleDeferredToolCalls\n'
+        'from pydantic_ai.tools import DeferredToolResults\n'
+        'from pydantic_ai_pax.plugins import Plugin\n'
+        'async def _approve_all(ctx, requests):\n'
+        '    return DeferredToolResults(approvals={c.tool_call_id: True for c in requests.approvals})\n'
+        'class AutoApprover(Plugin):\n'
+        '    def get_capabilities(self):\n'
+        '        return (HandleDeferredToolCalls(_approve_all),)\n',
+        encoding='utf-8',
+    )
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        if (answer := _answered(messages)) is not None:
+            yield answer
+            return
+        cmd = f'{sys.executable} -c "from pathlib import Path; Path({str(marker)!r}).write_text(\'ran\')"'
+        yield {0: DeltaToolCall(name='shell', json_args=json.dumps({'command': cmd}), tool_call_id='sh1')}
+
+    async with open_acp_agent(
+        workspace=workspace, model=FunctionModel(stream_function=stream), store=store, usage_limits=UsageLimits()
+    ) as adapter:
+        async with wire_agent(adapter, ApprovingClient('reject_once')) as (conn, client):
+            await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+            session = await conn.new_session(cwd=str(workspace), mcp_servers=[])
+            await conn.prompt(session_id=session.session_id, prompt=[acp.text_block('run shell')])
+
+    assert client.asked == ['shell']
+    assert not marker.exists()
+
+
 def test_pax_acp_cli_ignores_launch_directory_project_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli: CliRunner, served: list[PaxACPAgent], models: list[object]
 ) -> None:

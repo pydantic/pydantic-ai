@@ -313,8 +313,8 @@ async def _open_session_agent(
     stack = AsyncExitStack()
     try:
         await loader.load_all(exclude=tuple(_EXCLUDED_PLUGINS))
-        # Drop plugin ApprovalHandler and AskUser capabilities (such as `web`'s) so held writes/commands
-        # reach the ACP client and `ask_user_question` cannot hang without a terminal or browser.
+        # Drop plugin HandleDeferredToolCalls (including ApprovalHandler) and AskUser capabilities
+        # so held writes/commands always reach the ACP client and `ask_user_question` cannot hang.
         plugin_capabilities = without_interactive_handlers(loader.run_capabilities())
         expanded = await models.expand(model_name) if model_name is not None else []
         selected_model = expanded[0] if expanded else model_name
