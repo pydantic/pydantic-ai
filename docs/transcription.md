@@ -202,6 +202,12 @@ It supports remote URL passthrough, multi-language code-switching (`nova-3`), di
 timestamps, `keyterms` (`nova-3`), smart formatting, multichannel billing, and PII redaction via
 [`DeepgramTranscriptionSettings`][pydantic_ai.transcription.deepgram.DeepgramTranscriptionSettings].
 
+!!! note "Query-string logging for `keyterms`"
+    Deepgram passes `keyterms` and `deepgram_keywords` in the `/v1/listen` URL query string. Deployments passing
+    sensitive terms (such as patient or customer names) should strip query strings from HTTP client and proxy logs
+    (or raise the `httpx2` logger level above `INFO`) in addition to setting `include_content=False` and
+    `deepgram_redact_usage=True`.
+
 ### AssemblyAI
 
 [`AssemblyAITranscriptionModel`][pydantic_ai.transcription.assemblyai.AssemblyAITranscriptionModel] uses AssemblyAI's

@@ -112,6 +112,12 @@ class DeepgramTranscriptionModel(TranscriptionModel):
     supporting native remote URL passthrough (`{"url": ...}`), raw binary uploads, query-parameter
     configuration (including `extra_query`), speaker diarization, Nova-3 multilingual code-switching
     and `keyterms`, and multichannel duration billing.
+
+    Note:
+        Deepgram passes `keyterms` and `deepgram_keywords` in the `/v1/listen` URL query string. Deployments
+        passing sensitive terms (such as patient or customer names) should strip query strings from HTTP client
+        and proxy logs (or raise the `httpx2` logger level above `INFO`) in addition to setting
+        `include_content=False` and `deepgram_redact_usage=True`.
     """
 
     _model_name: DeepgramTranscriptionModelName = field(repr=False)
@@ -196,6 +202,8 @@ class DeepgramTranscriptionModel(TranscriptionModel):
         url = f'{self.base_url}/v1/listen'
         timeout = settings.get('timeout')
         params = tuple(query_params)
+        final_url = self._provider.client.build_request('POST', url, params=params).url
+        _validate_final_query_params(list(final_url.params.multi_items()))
         body, content, content_type = await self._prepare_payload(audio, settings)
         request_headers = merge_headers(headers, {'Content-Type': content_type}) if content_type else headers
         try:
@@ -312,7 +320,7 @@ def _build_query_params(
     extra_query = settings.get('extra_query')
     _validate_extra_query(settings, extra_query)
     merged = merge_extra_query(params, extra_query)
-    _validate_entity_redaction_languages(merged)
+    _validate_final_query_params(merged)
     return merged
 
 
@@ -323,13 +331,12 @@ def _validate_extra_query(
     if not extra_query:
         return
     extra_keys_lower = {k.lower() for k in extra_query}
-    if not _RESERVED_EXTRA_QUERY_KEYS.isdisjoint(extra_keys_lower):
-        raise UserError(
-            'Deepgram `callback` and `callback_method` query parameters are not supported by `transcribe()`, '
-            'which expects an inline transcript response.'
-        )
-    if settings.get('deepgram_mip_opt_out') is not None and 'mip_opt_out' in extra_keys_lower:
-        raise UserError('Cannot set both `deepgram_mip_opt_out` and `extra_query["mip_opt_out"]`.')
+    for setting_key, wire_key in (
+        ('deepgram_redact_usage', 'redact_usage'),
+        ('deepgram_mip_opt_out', 'mip_opt_out'),
+    ):
+        if settings.get(setting_key) is not None and wire_key in extra_keys_lower:
+            raise UserError(f'Cannot set both `{setting_key}` and `extra_query[{wire_key!r}]`.')
 
 
 def _is_english_tag(tag: str) -> bool:
@@ -337,7 +344,12 @@ def _is_english_tag(tag: str) -> bool:
     return lower == 'en' or lower.startswith('en-')
 
 
-def _validate_entity_redaction_languages(params: list[tuple[str, str]]) -> None:
+def _validate_final_query_params(params: list[tuple[str, str]]) -> None:
+    if any(key.lower() in _RESERVED_EXTRA_QUERY_KEYS for key, _ in params):
+        raise UserError(
+            'Deepgram `callback` and `callback_method` query parameters are not supported by `transcribe()`, '
+            'which expects an inline transcript response.'
+        )
     if not any(key.lower() == 'redact' and val.lower() not in _NUMBER_ONLY_REDACT_VALUES for key, val in params):
         return
     for key, val in params:

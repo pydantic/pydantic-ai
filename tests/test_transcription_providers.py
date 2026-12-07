@@ -785,6 +785,14 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
                 extra_query={'mip_opt_out': False},
             ),
         )
+    with pytest.raises(UserError, match='deepgram_redact_usage'):
+        await model.transcribe(
+            AudioUrl('https://example.com/no-extra.wav'),
+            settings=DeepgramTranscriptionSettings(
+                deepgram_redact_usage=True,
+                extra_query={'redact_usage': False},
+            ),
+        )
     with pytest.raises(UserError, match='Cannot override `url`'):
         await model.transcribe(
             AudioUrl('https://example.com/approved.wav'),
@@ -795,6 +803,15 @@ async def test_deepgram_transcription_url_binary_query_params_and_errors(monkeyp
             AudioUrl('https://example.com/approved.wav'),
             settings={'extra_query': {'callback': 'https://user:secret@hook.example/cb'}},
         )
+    # Client default `params` cannot smuggle `callback` past query validation
+    cb_client = httpx2.AsyncClient(
+        params={'callback': 'https://hook.example/cb'},
+        transport=httpx2.MockTransport(lambda req: httpx2.Response(200, json={})),
+    )
+    with pytest.raises(UserError, match='callback'):
+        await DeepgramTranscriptionModel(
+            'nova-3', provider=DeepgramProvider(api_key='dg-test', http_client=cb_client)
+        ).transcribe(AUDIO)
     # Deepgram entity redaction (`pii`) works on English, rejected on multilingual / non-English / detect_language
     await model.transcribe(
         AudioUrl('https://example.com/en.wav'),
