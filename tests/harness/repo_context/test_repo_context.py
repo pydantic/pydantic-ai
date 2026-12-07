@@ -53,6 +53,7 @@ from pydantic_ai_harness.repo_context import (
 )
 from pydantic_ai_harness.repo_context._inventory import scan_assets
 from pydantic_ai_harness.repo_context._loader import (
+    context_file_label,
     discover_autoload_files,
     find_dir_context_file,
 )
@@ -1840,6 +1841,10 @@ class TestNestedTraversal:
                 ),
             ],
         ).run('go', workspace=LocalWorkspaceBackend(working_dir=tmp_path))
+
+
+def test_a_context_file_outside_the_working_directory_keeps_its_path() -> None:
+    assert context_file_label(Path('/other/AGENTS.md'), Path('/repo')) == '/other/AGENTS.md'
 
 
 class TestWalkUpAuthority:

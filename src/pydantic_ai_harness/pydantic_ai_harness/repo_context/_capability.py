@@ -645,10 +645,6 @@ class RepoContext(AbstractCapability[AgentDepsT]):
     ) -> None:
         key = str(directory)
         context_file = await find_dir_context_file(ctx.workspace, directory, self.filenames)
-        # `_enqueue_context` skipped it if it was already surfaced, but parallel traversals can probe the same
-        # directory concurrently, so check again after the await.
-        if self._surfaced(key, in_history):
-            return
         self._checked_dirs.add(key)
         if context_file is None:
             return
