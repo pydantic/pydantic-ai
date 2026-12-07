@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import importlib.util
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1716,6 +1717,21 @@ class TestProtectedCommandWords:
         """Quoted, `[work]` is literal to the shell, so it names the protected folder as written, not as a pattern."""
         commands = ["cp x '/repo/[work]/config.db'", "cp x '/repo/[other]/config.db'"]
         assert await _held(*map(_command, commands), paths=[glob.escape('/repo/[work]/config.db')]) == commands[:1]
+
+    async def test_quoted_braces_are_matched_as_written(self) -> None:
+        """Quoted, `{old,new}` is literal to the shell, so it names the protected file as written, not expanded."""
+        commands = ["rm '/tmp/settings{old,new}.db'", "rm '/tmp/settings{a,b}.db'"]
+        assert await _held(*map(_command, commands), paths=['/tmp/settings{old,new}.db']) == commands[:1]
+
+    async def test_a_path_with_a_leading_double_slash_names_the_same_file(self) -> None:
+        commands = ['echo x > //home/alice/config.db', 'echo x > //home/alice/other.db']
+        assert await _held(*map(_command, commands), paths=['/home/alice/config.db']) == commands[:1]
+
+    async def test_an_unclosed_qualifier_is_read_quickly(self) -> None:
+        command = 'echo x > out (' + 'D' * 60000
+        start = time.perf_counter()
+        await _held(_command(command))
+        assert time.perf_counter() - start < 2
 
     async def test_a_command_whose_words_expand_too_far_counts_as_protected_quickly(self) -> None:
         braces = ''.join('{' + ','.join(f'{letter * 60}{i}' for i in range(8)) + '}' for letter in 'xy')

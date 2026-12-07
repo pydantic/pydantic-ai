@@ -399,13 +399,16 @@ def _word_locations(word: str, paths: WorkspacePaths, cwd: str | None, *, posix:
     locations = [location if cwd is None else paths.join(cwd, location) for location in braced]
     if any(_names_a_dot(location if posix else location.replace('\\', '/'), posix=posix) for location in locations):
         return None
-    return [paths.normpath(location) for location in locations]
+    normalized = [paths.normpath(location) for location in locations]
+    # POSIX keeps a leading `//`, which Linux reads as `/`.
+    return normalized + [location[1:] for location in normalized if posix and location.startswith('//')]
 
 
 def _braces(word: str) -> list[str] | None:
-    """The words bash's brace expansion makes of `word`, as `a{b,c}` makes `ab` and `ac`; `None` past `_BRACE_LIMIT`.
+    """`word` and the words bash's brace expansion makes of it, as `a{b,c}` makes `ab` and `ac`; `None` past the limit.
 
-    A sequence such as `{1..3}` becomes `*`, a pattern that matches its values.
+    A sequence such as `{1..3}` becomes `*`, a pattern that matches its values. `word` itself counts too, as quoted
+    or escaped braces are kept as written.
     """
     pending = [word]
     done: list[str] = []
@@ -419,7 +422,7 @@ def _braces(word: str) -> list[str] | None:
             pending += [current[:start] + alternative + current[end + 1 :] for alternative in alternatives]
         if len(pending) + len(done) > _BRACE_LIMIT:
             return None
-    return done
+    return done if done == [word] else [word, *done]
 
 
 def _brace_group(word: str) -> tuple[int, int, list[str]] | None:
@@ -489,7 +492,7 @@ def _names_a_dot(location: str, *, posix: bool) -> bool:
     )
 
 
-_DOT_QUALIFIER = re.compile(r'\([^()\s]*D[^()\s]*\)')
+_DOT_QUALIFIER = re.compile(r'\([^()D\s]*D[^()\s]*\)')
 """A zsh glob qualifier with `D`, which lets every wildcard of its pattern match a leading `.`, not only its own."""
 
 _PROVIDER = re.compile(r'^(?:microsoft\.powershell\.core\\)?filesystem::', re.IGNORECASE)
