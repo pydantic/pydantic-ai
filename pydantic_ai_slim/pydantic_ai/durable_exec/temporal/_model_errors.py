@@ -15,7 +15,7 @@ encoded, fails as Temporal's `ActivityError` as before.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any, cast
@@ -44,7 +44,12 @@ from ...exceptions import (
 from ...messages import ModelResponse
 from .._model_error_codec import decode_model_error as _decode, encode_model_error as _encode
 from .._retry_after import model_error_retry_after
-from .._utils import mark_streamed_before_failing, streamed_before_failing
+from .._utils import (
+    mark_resolved_output_mode,
+    mark_streamed_before_failing,
+    resolved_output_mode,
+    streamed_before_failing,
+)
 
 _DETAILS_KEY = 'pydantic_ai_model_error'
 """Marks the `ApplicationError` detail that holds an encoded model error."""
@@ -53,6 +58,9 @@ _STREAMED_KEY = 'pydantic_ai_streamed_before_failing'
 """The detail that holds what a streamed request produced before the error ended it; see `mark_streamed_before_failing`."""
 
 _response_adapter: TypeAdapter[ModelResponse] = TypeAdapter(ModelResponse)
+
+_OUTPUT_MODE_KEY = 'pydantic_ai_resolved_output_mode'
+"""The optional detail that holds the output mode a failed stream resolved `'auto'` to; see `mark_resolved_output_mode`."""
 
 _ATTEMPT_TIMING_KEY = 'pydantic_ai_attempt_timing'
 """The detail that holds when the activity's model request started and how long it ran; see `mark_attempt_timing`."""
@@ -127,6 +135,8 @@ def _crossing_details(error: ModelAPIError) -> tuple[dict[str, Any], ...]:
     detail: dict[str, Any] = {_DETAILS_KEY: encoded}
     if (streamed := streamed_before_failing(error)) is not None:
         detail[_STREAMED_KEY] = _response_adapter.dump_python(streamed, mode='json')
+    if (output_mode := resolved_output_mode(error)) is not None:
+        detail[_OUTPUT_MODE_KEY] = output_mode
     return ({**detail, **_timing_detail(error)},)
 
 
@@ -155,6 +165,21 @@ def _next_retry_delay(error: ModelAPIError) -> timedelta | None:
     maximum_interval = policy.maximum_interval or policy.initial_interval * 100
     delay = model_error_retry_after(error, maximum=maximum_interval.total_seconds())
     return None if delay is None else timedelta(seconds=delay)
+
+
+def shortest_next_retry_delay(errors: Sequence[BaseException]) -> timedelta | None:
+    """The delay before retrying a failure made up of `errors`, all retryable: the shortest any provider asked for.
+
+    Only when every error is a model error with a `retry_after`, as an error without one, like a 503 with no
+    `Retry-After`, might not recur on the retry policy's own backoff. Each delay is capped as `_next_retry_delay` caps it.
+    """
+    delays: list[timedelta] = []
+    for error in errors:
+        delay = _next_retry_delay(error) if isinstance(error, ModelAPIError) else None
+        if delay is None:
+            return None
+        delays.append(delay)
+    return min(delays, default=None)
 
 
 _ERROR_CATEGORIES = (
@@ -247,6 +272,8 @@ def _rebuild(application_error: ApplicationError) -> ModelAPIError | Unsupported
         return None
     if (streamed := detail.get(_STREAMED_KEY)) is not None:
         mark_streamed_before_failing(error, _response_adapter.validate_python(streamed))
+    if (output_mode := detail.get(_OUTPUT_MODE_KEY)) in ('tool', 'native', 'prompted'):
+        mark_resolved_output_mode(error, output_mode)
     _restore_timing(error, detail)
     return error
 

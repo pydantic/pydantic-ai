@@ -26,16 +26,17 @@ from pydantic_ai.messages import (
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDenied
 from pydantic_ai.toolsets.abstract import ToolsetTool
+from pydantic_ai_harness._plan_mode_kinds import EXIT_PLAN_MODE_KIND
 from pydantic_ai_harness.guardrails._capability import input_guardrails_allow
 
 FOLD_INTO_CODE_MODE = 'fold_into_code_mode'
 """Tool metadata key that, set to `True`, lets `CodeMode` and `IPythonCodeMode` fold a code-execution tool into
 the sandbox anyway, keeping its `code_arg_name` for whatever else reads it."""
 
-_UNSANDBOXED_TOOL_KINDS = frozenset({'tool-search', 'capability-load', COMPUTER_KIND.id})
-"""Kinds of tools that stay native: the framework's control tools, which drive tool search and capability loading, and
-`ComputerUse`'s `computer` tool. The model has to see the `computer` tool's screenshot, and code calling it would hide
-the screenshot."""
+_UNSANDBOXED_TOOL_KINDS = frozenset({'tool-search', 'capability-load', COMPUTER_KIND.id, EXIT_PLAN_MODE_KIND.id})
+"""Kinds of tools that stay native: the framework's control tools, which drive tool search and capability loading,
+`ComputerUse`'s `computer` tool (the model has to see its screenshot), and `PlanMode`'s `exit_plan_mode` tool
+(so the approval gate stays directly callable even when code execution is blocked or restricted)."""
 
 BUILTIN_NAMES = frozenset(dir(builtins))
 """Every CPython builtin, which no sandboxed tool may be named after.

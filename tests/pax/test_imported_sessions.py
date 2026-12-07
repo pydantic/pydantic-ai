@@ -592,12 +592,14 @@ def test_claude_code_import_keeps_what_the_model_saw(tmp_path: Path) -> None:
     assert context(unknown)[0] == 'meta'
     assert isinstance(done, ModelResponse) and done.parts == [TextPart('Done')]
     note, listing = closing.parts
-    assert context(note)[1].endswith('before it reported; the list follows.')
+    child_id = claude_code_sessions.tasks(path, 'conversation')[1].id
+    assert context(note)[1].endswith('has none. The list follows.')
     assert context(listing) == (
         'sub_agents',
+        'These reported:\n'
         f'- Claude Code agent abc is task {task_id} (general-purpose: Review)\n'
-        f'- Claude Code agent child is task {claude_code_sessions.tasks(path, "conversation")[1].id} '
-        '(general-purpose: )',
+        'These stopped before they reported:\n'
+        f'- Claude Code agent child is task {child_id} (general-purpose: )',
     )
     assert claude_code_sessions.header(path) == Header(
         native_id=CLAUDE_ID, cwd=str(tmp_path), title='My name', named=True
@@ -721,6 +723,63 @@ def test_codex_note_names_nothing_a_file_wrote(tmp_path: Path) -> None:
         for message in messages
         for part in message.parts
         if isinstance(part, ImportNotePart)
+    )
+
+
+@pytest.mark.parametrize('present', [('done', 'cut'), ('done',), ('cut',)], ids=['both', 'reported', 'stopped'])
+def test_claude_code_closing_note_does_not_call_a_compacted_report_stopped(
+    tmp_path: Path, present: tuple[str, ...]
+) -> None:
+    """The note lists reported and stopped sub-agents under their own sentence, and leaves out an empty one."""
+    model = 'claude-opus-5'
+    path = write_jsonl(
+        Path.home() / '.claude' / 'projects' / '-work' / f'{CLAUDE_ID}.jsonl',
+        [
+            {**claude_entry('old', None, 'user', 'Delegate'), 'cwd': str(tmp_path)},
+            # The report arrived before the compaction, so it is not in the imported history.
+            claude_entry('hb', 'old', 'user', 'Reported', isMeta=True),
+            {'type': 'system', 'subtype': 'compact_boundary', 'uuid': 'boundary', 'parentUuid': None},
+            claude_entry('summary', 'boundary', 'user', 'Summary', isCompactSummary=True),
+            claude_entry('u1', 'summary', 'user', 'Next'),
+            claude_entry('a1', 'u1', 'assistant', [{'type': 'text', 'text': 'Done'}], model=model),
+        ],
+    )
+    agents = path.with_suffix('') / 'subagents'
+    if 'done' in present:
+        write_jsonl(
+            agents / 'agent-done.jsonl',
+            [
+                claude_entry('d1', None, 'user', 'Check', isSidechain=True),
+                claude_entry(
+                    'd2', 'd1', 'assistant', [{'type': 'text', 'text': 'All fine'}], model=model, isSidechain=True
+                ),
+            ],
+        )
+        (agents / 'agent-done.meta.json').write_text(json.dumps({'description': 'Check'}))
+    if 'cut' in present:
+        write_jsonl(agents / 'agent-cut.jsonl', [claude_entry('c1', None, 'user', 'Look deeper', isSidechain=True)])
+        (agents / 'agent-cut.meta.json').write_text(json.dumps({'description': 'Dig'}))
+    tasks = {
+        'done' if task.outcome == 'ok' else 'cut': task for task in claude_code_sessions.tasks(path, 'conversation')
+    }
+    reported = [
+        f'- Claude Code agent done is task {done.id} (general-purpose: Check)' for done in [tasks.get('done')] if done
+    ]
+    stopped = [f'- Claude Code agent cut is task {cut.id} (general-purpose: Dig)' for cut in [tasks.get('cut')] if cut]
+    if done := tasks.get('done'):
+        assert done.output == 'All fine'
+    if cut := tasks.get('cut'):
+        assert cut.outcome == 'cancelled'
+    assert sorted(tasks) == sorted(present)
+    note, listing = claude_code_sessions.messages(path)[-1].parts[:2]
+    assert context(note)[1].endswith(
+        "is its task's output; one that stopped before it reported has none. The list follows."
+    )
+    assert context(listing)[1] == '\n'.join(
+        [
+            *(['These reported:', *reported] if reported else []),
+            *(['These stopped before they reported:', *stopped] if stopped else []),
+        ]
     )
 
 
@@ -1942,7 +2001,12 @@ def test_update_restarts_where_the_terminal_session_moved(
     """
     project, other, native_id = imported_project(tmp_path, 'claude')
     monkeypatch.chdir(other)
-    for name in ('CLAI_RELAUNCH_WORKSPACE', 'CLAI_RELAUNCH_WORKTREE'):
+    for name in (
+        'PAX_RELAUNCH_WORKSPACE',
+        'PAX_RELAUNCH_WORKTREE',
+        'CLAI_RELAUNCH_WORKSPACE',
+        'CLAI_RELAUNCH_WORKTREE',
+    ):
         # Restored to unset once the test ends.
         monkeypatch.setenv(name, '')
         monkeypatch.delenv(name)
@@ -1980,7 +2044,10 @@ def test_update_restarts_where_the_terminal_session_moved(
     cli.run()
     [(cwd, argv)] = execs
     assert cwd == other
+    assert 'PAX_RELAUNCH_WORKTREE' not in os.environ
     assert ('CLAI_RELAUNCH_WORKTREE' in os.environ) is not left
+    assert 'PAX_RELAUNCH_WORKSPACE' not in os.environ
+    assert os.environ['CLAI_RELAUNCH_WORKSPACE'] == str(project)
     assert ('Worktree kept at' in capsys.readouterr().err) is left
     monkeypatch.setattr(worktrees, 'current_worktree', lambda: None)
     monkeypatch.setattr('sys.argv', argv)

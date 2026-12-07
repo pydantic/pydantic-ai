@@ -193,6 +193,17 @@ async def test_json_fallback_when_no_editor_runs(tmp_path: Path) -> None:
     assert script.opened == ['choice', 'text', 'choice', 'text', 'choice', 'text', 'choice']
 
 
+async def test_json_dialog_refuses_json_with_an_oversized_integer(tmp_path: Path) -> None:
+    """JSON `json.loads` rejects for an integer past the digit limit opens as it is, and the dialog refuses it."""
+    oversized = '{"command": ' + '1' * 5_000 + '}'
+    form = ServerForm(MCPStore(tmp_path / 'config'))
+    form.config = oversized
+    dialogs = ScriptedDialogs([Pick(value='json'), Type(text=oversized)])
+    with pytest.raises(AssertionError, match='Invalid JSON'):
+        await run_form(form, dialogs, editor=lambda _: None)
+    assert dialogs.asked[1].initial == oversized
+
+
 async def test_without_an_editor_the_dialog_edits_the_indented_json(tmp_path: Path) -> None:
     """As the web UI asks: the JSON as it is, which its dialog edits over several lines."""
     form = ServerForm(MCPStore(tmp_path / 'config'))
@@ -299,7 +310,7 @@ def test_editor_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 async def test_project_file_trust(tmp_path: Path) -> None:
     command, store = make(tmp_path)
-    assert 'No .clai/mcp_servers.json' in await command(['trust'])
+    assert 'No .pax/mcp_servers.json' in await command(['trust'])
     project = tmp_path / 'repo' / PROJECT_MCP_FILE
     project.parent.mkdir()
     project.write_text('{"servers": {"team": {"type": "stdio", "command": "team-server"}}}')
@@ -582,3 +593,120 @@ def test_oauth_toggle_restores_a_short_timeout(tmp_path: Path) -> None:
     form.toggle_oauth()
     form.toggle_oauth()
     assert json.loads(form.config)['timeout'] == 330, 'a timeout the user chose is kept'
+
+
+async def test_mcp_project_file_prefers_pax_and_falls_back_to_clai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`.pax/mcp_servers.json` shadows `.clai/mcp_servers.json`, and revoking clears shadowed legacy trust too."""
+    repo = tmp_path / 'repo'
+    (repo / '.git').mkdir(parents=True)
+    legacy = repo / '.clai' / 'mcp_servers.json'
+    legacy.parent.mkdir(parents=True)
+    legacy_json = json.dumps({'servers': {'legacy-srv': {'type': 'http', 'url': 'https://legacy.example/mcp'}}})
+    legacy.write_text(legacy_json)
+    monkeypatch.chdir(repo)
+
+    store = MCPStore(tmp_path / 'config')
+    command = MCPCommand(servers=MCPServers(store))
+    assert store.project_files() == [legacy]
+    store.trust(legacy)
+    assert set(store.project_servers()[legacy]) == {'legacy-srv'}
+    assert store.revoke(legacy) == [legacy]
+    assert store.project_servers() == {}
+    store.trust(legacy)
+
+    pax_file = repo / PROJECT_MCP_FILE
+    pax_file.parent.mkdir(parents=True)
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert store.project_files() == [pax_file]
+    store.trust(pax_file)
+    assert set(store.project_servers()[pax_file]) == {'pax-srv'}
+    assert legacy not in store.project_servers()
+
+    # Revoking trust while `.pax/` shadows `.clai/` clears both approvals, so deleting `.pax/` does not re-enable `.clai/`.
+    result = await command(['trust', 'revoke'])
+    assert str(pax_file) in result and str(legacy) in result
+    pax_file.unlink()
+    assert store.project_servers() == {}
+
+    # Revoking also clears an approved `.clai/` file removed during migration, so restoring it later requires trust again.
+    store.trust(legacy)
+    legacy.unlink()
+    pax_file.write_text(json.dumps({'servers': {'pax-srv': {'type': 'http', 'url': 'https://pax.example/mcp'}}}))
+    assert str(legacy) in await command(['trust', 'revoke'])
+    pax_file.unlink()
+    legacy.write_text(legacy_json)
+    assert store.project_servers() == {}
+
+    # A nested `.pax/` shadowing an ancestor `.clai/` also clears the ancestor approval on `/mcp trust revoke`.
+    store.trust(legacy)
+    nested = repo / 'sub'
+    nested_pax = nested / PROJECT_MCP_FILE
+    nested_pax.parent.mkdir(parents=True)
+    nested_pax.write_text(json.dumps({'servers': {'sub-srv': {'type': 'http', 'url': 'https://sub.example/mcp'}}}))
+    nested_store = MCPStore(tmp_path / 'config', workspace=nested)
+    nested_command = MCPCommand(servers=MCPServers(nested_store))
+    await nested_command(['trust', 'revoke'])
+    nested_pax.unlink()
+    assert nested_store.project_servers() == {}
+
+
+@pytest.mark.parametrize('config_path', [CLAUDE_MCP_FILE, PROJECT_MCP_FILE])
+async def test_project_stdio_relative_commands_anchor_to_project_root(tmp_path: Path, config_path: Path) -> None:
+    """Relative stdio commands anchor to the project folder; bare, absolute, remote, `cwd`, and user servers do not."""
+    repo = tmp_path / 'repo'
+    nested = repo / 'pkg' / 'sub'
+    (repo / '.git').mkdir(parents=True)
+    nested.mkdir(parents=True)
+    absolute = str((tmp_path / 'bin' / 'mcp-server').resolve())
+
+    servers_raw: dict[str, object] = {
+        'dot-rel': {'type': 'stdio', 'command': './scripts/mcp-server', 'cwd': 'work'},
+        'plain-rel': {'type': 'stdio', 'command': 'scripts/mcp-server'},
+        'parent-rel': {'type': 'stdio', 'command': '../shared/mcp-server'},
+        'bare': {'type': 'stdio', 'command': 'npx', 'args': ['-y', 'some-server']},
+        'abs': {'type': 'stdio', 'command': absolute},
+        'remote': {'type': 'http', 'url': 'https://example.com/mcp'},
+    }
+    mcp_file = repo / config_path
+    mcp_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {'mcpServers': servers_raw} if config_path == CLAUDE_MCP_FILE else {'servers': servers_raw}
+    mcp_file.write_text(json.dumps(payload))
+
+    store = MCPStore(tmp_path / 'config', workspace=nested)
+    store.trust(mcp_file.resolve())
+    store.put('user-rel', stdio('./scripts/user-server'))
+    command = MCPCommand(servers=MCPServers(store))
+
+    root = repo.resolve()
+    by_name = {entry.name: entry.server for entry in command.servers.entries()}
+    dot_rel = by_name['dot-rel']
+    plain_rel = by_name['plain-rel']
+    parent_rel = by_name['parent-rel']
+    bare = by_name['bare']
+    abs_srv = by_name['abs']
+    user_rel = by_name['user-rel']
+
+    assert isinstance(dot_rel, StdioServer)
+    assert dot_rel.command == str(root / './scripts/mcp-server')
+    assert dot_rel.cwd == 'work', 'relative cwd stays session-relative'
+    assert isinstance(plain_rel, StdioServer) and plain_rel.command == str(root / 'scripts/mcp-server')
+    assert isinstance(parent_rel, StdioServer) and parent_rel.command == str(root / '../shared/mcp-server')
+    assert isinstance(bare, StdioServer) and bare.command == 'npx'
+    assert isinstance(abs_srv, StdioServer) and abs_srv.command == absolute
+    assert isinstance(by_name['remote'], HTTPServer)
+    assert isinstance(user_rel, StdioServer) and user_rel.command == './scripts/user-server'
+    assert f'target   {root / "scripts/mcp-server"}' in await command(['status', 'dot-rel'])
+
+    # A closer project file in a subdirectory anchors against its own folder, not the repository root.
+    sub_file = (repo / 'pkg') / config_path
+    sub_file.parent.mkdir(parents=True, exist_ok=True)
+    sub_server = {'local': {'type': 'stdio', 'command': './scripts/mcp-server'}}
+    sub_file.write_text(
+        json.dumps({'mcpServers': sub_server} if config_path == CLAUDE_MCP_FILE else {'servers': sub_server})
+    )
+    store.trust(sub_file.resolve())
+    sub_entry = command.servers.get('local').server
+    assert isinstance(sub_entry, StdioServer)
+    assert sub_entry.command == str((repo / 'pkg').resolve() / './scripts/mcp-server')

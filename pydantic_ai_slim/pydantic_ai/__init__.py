@@ -92,6 +92,7 @@ from .images import (
     ImageGenerationSettings,
     ImageGenerator,
 )
+from .in_flight import InFlightWorkEvent
 from .messages import (
     AgentInstructionSource,
     AgentStreamEvent,
@@ -260,6 +261,7 @@ from .tools import (
     DeferredToolResults,
     RunContext,
     Tool,
+    ToolAnnotations,
     ToolApproved,
     ToolDefinition,
     ToolDenied,
@@ -427,6 +429,7 @@ __all__: tuple[str, ...] = (
     'DocumentMediaType',
     'DocumentUrl',
     'EnqueuedMessagesEvent',
+    'InFlightWorkEvent',
     'FileUrl',
     'FilePart',
     'DeferredToolRequestsEvent',
@@ -506,6 +509,7 @@ __all__: tuple[str, ...] = (
     # tools
     'AgentNativeTool',
     'Tool',
+    'ToolAnnotations',
     'ToolDefinition',
     'RunContext',
     'DeferredToolRequests',

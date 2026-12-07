@@ -46,10 +46,12 @@ from run_pr_review_check import (
     check_result,
     report_privately,
     run_opencode,
+    run_vibe,
     step_tokens,
     strip_instructions,
     write_context,
 )
+from test_douwebot_opencode_run import VIBE_ANSWER, VIBE_READ, VIBE_SESSION, vibe_export, vibe_failure
 
 CHECK = dataclasses.replace(GENERAL, max_steps=3, max_minutes=5)
 WORKSPACE = Path(__file__).parents[2]
@@ -281,12 +283,14 @@ def test_review_diffs_against_the_base_its_file_list_compares_against(tmp_path: 
     assert (written / 'changed-files.txt').read_text() == 'a.py\t+1 -1\tdiff/a.py.diff\n'
 
 
+@pytest.mark.parametrize('cli', ['opencode', 'vibe'])
 @pytest.mark.parametrize('check', CHECKS, ids=lambda check: check.name)
-def test_prompt_fills_every_placeholder(check: ReviewCheck) -> None:
-    """Each check's prompt carries its fragment and limits, with no placeholder left."""
+def test_prompt_fills_every_placeholder(check: ReviewCheck, cli: str) -> None:
+    """Each check's prompt carries its fragment and limits, and the tools of the CLI it runs on, with no placeholder."""
     context = WORKSPACE / '.github' / '.pr-review-checks' / check.name
-    prompt = build_prompt(check, context, WORKSPACE, pr_number=7, repository='o/r')
+    prompt = build_prompt(check, context, WORKSPACE, pr_number=7, repository='o/r', cli=cli)
     assert not re.search(r'\{[a-z_]+\}', prompt)
+    assert f'- {run_pr_review_check.TOOLS[cli]} Live GitHub' in prompt
     assert '.github/.pr-review-checks/' + check.name in prompt
     assert prompt.rstrip().endswith('}')
     assert ('### Classes to examine in every check' in prompt) is check.security_rubric
@@ -336,6 +340,20 @@ def test_time_budget_stops_the_review(tmp_path: Path, expire_budget: list[float]
     assert (result.outcome, result.coverage) == ('INCOMPLETE', 'Review stopped at its time budget of 5 minutes.')
 
 
+def test_time_budget_stops_vibe(tmp_path: Path, expire_budget: list[float]) -> None:
+    """The wall-clock budget stops Vibe and reports the stop instead of failing the job.
+
+    A run stopped before it wrote its export counts no usage.
+    """
+    (tmp_path / 'vibe').mkdir()
+    env = {'VIBE_HOME': str(tmp_path / 'vibe')}
+    with (tmp_path / 'out').open('w') as log:
+        usage = run_vibe(['sh', '-c', 'sleep 30'], '', cwd=tmp_path, env=env, log=log, seconds=300)
+    assert (usage.stopped, usage.cli, usage.steps, usage.tokens, expire_budget) == (True, 'vibe', 0, 0, [5 * 60])
+    result, _ = check_result(CHECK, ['a.py'], tmp_path / 'out', usage, changed=CHANGED)
+    assert (result.outcome, result.coverage) == ('INCOMPLETE', 'Review stopped at its time budget of 5 minutes.')
+
+
 def _fake_opencode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -369,7 +387,7 @@ def _fake_opencode(
 def _review(tmp_path: Path) -> tuple[Usage, Provider]:
     """Review the way `main` does: on Go, then on the Coding Plan."""
     return run_with_fallback(
-        lambda command, env, log: run_opencode(command, '', cwd=tmp_path, env=env, log=log, seconds=300),
+        lambda command, env, log, _provider: run_opencode(command, '', cwd=tmp_path, env=env, log=log, seconds=300),
         agent='reviewer',
         output=tmp_path / 'out',
         steps=CHECK.max_steps,
@@ -765,27 +783,171 @@ def test_go_provider_failure_restarts_the_review_on_the_next_link(
     ]
 
 
+def _vibe_answer(text: str) -> dict[str, object]:
+    return {**VIBE_ANSWER, 'content': [{'type': 'text', 'text': text}]}
+
+
+def _vibe_output(
+    entries: list[dict[str, object]],
+    export: dict[str, object] | None,
+    failed: dict[str, object] | None = None,
+    status: int = 0,
+) -> str:
+    """A script that runs as one Vibe run.
+
+    It prints `entries`, writes `export` unless it is `None`, records the `failed` call in its journal, and exits with
+    `status`.
+    """
+    run = '"$VIBE_HOME/run"'
+    printed = ' '.join(shlex.quote(json.dumps(entry)) for entry in entries)
+    script = f'mkdir -p {run}/session/journal; printf "%s\\n" {printed}; '
+    if export is not None:
+        script += f'printf "%s" {shlex.quote(json.dumps(export))} > {run}/export.json; '
+    if failed is not None:
+        script += f'printf "%s\\n" {shlex.quote(json.dumps(failed))} > {run}/session/journal/0000000000000001.jsonl; '
+    return script + f'exit {status}'
+
+
+# Vibe 3.2.0 prints a failed call's error with the provider's response body to stderr.
+VIBE_STDERR = 'Error: API error occurred: Status 429. Body: {"message": "Rate limit exceeded"}'
+
+
+def _fake_vibe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, resumed: str = 'exit 1') -> Path:
+    """Put a `vibe` beside `_fake_opencode`'s `opencode` that runs `first`, or `resumed` when it resumes a session.
+
+    Each launch appends its arguments to the returned file and writes its prompt to `vibe-prompt`.
+    """
+    launches = tmp_path / 'vibe-launches'
+    script = tmp_path / 'bin' / 'vibe'
+    script.write_text(
+        '#!/bin/sh\n'
+        f'echo "$*" >> {shlex.quote(str(launches))}\n'
+        f'cat > {shlex.quote(str(tmp_path / "vibe-prompt"))}\n'
+        f'echo {shlex.quote(VIBE_STDERR)} >&2\n'
+        f'case " $* " in *" --resume "*) {resumed} ;; *) {first} ;; esac\n'
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
+    monkeypatch.setenv('LOGFIRE_TOKEN', 'logfire-token')
+    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
+    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    return launches
+
+
+def test_vibe_link_reviews_and_counts_what_vibe_exported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """A Mistral link reviews on Vibe within the check's step budget, and both spans count the usage Vibe exported."""
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1', 'exit 1')
+    answer = _vibe_output([VIBE_READ, _vibe_answer(_result('a.py'))], vibe_export(2))
+    launches = _fake_vibe(tmp_path, monkeypatch, answer)
+    run_pr_review_check.main()
+    assert launches.read_text().split('--enabled-tools read_file ')[1] == '--model review --max-turns 100\n'
+    *runs, span = exported
+    assert _span_attributes(span) == {
+        **REVIEW_ATTRIBUTES,
+        'pr_review_checks.outcome': 'COMPLETE',
+        'pr_review_checks.findings': '0',
+        'pr_review_checks.dropped_findings': '1',
+        'pr_review_checks.steps': '2',
+        'pr_review_checks.tokens': '35',
+        'pr_review_checks.input_tokens': '10',
+        'pr_review_checks.output_tokens': '5',
+        'pr_review_checks.cache_read_tokens': '20',
+        'pr_review_checks.provider': 'mistral',
+        'pr_review_checks.model': MISTRAL.model,
+        'pr_review_checks.plan': 'Mistral Vibe',
+        'pr_review_checks.attempts': '1',
+    }
+    assert _runs_of(span, runs) == [_run(MISTRAL, 1, {}, steps=2, tokens=35)]
+
+
+def test_vibe_review_at_its_turn_limit_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """Vibe exits 3 at `--max-turns`, the step budget, which ends the review `INCOMPLETE` on its link, not failed."""
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1', 'exit 1')
+    limit = _vibe_output([VIBE_READ, _vibe_answer('Still reading.')], vibe_export(100, 'turn_limit'), status=3)
+    _fake_vibe(tmp_path, monkeypatch, limit)
+    run_pr_review_check.main()
+    *_, span = exported
+    assert {
+        key: value for key, value in _span_attributes(span).items() if key.endswith(('.outcome', '.steps', '.provider'))
+    } == {
+        'pr_review_checks.outcome': 'INCOMPLETE',
+        'pr_review_checks.steps': '100',
+        'pr_review_checks.provider': 'mistral',
+    }
+
+
+def test_vibe_invalid_answer_gets_one_correction_turn_in_its_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """Vibe continues its session with `--resume` to correct an invalid answer, in what is left of the step budget.
+
+    The run counts both turns.
+    """
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1', 'exit 1')
+    first = _vibe_output([VIBE_READ, _vibe_answer('Still reading.')], vibe_export(7))
+    resumed = _vibe_output([_vibe_answer(_result('a.py'))], vibe_export(1))
+    launches = _fake_vibe(tmp_path, monkeypatch, first, resumed)
+    run_pr_review_check.main()
+    [first_args, resumed_args] = [
+        line.split('--enabled-tools read_file ')[1] for line in launches.read_text().splitlines()
+    ]
+    assert (first_args, resumed_args) == ('--model review --max-turns 100', f'--resume {VIBE_SESSION} --max-turns 93')
+    assert (tmp_path / 'vibe-prompt').read_text() == run_pr_review_check.CORRECTION.format(rejection=INVALID)
+    *runs, span = exported
+    assert _span_attributes(span)['pr_review_checks.outcome'] == 'COMPLETE'
+    assert _runs_of(span, runs) == [_run(MISTRAL, 1, {'correction_turn': True}, steps=8, tokens=70)]
+
+
+def test_vibe_correction_turn_that_exports_nothing_counts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exported: list[dict[str, object]]
+) -> None:
+    """A correction turn that exports nothing, such as one killed at the time budget, counts nothing.
+
+    It shares its first turn's output directory, so it must not count that turn's export again.
+    """
+    _fake_opencode(tmp_path, monkeypatch, 'exit 1', 'exit 1')
+    first = _vibe_output([VIBE_READ, _vibe_answer('Still reading.')], vibe_export(7))
+    resumed = _vibe_output([_vibe_answer(_result('a.py'))], None)
+    _fake_vibe(tmp_path, monkeypatch, first, resumed)
+    run_pr_review_check.main()
+    *runs, span = exported
+    assert _runs_of(span, runs) == [_run(MISTRAL, 1, {'correction_turn': True}, steps=7, tokens=35)]
+
+
 @pytest.mark.parametrize(
-    'kind', ['provider.transport', 'provider.internal', 'provider.invalid-output', 'provider.quota']
+    ('status', 'code', 'kind'),
+    [
+        pytest.param(None, None, 'provider.transport', id='transport'),
+        pytest.param(503, '3000', 'provider.internal', id='internal'),
+        pytest.param(402, '2304', 'provider.quota', id='vibe-budget'),
+    ],
 )
 @pytest.mark.usefixtures('exported')
 def test_mistral_provider_failure_restarts_the_review_on_the_next_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    status: int | None,
+    code: str | None,
+    kind: str,
 ) -> None:
-    """A Mistral link hands a review on after a transport, internal, invalid-output or quota failure, as Go does."""
-    failure = f'printf "%s\\n" {shlex.quote(_step(10))} {shlex.quote(_provider_error(kind))}; exit 1'
+    """A Mistral link hands a review on after a transport, internal or quota failure after steps, as Go does.
+
+    The job log names the failure from Vibe's records, and leaves out Vibe's stderr, which repeats the provider's body.
+    """
     answer = f'printf "%s\\n" {" ".join(shlex.quote(line) for line in ANSWER)}'
-    mistral_then_zai = f'case "$4" in mistral/*) {failure} ;; *) {answer} ;; esac'
-    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', mistral_then_zai)
-    monkeypatch.setenv('MISTRAL_API_KEY', 'mistral-key')
-    chain = [{'model': MISTRAL.model, 'secret': 'MISTRAL_API_KEY'}, {'model': ZAI.model, 'secret': 'ZAI_API_KEY'}]
-    monkeypatch.setenv('PR_REVIEW_MODEL_CHAIN', json.dumps(chain))
+    launches = _fake_opencode(tmp_path, monkeypatch, 'exit 1', answer)
+    failed = vibe_failure(status, code)
+    _fake_vibe(tmp_path, monkeypatch, _vibe_output([VIBE_READ], vibe_export(2, 'infrastructure_failure'), failed, 2))
     run_pr_review_check.main()
-    assert [line.split()[0] for line in launches.read_text().splitlines()] == [MISTRAL.model, ZAI.model]
-    assert (
-        f'{MISTRAL.model} failed the run with {kind}; restarting the run on {ZAI.model} on {ZAI.plan}.'
-        in capsys.readouterr().out.splitlines()
-    )
+    assert [line.split()[0] for line in launches.read_text().splitlines()] == [ZAI.model]
+    out, err = capfd.readouterr()
+    assert f'{MISTRAL.model} failed the run with {kind}; restarting the run on {ZAI.model} on {ZAI.plan}.' in out
+    assert VIBE_STDERR not in out + err
 
 
 @pytest.mark.parametrize(

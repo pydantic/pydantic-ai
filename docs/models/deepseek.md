@@ -8,6 +8,8 @@ Use DeepSeek through its Chat Completions or Responses API. The `deepseek:` pref
 
 Use `deepseek-flash` for the current Flash model. DeepSeek also accepts the legacy `deepseek-v4-flash` name and [serves it with the current Flash model](https://api-docs.deepseek.com/quick_start/pricing/).
 
+To choose between DeepSeek's models, compare their prices and benchmark scores in the [Pydantic AI Model Registry](https://pydantic.dev/models/list/?family=deepseek). See [Choosing a model](overview.md#choosing-a-model) for why not to let your coding agent choose.
+
 ## Install
 
 Install Pydantic AI with the OpenAI SDK used by this integration:

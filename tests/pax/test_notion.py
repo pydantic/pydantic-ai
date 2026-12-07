@@ -106,7 +106,7 @@ class Shell:
             store=self.store,
             console=Console(file=self.output, width=200, force_terminal=True, color_system=None),
             commands=self.commands,
-            session_start=lambda: SessionStart(agent=Agent(TestModel()), settings=self.store.load()),
+            session_start=lambda: SessionStart(agent=Agent(TestModel())),
             builtin=(declaration,),
         )
 
@@ -485,7 +485,7 @@ async def test_invalid_selection_fails_closed_and_the_menu_offers_a_new_choice(t
     save_codex_credentials(account='notion', value='{"token": "ntn-inline"}')
     shell = Shell(tmp_path, {'auth': 'key'})
     await shell.loader.enable('notion')
-    with pytest.raises(UserError, match='selection is invalid'):
+    with pytest.raises(UserError, match='key choice is invalid'):
         await shell.built()
     assert shell.output.getvalue() == '', 'the run reports the invalid selection instead'
     menu = source(auth='key')

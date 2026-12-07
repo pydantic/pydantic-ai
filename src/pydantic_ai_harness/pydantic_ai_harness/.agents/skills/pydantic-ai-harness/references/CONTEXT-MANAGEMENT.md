@@ -172,8 +172,12 @@ first, each chunk updating the summary so far. Chunks never split a tool call fr
 message is dropped: an oversized message has its tool output cut instead. The span records
 `compaction.summary_calls`. More than 32 chunks raises `ModelContextWindowExceededError`, which
 `FallbackCompaction` falls back on.
-`model=None` inherits the run's model; a non-text model (for example a decision model) needs `model=` set
-or the first compaction raises `UserError`.
+`model=None` inherits the run's model and allowlisted data-handling, safety, metadata, residency,
+and header settings from the request being compacted (such as `openai_store`,
+`openai_prompt_cache_retention`, `xai_store_messages`, `anthropic_inference_geo`, and
+`extra_headers`, plus explicit tools-off `tool_choice` normalized to `'none'`; output, timeout,
+retry, reasoning, enabled tool, and conversation-state settings are not inherited); a non-text model
+(for example a decision model) needs `model=` set or the first compaction raises `UserError`.
 Useful keyword options: `model_settings`, `summarization_capabilities` (outer capabilities do not
 run on the summary call), `incremental=True` (update the previous summary rather than
 re-summarize), `keep_user_messages=False`, `tool_return_max_chars=None` (renders tool results whole; set an `int` to cap summarizer input size and cost, reduce chunking on a smaller-window `model`, or protect a summarizer with an unknown window), `summary_prompt` (must
@@ -526,7 +530,9 @@ warnings.filterwarnings('error', category=CacheBustWarning)  # fail CI on busts
 
 Gotchas: reuse one instance across runs (marks are per `conversation_id`, held in process memory);
 it only fires when the provider reports cache tokens; route to Logfire with
-`logging.captureWarnings(True)`. On a provider with no published retention window (`unknown`)
+`logging.captureWarnings(True)`. It also emits `CacheBustDetectedEvent` (`warn_on_cache_busts.cache_bust_detected`)
+on every alerting collapse and `CacheNotEnabledEvent` (`warn_on_cache_busts.cache_not_enabled`) when caching
+is not configured; pass `warn=False` to suppress `warnings.warn` while still receiving both events. On a provider with no published retention window (`unknown`)
 it can't tell a moved prefix from an expired cache.
 
 ## ToolBridge

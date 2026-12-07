@@ -678,7 +678,7 @@ _NOTE_IDENTIFIER: re.Pattern[str] = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
 def _lookalike_item_name(
     source: LookalikeSource, *, tool_name: str | None, tool_call_id: str | None, author_name: str | None
 ) -> str:
-    """How a note names the item holding a lookalike: a tool result by its tool and call id, a model's output by the model, where known.
+    """How a note names the item holding a lookalike: a tool result by its tool and call id, a model's output or imported context by its author, where known.
 
     Only a tool name and id that are plain identifiers are quoted. Anything else in them would be text from the history
     carried into the application's voice, so the note leaves it out and names the tool result alone.

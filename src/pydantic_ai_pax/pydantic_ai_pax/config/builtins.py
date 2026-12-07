@@ -14,14 +14,18 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
         },
     ),
     PluginSettings(id='ask_user', factory='pydantic_ai_pax.builtin_plugins.ask_user_menu'),
+    PluginSettings(id='cdp_browser', factory='pydantic_ai_pax.builtin_plugins.cdp_browser'),
     PluginSettings(id='repo_context', factory='pydantic_ai_pax.builtin_plugins.repo_context'),
     PluginSettings(id='compaction', factory='pydantic_ai_pax.builtin_plugins.compaction', settings={}),
     PluginSettings(id='refinement', factory='pydantic_ai_pax.builtin_plugins.refinement'),
     PluginSettings(id='system_one', factory='pydantic_ai_pax.builtin_plugins.system_one'),
     PluginSettings(id='detect_loops', factory='pydantic_ai_pax.builtin_plugins.detect_loops'),
+    PluginSettings(id='planning', factory='pydantic_ai_pax.builtin_plugins.planning', enabled=False),
     PluginSettings(id='persistence', factory='pydantic_ai_pax.runtime.sessions'),
+    PluginSettings(id='timers', factory='pydantic_ai_pax.builtin_plugins.timers'),
     PluginSettings(id='observability', factory='pydantic_ai_pax.builtin_plugins.logfire'),
     PluginSettings(id='notifications', factory='pydantic_ai_pax.builtin_plugins.notifications'),
+    PluginSettings(id='terminal_status', factory='pydantic_ai_pax.builtin_plugins.terminal_status'),
     PluginSettings(id='hooks', factory='pydantic_ai_pax.builtin_plugins.hooks'),
     PluginSettings(id='mcp', factory='pydantic_ai_pax.mcp'),
     PluginSettings(id='github', factory='pydantic_ai_pax.builtin_plugins.github', enabled=False),
@@ -46,7 +50,7 @@ DEFAULT_PLUGINS: tuple[PluginSettings, ...] = (
 Most are integrated with the shell; other harness capabilities are added on purpose with `/plugins add` or a plugin
 module unless Pax ships them as curated built-ins.
 
-`coder` leaves out its own `RepoContext` because `repo_context` binds one, so instruction files load once.
+`coder` leaves out its own `RepoContext` and `DetectLoops` because `repo_context` and `detect_loops` bind them.
 `compaction` runs alongside `coder`, whose `ClearToolResults` only empties old tool results; see `plugins.compatibility`.
 `detect_loops` binds harness `DetectLoops(action='nudge')` with only thinking checked within a response.
 """

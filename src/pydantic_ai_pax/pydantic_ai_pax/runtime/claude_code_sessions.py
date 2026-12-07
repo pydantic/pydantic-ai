@@ -21,6 +21,7 @@ import re
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from uuid import UUID, uuid5
 
 from pydantic_ai.messages import (
@@ -147,18 +148,25 @@ def messages(path: Path) -> list[ModelMessage]:
     """The conversation the session ended on, as Pydantic AI messages, framed by notes on the change of harness."""
     # Task IDs derive from the session alone, and a report names no conversation, so none is needed here.
     agents = _agents(path, conversation_id='')
-    lines = [
-        f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
-        for agent_id, task in agents.items()
-    ]
+    reported: list[str] = []
+    stopped: list[str] = []
+    for agent_id, task in agents.items():
+        line = f'- Claude Code agent {agent_id} is task {task.id} ({_agent_type(task)}: {task.prompt})'
+        (stopped if _read(path, agent_id, agents).output is None else reported).append(line)
     # What the session's files name is data, so the note says only that the list follows.
     closing = _CLOSING + (
-        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        'before it reported; the list follows.'
-        if lines
+        "\n\nClaude Code's sub-agents were imported as tasks, by task ID. A report that isn't above, such as one "
+        "from before a compaction, is its task's output; one that stopped before it reported has none. The list follows."
+        if agents
         else ''
     )
-    listing = ClaudeCodeNoticePart(content='\n'.join(lines), source=CLAUDE_CODE, type='sub_agents') if lines else None
+    sections = [
+        *(['These reported:', *reported] if reported else []),
+        *(['These stopped before they reported:', *stopped] if stopped else []),
+    ]
+    listing = (
+        ClaudeCodeNoticePart(content='\n'.join(sections), source=CLAUDE_CODE, type='sub_agents') if sections else None
+    )
     opening = _OPENING.format(subject='This conversation', source=_source(path.stem))
     return framed(
         _history(list(records(path)), agents), scope=path.stem, opening=opening, closing=closing, listing=listing
@@ -173,12 +181,10 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
     agents = _agents(path, conversation_id)
     found: list[DelegationTask] = []
     for agent_id, task in agents.items():
-        entries = list(records(_agent_path(path, agent_id)))
+        entries, history, output = _read(path, agent_id, agents)
         safe_id = plain_identifier(agent_id)
         subject = f'This sub-agent conversation ({safe_id})' if safe_id else 'This Claude Code sub-agent conversation'
         opening = _OPENING.format(subject=subject, source=_source(path.stem))
-        history = _history(entries, agents, main=False)
-        output = _output(history)
         times = [timestamp(entry.get('timestamp')) for entry in entries if entry.get('timestamp')]
         prompt = next(
             (
@@ -203,6 +209,20 @@ def tasks(path: Path, conversation_id: str) -> list[DelegationTask]:
             )
         )
     return found
+
+
+class _Transcript(NamedTuple):
+    entries: list[JsonObject]
+    history: list[ModelMessage]
+    output: str | None
+    """The report, or `None` when the sub-agent never finished."""
+
+
+def _read(path: Path, agent_id: str, agents: dict[str, DelegationTask]) -> _Transcript:
+    """A sub-agent's transcript, which `messages` and `tasks` both read to agree on whether it reported."""
+    entries = list(records(_agent_path(path, agent_id)))
+    history = _history(entries, agents, main=False)
+    return _Transcript(entries, history, _output(history))
 
 
 def _name(path: Path) -> str:
