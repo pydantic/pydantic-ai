@@ -11,7 +11,8 @@ once in the user prompt and once as a tool result, and records what happened to 
 The probe turns off the profile's own file-input flags, so a file reaches the adapter and the provider even where the
 profile says the model can't read it; that's how the recordings can show the profile is wrong. Re-recording
 (`--record-mode=rewrite`) rewrites the probed entries of `file_format_support.json` and the table in `docs/input.md`
-from what providers answer now; `--record-mode=once` reclassifies the existing recordings without sending anything.
+from what providers answer now. To reclassify the existing recordings without sending anything, run with
+`UPDATE_FILE_FORMAT_SUPPORT=1` and `--record-mode=none`, which fails on a missing recording instead of making one.
 
 `test_profile_agrees_with_probe` needs no recordings: for every probed case, `unsupported_file_input` with the
 model's real profile says the file can't be read exactly where the probe saw it rejected, and says it can where the
@@ -21,6 +22,7 @@ probe saw it read. An `ignored` file isn't checked: the provider took it, so it 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -234,6 +236,14 @@ def _support_key(provider: ProviderName, path: FilePath) -> str:
     return f'{provider}/{path}'
 
 
+def _updates_results(request: pytest.FixtureRequest) -> bool:
+    """Whether to write the outcomes and the docs table: when recording, or when asked to reclassify recordings."""
+    return bool(os.environ.get('UPDATE_FILE_FORMAT_SUPPORT')) or request.config.getoption('record_mode') not in (
+        None,
+        'none',
+    )
+
+
 @pytest.mark.moves_cache_prefix(reason='each request is its own one-off conversation, with a different file')
 @pytest.mark.parametrize('path', ['user_prompt', 'tool_return'])
 @pytest.mark.parametrize('provider', PROBED)
@@ -262,7 +272,7 @@ async def test_probe(
         fmt.file: await _probe(model, provider, path, fmt, PROBE_SETTINGS.get(provider)) for fmt in FORMATS
     }
     key = _support_key(provider, path)
-    if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
+    if _updates_results(request):  # pragma: no cover
         support = load_support()
         support[key] = outcomes
         SUPPORT_FILE.write_text(json.dumps(dict(sorted(support.items())), indent=2) + '\n')
@@ -398,7 +408,7 @@ def test_docs_table_is_current(request: pytest.FixtureRequest):
     page = DOCS_PAGE.read_text()
     start, end = page.index(TABLE_START) + len(TABLE_START), page.index(TABLE_END)
     table = '\n' + render_support_table(load_support()) + '\n'
-    if request.config.getoption('record_mode') not in (None, 'none'):  # pragma: no cover
+    if _updates_results(request):  # pragma: no cover
         DOCS_PAGE.write_text(page[:start] + table + page[end:])
         return
     assert page[start:end] == table
