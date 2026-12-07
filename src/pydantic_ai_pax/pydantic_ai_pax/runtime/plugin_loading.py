@@ -27,7 +27,7 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.plan_mode import PlanModeGuard
 from pydantic_ai_pax.plugins import DepsT
-from pydantic_ai_pax.plugins.compatibility import hooks_tools, parts
+from pydantic_ai_pax.plugins.compatibility import hooks_run, parts
 from pydantic_ai_pax.plugins.loader import PluginError, PluginSettingsError, SessionPlugins
 
 LOAD_TOOL = 'load_plugin'
@@ -39,7 +39,13 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
 
     plugins: SessionPlugins[DepsT]
 
-    _loaded_in_run: dict[str, list[str]] = field(default_factory=dict[str, list[str]], init=False, repr=False)
+    _loaded_in_run: dict[str, dict[str, list[AbstractToolset[DepsT]]]] = field(
+        default_factory=dict[str, dict[str, list[AbstractToolset[DepsT]]]], init=False, repr=False
+    )
+    # Built once per load, so a toolset keeps its state across the run's steps.
+    _served: dict[str, AbstractToolset[DepsT]] = field(
+        default_factory=dict[str, AbstractToolset[DepsT]], init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         # An id addresses the append-mode block below, which anchors the instruction window from the first request:
@@ -69,6 +75,7 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         finally:
             # The next run binds what this one loaded as a plugin capability.
             self._loaded_in_run.pop(ctx.run_id or '', None)
+            self._served.pop(ctx.run_id or '', None)
 
     async def load_plugin(self, ctx: RunContext[DepsT], name: str) -> str:
         """Load, or load again, the Pax plugin in the drop-in plugins folder named `name` (its file name without `.py`).
@@ -88,22 +95,21 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         except (PluginError, ValueError) as exc:
             return f'{exc}\nNothing was loaded; fix the file and call {LOAD_TOOL} again.'
         self.plugins.append_instructions(name)
-        self._loaded_in_run.setdefault(ctx.run_id or '', []).append(name)
+        run = ctx.run_id or ''
+        loaded = self._loaded_in_run.setdefault(run, {})
+        loaded[name] = self._toolsets(name)
+        self._served[run] = CombinedToolset[DepsT]([toolset for toolsets in loaded.values() for toolset in toolsets])
         return f'Loaded {name}. Its tools are callable from your next step; its instructions and hooks from the next prompt.'
 
     def _toolsets(self, name: str) -> list[AbstractToolset[DepsT]]:
         return [
-            toolset
+            toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
             for capability in self.plugins.loaded_capabilities(name)
-            if not hooks_tools(capability)
-            and (toolset := capability.get_toolset()) is not None
-            and isinstance(toolset, AbstractToolset)
+            if not hooks_run(capability) and (toolset := capability.get_toolset()) is not None
         ]
 
     async def _loaded_this_run(self, ctx: RunContext[DepsT]) -> AbstractToolset[DepsT] | None:
-        names = self._loaded_in_run.get(ctx.run_id or '', [])
-        toolsets = [toolset for name in dict.fromkeys(names) for toolset in self._toolsets(name)]
-        return CombinedToolset[DepsT](toolsets) if toolsets else None
+        return self._served.get(ctx.run_id or '')
 
 
 def _full_access(ctx: RunContext[DepsT]) -> bool:

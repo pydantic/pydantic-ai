@@ -60,6 +60,23 @@ AUDITED = GREETER.replace(
 class Greeter""",
 ).replace('(Capability(', '(Audited(')
 
+FACTORY = (
+    GREETER.replace(
+        'class Greeter',
+        """class Factory(Capability):
+    def get_toolset(self):
+        return lambda ctx: FunctionToolset([greet])
+
+
+class Greeter""",
+    )
+    .replace('(Capability(', '(Factory(')
+    .replace(
+        'from pydantic_ai.capabilities import Capability',
+        'from pydantic_ai.capabilities import Capability\nfrom pydantic_ai.toolsets import FunctionToolset',
+    )
+)
+
 
 @dataclass
 class Script:
@@ -165,6 +182,12 @@ async def test_a_written_plugin_is_callable_in_the_same_run_and_appends_its_inst
     )
     assert 'greet' in script.tools[4]
     assert [entry.name for entry in loader.entries() if entry.loaded is not None] == ['greeter']
+    await loader.close('exit')
+
+
+async def test_a_toolset_factory_is_callable_in_the_same_run(tmp_path: Path) -> None:
+    script, _, loader = await converse(tmp_path, source=FACTORY)
+    assert returns(script.requests[3]) == ['Hello, Douwe!']
     await loader.close('exit')
 
 

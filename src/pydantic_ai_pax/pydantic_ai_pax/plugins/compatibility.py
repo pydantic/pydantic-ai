@@ -69,18 +69,13 @@ def included_by(factory: str, includes: Mapping[str, frozenset[str]]) -> str | N
     return next((name for name, included in includes.items() if factory in included), None)
 
 
-TOOL_HOOKS = (
-    'prepare_tools',
-    'before_tool_validate',
-    'after_tool_validate',
-    'wrap_tool_validate',
-    'on_tool_validate_error',
-    'before_tool_execute',
-    'after_tool_execute',
-    'wrap_tool_execute',
-    'on_tool_execute_error',
+HOOKS = frozenset(
+    name
+    for name in dir(AbstractCapability)
+    if name.startswith(('before_', 'after_', 'wrap_', 'on_', 'prepare_', 'handle_', 'get_wrapper_'))
+    or name in ('process_history', 'compact_history')
 )
-"""The `AbstractCapability` methods that see or change tool calls."""
+"""The `AbstractCapability` methods that see or change a run as it goes: requests, tool calls, output, events."""
 
 
 def parts(capability: AbstractCapability[DepsT]) -> Iterator[AbstractCapability[DepsT]]:
@@ -103,13 +98,13 @@ def binds(capability: AbstractCapability[DepsT], kind: Binds) -> bool:
     return any(isinstance(part, kind) for part in parts(capability))
 
 
-def hooks_tools(capability: AbstractCapability[DepsT]) -> bool:
-    """Whether any part of `capability`, other than a wrapper, overrides a `TOOL_HOOKS` method."""
+def hooks_run(capability: AbstractCapability[DepsT]) -> bool:
+    """Whether any part of `capability` overrides a `HOOKS` method; a wrapper counts only for what it changes."""
     return any(
-        getattr(type(part), hook) is not getattr(AbstractCapability, hook)
+        getattr(type(part), hook)
+        is not getattr(WrapperCapability if isinstance(part, WrapperCapability) else AbstractCapability, hook)
         for part in parts(capability)
-        if not isinstance(part, WrapperCapability)
-        for hook in TOOL_HOOKS
+        for hook in HOOKS
     )
 
 

@@ -71,7 +71,7 @@ from pydantic_ai_pax.plugins.compatibility import (
     INCLUDED,
     agent_skip_notice,
     binds,
-    hooks_tools,
+    hooks_run,
     included_by,
 )
 from pydantic_ai_pax.plugins.describe import describe
@@ -454,8 +454,8 @@ class SessionPlugins(Generic[DepsT]):
             appended = AppendedInstructions[DepsT](own, key=f'plugin_{name}_{len(wrappers)}')
             guard = PluginGuard[DepsT](appended, plugin=name)
             guard.origin = own  # what `suspend` leaves out
-            # A capability that hooks tool calls stays unguarded, so whatever it raises still fails closed.
-            kept = (own, appended if hooks_tools(own) else guard)
+            # A capability that hooks the run may enforce a policy: unguarded, whatever it raises still fails closed.
+            kept = (own, appended if hooks_run(own) else guard)
             wrappers[id(own)] = kept
         return kept[1]
 
