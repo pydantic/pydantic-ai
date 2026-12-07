@@ -338,6 +338,8 @@ The tool return tells the model when a request is refused:
 - the history is below `min_tokens`, estimated the way the context estimate is;
 - `max_per_run` requests were already accepted in the run.
 
+Otherwise it says compaction is scheduled, even when nothing on the agent can compact. With no capability that has a `compact_history` hook, or only one that isn't loaded yet, Pydantic AI drops the request with a `UserWarning`, once per run, and the history is left as it was, so register a strategy next to `CompactOnRequest`. A strategy that declines, or whose summary fails, also leaves the history as it was.
+
 Two calls in one response, or a call while a `CompactionThreshold` request is pending for the same model request, compact once: the requests merge, keeping the model's reason and both focuses.
 
 Under durable execution, the guards and the request run in a capability hook in workflow code, not the tool function, because the tool may run in an activity that sees neither the history nor the run's state. The compaction is the run's own durable compaction step, so a strategy's model calls, like `SummarizingCompaction`'s `summarize`, run as its durable operations, with the run's capabilities and tracer, under Temporal too.

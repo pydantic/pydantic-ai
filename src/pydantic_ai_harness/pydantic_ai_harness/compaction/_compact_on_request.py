@@ -12,6 +12,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import AgentDepsT, RunContext, Tool, ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai_harness._warn import register_init_shim
 from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 
 if TYPE_CHECKING:
@@ -38,20 +39,30 @@ async def _compact_context(focus: str | None = None) -> str:
     return 'Compaction scheduled: older history will be compacted before your next turn.'
 
 
+def _is_strategy(value: object) -> bool:
+    """Whether *value* is a compaction strategy: a capability, or an object with the removed protocol's `compact`."""
+    return isinstance(value, AbstractCapability) or callable(getattr(value, 'compact', None))
+
+
 def _reject_strategy(cls: type[_T]) -> type[_T]:
-    """Make the constructor raise a `TypeError` that explains the removed `strategy` argument."""
+    """Make the constructor raise a `TypeError` that explains the removed `strategy` argument, when one is passed.
+
+    The strategy was the first positional argument, or `strategy=`. Any other positional argument goes to the
+    constructor, which rejects it as for any keyword-only class.
+    """
     init = cls.__init__
 
     @functools.wraps(init)
     def __init__(self: object, *args: Any, **kwargs: Any) -> None:
-        if args or 'strategy' in kwargs:
+        if 'strategy' in kwargs or (args and _is_strategy(args[0])):
             raise TypeError(
                 "`CompactOnRequest` no longer takes a `strategy`: it only requests compaction, which the agent's "
                 'compaction capabilities perform. Register the strategy on the agent next to it, as in '
                 '`capabilities=[SummarizingCompaction(), CompactOnRequest()]`.'
             )
-        init(self, **kwargs)
+        init(self, *args, **kwargs)
 
+    register_init_shim(__init__.__code__)
     setattr(cls, '__init__', __init__)
     return cls
 
