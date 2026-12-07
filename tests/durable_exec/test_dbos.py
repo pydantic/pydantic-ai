@@ -6752,6 +6752,23 @@ async def test_per_run_capability_contributing_executing_toolset_still_rejected_
         await run_with_toolset_capability()
 
 
+class _PerRunWrapperAddsToolset(AbstractCapability[Any]):
+    def get_wrapper_toolset(self, toolset: AbstractToolset[Any]) -> AbstractToolset[Any]:  # pragma: no cover
+        return CombinedToolset([toolset, DynamicToolset(_per_run_dynamic_factory, id='wrapper_added')])
+
+
+async def test_per_run_capability_wrapping_toolsets_rejected_inside_workflow(dbos: DBOS) -> None:
+    """A per-run `get_wrapper_toolset` wraps outside the durability capability, so it's refused."""
+    agent = Agent(_durability_fn_model, name='durability_per_run_wrapper_toolset', capabilities=[DBOSDurability()])
+
+    @DBOS.workflow()
+    async def run_with_wrapper_capability() -> None:
+        await agent.run('Hello', capabilities=[_PerRunWrapperAddsToolset()])
+
+    with pytest.raises(UserError, match='not supported: _PerRunWrapperAddsToolset'):
+        await run_with_wrapper_capability()
+
+
 class _CustomExecutingToolset(AbstractToolset[Any]):
     """A custom executing toolset the runtime-toolset guard has no kind for."""
 

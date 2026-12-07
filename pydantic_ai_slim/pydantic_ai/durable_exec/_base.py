@@ -317,6 +317,15 @@ def _same_attributes(values: dict[str, object], registered: dict[str, object], *
     return names == registered.keys() - exclude and all(values[name] == registered[name] for name in names)
 
 
+_PASSTHROUGH_WRAPPER_TOOLSETS = frozenset(
+    {
+        AbstractCapability.get_wrapper_toolset,
+        WrapperCapability.get_wrapper_toolset,
+        CombinedCapability.get_wrapper_toolset,
+    }
+)
+
+
 def _toolset_leaves(toolset: AbstractToolset[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
     leaves: list[AbstractToolset[AgentDepsT]] = []
     toolset.apply(leaves.append)
@@ -1181,8 +1190,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
     ) -> None:
         """Reject per-run capabilities that need registering when the agent is built.
 
-        That's any capability contributing an executing toolset or `@durable_operation` methods, or choosing or
-        wrapping the model through `resolve_model_id`, `get_model` or `get_wrapper_model`.
+        That's any capability contributing an executing toolset (directly or through `get_wrapper_toolset`) or
+        `@durable_operation` methods, or choosing or wrapping the model through `resolve_model_id`, `get_model` or
+        `get_wrapper_model`.
         """
         if not self.in_durable_context or not isinstance(
             self.get_durable_operation_backend(), RegisteredOperationBackend
@@ -1215,9 +1225,12 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             # Durable operations are only registered for capabilities bound at construction, and only the
             # model ID crosses into the model request unit, so a per-run capability that chooses or wraps the
             # model there would be bypassed.
+            # A per-run `get_wrapper_toolset` wraps outside this capability's, so `_reject_runtime_toolsets` misses it.
+            leaves = leaf_capabilities(capability)
             return (
                 contributes_executing_toolset(capability)
-                or any(collect_capability_operations(leaf) for leaf in leaf_capabilities(capability))
+                or any(type(leaf).get_wrapper_toolset not in _PASSTHROUGH_WRAPPER_TOOLSETS for leaf in leaves)
+                or any(collect_capability_operations(leaf) for leaf in leaves)
                 or capability.has_resolve_model_id
                 or capability._can_supply_model
                 or capability._can_wrap_model
