@@ -101,7 +101,8 @@ class WorkflowResourceLimits(TypedDict, total=False):
     the host, not running sandbox code. There is no default cap. Set one to bound a pure-CPU
     `while True` loop, which would otherwise burn a core in the sandbox worker -- the one runaway the
     sub-agent budgets do not catch. It doesn't apply in Temporal workflow code, where a timer could fire
-    on the run but not on replay, and Temporal's deadlock detector fails a workflow task that blocks.
+    on the run but not on replay; a script that never yields can then hold the worker, and only
+    Temporal's deadlock detector flags it.
     Sleeping is not execution time either, so when set, the script may also sleep for up to this
     long in total."""
 

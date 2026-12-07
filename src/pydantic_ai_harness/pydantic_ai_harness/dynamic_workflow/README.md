@@ -503,7 +503,8 @@ sub-agent whose model requests should run as activities, then register every age
 and is re-executed during replay against the recorded sub-agent results.
 As in Code Mode, `max_duration_seconds` doesn't apply there: a limit that fired on the run but not on
 replay would make the replay silently take another path, since Temporal matches recorded activities by
-type, not input. Temporal's deadlock detector fails a workflow task that blocks for 2 seconds instead.
+type, not input. The cost: a script that never yields can hold the worker, and only Temporal's
+deadlock detector flags it, failing the workflow task after 2 seconds.
 
 `DynamicWorkflow` doesn't support `AzureDurableTaskDurability` yet: the script would run in
 orchestrator code, where nothing stops one that computes forever, so `run_workflow` raises
