@@ -253,11 +253,8 @@ def _extract_frontmatter(text: str, source: str) -> tuple[str, str]:
 
     frontmatter = '\n'.join(lines[1:closing])
     body_lines = lines[closing + 1 :]
-    while body_lines and not body_lines[0].strip():
-        body_lines.pop(0)
-    while body_lines and not body_lines[-1].strip():
-        body_lines.pop()
-    body = '\n'.join(body_lines)
+    filled = [index for index, line in enumerate(body_lines) if line.strip()]
+    body = '\n'.join(body_lines[filled[0] : filled[-1] + 1]) if filled else ''
     return frontmatter, body
 
 
