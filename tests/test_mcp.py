@@ -4323,8 +4323,9 @@ class TestMCPToolAnnotations:
         assert annotations == snapshot(
             PaiToolAnnotations(read_only=True, destructive=False, idempotent=True, open_world=False)
         )
-        # MCP has no long-running hint, so an MCP tool never sets it.
+        # MCP has no long-running or model-facing hint, so an MCP tool never sets them.
         assert annotations is not None and annotations.long_running is None
+        assert annotations.model_facing is None
 
     async def test_unannotated_tool_has_no_annotations(
         self, annotations_server: FastMCP[None], run_context: RunContext[None]
