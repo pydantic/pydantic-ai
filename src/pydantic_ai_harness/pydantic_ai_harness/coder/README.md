@@ -318,8 +318,11 @@ Use it for additional policy, such as file-size limits or a preferred verificati
 ## Tool argument repair
 
 `Coder` composes [`RepairToolArguments`](https://pydantic.dev/docs/ai/harness/repair-tool-arguments/), which uses `json-repair` for malformed JSON before Pydantic AI validates the tool schema.
-Valid JSON and already-parsed arguments pass through unchanged. Missing fields and invalid types still
-follow normal validation and retry behavior. Repair applies to tools added alongside Coder too.
+Valid JSON and already-parsed arguments pass through unchanged, except that a
+field whose schema expects an object or array and whose value is a string
+containing JSON of that type is decoded. Missing fields and invalid types still
+follow normal validation and retry behavior. Repair applies to tools added
+alongside Coder too.
 If the repair parser raises a value or recursion error, original arguments go through normal validation.
 
 Repair is heuristic: malformed input can be ambiguous, and inferred strings may differ from the model's

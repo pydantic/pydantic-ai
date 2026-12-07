@@ -1,4 +1,5 @@
 import importlib
+import json
 import sys
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -7,6 +8,7 @@ import json_repair
 import pytest
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
+from pydantic import BaseModel
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
@@ -284,6 +286,165 @@ class TestRepairToolArguments:
                 {'name': 'echo', 'arguments': '{"value":"secret"}', 'call_id': 'call-1', 'type': 'function_call'},
             ]
         )
+
+    @pytest.mark.parametrize(
+        'arguments',
+        [
+            json.dumps(
+                {'group': json.dumps({'name': 'x'}), 'tags': json.dumps(['a', 'b'])},
+            ),
+            {'group': json.dumps({'name': 'x'}), 'tags': json.dumps(['a', 'b'])},
+            # Malformed outer JSON and a JSON-string field are both repaired.
+            json.dumps(
+                {'group': json.dumps({'name': 'x'}), 'tags': json.dumps(['a', 'b'])},
+            )[:-1]
+            + ',}',
+        ],
+    )
+    async def test_json_string_object_and_array_fields_are_decoded(
+        self,
+        arguments: str | dict[str, str],
+    ) -> None:
+        """An object or array field accepts a string containing JSON of that type."""
+
+        class Group(BaseModel):
+            name: str
+
+        received: list[tuple[Group, list[str]]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            'make',
+                            arguments,
+                            tool_call_id='call-1',
+                            id='fc_1',
+                            provider_name='openai',
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def make(group: Group, tags: list[str]) -> str:
+            received.append((group, tags))
+            return group.name
+
+        result = await agent.run('Make')
+        assert received == [(Group(name='x'), ['a', 'b'])]
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert calls[0].provider_details is not None
+        assert calls[0].provider_details['original_id'] == 'fc_1'
+        assert calls[0].args_as_dict() == {'group': {'name': 'x'}, 'tags': ['a', 'b']}
+
+    async def test_nested_and_optional_json_string_fields_are_decoded(self) -> None:
+        class Inner(BaseModel):
+            name: str
+
+        class Outer(BaseModel):
+            inner: Inner
+            maybe: Inner | None = None
+
+        received: list[Outer] = []
+        arguments = json.dumps(
+            {
+                'outer': json.dumps(
+                    {
+                        'inner': json.dumps({'name': 'x'}),
+                        'maybe': json.dumps({'name': 'y'}),
+                    }
+                )
+            }
+        )
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('make', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def make(outer: Outer, count: int = 1) -> str:
+            received.append(outer)
+            return outer.inner.name
+
+        await agent.run('Make')
+        assert received == [Outer(inner=Inner(name='x'), maybe=Inner(name='y'))]
+
+    async def test_json_string_items_and_mapping_values_are_decoded(self) -> None:
+        class Group(BaseModel):
+            name: str
+
+        received: list[tuple[list[Group], dict[str, Group]]] = []
+        arguments = json.dumps(
+            {
+                'groups': [json.dumps({'name': 'x'})],
+                'by_name': {'x': json.dumps({'name': 'x'})},
+            }
+        )
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('make', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def make(groups: list[Group], by_name: dict[str, Group]) -> str:
+            received.append((groups, by_name))
+            return groups[0].name
+
+        await agent.run('Make')
+        assert received == [([Group(name='x')], {'x': Group(name='x')})]
+
+    @pytest.mark.parametrize(
+        'arguments',
+        [
+            # A field that also allows a string keeps it, even holding JSON.
+            json.dumps({'value': json.dumps({'name': 'x'})}),
+            # Wrong-type JSON and non-JSON strings go to normal validation.
+            json.dumps({'group': json.dumps(['x'])}),
+            json.dumps({'group': 'not json'}),
+        ],
+    )
+    async def test_json_strings_that_may_be_intended_are_left_alone(
+        self,
+        arguments: str,
+    ) -> None:
+        class Group(BaseModel):
+            name: str
+
+        received: list[str | Group] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('make', arguments)])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def make(value: str | Group | None = None, group: Group | None = None) -> str:
+            received.append(value if value is not None else group)
+            return 'ok'
+
+        result = await agent.run('Make')
+        if 'value' in arguments:
+            assert received == [json.dumps({'name': 'x'})]
+        else:
+            # Left alone, so validation retries and the tool never runs.
+            assert received == []
+            assert any(
+                isinstance(part, ToolReturnPart) and part.outcome == 'retried'
+                for message in result.all_messages()
+                for part in message.parts
+            )
 
 
 @pytest.mark.parametrize('module', ['pydantic_ai_harness.repair_tool_arguments', 'pydantic_ai_harness.coder'])

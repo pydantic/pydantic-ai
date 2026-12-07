@@ -55,8 +55,13 @@ print(result.output)
 
 `RepairToolArguments` uses `json-repair` in `before_tool_validate`, before normal Pydantic AI tool
 schema validation. It applies to all tools on the agent, including tools supplied by other capabilities.
-Valid JSON strings and already-parsed arguments pass through unchanged. Missing fields and invalid
-field types still follow normal validation and retry behavior. If the repair parser raises `ValueError`
+Valid JSON strings and already-parsed arguments pass through unchanged, except
+that a field whose schema expects an object or array and whose value is a string
+containing JSON of that type is decoded: some models and hosts send object
+arguments as a JSON string, which would otherwise fail validation on every retry.
+A field that also allows a string is left alone, since the string may be intended.
+Missing fields and invalid field types still follow normal validation and retry
+behavior. If the repair parser raises `ValueError`
 or `RecursionError`, the original arguments go through normal validation.
 
 Repair is heuristic: malformed input can be ambiguous, and inferred strings may differ from the model's
