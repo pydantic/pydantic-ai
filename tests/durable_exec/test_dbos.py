@@ -2981,7 +2981,11 @@ async def test_dbos_durability_simple_agent(dbos: DBOS) -> None:
 
 
 async def test_dbos_durability_max_tool_concurrency(dbos: DBOS) -> None:
-    """`max_tool_concurrency` bounds DBOS parallel step fan-out, as `docs/durable_execution/dbos.md` claims."""
+    """`max_tool_concurrency` bounds DBOS parallel step fan-out, as `docs/durable_execution/dbos.md` claims.
+
+    Each tool call runs its body as a DBOS step, the recipe the docs give for checkpointing a tool. Not a VCR test:
+    the claim is about how many steps overlap in the event loop, which a recording can't schedule.
+    """
     active = 0
     peak = 0
 
@@ -2997,14 +3001,18 @@ async def test_dbos_durability_max_tool_concurrency(dbos: DBOS) -> None:
         capabilities=[DBOSDurability()],
     )
 
-    @agent.tool_plain
-    async def bounded_work(value: int) -> int:
+    @DBOS.step()
+    async def bounded_step(value: int) -> int:
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
         await asyncio.sleep(0)
         active -= 1
         return value
+
+    @agent.tool_plain
+    async def bounded_work(value: int) -> int:
+        return await bounded_step(value)
 
     @DBOS.workflow()
     async def run_bounded_agent() -> str:
