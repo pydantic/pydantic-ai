@@ -1099,8 +1099,9 @@ def _check_file_provenance(value: Any) -> Any:
     purpose), and for an instance of ours, this passes the value through.
 
     History saved before records existed can't tell its files from mappings shaped like them. In it, such a
-    mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: an HTTP(S)
-    URL with `force_download` reset. An `UploadedFile` or a non-HTTP URL stays a mapping.
+    mapping is rebuilt only into what a client-submitted file may be after `sanitize_messages`: a URL that
+    isn't a provider file URL (see `_utils.is_provider_file_url`), with `force_download` reset. An `UploadedFile`
+    or a provider file URL, such as a non-HTTP one, stays a mapping.
     """
     record = _loaded_file_digests.get()
     if record is None or isinstance(record, _RebuildAll) or not isinstance(value, Mapping):
@@ -1108,9 +1109,7 @@ def _check_file_provenance(value: Any) -> Any:
     mapping = cast(Mapping[str, Any], value)
     if isinstance(record, _Unrecorded):
         url = mapping.get('url')
-        if mapping.get('kind') == 'uploaded-file' or not (
-            isinstance(url, str) and urlparse(url).scheme.lower() in ('http', 'https')
-        ):
+        if mapping.get('kind') == 'uploaded-file' or not isinstance(url, str) or _utils.is_provider_file_url(url):
             raise PydanticCustomError('unrecorded_file', 'Not a file this tool result recorded')
         if mapping.get('force_download', False) is not False:
             return {**mapping, 'force_download': False}
