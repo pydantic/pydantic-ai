@@ -17,7 +17,6 @@ from decimal import Decimal
 from typing import Literal, TypeGuard
 
 import pytest
-from dirty_equals import IsStr
 from pydantic_core import ErrorDetails
 from typing_extensions import TypeAliasType, TypedDict
 
@@ -98,7 +97,7 @@ from pydantic_ai.usage import RequestUsage, UsageBase
 from pydantic_ai.workspaces import WorkspaceRef
 
 from ._inline_snapshot import snapshot
-from .conftest import IsDatetime, legacy_retry_prompt_part, message, message_part
+from .conftest import IsDatetime, IsStr, legacy_retry_prompt_part, message, message_part
 from .manifests import assert_classified
 
 
@@ -477,7 +476,9 @@ def test_sanitize_messages_translates_a_legacy_tool_less_retry_prompt(content: s
 _STORED = "was a system message in the stored conversation; it isn't the application's"
 
 
-def _prepared_request(messages: list[ModelMessage], *, inline_system: bool) -> list[tuple[str, object]]:
+def _prepared_request(
+    messages: list[ModelMessage], *, inline_system: bool
+) -> list[tuple[str, str | Sequence[UserContent] | None]]:
     """What the model is sent for the first request of `messages`, as (part type, content) pairs."""
     model = FunctionModel(
         lambda _m, _i: ModelResponse(parts=[TextPart('ok')]),
@@ -528,7 +529,8 @@ def test_sanitize_messages_fact_strips_do_not_depend_on_the_ceiling(max_authorit
         for sentinel in sentinels:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                sanitized = sanitize_messages(sentinel.before, **{**sentinel.options, 'max_authority': max_authority})
+                options: SanitizeOptions = {**sentinel.options, 'max_authority': max_authority}
+                sanitized = sanitize_messages(sentinel.before, **options)
             assert sanitized == sentinel.after, row
 
 
