@@ -151,7 +151,8 @@ class FakeChrome:
         process = FakeProcess(pid=4_000_000 + len(self.processes))
         self.processes.append(process)
         profile = Path(next(arg for arg in args if arg.startswith('--user-data-dir=')).split('=', 1)[1])
-        preferences: object = json.loads(await anyio.Path(profile / 'Default' / 'Preferences').read_text())
+        file = anyio.Path(profile / 'Default' / 'Preferences')
+        preferences: object = json.loads(await file.read_text()) if await file.exists() else None
         self.preferences.append(preferences)
         if self.write_port:
             await anyio.Path(profile / 'DevToolsActivePort').write_text(f'{self.port}\n/devtools/browser/fake\n')
