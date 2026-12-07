@@ -102,7 +102,8 @@ class DisabledFunctionToolset(WrapperToolset[AgentDepsT]):
         ctx: RunContext[AgentDepsT],
         tool: ToolsetTool[AgentDepsT],
     ) -> Any:
-        raise ModelRetry(DISABLED_TOOL_CALL_MESSAGE)
+        # Backstop for wrappers that dispatch inner tools themselves; `ToolManager` refuses these calls first.
+        raise ModelRetry(DISABLED_TOOL_CALL_MESSAGE)  # pragma: no cover
 
 
 def restricts_ephemeral_tools(tools: EphemeralTools[Any] | None) -> bool:
