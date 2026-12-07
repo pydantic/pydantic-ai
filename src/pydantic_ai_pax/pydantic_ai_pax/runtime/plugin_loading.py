@@ -5,8 +5,8 @@ folder through `SessionPlugins.reload_here`, the path `/plugins reload NAME` tak
 failure leaves the session as it was and other live sessions are untouched. Then:
 
 - The run that loaded it can call its tools from the next model request: a per-step dynamic toolset serves the
-  toolsets of the plugins this run loaded, except a capability that hooks the run or lowers its authority, whose
-  tools wait for the next prompt, bound as its own.
+  toolsets of the plugins this run loaded, except a capability that hooks the run, lowers its authority or loads on
+  demand, whose tools wait for the next prompt, bound as its own.
   Core binds capabilities once per run, so the plugin's instructions and hooks wait for the next prompt.
 - From the next prompt the plugin is bound like any other, with its instructions wrapped in `AppendedInstructions`,
   so they reach the model as a change appended to the conversation and the instructions earlier requests were sent
@@ -112,9 +112,10 @@ class LoadAuthoredPlugin(AbstractCapability[DepsT]):
         return [
             toolset if isinstance(toolset, AbstractToolset) else DynamicToolset[DepsT](toolset)
             for capability in self.plugins.loaded_capabilities(name)
-            # One that hooks the run, or limits its authority, keeps its tools for the next prompt, bound as its own.
+            # One that hooks the run, limits its authority or loads on demand keeps its tools for the next prompt.
             if not hooks_run(capability)
             and capability.authority == 'operator'
+            and not any(part.defer_loading for part in parts(capability))
             and (toolset := capability.get_toolset()) is not None
         ]
 

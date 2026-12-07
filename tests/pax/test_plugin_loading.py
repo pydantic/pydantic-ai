@@ -87,6 +87,8 @@ LOWERED = AUDITED.replace(
     "    authority = 'none'\n",
 )
 
+DEFERRED = GREETER.replace('tools=[greet])', "tools=[greet], id='greeter', defer_loading=True)")
+
 
 @dataclass
 class Script:
@@ -234,16 +236,15 @@ async def test_loading_asks_unless_full_permissions_and_no_plan_mode(
 @pytest.mark.moves_cache_prefix(
     reason="a hooked plugin's tools first appear on the next prompt, as after /plugins enable"
 )
-@pytest.mark.parametrize('source', [AUDITED, LOWERED], ids=['hooks', 'lowered-authority'])
-async def test_a_plugin_that_hooks_the_run_or_lowers_authority_waits_for_the_next_prompt(
-    tmp_path: Path, source: str
-) -> None:
+@pytest.mark.parametrize('source', [AUDITED, LOWERED, DEFERRED], ids=['hooks', 'lowered-authority', 'deferred'])
+async def test_a_hooked_lowered_or_deferred_plugin_waits_for_the_next_prompt(tmp_path: Path, source: str) -> None:
     script, _, loader = await converse(tmp_path, source=source)
     assert 'greet' not in script.tools[2]
-    assert 'greet' in script.tools[3]
+    # From the next prompt it binds like any plugin: a deferred one through `load_capability`.
+    assert ('load_capability' if source is DEFERRED else 'greet') in script.tools[3]
     # One that hooks the run binds unguarded, so a failing setup still fails closed.
     guarded = any(isinstance(capability, PluginGuard) for capability in loader.run_capabilities())
-    assert guarded is (source is LOWERED)
+    assert guarded is (source is not AUDITED)
     await loader.close('exit')
 
 
