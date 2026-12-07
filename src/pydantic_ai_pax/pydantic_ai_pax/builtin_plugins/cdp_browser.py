@@ -125,6 +125,11 @@ class CDPBrowserSettings(BaseModel):
         return self
 
 
+def _profile_dir(settings: CDPBrowserSettings) -> Path | None:
+    """The kept profile: a relative `user_data_dir` under Pax's state directory, an absolute one as given."""
+    return None if settings.user_data_dir is None else state_dir() / Path(settings.user_data_dir).expanduser()
+
+
 def _executable_exists(path: str) -> bool:
     return bool(shutil.which(path)) or Path(path).is_file()
 
@@ -251,7 +256,7 @@ class CDPBrowserPlugin(Plugin[CDPBrowserSettings, DepsT]):
                 allow_keep_open=settings.keep_open,
                 chrome_path=settings.chrome_path,
                 chrome_sandbox=settings.chrome_sandbox,
-                user_data_dir=settings.user_data_dir and state_dir() / Path(settings.user_data_dir).expanduser(),
+                user_data_dir=_profile_dir(settings),
                 allowed_domains=settings.allowed_domains,
                 block_private_addresses=settings.block_private_addresses,
                 driver=self.driver,
