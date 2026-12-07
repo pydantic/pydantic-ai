@@ -486,6 +486,7 @@ def test_logfire(
                                 'return_schema': None,
                                 'include_return_schema': None,
                                 'capability_id': None,
+                                'description_authority': 'operator',
                             }
                         ],
                         'native_tools': [],
@@ -1323,6 +1324,7 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                                 'return_schema': None,
                                 'include_return_schema': None,
                                 'capability_id': None,
+                                'description_authority': 'operator',
                             }
                         ],
                         'prompted_output_template': None,

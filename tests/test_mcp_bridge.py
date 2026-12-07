@@ -32,7 +32,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition, ToolUIVisibility
-from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset
+from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
+from pydantic_ai.toolsets._definition_gate import DefinitionGate
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from ._inline_snapshot import snapshot
@@ -424,7 +425,9 @@ async def test_a_deferred_call_handler_resolves_the_servers_tool_not_a_local_one
 async def test_the_servers_tools_are_collected_without_a_run():
     """Outside a run there is no tool manager, so no `prepare_tools` filter applies."""
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
-    toolset = MCPBridgeToolset(MCPToolset(docs_server()), server='docs')
+    toolset = DefinitionGate(
+        DefinitionAuthorityToolset(MCPToolset(docs_server(), id='docs'), authority='none', wording=GateWording())
+    )
 
     assert list(await toolset.get_tools(ctx)) == ['call_docs_tool']
 
@@ -624,7 +627,7 @@ def test_native_mcp_alone_cannot_be_lowered_to_no_authority(case: str):
 
 def test_a_server_with_no_authority_needs_an_id_to_name_its_bridge():
     """A pre-request guard: it raises before any request exists to record."""
-    with pytest.raises(UserError, match='needs an `id` to name its bridge tool'):
+    with pytest.raises(UserError, match='needs an `id` to name its gate tool'):
         MCP(local=docs_server()).with_authority('none').get_toolset()
 
 

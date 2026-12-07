@@ -954,6 +954,7 @@ def test_call_tool_result_carries_every_tool_manager_control_flow_exception() ->
                     'include_return_schema': None,
                     'toolset_id': None,
                     'capability_id': None,
+                    'description_authority': 'operator',
                 }
             },
         ),

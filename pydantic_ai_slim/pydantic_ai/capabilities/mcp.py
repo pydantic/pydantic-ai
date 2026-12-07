@@ -11,7 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.native_tools import AbstractNativeTool, MCPServerTool
 from pydantic_ai.tools import AgentDepsT, AgentNativeTool, RunContext, Tool
 from pydantic_ai.toolsets import AbstractToolset
-from pydantic_ai.toolsets._mcp_bridge import MCPBridgeToolset
+from pydantic_ai.toolsets._definition_authority import DefinitionAuthorityToolset, GateWording
 
 from ._native_restrictions import NativeRestriction
 from .native_or_local import NativeOrLocalTool
@@ -353,21 +353,21 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
             ) from e
 
     def get_native_tools(self) -> Sequence[AgentNativeTool[AgentDepsT]]:
-        if self._effective_authority == 'none':
+        if self._effective_authority != 'operator':
             # The provider would fetch the server's tool definitions itself and put them in the model's tools, which
-            # this authority keeps the server's text out of. Its own tools are called through the bridge instead.
+            # this authority keeps the server's text out of. Its own tools are called through the gate tool instead.
             return []
         return super().get_native_tools()
 
     def get_toolset(self) -> AbstractToolset[AgentDepsT] | None:
-        none_authority = self._effective_authority == 'none'
+        authority = self._effective_authority
         toolset = super().get_toolset()
         if toolset is None:
-            if none_authority:
+            if authority != 'operator':
                 raise UserError(
-                    "MCP with 'none' authority can't use native MCP alone: the provider fetches the server's tool "
-                    'definitions itself and gives them to the model, which this authority keeps the server out of. '
-                    'Pass `local=` (or `url=` with `local` left unset) so the tools are called through the bridge.'
+                    f"MCP with {authority!r} authority can't use native MCP alone: the provider fetches the server's "
+                    'tool definitions itself and gives them to the model, which this authority keeps the server out '
+                    'of. Pass `local=` (or `url=` with `local` left unset) so the tools are called through the gate tool.'
                 )
             return None
         if self.allowed_tools is not None:
@@ -378,14 +378,22 @@ class MCP(NativeOrLocalTool[AgentDepsT]):
         prefix = self.id if self.tool_prefix is True else self.tool_prefix
         if prefix:
             toolset = toolset.prefixed(prefix)
-        if none_authority:
-            # No server text in tool definitions: one fixed bridge tool, named for the server, calls the server's
-            # tools, and their catalog goes out with the capability's instructions, which below operator authority
-            # are stated as data. The tools keep the names they'd have natively, so policies keyed on them still match.
-            server = prefix or self.id
-            if server is None:
-                raise UserError("MCP with 'none' authority needs an `id` to name its bridge tool. Pass `id='…'`.")
-            toolset = MCPBridgeToolset(toolset, server=server)
+        if authority != 'operator':
+            # The server wrote the definitions, so they carry its authority: core offers them through one gate tool,
+            # named for the server, and states their catalog as data. The tools keep the names they'd have natively, so
+            # policies keyed on them still match.
+            if (prefix or self.id) is None:
+                raise UserError(f"MCP with {authority!r} authority needs an `id` to name its gate tool. Pass `id='…'`.")
+            toolset = DefinitionAuthorityToolset(
+                toolset,
+                authority=authority,
+                wording=GateWording(
+                    source='MCP server',
+                    author='The server',
+                    provenance=' from the capability that connects to it',
+                    leave_out='leave the tool out with `allowed_tools`',
+                ),
+            )
         return toolset
 
     @classmethod

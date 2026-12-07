@@ -167,6 +167,7 @@ from ..tools import (
 )
 from ..toolsets import AbstractToolset, AgentToolset
 from ..toolsets._deferred_capability_loader import capability_load_window, resolve_loaded_capability_instructions
+from ..toolsets._definition_gate import DefinitionGate
 from ..toolsets._dynamic import (
     DynamicToolset,
     ToolsetFunc,
@@ -4456,7 +4457,9 @@ class Agent(AbstractAgent[AgentDepsT, OutputDataT]):
         if additional_toolsets and self._override_toolsets.get() is None:
             toolsets = [*toolsets, *additional_toolsets]
 
-        toolset: AbstractToolset[AgentDepsT] = CombinedToolset(toolsets)
+        # Each toolset is a namespace unit: where its definitions are below `'operator'`, core offers them through one
+        # gate tool. Above any durable wrapping of its leaves, so an engine still sees and runs the real tools.
+        toolset: AbstractToolset[AgentDepsT] = CombinedToolset([_gated_namespaces(ts) for ts in toolsets])
 
         if run_capability is not None:
             # Dispatch the `prepare_tools` capability hook through a `PreparedToolset` wrapped
@@ -6448,6 +6451,13 @@ def _capabilities_from_spec(
         return capabilities
     finally:
         _agent_spec.capability_spec_context.reset(token)
+
+
+def _gated_namespaces(toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT]:
+    """`toolset` with a `DefinitionGate` around each namespace unit in it: a combination is its toolsets', not one."""
+    if type(toolset) is CombinedToolset:
+        return replace(toolset, toolsets=[_gated_namespaces(child) for child in toolset.toolsets])
+    return DefinitionGate(toolset)
 
 
 @dataclasses.dataclass(init=False)

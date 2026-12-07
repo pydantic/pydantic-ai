@@ -239,6 +239,7 @@ def test_docstring_google(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -286,6 +287,7 @@ def test_docstring_sphinx(docstring_format: Literal['sphinx', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -341,6 +343,7 @@ def test_docstring_numpy(docstring_format: Literal['numpy', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -444,6 +447,7 @@ def test_google_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -497,6 +501,7 @@ def test_sphinx_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -556,6 +561,7 @@ def test_numpy_style_with_returns():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -602,6 +608,7 @@ def test_only_returns_type():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -640,6 +647,7 @@ def test_docstring_unknown():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -696,6 +704,7 @@ def test_docstring_google_no_body(docstring_format: Literal['google', 'auto']):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -776,6 +785,7 @@ def test_takes_just_model():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -834,6 +844,7 @@ def test_takes_model_and_int():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1237,6 +1248,7 @@ def test_suppress_griffe_logging(caplog: LogCaptureFixture):
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
@@ -1410,6 +1422,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1438,6 +1451,7 @@ def test_json_schema_required_parameters():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1537,6 +1551,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
             {
                 'description': None,
@@ -1564,6 +1579,7 @@ def test_schema_generator():
                 'return_schema': None,
                 'include_return_schema': None,
                 'capability_id': None,
+                'description_authority': 'operator',
             },
         ]
     )
@@ -1614,6 +1630,7 @@ def test_tool_parameters_with_attribute_docstrings():
             'return_schema': None,
             'include_return_schema': None,
             'capability_id': None,
+            'description_authority': 'operator',
         }
     )
 
