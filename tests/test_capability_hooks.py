@@ -1734,10 +1734,14 @@ class TestStreamingHooks:
         assert messages[-1].state == 'interrupted'
         assert tools_run == []
 
-        with pytest.raises(UserError, match='cut off before its checks ran'):
-            await agent.run(
-                message_history=messages, deferred_tool_results=DeferredToolResults(approvals={'call-1': True})
-            )
+        # Any results raise, empty ones and ones for other calls too: resuming with them would act on the response.
+        for results in (
+            DeferredToolResults(approvals={'call-1': True}),
+            DeferredToolResults(),
+            DeferredToolResults(approvals={'other-call': True}),
+        ):
+            with pytest.raises(UserError, match='cut off before its checks ran'):
+                await agent.run(message_history=messages, deferred_tool_results=results)
         assert tools_run == []
 
         result = await agent.run(message_history=messages)
