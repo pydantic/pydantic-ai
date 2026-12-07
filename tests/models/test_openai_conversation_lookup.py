@@ -26,6 +26,7 @@ from pydantic_ai import (
     UsageLimitExceeded,
     capture_run_messages,
 )
+from pydantic_ai.exceptions import IncompleteToolCall
 from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -600,6 +601,33 @@ async def test_openai_conversation_id_trims_through_pending_non_streamed_respons
     assert transport.bodies[1]['input'] == snapshot(
         [{'type': 'function_call_output', 'call_id': 'call_1', 'output': 'known value'}]
     )
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_pending_non_streamed_response_with_unfinished_tool_call_is_cut_off(allow_model_requests: None):
+    """A pending non-streamed response whose last call's own item is still `in_progress` isn't marked finished, so the
+    call counts as cut off and doesn't run.
+
+    A mock transport stands in for a cassette: OpenAI answers a non-streamed request only once the response finishes.
+    """
+    pending: dict[str, object] = {
+        **_failed_response_json(None),
+        'status': 'in_progress',
+        'output': [{**_COMMITTED_LOOKUP_CALL[0], 'status': 'in_progress'}],
+    }
+    transport = _ConversationTransport(turns=[httpx2.Response(200, json=pending)], conversation_items=[])
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model)
+
+        @agent.tool_plain
+        def lookup() -> str:
+            raise AssertionError('The cut-off call must not run')  # pragma: no cover
+
+        with pytest.raises(IncompleteToolCall, match='response stream ended'):
+            await agent.run('Look up a value')
+
+    assert len(transport.bodies) == 1
 
 
 @dataclass
