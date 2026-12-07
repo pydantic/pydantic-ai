@@ -1209,9 +1209,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             if callable(toolset):
                 # A dynamic toolset's contents are not known until runtime.
                 return True
-            leaves: list[AbstractToolset[AgentDepsT]] = []
-            toolset.apply(leaves.append)
-            return not all(is_non_executing(leaf) for leaf in leaves)
+            return not all(is_non_executing(leaf) for leaf in _toolset_leaves(toolset))
 
         def needs_registration(capability: AbstractCapability[AgentDepsT]) -> bool:
             # Durable operations are only registered for capabilities bound at construction, and only the
