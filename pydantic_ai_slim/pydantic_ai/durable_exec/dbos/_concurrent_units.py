@@ -1,10 +1,12 @@
 """Concurrent work in a DBOS workflow, each piece in a workflow of its own (https://github.com/pydantic/pydantic-ai/issues/14500).
 
-DBOS numbers steps in the order they start, and matches a child workflow to the step position it started at, so work
-that runs alongside other work runs in a workflow started outside the run's workflow, under an ID derived from the
-run's workflow ID and a key naming the work. The run's workflow records nothing for it, and recovery attaches to it by
-its ID, or returns its recorded result. The unit's workflow runs the work in this process, with the run's context
-variables; one DBOS recovers by itself waits for the run, recovered alongside it, to hand the work over again.
+DBOS numbers steps in the order they start, and matches a child workflow to the step position it started at. So work
+that runs alongside other work gets a step position reserved when it's dispatched, in dispatch order, and runs in a
+workflow started from that step, outside the run's workflow, under an ID derived from the run's workflow ID and a key
+naming the work. Its steps are numbered in its own workflow, and the reserved step records its result in the run's, so
+recovery and a fork replay it from there. A step left unrecorded attaches to the work's workflow by its ID. That
+workflow runs the work in this process, with the run's context variables; one DBOS recovers by itself waits for the
+run, recovered alongside it, to hand the work over again.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from contextvars import Context, copy_context
 from typing import Any, TypeVar
 
 import anyio
-from dbos import DBOS, SetWorkflowID, WorkflowHandleAsync, error as dbos_error
+from dbos import DBOS, SetWorkflowID, StepReservation, WorkflowHandleAsync, error as dbos_error
 
 T = TypeVar('T')
 
@@ -97,9 +99,13 @@ def end_units_probe(workflow_id: str) -> None:
 
 
 async def run_unit(
-    workflow: Callable[[], Coroutine[Any, Any, Any]], unit_id: str, body: Callable[[], Awaitable[T]]
+    workflow: Callable[[], Coroutine[Any, Any, Any]],
+    unit_id: str,
+    body: Callable[[], Awaitable[T]],
+    reservation: StepReservation,
+    name: str,
 ) -> T:
-    """Run `body` in the unit workflow `unit_id`, starting it, or attaching to it on recovery."""
+    """Run `body` in the unit workflow `unit_id`, recording its result at `reservation` as the step `name`."""
     run_context = copy_context()
     unit_tasks: list[asyncio.Task[Any]] = []
 
@@ -115,8 +121,12 @@ async def run_unit(
     handed_over = _unit_body(unit_id)
     if not handed_over.done():
         handed_over.set_result(in_unit)
-    try:
+
+    async def start_and_wait() -> T:
         return await asyncio.create_task(_run_unit_workflow(workflow, unit_id), context=Context())
+
+    try:
+        return await reservation.run_async({'name': name}, start_and_wait)
     except anyio.get_cancelled_exc_class():
         # Stop the unit as a crash would, leaving its workflow for recovery, rather than cancel it in DBOS.
         for task in unit_tasks:

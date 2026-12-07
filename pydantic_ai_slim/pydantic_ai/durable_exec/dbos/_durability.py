@@ -18,6 +18,7 @@ from dbos._error import (
 )
 from pydantic import TypeAdapter, ValidationError
 
+from pydantic_ai._agent_graph import CallToolsNode
 from pydantic_ai._cancel import provide_run_deadline
 from pydantic_ai._enqueue import unit_bodies_run_here
 from pydantic_ai._utils import now_utc
@@ -26,6 +27,7 @@ from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
 from pydantic_ai.capabilities.abstract import (
     AbstractCapability,
+    AgentNode,
     ValidatedToolArgs,
     WrapRunHandler,
     WrapToolExecuteHandler,
@@ -179,6 +181,8 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         self._legacy_run_workflow: Any = None
         self._legacy_run_sync_workflow: Any = None
         self._operation_backend: DBOSOperationBackend | None = None
+        self._tool_call_reservations: dict[tuple[str | None, str | None], dict[str, deque[StepReservation]]] = {}
+        """The step positions reserved for each run's tool calls that can run alongside others, by tool call ID."""
         self._event_step_reservations: dict[
             tuple[str | None, str | None], dict[int, deque[StepReservation | None]]
         ] = {}
@@ -529,6 +533,22 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
                 metadata = {**metadata, **capability.metadata}
         return selects_child_workflow(metadata, 'dbos')
 
+    async def before_node_run(
+        self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
+    ) -> AgentNode[AgentDepsT]:
+        """Reserve a step position for each tool call of the response that can run alongside others, in call order."""
+        if not isinstance(node, CallToolsNode) or not self.in_durable_context or not units_enabled():
+            return node
+        reservations = self._tool_call_reservations[(DBOS.workflow_id, ctx.run_id)] = {}
+        manager = ctx.tool_manager
+        if manager is None or manager.get_parallel_execution_mode() == 'sequential':
+            return node
+        for call in node.model_response.tool_calls:
+            tool_def = manager.get_tool_def(call.tool_name)
+            if tool_def is not None and tool_def.kind == 'function' and not self._runs_alone(tool_def):
+                reservations.setdefault(call.tool_call_id, deque()).append(DBOS.reserve_step())
+        return node
+
     async def wrap_tool_execute(
         self,
         ctx: RunContext[AgentDepsT],
@@ -540,27 +560,31 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
     ) -> Any:
         """Run a tool call that can run alongside others in a workflow of its own, so recovery replays its own steps."""
         key = self._concurrent_tool_call_key(ctx, tool_def)
-        # A tool that runs in a child workflow of its own already has its own steps.
-        if key is None or selects_child_workflow(tool_def.metadata, 'dbos') or not units_enabled():
+        reserved = self._tool_call_reservations.get((DBOS.workflow_id, ctx.run_id), {}).get(call.tool_call_id)
+        if key is None or not reserved or self._runs_alone(tool_def):
             return await handler(args)
+        reservation = reserved.popleft()
         with unit_bodies_run_here() as run_here:
-            payload = await self.run_concurrent_unit(ctx, key, lambda: record_tool_call_result(handler(args)))
+            payload = await self._run_unit(key, lambda: record_tool_call_result(handler(args)), reservation)
         return await self._recorded_tool_result(payload, ctx, run_here=run_here)
 
-    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
-        """Run `body` in a workflow of its own, whose ID is derived from the workflow's and `key`.
+    def _runs_alone(self, tool_def: ToolDefinition) -> bool:
+        # A tool that runs in a child workflow of its own already has its own steps.
+        return tool_def.sequential or selects_child_workflow(tool_def.metadata, 'dbos')
 
-        DBOS numbers steps in the order they start, and matches a child workflow to the step position it started at,
-        so `body` runs in a workflow started outside the run's workflow: the run's workflow records nothing for it,
-        and recovery attaches to the unit's workflow by its ID, or returns its recorded result. The unit's workflow
-        runs `body` in this process, with the run's context variables; one DBOS recovers by itself waits for the run,
-        recovered alongside it, to hand `body` over again.
+    async def run_concurrent_unit(self, ctx: RunContext[AgentDepsT], key: str, body: Callable[[], Awaitable[_T]]) -> _T:
+        """Run `body` in a workflow of its own, whose ID is derived from the workflow's and `key` (see `run_unit`).
+
+        Its step position is reserved as this is called, so call it in the order the work is dispatched.
         """
         if not self.in_durable_context or not units_enabled():
             return await body()
+        return await self._run_unit(key, body, DBOS.reserve_step())
+
+    async def _run_unit(self, key: str, body: Callable[[], Awaitable[_T]], reservation: StepReservation) -> _T:
         workflow = self._concurrent_unit_workflow
         assert workflow is not None
-        return await run_unit(workflow, f'{DBOS.workflow_id}-{key}', body)
+        return await run_unit(workflow, f'{DBOS.workflow_id}-{key}', body, reservation, f'{self.name}__concurrent_unit')
 
     async def wrap_run(
         self,
@@ -595,6 +619,7 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         finally:
             if reserve_events:
                 self._event_step_reservations.pop(key)
+            self._tool_call_reservations.pop(key, None)
             if probe is not None:
                 end_units_probe(probe)
 

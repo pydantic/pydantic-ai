@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Generator
-from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -19,7 +18,7 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('dbos not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, RunContext, Tool
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -30,7 +29,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai_harness import BackgroundTools
 from tests._timeouts import READINESS_WAIT_TIMEOUT
@@ -136,7 +135,6 @@ _investigate_calls: list[str] = []
 _gated_calls: list[str] = []
 _tokens: list[str] = []
 _asked: list[anyio.Event] = []
-_investigate_entered: list[anyio.Event] = []
 _investigate_may_finish: list[anyio.Event] = []
 _investigate_finished: list[anyio.Event] = []
 
@@ -152,25 +150,7 @@ async def _investigate_step() -> str:
 
 async def investigate() -> str:
     """Investigate the topic."""
-    # Every execution enters here, the replays included. DBOS numbers the step as soon as the call below starts,
-    # before it first yields to the event loop, so whatever waits on this event resumes after the numbering.
-    _investigate_entered[-1].set()
     return await _investigate_step()
-
-
-@dataclass
-class _WaitForTheBackgroundStep(AbstractCapability[None]):
-    """Holds the approval wait until the background step has its step number.
-
-    DBOS numbers steps in the order they start, so a background step that started during the wait would be
-    numbered differently on replay: here it always starts first, in every execution.
-    """
-
-    async def handle_deferred_tool_calls(
-        self, ctx: RunContext[None], *, requests: DeferredToolRequests
-    ) -> DeferredToolResults | None:
-        await _investigate_entered[-1].wait()
-        return None
 
 
 def gated() -> str:
@@ -221,7 +201,6 @@ _APPROVAL_AGENT = Agent(
     capabilities=[
         BackgroundTools[None](),
         DBOSDurability[None](),
-        _WaitForTheBackgroundStep(),
         HandleDeferredToolCalls[None](_hand_on),
     ],
 )
@@ -276,11 +255,14 @@ async def test_recovery_during_a_wait_in_workflow_code(dbos: DBOS, dbos_config: 
     handle: WorkflowHandleAsync[str] = await DBOS.retrieve_workflow_async(workflow_id)
     assert await handle.get_result(polling_interval_sec=0.01) == 'done'
 
-    # Each tool call recorded its steps in a workflow of its own; the run's records only its model requests.
+    # Each tool call recorded its steps in a workflow of its own, and its result at a step of the run's reserved in
+    # call order.
     steps = await DBOS.list_workflow_steps_async(workflow_id)
     assert [step['function_name'] for step in steps] == [
         'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos__model.request',
+        'background_tools_dbos__concurrent_unit',
+        'background_tools_dbos__concurrent_unit',
         'background_tools_dbos__model.request',
     ]
     tool_workflows = {w.workflow_id.rsplit('-', 1)[1]: w.workflow_id for w in await DBOS.list_workflows_async()}
@@ -296,8 +278,11 @@ async def test_recovery_during_a_wait_in_workflow_code(dbos: DBOS, dbos_config: 
 
 def _recorded_the_wait_and_the_background_result(steps: list[StepInfo]) -> bool:
     names = {step['function_name'] for step in steps}
+    # The background call recorded its result in its reserved step, once its own workflow ran `investigate`.
     investigate_recorded = any(
-        step['function_name'] == 'investigate' and step['completed_at_epoch_ms'] is not None for step in steps
+        step['function_name'] == 'background_tools_dbos_agent__concurrent_unit'
+        and step['completed_at_epoch_ms'] is not None
+        for step in steps
     )
     return 'DBOS.sleep' in names and investigate_recorded
 
@@ -327,7 +312,6 @@ async def _stop_while_waiting(dbos: DBOS, handle: WorkflowHandleAsync[str]) -> N
 
 async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does_not_ask_again(dbos: DBOS) -> None:
     _asked.append(anyio.Event())
-    _investigate_entered.append(anyio.Event())
     _investigate_may_finish.append(anyio.Event())
     _investigate_finished.append(anyio.Event())
     workflow_id = f'background-{uuid.uuid4()}'
@@ -335,8 +319,6 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
         handle = await DBOS.start_workflow_async(_approval_workflow, 'go')
     with anyio.fail_after(READINESS_WAIT_TIMEOUT):
         await _asked[-1].wait()
-        # The background step has its step number, but its body may not have run yet: DBOS checks for a recorded
-        # result first. The recorded steps below show it was numbered before the wait.
         # The background step finishes while the run waits for the approval.
         _investigate_may_finish[-1].set()
         await _investigate_finished[-1].wait()
@@ -344,7 +326,6 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
 
     # The execution stops while it waits, as if its process died, and a new one takes over.
     await _stop_while_waiting(dbos, handle)
-    _investigate_entered.append(anyio.Event())
     resumed = await DBOS.resume_workflow_async(workflow_id)
     await resolve_external_event(token, {'approvals': {'gated-call': True}})
     # The model only answers `'done'` once it has the background result, which comes with the approved call's.
@@ -354,10 +335,12 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     assert _gated_calls == ['gated']
 
     steps = await dbos.list_workflow_steps_async(workflow_id)
-    # The background step was numbered when it started, before the wait, so the replay numbers it the same.
+    # The background call's step was reserved when the tool calls started, before the wait, so the replay finds it
+    # there; `investigate` is a step of the call's own workflow.
     assert [step['function_name'] for step in steps] == [
+        'DBOS.patch-pydantic_ai:concurrent_units',
         'background_tools_dbos_agent__model.request',
-        'investigate',
+        'background_tools_dbos_agent__concurrent_unit',
         'background_tools_dbos_agent__external_event.deferred_tool_calls',
         'background_tools_dbos_agent__external_event.deferred_tool_calls.ask',
         'DBOS.recv',
@@ -366,7 +349,6 @@ async def test_a_background_step_runs_through_an_approval_wait_and_recovery_does
     ]
 
     # A fork from the last step replays the whole run, the background step and the wait included.
-    _investigate_entered.append(anyio.Event())
     fork = await DBOS.fork_workflow_async(workflow_id, steps[-1]['function_id'])
     assert await _result(fork, polling_interval_sec=0.01) == 'done'
     assert _tokens == [token]
