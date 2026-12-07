@@ -1,15 +1,78 @@
-"""The private keyed-state engine that loaded and lowered instructions are folded and recorded with.
+"""The private keyed-state engine that loaded and lowered instructions are folded with.
 
-These unit-test `_state` directly because what they pin can't be seen in an `Agent` run's requests or a VCR cassette:
-the order the fold keeps its keys in (which decides the order statements are rendered in only once several keys
-change together), and the recorder's decision to skip a statement that hasn't changed (which leaves no trace in what
-the model is sent). Rendering a change as a diff is covered through `Agent` runs in `test_instruction_updates.py`.
+The fold's key order decides the order statements are appended in once several keys change together, so it is pinned
+here: directly, and through an `Agent` run whose two capabilities change their instructions in one step. Recording a
+statement or skipping an unchanged one is covered through `Agent` runs in `test_lowered_instructions.py` and
+`test_instruction_updates.py`.
 """
 
 from __future__ import annotations as _annotations
 
-from pydantic_ai import _state
-from pydantic_ai.messages import InstructionDeltaPart, ModelRequest, UserPromptPart
+from dataclasses import dataclass
+
+from pydantic_ai import Agent, RunContext, _state
+from pydantic_ai.capabilities import Capability
+from pydantic_ai.messages import (
+    CapabilityInstructionSource,
+    InstructionDeltaPart,
+    InstructionId,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+
+@dataclass
+class Count:
+    value: int = 1
+
+
+async def test_statements_of_keys_changing_together_are_appended_in_fold_order():
+    """Two capabilities whose instructions change in one step state the change in the order the fold keeps them."""
+    first = Capability[Count](id='first').with_authority('none')
+    second = Capability[Count](id='second').with_authority('none')
+
+    @first.instructions
+    def first_count(ctx: RunContext[Count]) -> str:
+        return f'First count is {ctx.deps.value}.'
+
+    @second.instructions
+    def second_count(ctx: RunContext[Count]) -> str:
+        return f'Second count is {ctx.deps.value}.'
+
+    bump = Capability[Count](id='bump')
+
+    @bump.tool
+    def bump_count(ctx: RunContext[Count]) -> str:
+        ctx.deps.value += 1
+        return 'Bumped.'
+
+    responses = [ModelResponse(parts=[ToolCallPart('bump_count', {}, tool_call_id='bump')])]
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return responses.pop(0) if responses else ModelResponse(parts=[TextPart('Done.')])
+
+    agent = Agent(FunctionModel(model_fn), deps_type=Count, capabilities=[first, second, bump])
+    result = await agent.run('Hi', deps=Count())
+
+    stated = [
+        (part.id, part.content)
+        for message in result.all_messages()
+        if isinstance(message, ModelRequest)
+        for part in message.parts
+        if isinstance(part, InstructionDeltaPart)
+    ]
+    first_id = InstructionId(CapabilityInstructionSource('first'))
+    second_id = InstructionId(CapabilityInstructionSource('second'))
+    assert [(id_, content.rsplit('\n', 1)[-1]) for id_, content in stated] == [
+        (first_id, 'First count is 1.'),
+        (second_id, 'Second count is 1.'),
+        (first_id, 'First count is 2.'),
+        (second_id, 'Second count is 2.'),
+    ]
 
 
 def test_fold_applies_in_order_and_returns_the_replaced_statement():
@@ -35,26 +98,3 @@ def test_fold_withdrawal_is_kept_and_forget_moves_a_key_to_the_end():
     assert fold.forget('a') is None
     fold.apply('a', 'again', 'operator')
     assert list(fold.statements) == ['b', 'a']
-
-
-def test_differs():
-    stated = _state.Statement('one', 'operator')
-    assert _state.differs(None, 'one', 'operator')
-    assert not _state.differs(None, None, 'operator')
-    assert not _state.differs(stated, 'one', 'operator')
-    assert _state.differs(stated, 'two', 'operator')
-    assert _state.differs(stated, None, 'operator')
-    # Only the authority changed: the text is stated again.
-    assert _state.differs(stated, 'one', 'user')
-    # A withdrawal has no authority to change.
-    withdrawn = _state.Statement(None, 'operator')
-    assert not _state.differs(withdrawn, None, 'none')
-
-
-def test_record_on_appends_to_every_target_and_skips_no_changes():
-    targets = [ModelRequest(parts=[UserPromptPart(content='a')]), ModelRequest(parts=[UserPromptPart(content='b')])]
-    change = InstructionDeltaPart(id=None, content='x')
-    _state.record_on(targets, [])
-    assert [len(target.parts) for target in targets] == [1, 1]
-    _state.record_on(targets, [change])
-    assert [target.parts[-1] for target in targets] == [change, change]
