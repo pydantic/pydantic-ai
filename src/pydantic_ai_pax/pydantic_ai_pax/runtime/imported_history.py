@@ -193,7 +193,7 @@ def framed(
     scope: str,
     opening: str,
     closing: str,
-    listing: ImportedPart[str] | None = None,
+    listing: ImportedPart[str | Sequence[UserContent]] | None = None,
 ) -> list[ModelMessage]:
     """`history` between Pax's notes on the change of harness, or nothing when there is no history.
 
